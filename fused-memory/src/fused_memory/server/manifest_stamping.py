@@ -185,7 +185,7 @@ class _PrdBoundTask:
 
     task_id: str
     sidecar_rel: str | None
-    prd_path: Any = None
+    prd_path: Any
     label: Any = None
     near_miss: tuple[str, Any] | None = None
 
@@ -196,8 +196,9 @@ class _SidecarPartition:
 
     ``existing`` (in rel-path order) and ``not_found`` are the sidecars
     :func:`shared.capability_manifest.sidecar_for` admitted, split by whether
-    the file is there. ``refused`` names each distinct prd_path it refused (a
-    non-str, an unresolvable path, or one escaping the root). The last two
+    the file is there. ``refused`` names each task whose prd_path it refused (a
+    non-str, an unresolvable path, or one escaping the root) as
+    ``task <id>: <name>``. The last two
     keep batch order.
     """
 
@@ -401,9 +402,7 @@ def _batch_report(
     errors: list[str] = []
     if partition.refused:
         extra = ', '.join(partition.refused)
-        errors.append(
-            f'sidecar path(s) resolved outside the sidecar root {partition.root}, refused: {extra}'
-        )
+        errors.append(f'{_refusal_cause(partition.root)}: {extra}')
     report: dict[str, Any] = {'sidecars': list(sidecar_reports), 'errors': errors}
     if partition.not_found:
         report['sidecar_not_found'] = {
@@ -738,9 +737,19 @@ def _prd_bound_tasks(
     return prd_bound
 
 
-def _refusal_name(prd_path: Any) -> str:
-    """How a refused task is named: its derived sidecar path, or ``repr`` for a non-str."""
-    return sidecar_path(prd_path) if isinstance(prd_path, str) else repr(prd_path)
+def _refusal_name(task: _PrdBoundTask) -> str:
+    """How a refused task is named: its id, then its derived sidecar path or, for a non-str, ``repr``."""
+    prd_path = task.prd_path
+    name = sidecar_path(prd_path) if isinstance(prd_path, str) else repr(prd_path)
+    return f'task {task.task_id}: {name}'
+
+
+def _refusal_cause(root: Path) -> str:
+    """What every refusal violated: the three things ``sidecar_for`` refuses."""
+    return (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root})'
+    )
 
 
 def _near_miss_label_key(meta: Mapping[str, Any]) -> tuple[str, Any] | None:
@@ -858,20 +867,19 @@ def _partition_sidecars(
     existing: list[str] = []
     not_found: list[str] = []
     refused = list(dict.fromkeys(
-        _refusal_name(task.prd_path) for task in prd_bound if task.sidecar_rel is None
+        _refusal_name(task) for task in prd_bound if task.sidecar_rel is None
     ))
     for rel in dict.fromkeys(task.sidecar_rel for task in prd_bound):
         if rel is not None:
             (existing if (root / rel).is_file() else not_found).append(rel)
     if not existing and not not_found:
         if refused:
-            # No admitted path inside the root, so nothing to attach a report
-            # to (the no-op contract), but a path-traversal attempt is worth
-            # a server-side signal even so.
+            # No admitted sidecar, so nothing to attach a report to (the
+            # no-op contract), but a prd_path the stamper had to refuse is
+            # worth a server-side signal even so.
             logger.warning(
-                'stamp_capability_manifests: derived sidecar path(s) resolve '
-                'outside the sidecar root %s, refusing to read/write: %r',
-                root, refused,
+                'stamp_capability_manifests: %s, refusing to read/write: %r',
+                _refusal_cause(root), refused,
             )
         return None
     return _SidecarPartition(

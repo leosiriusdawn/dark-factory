@@ -818,7 +818,8 @@ only on `broken` (a done producer whose capability is nowhere on main),
 check) and an actionable stale path (a live producer, or a done one with open
 dependents; the rest are listed report-only). A run that cannot list the
 git-tracked sidecars (a root that is not a checkout, or a git failure) also
-exits 1, with a `sidecar discovery failed` COVERAGE row naming the root, so an
+exits 1, with a `sidecar discovery failed` COVERAGE row reading `yes` and a
+detail line naming the root, so an
 unlistable sidecar corpus never reads as an empty one; the tasks.db half is
 still audited. `superseded` — a correct
 descriptor that later work legitimately undid — is reported and never

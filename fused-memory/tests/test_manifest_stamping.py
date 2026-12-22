@@ -826,7 +826,11 @@ async def test_containment_refuses_traversal_prd_path(tmp_path, caplog, traversa
         f'{[r.getMessage() for r in warning_records]}'
     )
     message = warning_records[0].getMessage()
-    assert f'resolve outside the sidecar root {project_root.resolve()}' in message
+    assert (
+        'refused by shared.capability_manifest.sidecar_for (not a str, unresolvable, '
+        f'or outside the sidecar root {project_root.resolve()})'
+    ) in message
+    assert "'task 1: " in message
     assert 'evil-prd.capability-manifest.yaml' in message
 
 
@@ -882,8 +886,11 @@ async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(t
     assert 'sidecar_not_found' not in report
 
     (error_entry,) = report['errors']
-    assert f'resolved outside the sidecar root {project_root.resolve()}, refused' in error_entry
-    assert '../outside/evil-prd.capability-manifest.yaml' in error_entry
+    assert error_entry == (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {project_root.resolve()}): '
+        'task 1: ../outside/evil-prd.capability-manifest.yaml'
+    )
 
     # The escaping file was never read or written back...
     assert evil_path.read_text(encoding='utf-8') == evil_text
@@ -1949,33 +1956,39 @@ async def test_refused_and_absent_sidecars_with_none_existing_still_report(tmp_p
             'root': str(root), 'paths': ['plans/gone-prd.capability-manifest.yaml'],
         },
     }
-    assert f'resolved outside the sidecar root {root}, refused' in refusal
-    assert '../outside/evil-prd.capability-manifest.yaml' in refusal
+    assert refusal == (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root}): '
+        'task 7501: ../outside/evil-prd.capability-manifest.yaml'
+    )
     assert stamping_action_required(report) == [f'stamping error — {refusal}']
     task_interceptor.update_task.assert_not_called()
 
 
 # A prd_path shared.capability_manifest.sidecar_for refuses although it is
 # truthy: a non-str value, and a str carrying a NUL that Path.resolve rejects.
+# Each row carries, as a literal, how the stamper names the refused value.
 _UNADMITTABLE_PRD_PATHS = [
-    pytest.param(7, id='int'),
-    pytest.param(['plans/x-prd.md'], id='list'),
-    pytest.param('plans/a\x00b-prd.md', id='nul'),
+    pytest.param(7, '7', id='int'),
+    pytest.param(['plans/x-prd.md'], "['plans/x-prd.md']", id='list'),
+    pytest.param(
+        'plans/a\x00b-prd.md', 'plans/a\x00b-prd.capability-manifest.yaml', id='nul',
+    ),
 ]
 
 
-def _refusal_name(prd_path):
-    """How the envelope names a refused task: its derived path, or repr for a non-str."""
-    if isinstance(prd_path, str):
-        return prd_path.removesuffix('.md') + '.capability-manifest.yaml'
-    return repr(prd_path)
+def _refusal_cause(root):
+    return (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root.resolve()})'
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.defect('review:6764:bc4f32dba38f')
-@pytest.mark.parametrize('bad_prd_path', _UNADMITTABLE_PRD_PATHS)
+@pytest.mark.parametrize(('bad_prd_path', 'refused_name'), _UNADMITTABLE_PRD_PATHS)
 async def test_an_unadmittable_prd_path_is_refused_and_its_siblings_still_stamp(
-    tmp_path, bad_prd_path,
+    tmp_path, bad_prd_path, refused_name,
 ):
     """One batch task whose prd_path sidecar_for refuses costs only that task.
 
@@ -2001,16 +2014,14 @@ async def test_an_unadmittable_prd_path_is_refused_and_its_siblings_still_stamp(
     task_interceptor.update_task.assert_called_once()
     assert task_interceptor.update_task.call_args.args[0] == '8102'
     (refusal,) = report['errors']
-    assert 'refused' in refusal
-    assert 'unexpected error' not in refusal
-    assert _refusal_name(bad_prd_path) in refusal
+    assert refusal == f'{_refusal_cause(tmp_path)}: task 8101: {refused_name}'
 
 
 @pytest.mark.asyncio
 @pytest.mark.defect('review:6764:bc4f32dba38f')
-@pytest.mark.parametrize('bad_prd_path', _UNADMITTABLE_PRD_PATHS)
+@pytest.mark.parametrize(('bad_prd_path', 'refused_name'), _UNADMITTABLE_PRD_PATHS)
 async def test_a_batch_of_only_unadmittable_prd_paths_is_the_none_no_op(
-    tmp_path, caplog, bad_prd_path,
+    tmp_path, caplog, bad_prd_path, refused_name,
 ):
     """Alone in its batch, such a task admits no sidecar: None, plus one WARNING naming it."""
     with caplog.at_level(logging.WARNING, logger='fused_memory.server.manifest_stamping'):
@@ -2025,8 +2036,10 @@ async def test_a_batch_of_only_unadmittable_prd_paths_is_the_none_no_op(
         if r.levelname == 'WARNING' and r.name == 'fused_memory.server.manifest_stamping'
     ]
     assert len(warnings) == 1, [r.getMessage() for r in warnings]
-    assert 'refusing' in warnings[0].getMessage()
-    assert repr(_refusal_name(bad_prd_path))[1:-1] in warnings[0].getMessage()
+    assert warnings[0].getMessage() == (
+        f'stamp_capability_manifests: {_refusal_cause(tmp_path)}, refusing to '
+        f"read/write: {[f'task 8103: {refused_name}']!r}"
+    )
 
 
 @pytest.mark.asyncio
@@ -2111,7 +2124,10 @@ def test_action_required_has_one_line_per_non_clean_entry():
                 'unlabeled_tasks': ['7105'],
             },
         ],
-        'errors': ['sidecar path(s) resolved outside the sidecar root /r, refused: ../evil'],
+        'errors': [
+            'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+            'unresolvable, or outside the sidecar root /r): task 7009: ../evil'
+        ],
     }
 
     lines = stamping_action_required(report)
@@ -2128,7 +2144,7 @@ def test_action_required_has_one_line_per_non_clean_entry():
         assert 'prd_task_label' in line
     assert all(line.startswith(f'{x_rel}: ') for line in lines[:7])
     assert lines[7].startswith(f'{y_rel}: ')
-    (batch_line,) = naming('refused: ../evil')
+    (batch_line,) = naming('task 7009: ../evil')
     assert batch_line == lines[8]
 
 
