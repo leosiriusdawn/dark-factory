@@ -838,6 +838,27 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
         click.echo(line)
 
 
+@merge_test_schedule_group.command('replay')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root may be a linked worktree; the schedule store, '
+                  'runs.db, observation store and replay records read and written are its main checkout\'s.')
+@click.argument('nodes', nargs=-1)
+def merge_test_schedule_replay_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
+    """Replay a log-mode move's selection on that move's own commit, its left-out files really out.
+
+    The offline lane's merge-schedule-replay command (plans/rotating-merge-test-schedule-prd.md section 6.4).
+    It runs each module's scheduled test leg one at a time, prints each failure as <module>::<node id>, and
+    records its wall and cpu time beside the nearest plain pass's. It plans nothing, writes no coverage and
+    advances no cursor. Exits 0 when it did not run (mode not log, the day's replay_runs_per_day spent, no
+    replayable move) or every leg passed, 1 when a leg failed or it could not run. Given NODES (the lane's
+    confirm appends them), it re-runs only those tests on the same commit and writes no record.
+    """
+    from orchestrator.merge_test_schedule.replay import run_replay
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+
+    drop_runner_only_env(os.environ)
+    sys.exit(asyncio.run(run_replay(config, nodes)))
+
+
 def _require_probe_budget_at_floor(
         ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
     """Refuse a ``--budget-usd`` below the invocation cost floor at parse time.

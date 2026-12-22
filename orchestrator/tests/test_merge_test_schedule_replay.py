@@ -37,6 +37,7 @@ from orchestrator.merge_test_schedule.replay import (
     baseline_for,
     replay_records,
     replays_dir,
+    run_replay,
     write_replay_record,
 )
 from orchestrator.merge_test_schedule.state import (
@@ -243,8 +244,6 @@ async def scene(tmp_path, monkeypatch) -> ReplayScene:
 
 
 async def _replay(scene: ReplayScene, capsys, nodes=(), *, clock=None, **schedule) -> tuple[int, list[str]]:
-    from orchestrator.merge_test_schedule.replay import run_replay
-
     config = scene.config(**schedule)
     capsys.readouterr()
     rc = await run_replay(config, nodes, clock=clock or StepClock())
