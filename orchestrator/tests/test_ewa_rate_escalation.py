@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _escalation_events import deliver
 from _harness_mock_rig import make_harness_with_mocks, query_events
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -284,7 +285,7 @@ class TestSentinelIsolation:
 
         resolved = rig.queue.resolve(record.id, 'triaged the storm')
         assert resolved is not None
-        harness._on_escalation_resolved(resolved)
+        deliver(harness, resolved)
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True

@@ -35,6 +35,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.models import Escalation
@@ -111,7 +112,7 @@ async def _drive_orphan_resume(harness: Harness, esc: Escalation) -> None:
     ``_background_tasks`` — without the gather the assertions race the write.
     """
     harness._escalation_events.pop(esc.task_id, None)
-    harness._on_escalation_resolved(esc)
+    deliver(harness, esc)
     await asyncio.gather(*list(harness._background_tasks))
 
 

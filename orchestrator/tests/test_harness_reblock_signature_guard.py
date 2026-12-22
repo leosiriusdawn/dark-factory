@@ -23,6 +23,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _orch_helpers import assert_update_wire_mode, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 
@@ -80,8 +81,9 @@ def _make_l1_esc(
     category: str = 'infra_issue',
     summary: str = 'something went wrong',
     status: str = 'resolved',
-    resolved_by: str = 'l2-cascade:esc-100-1',
+    resolved_by: str = 'interactive:coordinator',
     level: int = 1,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=f'esc-{task_id}-1',
@@ -93,6 +95,7 @@ def _make_l1_esc(
         level=level,
         status=status,
         resolved_by=resolved_by,
+        cascade_parent_id=cascade_parent_id,
     )
 
 
@@ -220,7 +223,8 @@ class TestBelowThresholdFlips:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         expected_sig = Harness._reblock_signature(esc)
 
@@ -229,7 +233,7 @@ class TestBelowThresholdFlips:
         # Drive three flips via _on_escalation_resolved
         for expected_count in range(1, 4):
             call_order.clear()
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
             # Counter should have been persisted
@@ -272,7 +276,8 @@ class TestSignatureReset:
             task_id=task_id,
             category='task_failure',  # different category → different signature
             summary='completely different failure',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         new_sig = Harness._reblock_signature(new_esc)
         assert new_sig != old_sig, 'test requires signatures to differ'
@@ -292,7 +297,7 @@ class TestSignatureReset:
 
         harness.scheduler.set_task_status = recording_set_task_status
 
-        harness._on_escalation_resolved(new_esc)
+        deliver(harness, new_esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -365,7 +370,8 @@ class TestThresholdTrip:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -389,7 +395,7 @@ class TestThresholdTrip:
         harness.scheduler.set_task_status = spy_set
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -449,7 +455,8 @@ class TestReblockGuardEscalationEvent:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -463,7 +470,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -504,7 +511,8 @@ class TestReblockGuardEscalationEvent:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -519,7 +527,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # No new L2 submitted (dedup)
@@ -553,7 +561,8 @@ class TestDedupAndHumanReset:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -567,7 +576,7 @@ class TestDedupAndHumanReset:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # No second L2 should be submitted
@@ -588,7 +597,8 @@ class TestDedupAndHumanReset:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
 
         # No queue (no L2 should be filed — this is just a normal flip)
@@ -608,7 +618,7 @@ class TestDedupAndHumanReset:
 
         harness.scheduler.set_task_status = recording_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -742,7 +752,8 @@ class TestMetadataClobberBoundary:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         expected_sig = Harness._reblock_signature(esc)
 
@@ -756,7 +767,7 @@ class TestMetadataClobberBoundary:
 
         # ── 1st flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Counter persisted
@@ -781,7 +792,7 @@ class TestMetadataClobberBoundary:
 
         # ── 2nd flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -823,10 +834,10 @@ class TestOrphanBranchGuard:
 
     The orphan path in _on_escalation_resolved fires when:
       - escalation.level >= 1
-      - resolved_by does NOT start with 'l2-cascade:'
+      - escalation.cascade_parent_id is None (not a cascade member)
       - escalation.task_id NOT in _escalation_events
 
-    Both the l2-cascade and orphan paths call _cascade_unblock_member, so
+    Both the cascade and orphan paths call _cascade_unblock_member, so
     the guard must behave identically regardless of which branch delivered
     the escalation.
     """
@@ -834,9 +845,9 @@ class TestOrphanBranchGuard:
     async def test_orphan_branch_increments_counter_and_proceeds(
         self, harness: Harness
     ):
-        """Orphan escalation (not l2-cascade) increments guard and flips to pending."""
+        """Orphan escalation (not a cascade member) increments guard and flips to pending."""
         task_id = '42'
-        # resolved_by does NOT start with 'l2-cascade:' → orphan/direct path
+        # cascade_parent_id is None → orphan/direct path
         esc = _make_l1_esc(
             task_id=task_id,
             category='infra_issue',
@@ -859,7 +870,7 @@ class TestOrphanBranchGuard:
 
         harness.scheduler.set_task_status = spy_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Counter persisted with count=1
@@ -884,7 +895,7 @@ class TestOrphanBranchGuard:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='sweep-watcher',  # not l2-cascade → orphan path
+            resolved_by='sweep-watcher',  # not a cascade member → orphan path
             level=1,
         )
         sig = Harness._reblock_signature(esc)
@@ -905,7 +916,7 @@ class TestOrphanBranchGuard:
         harness.scheduler.set_task_status = spy_set
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be withheld
@@ -941,7 +952,8 @@ class TestCorruptMetadataRobustness:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
 
         # Seed a corrupt string value for reblock_guard
@@ -959,7 +971,7 @@ class TestCorruptMetadataRobustness:
         harness.scheduler.set_task_status = spy_set
 
         # Must not raise; should proceed with count=1
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -985,7 +997,8 @@ class TestCorruptMetadataRobustness:
             task_id=task_id,
             category='task_failure',
             summary='worker crashed',
-            resolved_by='l2-cascade:esc-200-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-200-1',
         )
 
         persisted_metadata, _ = _make_fake_scheduler(
@@ -1001,7 +1014,7 @@ class TestCorruptMetadataRobustness:
 
         harness.scheduler.set_task_status = spy_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
