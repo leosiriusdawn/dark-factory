@@ -32,6 +32,7 @@ from orchestrator.config import (
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
+    LandedOutboxConfig,
     LaneCommand,
     ModelsConfig,
     ModuleConfig,
@@ -5342,3 +5343,20 @@ class TestMergeRejoinConfig:
 
     def test_the_wait_is_green_tier_reloadable(self) -> None:
         assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS
+
+
+class TestLandedOutboxConfig:
+    """``landed_outbox.parked_row_max_age_secs`` bounds how long RC-3 keeps a parked task's landed row before one blocking L1 lists it (task 4646)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_age_bound_is_one_day(self) -> None:
+        assert OrchestratorConfig().landed_outbox.parked_row_max_age_secs == 86400
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_an_age_bound_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'landed_outbox': {'parked_row_max_age_secs': bad}})
+
+    def test_every_leaf_is_green_tier_reloadable(self) -> None:
+        for leaf in LandedOutboxConfig.model_fields:
+            assert f'landed_outbox.{leaf}' in RELOADABLE_FIELDS
