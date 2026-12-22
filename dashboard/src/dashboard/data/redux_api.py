@@ -40,7 +40,7 @@ from dashboard.data.datum import (
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
-from dashboard.data.outcome_colors import assign_outcome_colors, family_of
+from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.data.scheduler_wire import CompactionMemo
@@ -532,23 +532,19 @@ def _wire_views(
     }
 
 
-# The served family of a recorded outcome code no OutcomeKind member names.
-_RETIRED_FAMILY = 'retired'
-
-
 def _shape_outcomes(chart: ChartData) -> dict[str, Any]:
     """An outcome chart's ``{labels, values}`` plus parallel ``colors`` and ``families`` lists.
 
     The colors come from :func:`~dashboard.data.outcome_colors.assign_outcome_colors`.
-    Each label's family is its :func:`~dashboard.data.outcome_colors.family_of`
-    value, or ``'retired'`` for a code no OutcomeKind member names, which the
-    Outcomes legend marks.
+    Each label's family is its
+    :func:`~dashboard.data.outcome_colors.served_family`, which the Outcomes
+    legend marks when it is the retired family.
     """
     labels = chart['labels']
     return {
         **chart,
         'colors': assign_outcome_colors(labels),
-        'families': [str(family_of(label) or _RETIRED_FAMILY) for label in labels],
+        'families': [served_family(label) for label in labels],
     }
 
 

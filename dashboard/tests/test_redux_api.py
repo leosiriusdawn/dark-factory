@@ -26,7 +26,7 @@ from dashboard.data.memory import (
 )
 from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
-from dashboard.data.outcome_colors import family_of
+from dashboard.data.outcome_colors import served_family
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.project_labels import ProjectLabels
@@ -1014,8 +1014,8 @@ def test_shape_merge_queue_attaches_outcome_colors():
         "outcomes['colors'] does not match assign_outcome_colors(labels)"
     )
 
-    assert outcomes.get('families') == [str(family_of(label) or 'retired') for label in _REIFY_LABELS], (
-        f"outcomes['families'] is not each label's family_of, parallel to labels: {outcomes.get('families')!r}"
+    assert outcomes.get('families') == [served_family(label) for label in _REIFY_LABELS], (
+        f"outcomes['families'] is not each label's served_family, parallel to labels: {outcomes.get('families')!r}"
     )
 
 
@@ -2372,7 +2372,7 @@ class TestShapeMergeQueueServedDatums:
             'outcomes': {
                 **chart,
                 'colors': assign_outcome_colors(chart['labels']),
-                'families': [str(family_of(label) or 'retired') for label in chart['labels']],
+                'families': [served_family(label) for label in chart['labels']],
             },
             'latency': record.latency(),
         }

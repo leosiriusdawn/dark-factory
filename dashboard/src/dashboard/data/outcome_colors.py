@@ -16,7 +16,8 @@ member added to OutcomeKind fails the suite until it is given a family.
 
 A recorded outcome string that names no member is a *retired* code: one an
 older orchestrator wrote (for example ``superseded``). :func:`family_of`
-answers None for it, and it is painted from the neutral retired ramp.
+answers None for it, :func:`served_family` serves it as
+:data:`RETIRED_FAMILY`, and it is painted from the neutral retired ramp.
 
 Each family's shade ramp shares one oklch hue, mirroring ``charts.jsx``
 PALETTE conventions:
@@ -103,6 +104,23 @@ def family_of(recorded: str) -> OutcomeFamily | None:
     if recorded not in _OUTCOME_VALUES:
         return None
     return OUTCOME_FAMILY[OutcomeKind(recorded)]
+
+
+RETIRED_FAMILY = 'retired'
+"""The family a retired code is served under: no :class:`OutcomeFamily` value.
+
+The Outcomes legend in dashboard/src/dashboard/static/redux/tabs.jsx marks a
+row served this family.
+"""
+
+
+def served_family(recorded: str) -> str:
+    """The family a *recorded* outcome string is served under.
+
+    Its :func:`family_of` value, or :data:`RETIRED_FAMILY` for a retired code.
+    """
+    family = family_of(recorded)
+    return RETIRED_FAMILY if family is None else family.value
 
 
 # One oklch string per ordinal within each family; lightness (and occasionally

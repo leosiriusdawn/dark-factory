@@ -15,9 +15,11 @@ from shared.merge_outcomes import OutcomeKind
 
 from dashboard.data.outcome_colors import (
     OUTCOME_FAMILY,
+    RETIRED_FAMILY,
     OutcomeFamily,
     assign_outcome_colors,
     family_of,
+    served_family,
     untabled_members,
 )
 
@@ -74,6 +76,23 @@ def test_family_of_a_member_is_its_table_entry(member):
 @pytest.mark.parametrize('recorded', _RETIRED)
 def test_family_of_a_retired_code_is_none(recorded):
     assert family_of(recorded) is None
+
+
+# --- served_family: the family the outcome chart serves ---------------------------
+
+
+@pytest.mark.parametrize('member', list(OutcomeKind))
+def test_a_member_is_served_its_family_value(member):
+    assert served_family(member.value) == OUTCOME_FAMILY[member].value
+
+
+@pytest.mark.parametrize('recorded', _RETIRED)
+def test_a_retired_code_is_served_the_retired_family(recorded):
+    assert served_family(recorded) == RETIRED_FAMILY
+
+
+def test_the_retired_family_is_no_outcome_family():
+    assert RETIRED_FAMILY not in {family.value for family in OutcomeFamily}
 
 
 # --- (c) assign_outcome_colors -----------------------------------------------------
