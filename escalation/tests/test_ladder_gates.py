@@ -7,11 +7,37 @@ queue, then each table's order (its one home).
 
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from escalation.ladder_gates import Refusal, first_refusal
+from escalation.abandon_children import AbandonDispositions
+from escalation.action_effects import effect_for
+from escalation.authority import (
+    EXECUTOR_IDENTITY,
+    L2_AUTO_CLOSE_ALLOWLIST,
+    WATCHER_AUTO_IDENTITY,
+)
+from escalation.ladder_gates import (
+    RESOLVE_GATES,
+    Refusal,
+    ResolveBranch,
+    ResolveGateInput,
+    automated_seat_close,
+    capability_ceiling,
+    declared_pin,
+    first_refusal,
+    identity_policy,
+    park_on_info,
+    sentinel_subject,
+    table_b,
+)
+from escalation.models import Escalation
+from escalation.policy_gate import cascade_candidates, read_class_states
+from escalation.policy_state import PolicyStateUnreadable
 
 
 class TestRefusal:
@@ -91,3 +117,276 @@ class TestFirstRefusal:
 
         assert first_refusal((admit_a, refuse_b, admit_c), object()) is refused
         assert calls == ['a', 'b']
+
+
+# ---------------------------------------------------------------------------
+# resolve_issue gates
+# ---------------------------------------------------------------------------
+
+_NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+
+# The superseded_main_sweep carve-out class, as tests/test_authority.py shapes it.
+_SWEEP_EVIDENCE = (
+    'Superseded by newer main-sweep escalation esc-main-sweep-b2c3d4e5f6a7-1; '
+    'main advanced and verifies clean; swept SHA of this record is-ancestor '
+    'of the clean tip.'
+)
+
+
+def _rec(**kw: Any) -> Escalation:
+    kw.setdefault('id', 'esc-100-1')
+    kw.setdefault('task_id', '100')
+    kw.setdefault('agent_role', 'implementer')
+    kw.setdefault('severity', 'blocking')
+    kw.setdefault('category', 'scope_violation')
+    kw.setdefault('summary', 'ladder gate test record')
+    return Escalation(**kw)
+
+
+def _sweep_l2() -> Escalation:
+    return _rec(
+        id='esc-sweep-1', task_id='main-sweep', level=2,
+        category='infra_issue', agent_role='orchestrator-main-sweep',
+    )
+
+
+def _resolve_input(
+    tmp_path: Path,
+    *,
+    action: str = 'close_only',
+    rec: Escalation | None = None,
+    members: tuple[Escalation | None, ...] = (),
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    resolution: str = 'resolved in a test',
+    resolution_class: str | None = None,
+    ruled_by_human: bool | None = None,
+    acknowledged_pins: tuple[str, ...] = (),
+    class_states: Any = None,
+) -> ResolveGateInput:
+    rec = rec if rec is not None else _rec()
+    return ResolveGateInput(
+        action=action,
+        resolution=resolution,
+        resolution_class=resolution_class,
+        ruled_by_human=ruled_by_human,
+        identity=identity,
+        levels=levels,
+        rec=rec,
+        members=members,
+        candidates=tuple(cascade_candidates(rec, members)),
+        effect=effect_for(action, rec.level, rec.category),
+        branch=ResolveBranch.PARK if action == 'park' else ResolveBranch.ARCHIVE,
+        acknowledged_pins=acknowledged_pins,
+        dispositions=AbandonDispositions(),
+        class_states=class_states if class_states is not None else read_class_states(tmp_path),
+        queue_kind='project',
+        now=_NOW,
+    )
+
+
+def _refused_by(gate: Any, ctx: ResolveGateInput) -> Refusal:
+    refusal = gate(ctx)
+    assert refusal is not None, f'{gate.__name__} admitted {ctx!r}'
+    assert refusal.gate == gate.__name__
+    return refusal
+
+
+class TestCapabilityCeiling:
+    def test_a_header_less_connection_is_unrestricted(self, tmp_path) -> None:
+        assert capability_ceiling(_resolve_input(tmp_path, rec=_rec(level=2))) is None
+
+    def test_a_levels_header_restricts_an_anonymous_connection(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, rec=_rec(level=2), levels=frozenset({0, 1}))
+        refusal = _refused_by(capability_ceiling, ctx)
+        assert refusal.code == 'level_forbidden'
+        assert dict(refusal.facts) == {
+            'error': 'connection not permitted to change level-2 escalations',
+        }
+
+    @pytest.mark.parametrize('levels', [None, frozenset({0, 1, 2})])
+    def test_the_role_ceiling_is_authoritative_and_a_header_only_narrows(
+        self, tmp_path, levels,
+    ) -> None:
+        ctx = _resolve_input(
+            tmp_path, action='resume', rec=_rec(level=2),
+            identity=WATCHER_AUTO_IDENTITY, levels=levels,
+        )
+        assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
+        assert capability_ceiling(replace(ctx, rec=_rec(level=1))) is None
+
+    def test_the_executor_identity_is_unrestricted(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, rec=_rec(level=2), identity=EXECUTOR_IDENTITY)
+        assert capability_ceiling(ctx) is None
+
+    def test_the_carve_out_admits_an_allowlisted_close_with_its_evidence(self, tmp_path) -> None:
+        assert 'superseded_main_sweep' in {row.policy_class for row in L2_AUTO_CLOSE_ALLOWLIST}
+        ctx = _resolve_input(
+            tmp_path, rec=_sweep_l2(), identity=WATCHER_AUTO_IDENTITY,
+            resolution=_SWEEP_EVIDENCE,
+        )
+        assert capability_ceiling(ctx) is None
+
+    def test_the_carve_out_admits_close_only_and_nothing_else(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, action='resume', rec=_sweep_l2(), identity=WATCHER_AUTO_IDENTITY,
+            resolution=_SWEEP_EVIDENCE,
+        )
+        assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
+
+    def test_the_carve_out_needs_its_evidence(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_sweep_l2(), identity=WATCHER_AUTO_IDENTITY,
+            resolution='closing it',
+        )
+        assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
+
+    def test_the_carve_out_never_refuses_within_the_ceiling(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_rec(level=1), identity=WATCHER_AUTO_IDENTITY,
+            resolution='closing it',
+        )
+        assert capability_ceiling(ctx) is None
+
+
+class TestIdentityPolicy:
+    def test_the_executor_must_state_a_resolution_class(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, identity=EXECUTOR_IDENTITY)
+        assert _refused_by(identity_policy, ctx).code == 'resolution_class_required'
+
+    def test_the_executor_is_refused_on_an_unreadable_policy_state(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, identity=EXECUTOR_IDENTITY, resolution_class='benign',
+            class_states=PolicyStateUnreadable(tmp_path / 'state.json', 'not JSON'),
+        )
+        refusal = _refused_by(identity_policy, ctx)
+        assert refusal.code == 'policy_state_unreadable'
+        assert 'not JSON' in refusal.facts['error']
+
+    def test_an_automated_seat_cannot_claim_a_human_ruling(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, identity=WATCHER_AUTO_IDENTITY, ruled_by_human=True)
+        assert _refused_by(identity_policy, ctx).code == 'ruled_by_human_forbidden'
+
+    def test_a_header_less_connection_is_not_gated(self, tmp_path) -> None:
+        assert identity_policy(_resolve_input(tmp_path, ruled_by_human=True)) is None
+
+
+class TestTableB:
+    def test_an_unknown_action_is_an_illegal_transition(self, tmp_path) -> None:
+        refusal = _refused_by(table_b, _resolve_input(tmp_path, action='bogus'))
+        assert refusal.code == 'illegal_transition'
+        assert refusal.facts['error'] == (
+            "illegal resolution: no TaskEffect for (action='bogus', level=0, "
+            "category='scope_violation'); expected action in "
+            "['resume', 'restart', 'park', 'abandon', 'close_only']"
+        )
+
+    def test_a_known_action_is_admitted(self, tmp_path) -> None:
+        assert table_b(_resolve_input(tmp_path, action='resume')) is None
+
+
+def _stall(*, target: bool) -> Escalation:
+    return _rec(
+        id='esc-stall-1', task_id='__progress_stall__42', level=1,
+        agent_role='orchestrator-progress-age', category='workflow_progress_stalled',
+        summary='Task 42 recorded no runs.db event',
+        target_task_id='42' if target else None,
+    )
+
+
+class TestSentinelSubject:
+    def test_a_restart_on_an_untargeted_sentinel_record_names_no_task(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, action='restart', rec=_stall(target=False))
+        assert _refused_by(sentinel_subject, ctx).code == 'ruling_names_no_task'
+
+    def test_a_resume_is_not_a_teardown(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, action='resume', rec=_stall(target=False))
+        assert sentinel_subject(ctx) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path, action='bogus', rec=_stall(target=False))
+        assert ctx.effect is None
+        assert sentinel_subject(ctx) is None
+
+
+class TestParkOnInfo:
+    def test_parking_an_info_record_is_refused(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        refusal = _refused_by(park_on_info, _resolve_input(tmp_path, action='park', rec=info))
+        assert refusal.code == 'park_on_info'
+        assert refusal.facts['escalation_id'] == info.id
+        assert refusal.facts['task_id'] == info.task_id
+        assert 'deferred' in refusal.facts['hint']
+
+    def test_the_archive_branch_abstains(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        assert park_on_info(_resolve_input(tmp_path, action='close_only', rec=info)) is None
+
+    def test_parking_a_blocking_record_is_admitted(self, tmp_path) -> None:
+        assert park_on_info(_resolve_input(tmp_path, action='park', rec=_rec(level=1))) is None
+
+
+class TestDeclaredPin:
+    def _pinned_l2(self) -> tuple[Escalation, Escalation]:
+        member = _rec(
+            id='esc-200-1', task_id='200', level=1,
+            pin_declared_by=['merge-queue'], pin_declared_reason='holds the lane',
+        )
+        return _rec(id='esc-l2-1', level=2, members=[member.id]), member
+
+    def test_closing_a_declared_pin_is_refused(self, tmp_path) -> None:
+        l2, member = self._pinned_l2()
+        ctx = _resolve_input(tmp_path, rec=l2, members=(member,))
+        refusal = _refused_by(declared_pin, ctx)
+        assert refusal.code == 'declared_pin_refused'
+        assert refusal.facts['declared_pins'] == [
+            {'escalation_id': member.id, 'declared_by': ['merge-queue'], 'reason': 'holds the lane'},
+        ]
+
+    def test_an_acknowledged_pin_is_admitted(self, tmp_path) -> None:
+        l2, member = self._pinned_l2()
+        ctx = _resolve_input(tmp_path, rec=l2, members=(member,), acknowledged_pins=(member.id,))
+        assert declared_pin(ctx) is None
+
+    def test_the_park_branch_abstains(self, tmp_path) -> None:
+        l2, member = self._pinned_l2()
+        assert declared_pin(_resolve_input(tmp_path, action='park', rec=l2, members=(member,))) is None
+
+
+class TestAutomatedSeatClose:
+    def _residue_l2(self) -> tuple[Escalation, Escalation]:
+        residue = _rec(
+            id='esc-300-1', task_id='300', level=1, agent_role='reconciliation',
+            cancel_children=[{'task_id': 3001}],
+        )
+        return _rec(id='esc-l2-2', level=1, members=[residue.id]), residue
+
+    def test_the_watcher_may_not_archive_a_residue_record(self, tmp_path) -> None:
+        l2, residue = self._residue_l2()
+        ctx = _resolve_input(tmp_path, rec=l2, members=(residue,), identity=WATCHER_AUTO_IDENTITY)
+        refusal = _refused_by(automated_seat_close, ctx)
+        assert refusal.code == 'cancel_children_residue_requires_late_disposition'
+
+    def test_the_park_branch_abstains(self, tmp_path) -> None:
+        l2, residue = self._residue_l2()
+        ctx = _resolve_input(
+            tmp_path, action='park', rec=l2, members=(residue,), identity=WATCHER_AUTO_IDENTITY,
+        )
+        assert automated_seat_close(ctx) is None
+
+    def test_a_header_less_connection_is_admitted(self, tmp_path) -> None:
+        l2, residue = self._residue_l2()
+        assert automated_seat_close(_resolve_input(tmp_path, rec=l2, members=(residue,))) is None
+
+
+class TestResolveTable:
+    def test_the_documented_precedence(self) -> None:
+        assert [gate.__name__ for gate in RESOLVE_GATES] == [
+            'capability_ceiling', 'identity_policy', 'table_b', 'sentinel_subject',
+            'park_on_info', 'declared_pin', 'automated_seat_close',
+        ]
+
+    def test_the_input_is_frozen(self, tmp_path) -> None:
+        ctx = _resolve_input(tmp_path)
+        with pytest.raises(FrozenInstanceError):
+            ctx.action = 'resume'  # type: ignore[misc]
