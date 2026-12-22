@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from shared.cancel_dispositions import CancelReasonRefusalCode
+from shared.declared_files import FilesToModifyRetiredError
 from shared.declared_scope import StampViolation
 from shared.followup_hold_records import PromotionCause
 from shared.followup_items import BundleViolation, FollowupBundleInvalid
@@ -106,6 +107,8 @@ WIRE_CODES: dict[type[BaseException], str] = {
     PathHoldUnavailableError: 'PathHoldUnavailableError',
     # shared/task_metadata_wire.py
     WriteModeError: 'WriteModeError',
+    # shared/declared_files.py
+    FilesToModifyRetiredError: 'FilesToModifyRetiredError',
 }
 
 _SUBCLASSES = [cls for cls in WIRE_CODES if cls is not TaskmasterError]
