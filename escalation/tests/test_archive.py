@@ -210,12 +210,12 @@ class TestPruneArchiveTombstones:
         old = tmp_path / 'archive' / '2026-03-01'
         placeholder = _make_dummy_esc_file(old)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.archive'):
+        with caplog.at_level(logging.WARNING):
             report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
 
         assert not old.exists()
         assert (report.dirs_removed, report.tombstoned, report.unparseable) == (1, 0, 1)
-        warnings = [r for r in caplog.records if r.name == 'escalation.archive' and r.levelno == logging.WARNING]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert any(str(placeholder) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
         lines = (tmp_path / 'by-task' / 'u-esc-1-1.jsonl').read_text().splitlines()
         assert len(lines) == 1
@@ -259,6 +259,25 @@ class TestPruneArchiveTombstones:
         assert not old.exists()
         assert report.dirs_removed == 0, 'the concurrent prune removed the dir, not this call'
         assert not list(tmp_path.glob('by-task/u-*.jsonl')), 'a vanished record is skipped, not tombstoned by id'
+
+    def test_a_record_a_tombstone_line_cannot_hold_gets_an_id_only_tombstone(
+        self, tmp_path: Path, caplog,
+    ):
+        """A parseable record whose level is not an int would write a line no read accepts."""
+        old = tmp_path / 'archive' / '2026-03-01'
+        good = _write_record(old, 'esc-1-1')
+        bad = old / 'esc-1-2.json'
+        bad.write_text(json.dumps({**good.to_dict(), 'id': 'esc-1-2', 'level': '1'}))
+
+        with caplog.at_level(logging.WARNING, logger='escalation.archive'):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert report == archive.PruneReport(dirs_removed=1, tombstoned=1, unparseable=1)
+        assert [t.id for t in LandingIndex(tmp_path / 'by-task').read('1').tombstones] == ['esc-1-1']
+        assert (tmp_path / 'by-task' / 'u-esc-1-2.jsonl').exists()
+        warnings = [r for r in caplog.records if r.name == 'escalation.archive' and r.levelno == logging.WARNING]
+        assert any(str(bad) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
 
     @pytest.mark.parametrize('document', ['[]', 'null', '"x"', '7'])
     def test_a_json_non_object_record_is_pruned_with_an_id_only_tombstone(

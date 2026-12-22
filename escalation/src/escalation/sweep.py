@@ -35,7 +35,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import json
 import logging
 import os
 import shutil
@@ -55,25 +54,13 @@ from escalation.queue import (
     escalation_id_lock,
     landing_index_for,
 )
-from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import (
+    TOLERANT_PARSE_ERRORS,
+    iter_all_escalation_paths,
+    read_escalation_for_scan,
+)
 
 logger = logging.getLogger(__name__)
-
-#: Parse-failure exceptions caught by ``sweep.py``'s two scan sites, passed to
-#: ``read_escalation_for_scan``.  Deliberately WIDER than the default tuple in
-#: ``scan.py::read_escalation_for_scan``: the bare ``ValueError`` is what makes a sweep
-#: tolerate a validation failure from ``Escalation.from_json`` — and, since
-#: ``UnicodeDecodeError`` subclasses ``ValueError``, an undecodable file too —
-#: by skipping that one record instead of aborting the whole pass.  Named once
-#: rather than spelled out at each call site: the two modules' tuples must stay
-#: independently controllable, which is the entire reason ``parse_errors`` is a
-#: parameter, and a literal repeated at both sites invites a future widening
-#: applied to one and not the other — splitting sweep()'s behaviour from
-#: reap_loose_archive_files()' silently, the exact drift the parameter exists
-#: to prevent.
-_SWEEP_PARSE_ERRORS: tuple[type[BaseException], ...] = (
-    json.JSONDecodeError, KeyError, TypeError, ValueError,
-)
 
 
 @dataclass
@@ -292,7 +279,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
         # parse_errors preserves sweep's own (wider) tuple exactly: it catches
         # bare ValueError where queue.py deliberately does not.
         esc, reason = read_escalation_for_scan(
-            path, context='sweep', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='sweep', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if reason == 'vanished':
             report.skipped_vanished += 1
@@ -330,7 +317,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
                 # rather than the root one.
                 archive_esc, archive_reason = read_escalation_for_scan(
                     existing_archive, context='sweep.archive_copy',
-                    parse_errors=_SWEEP_PARSE_ERRORS,
+                    parse_errors=TOLERANT_PARSE_ERRORS,
                 )
                 if archive_reason == 'vanished':
                     # No archive copy after all — treat exactly as absent and
@@ -475,7 +462,7 @@ def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
 
     for path in iter_all_escalation_paths(queue.queue_dir):
         record, reason = read_escalation_for_scan(
-            path, context='backfill_record_facts', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='backfill_record_facts', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if record is None or reason != 'ok':
             continue
@@ -499,7 +486,8 @@ def backfill_landing_index(queue_dir: Path) -> int:
     Enumerates the root and the archive (``scan.py::iter_all_escalation_paths``)
     and parses only records whose filename stem is not already an indexed id,
     so a steady-state run reads the index files and parses nothing.  A record
-    with no task_id is never indexed.  Idempotent by id; takes no lock.  An
+    with no task_id is never indexed, nor is one whose fields an index line
+    cannot hold (a WARNING per run).  Idempotent by id; takes no lock.  An
     unreadable index, or a failed append, is a WARNING that ends the pass:
     the next startup retries it.  Returns the number of lines appended.
     """
@@ -514,11 +502,15 @@ def backfill_landing_index(queue_dir: Path) -> int:
         if path.stem in known:
             continue
         esc, reason = read_escalation_for_scan(
-            path, context='backfill_landing_index', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='backfill_landing_index', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if reason != 'ok' or esc is None or esc.id in known:
             continue
-        entry = IndexEntry.of(esc)
+        try:
+            entry = IndexEntry.of(esc)
+        except ValueError as exc:
+            logger.warning('backfill_landing_index: %s cannot be indexed: %s; skipping', path, exc)
+            continue
         if entry is None:
             continue
         try:
@@ -705,7 +697,7 @@ def reap_loose_archive_files(queue_dir: Path, *, apply: bool = True) -> int:
         # relocations THIS pass performed, and one already done by someone else
         # simply is not among them, so the tally stays truthful as-is.
         esc, reason = read_escalation_for_scan(
-            path, context='reap_loose', parse_errors=_SWEEP_PARSE_ERRORS,
+            path, context='reap_loose', parse_errors=TOLERANT_PARSE_ERRORS,
         )
         if reason != 'ok' or esc is None:
             continue

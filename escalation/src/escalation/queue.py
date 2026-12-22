@@ -2726,9 +2726,17 @@ class EscalationQueue:
         Called under the record's lock, after the record is durable.  A failed
         append is a WARNING, never a raise: the record is already written, the
         root glob still finds it while pending, and the startup sweep's pass 0
-        indexes it.  A record with no task_id is never indexed.
+        indexes it.  A record with no task_id is never indexed, nor is one a
+        line cannot hold (a field not of its declared type), which is a WARNING.
         """
-        entry = IndexEntry.of(escalation)
+        try:
+            entry = IndexEntry.of(escalation)
+        except ValueError as exc:
+            logger.warning(
+                'Escalation %s cannot be indexed in the landing index: %s; '
+                'its archived copy is not read by task', escalation.id, exc,
+            )
+            return
         if entry is None:
             return
         try:

@@ -23,7 +23,7 @@ from _scan_race_helpers import (
 
 from escalation import sweep
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue
+from escalation.queue import EscalationQueue, landing_index_for
 
 
 def _write_root_esc(
@@ -2030,6 +2030,22 @@ class TestStartupSweepLandingIndexBackfill:
         assert (report.pruned_dirs, report.pruned_unparseable) == (1, 1)
         assert report.sweep.skipped_unparsable == 1
         assert (tmp_path / 'esc-1-2.json').exists()
+
+    def test_a_record_a_line_cannot_hold_is_skipped_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        good = _write_archive_esc(tmp_path, 'esc-1-4', self._RESOLVED_AT_RECENT, 'resolved')
+        bad = good.with_name('esc-1-5.json')
+        bad.write_text(json.dumps({**json.loads(good.read_text()), 'id': 'esc-1-5', 'level': '1'}))
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 4
+        assert sorted(e.id for e in landing_index_for(tmp_path).read('1').entries) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3', 'esc-1-4',
+        ]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(str(bad) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
 
     def test_steady_state_parses_no_record(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path)

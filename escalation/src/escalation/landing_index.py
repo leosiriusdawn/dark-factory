@@ -21,15 +21,17 @@ two appenders of the same id can leave.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
+import typing
 import urllib.parse
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from shared.durability import durable_fsync
 
@@ -82,12 +84,36 @@ def _task_id_of(esc: Escalation) -> str | None:
     return task_id if isinstance(task_id, str) and task_id else None
 
 
-def _require(data: Mapping[str, Any], key: str, kind: type) -> Any:
-    value = data.get(key)
+T = TypeVar('T')
+
+
+def _check(key: str, value: object, kind: type[T]) -> T:
+    """*value* when it is a *kind*, else a ValueError naming *key*: the one field rule of an index line."""
     # bool is an int subclass; a level of True is a malformed line, not level 1.
     if not isinstance(value, kind) or isinstance(value, bool):
         raise ValueError(f'{key!r} must be {kind.__name__}, got {value!r}')
     return value
+
+
+def _require(data: Mapping[str, Any], key: str, kind: type[T]) -> T:
+    return _check(key, data.get(key), kind)
+
+
+@functools.cache
+def _field_kinds(cls: type) -> tuple[tuple[str, type], ...]:
+    hints = typing.get_type_hints(cls)
+    return tuple((f.name, hints[f.name]) for f in fields(cls))
+
+
+def _validate_fields(line: object) -> None:
+    """Apply :func:`_check` to every field of *line* against its declared type.
+
+    Construction and :meth:`from_line` thus enforce one definition, so a line
+    written from any constructed value reads back: ``of()`` on a record with a
+    non-int level or a non-str id raises here, before anything is appended.
+    """
+    for name, kind in _field_kinds(type(line)):
+        _check(name, getattr(line, name), kind)
 
 
 @dataclass(frozen=True)
@@ -101,9 +127,15 @@ class IndexEntry:
     category: str
     severity: str
 
+    def __post_init__(self) -> None:
+        _validate_fields(self)
+
     @classmethod
     def of(cls, esc: Escalation) -> IndexEntry | None:
-        """The entry for *esc*, or None when it has no task_id (such a record is never indexed)."""
+        """The entry for *esc*, or None when it has no task_id (such a record is never indexed).
+
+        A ValueError when a field *esc* carries is not of its declared type.
+        """
         task_id = _task_id_of(esc)
         if task_id is None:
             return None
@@ -136,9 +168,12 @@ class IndexTombstone:
     category: str
     severity: str
 
+    def __post_init__(self) -> None:
+        _validate_fields(self)
+
     @classmethod
     def of(cls, esc: Escalation, pruned_at: str) -> IndexTombstone | None:
-        """The tombstone for *esc*, or None when it has no task_id."""
+        """The tombstone for *esc*, or None when it has no task_id; a ValueError as :meth:`IndexEntry.of`."""
         task_id = _task_id_of(esc)
         if task_id is None:
             return None
@@ -166,6 +201,9 @@ class UnparsedTombstone:
 
     id: str
     pruned_at: str
+
+    def __post_init__(self) -> None:
+        _validate_fields(self)
 
     def to_line(self) -> dict[str, Any]:
         return {'kind': _PRUNED_UNPARSED, **asdict(self)}

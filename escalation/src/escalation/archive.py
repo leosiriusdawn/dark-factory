@@ -15,7 +15,6 @@ parse gets an id-only tombstone, never joined to a task.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import shutil
 import sys
@@ -24,8 +23,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from escalation.landing_index import IndexTombstone, LandingIndex
-from escalation.models import Escalation
 from escalation.queue import landing_index_for
+from escalation.scan import TOLERANT_PARSE_ERRORS, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
@@ -67,37 +66,36 @@ class PruneReport:
     unparseable: int = 0
 
 
-#: What a record that cannot become an Escalation raises: JSON and UTF-8
-#: decode errors and every validation failure are ValueErrors; a missing or
-#: unexpected field is a KeyError or TypeError.
-_RECORD_PARSE_ERRORS: tuple[type[BaseException], ...] = (
-    json.JSONDecodeError, KeyError, TypeError, ValueError,
-)
-
-
 def _tombstone_records(dated_dir: Path, index: LandingIndex, pruned_at: str) -> tuple[int, int]:
     """Durably tombstone every record in *dated_dir*; return ``(tombstoned, unparseable)``.
 
-    A record gone before its read was removed by a concurrent prune and is
-    skipped.  Any other read or parse failure is a WARNING and an id-only
-    tombstone.  An OSError from an append propagates, so the caller keeps the
-    dir: a deleted record without a tombstone could never be reported pruned.
+    Each record is read with ``scan.py::read_escalation_for_scan``.  One gone
+    before its read was removed by a concurrent prune and is skipped.  One
+    unreadable or unparsable (that helper logs the WARNING), or one whose
+    fields a tombstone line cannot hold, gets an id-only tombstone.  An OSError
+    from an append propagates, so the caller keeps the dir: a deleted record
+    without a tombstone could never be reported pruned.
     """
     tombstones: list[IndexTombstone] = []
     unparsed: list[str] = []
     for path in sorted(dated_dir.rglob('esc-*.json')):
-        try:
-            esc = Escalation.from_json(path.read_text())
-        except FileNotFoundError:
-            logger.debug('%s vanished before its tombstone (pruned concurrently); skipping', path)
+        esc, reason = read_escalation_for_scan(
+            path, context='prune_archive', parse_errors=TOLERANT_PARSE_ERRORS,
+        )
+        if reason == 'vanished':
             continue
-        except (*_RECORD_PARSE_ERRORS, OSError) as exc:
+        if esc is None:
+            unparsed.append(path.stem)
+            continue
+        try:
+            tombstone = IndexTombstone.of(esc, pruned_at)
+        except ValueError as exc:
             logger.warning(
-                'Pruning unparseable archive record %s: %s; tombstoned by id only', path, exc,
+                'prune_archive: %s cannot be tombstoned under its task: %s; '
+                'tombstoned by id only', path, exc,
             )
             unparsed.append(path.stem)
             continue
-        tombstone = IndexTombstone.of(esc, pruned_at)
         if tombstone is not None:
             tombstones.append(tombstone)
     index.append_tombstones(tombstones)

@@ -34,6 +34,7 @@ from escalation.landing_index import (
     IndexEntry,
     IndexTombstone,
     LandingIndex,
+    UnparsedTombstone,
     encoded_index_name,
 )
 from escalation.models import Escalation
@@ -104,6 +105,31 @@ class TestLandingIndexStore:
         assert type(entry.category) is str and type(entry.severity) is str
         index.append_entry(entry)
         assert index.read('9177').entries == (entry,)
+
+    @pytest.mark.parametrize(('field', 'value'), [
+        ('level', '1'), ('level', 1.0), ('level', True), ('filed_at', 7), ('id', 5),
+    ])
+    def test_construction_enforces_the_rule_a_read_applies(self, field: str, value: object):
+        entry, tomb = _entry('esc-9177-1'), _tombstone('esc-9177-1')
+        with pytest.raises(ValueError, match=field):
+            dataclasses.replace(entry, **{field: value})
+        with pytest.raises(ValueError, match=field):
+            dataclasses.replace(tomb, **{field: value})
+        with pytest.raises(ValueError, match=field):
+            IndexEntry.from_line({'kind': 'filed', **dataclasses.asdict(entry), field: value})
+
+    def test_an_unparsed_tombstone_enforces_its_types_too(self):
+        valid = UnparsedTombstone(id='esc-bad-1', pruned_at='2026-12-22T00:00:00+00:00')
+        with pytest.raises(ValueError, match='id'):
+            dataclasses.replace(valid, id=5)
+
+    @pytest.mark.parametrize(('field', 'value'), [('level', '1'), ('timestamp', 7), ('id', 5)])
+    def test_of_a_record_a_line_cannot_hold_raises_before_any_append(self, field: str, value: object):
+        esc = _esc('esc-9177-1', '9177', **{field: value})
+        with pytest.raises(ValueError):
+            IndexEntry.of(esc)
+        with pytest.raises(ValueError):
+            IndexTombstone.of(esc, '2026-12-22T00:00:00+00:00')
 
     @pytest.mark.parametrize('task_id', [None, ''])
     def test_a_record_without_a_task_id_has_no_line(self, task_id: str | None):
@@ -353,6 +379,20 @@ class TestQueueLandingIndex:
         warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
         assert any('esc-9177-1' in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
         assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
+
+    def test_a_record_a_line_cannot_hold_is_filed_and_resolved_unindexed(self, tmp_path: Path, caplog):
+        queue = EscalationQueue(tmp_path / 'queue')
+        with caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER):
+            assert queue.submit(_esc('esc-9177-1', level='1')) == 'esc-9177-1'
+            assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
+            assert queue.resolve('esc-9177-1', 'handled') is not None
+
+        assert _archive_files(queue), 'resolve must still archive the record'
+        assert not (queue.queue_dir / 'by-task').exists(), 'no unreadable line may be written'
+        warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
+        assert any('esc-9177-1' in r.getMessage() and 'level' in r.getMessage() for r in warnings), [
+            r.getMessage() for r in warnings
+        ]
 
     @pytest.mark.parametrize('writer', ['atomic_write', 'raw_record'])
     def test_an_index_unaware_writers_pending_record_is_found(self, tmp_path: Path, writer: str):
