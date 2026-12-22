@@ -49,6 +49,7 @@ from escalation.categories import require_registered_category
 # models only under TYPE_CHECKING), so there is no cycle.  Imported under its
 # real, public name for the same reason as `max_severity` below.
 from escalation.declared_pins import normalise_declarers
+from escalation.landing_index import IndexEntry, LandingIndex, TaskIndexRead
 
 # max_severity lives in models.py beside the KNOWN_SEVERITIES vocabulary it must
 # stay total over (task 3976), so server.py can share it without reaching for a
@@ -429,28 +430,18 @@ def blank_resolve_outcome() -> ResolveOutcome:
     }
 
 
-def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path]) -> None:
-    """WARN once per escalation id that has a copy in BOTH the queue root and the archive.
+#: Where a queue directory's landing index lives, relative to it.
+LANDING_INDEX_SUBDIR = 'by-task'
 
-    That signals a crash-mid-resolve or a backup-restore needing reconciliation.
-    Each path's tier is known from which list it came in, so ids are matched
-    by filename alone, with no JSON parsing and no per-path ``.parent``.  An id
-    present in several dated archive subdirs but not the root is NOT warned
-    about: ``queue.py::EscalationQueue._locate_path`` selects the newest copy.
+
+def landing_index_for(queue_dir: Path) -> LandingIndex:
+    """The landing index of *queue_dir*, ``<queue_dir>/by-task/``: the one statement of where it lives.
+
+    The queue writes a filed line at create and ensures one at archive;
+    ``archive.prune_archive`` appends tombstones and the startup sweep's
+    pass 0 repairs missing lines through this same location.
     """
-    root_names = {path.name for path in root_paths}
-    archive_copies: dict[str, list[Path]] = {}
-    for path in archive_paths:
-        if path.name in root_names:
-            archive_copies.setdefault(path.name, []).append(path)
-    for root_copy in root_paths:
-        copies = archive_copies.get(root_copy.name)
-        if copies:
-            esc_paths = [root_copy, *copies]
-            logger.warning(
-                f'Escalation {root_copy.stem!r} exists in both queue_dir and archive: '
-                f'{[str(p) for p in esc_paths]}; reconciliation may be needed'
-            )
+    return LandingIndex(Path(queue_dir) / LANDING_INDEX_SUBDIR)
 
 
 def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
@@ -498,6 +489,7 @@ class EscalationQueue:
         # and hard-capped at _ARCHIVE_NEGATIVE_CACHE_MAX_SIZE.  See
         # _locate_path / _cache_archive_negative for the full rationale.
         self._archive_negative_cache: set[str] = set()
+        self._landing_index = landing_index_for(self.queue_dir)
 
     def set_notify_callback(
         self, callback: Callable[[Escalation], None], *,
@@ -580,8 +572,10 @@ class EscalationQueue:
 
         Returns an empty iterator when the archive root does not exist, avoiding
         a spurious ``rglob`` call on a missing directory.  Centralising the
-        existence-check + rglob here means get() and get_by_task() both
-        benefit from any future caching or indexing added in one place.
+        existence-check + rglob here means its callers (``_locate_path``'s
+        re-probe, ``newest_terminal_by_task``, ``_recover_seq_from_disk``)
+        benefit from any future caching added in one place; get_by_task's
+        archive tier does not call it, reading through the landing index.
         Note: make_id() uses this only via ``_recover_seq_from_disk`` — i.e.
         when its counter file is absent or unparseable, which includes a
         brand-new task_id's first mint — never while the counter is intact;
@@ -783,121 +777,85 @@ class EscalationQueue:
         self, task_id: str, status: str | None = None, level: int | None = None,
         agent_role: str | None = None,
     ) -> list[Escalation]:
-        """Scan dir for escalations matching a task ID.
+        """Return *task_id*'s records that pass the status / level / agent_role filters.
 
-        Two-tier scan:
-        - status == 'pending': scan queue root only (fast path, skips archive).
-        - status is None or another value: scan queue root PLUS archive/**/ to
-          include resolved/dismissed escalations that have been moved out.
+        - Root tier: every ``esc-*.json`` in the queue root, read tolerantly
+          and matched on the STORED task_id, never the filename.  With
+          ``status == 'pending'`` the read stops here: the root is the ground
+          truth for open records, whichever writer wrote them.
+        - Archive tier: the ids in the task's landing index that the root tier
+          did not answer, tombstoned ids skipped, each read through
+          :meth:`get` (which retries a record moved mid-read, so a root record
+          archived during the scan is still listed).  An unreadable record is
+          a WARNING and is skipped.
 
-        ``agent_role``, when given, restricts results to escalations filed by
-        that exact agent_role (None = no filter, full backward compatibility).
-        Applied in the same pass as status/level, BEFORE dedup/seen bookkeeping.
-
-        Deduplication: if the same escalation id appears in both the queue root
-        and the archive (e.g. crash mid-resolve), only the first occurrence that
-        passes all filters is returned and a DEBUG message is logged for any
-        later same-id path that also passes.  Filters (task_id / status / level)
-        are applied BEFORE adding to ``seen``, so a copy that fails its own
-        filter never shadows a matching copy in the other tier.  Iteration order
-        is queue root first, archive second, so the queue_dir copy wins when
-        both copies pass the filter.
-
-        Pre-scan warning: before applying any filter, if the same escalation id
-        appears in BOTH the queue_dir root AND the archive subtree, a single
-        WARNING is logged regardless of which (if any) copies pass the caller's
-        filter.  Note: the pre-scan covers only the paths that are actually
-        scanned — when ``status == 'pending'`` the archive is skipped entirely,
-        so a cross-tier duplicate is invisible to the pre-scan in that mode.
-
-        Mid-scan relocation recovery (task 5118): the path list above is a
-        snapshot; nothing holds a lock while the read loop below runs it, so
-        the archive sweep can relocate a record between the snapshot and its
-        read.  ``read_escalation_for_scan`` reports that as ``'vanished'``
-        rather than raising.  For an archive-including scan (``status !=
-        'pending'``) that is recoverable — the record MOVED, it did not
-        vanish — so the read loop re-locates it via a fresh ``_locate_path``
-        call and retries the read once before dropping it, instead of
-        silently returning a listing that is short by one.  For
-        ``status == 'pending'`` no recovery is attempted: the archive is
-        skipped by design there, and a record relocated out of the root is by
-        definition no longer pending, so recovering it would only add
-        archive I/O to the fast path for a record the filter would discard
-        anyway.
-
-        Recovery is further gated to a ``'vanished'`` path whose parent is
-        the queue ROOT.  An archive-tier path going ``'vanished'`` is
-        overwhelmingly ``archive.prune_archive`` rmtree-ing its whole dated
-        subdir wholesale — a genuine deletion recovery cannot help with, not
-        the root -> archive move this recovery targets — and re-locating it
-        anyway would cost a full targeted archive rglob (the archive is
-        shared across every project) plus a negative-cache write for an id
-        that is genuinely gone.  This deliberately leaves a second,
-        archive-to-archive relocation (e.g. a re-date) unrecovered.
+        A root copy answers for its id, as in ``get()``.
         """
-        root_paths: list[Path] = list(self.queue_dir.glob('esc-*.json'))
-        archive_paths: list[Path] = (
-            list(self._iter_archive_paths('esc-*.json')) if status != 'pending' else []
+        index_read = None if status == 'pending' else self._read_task_index(task_id)
+        return self._records_for_task(
+            task_id, index_read, status=status, level=level, agent_role=agent_role,
         )
-        _warn_cross_tier_duplicates(root_paths, archive_paths)
 
+    def _read_task_index(self, task_id: str) -> TaskIndexRead:
+        """*task_id*'s landing-index lines; an unreadable index file is a WARNING and reads empty."""
+        try:
+            return self._landing_index.read(task_id)
+        except OSError as exc:
+            logger.warning(
+                'get_by_task: failed to read the landing index of task %r: %s; '
+                'its archived records are omitted from this read', task_id, exc,
+            )
+            return TaskIndexRead((), ())
+
+    def _records_for_task(
+        self, task_id: str, index_read: TaskIndexRead | None, *,
+        status: str | None, level: int | None, agent_role: str | None,
+    ) -> list[Escalation]:
+        """The root tier, then (unless *index_read* is None) the index-located archive tier."""
+
+        def wanted(esc: Escalation) -> bool:
+            return (
+                esc.task_id == task_id
+                and (status is None or esc.status == status)
+                and (level is None or esc.level == level)
+                and (agent_role is None or esc.agent_role == agent_role)
+            )
+
+        # handled: the ids whose root file answered for them; seen: the ids
+        # already returned, so two files carrying one id count once.
+        handled: set[str] = set()
         seen: set[str] = set()
-        results = []
-        for path in root_paths + archive_paths:
-            # The glob above snapshotted the listing; nothing holds a lock over
-            # these reads, so a concurrent resolve()/sweep can relocate any of
-            # them mid-scan.  read_escalation_for_scan keeps that case (DEBUG)
-            # distinguishable from a genuinely faulty file (WARNING).
+        results: list[Escalation] = []
+        for path in self.queue_dir.glob('esc-*.json'):
             esc, reason = read_escalation_for_scan(path, context='queue.get_by_task')
-            if reason == 'vanished' and status != 'pending' and path.parent == self.queue_dir:
-                # Task 5118 (follow-up to task 5111's amendment 8): for an
-                # archive-including scan, a record relocated root -> archive
-                # inside this window landed in NEITHER the pre-scan archive
-                # glob above nor this still-a-hit read, so it would otherwise
-                # drop out of the listing silently.  It MOVED, it did not
-                # vanish -- re-locate it fresh and retry the read once before
-                # giving up on it.
-                #
-                # Gated to the ROOT tier (path.parent == self.queue_dir).
-                # An ARCHIVE-tier path going 'vanished' is overwhelmingly
-                # archive.prune_archive rmtree-ing its whole dated subdir --
-                # a genuine deletion this recovery cannot help with, not the
-                # root -> archive move it targets. Recovering it anyway would
-                # cost a full targeted rglob (archive.py's archive is shared
-                # across every project) plus a negative-cache write for an id
-                # that is genuinely gone. This deliberately leaves a second,
-                # archive-to-archive relocation (e.g. a re-date) unrecovered.
-                relocated = self._locate_path(path.stem)
-                if relocated is not None:
-                    esc, reason = read_escalation_for_scan(
-                        relocated, context='queue.get_by_task (re-glob after vanish)',
-                    )
-                    if reason == 'ok' and esc is not None:
-                        logger.debug(
-                            f'get_by_task: recovered {path.stem!r} via re-glob after '
-                            f'mid-scan relocation from {path} to {relocated}'
-                        )
-            # esc is None iff reason != 'ok'; the second clause narrows the
-            # type without relying on an assert (stripped under -O).
-            if reason != 'ok' or esc is None:
+            # A vanished root record moved or was pruned mid-scan; leaving it
+            # unhandled lets the archive tier find it where it went.
+            if reason != 'vanished':
+                handled.add(path.stem)
+            if reason == 'ok' and esc is not None and wanted(esc) and esc.id not in seen:
+                seen.add(esc.id)
+                results.append(esc)
+        if index_read is None:
+            return results
+        tombstoned = index_read.tombstoned_ids
+        for entry in index_read.entries:
+            if entry.id in handled or entry.id in seen or entry.id in tombstoned:
                 continue
-            if esc.task_id != task_id:
-                continue
-            if status is not None and esc.status != status:
-                continue
-            if level is not None and esc.level != level:
-                continue
-            if agent_role is not None and esc.agent_role != agent_role:
-                continue
-            if esc.id in seen:
-                logger.debug(
-                    f'Duplicate escalation id {esc.id!r} at {path}; '
-                    'skipping (pre-scan WARNING already logged; queue_dir copy takes precedence)'
-                )
-                continue
-            seen.add(esc.id)
-            results.append(esc)
+            esc = self._get_for_scan(entry.id)
+            if esc is not None and wanted(esc) and esc.id not in seen:
+                seen.add(esc.id)
+                results.append(esc)
         return results
+
+    def _get_for_scan(self, escalation_id: str) -> Escalation | None:
+        """:meth:`get`, with a read fault it would propagate turned into a WARNING and None."""
+        try:
+            return self.get(escalation_id)
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                'get_by_task: failed to read indexed record %s: %s; skipping it', escalation_id, exc,
+            )
+            return None
 
     def has_open_l1(
         self,
@@ -2574,7 +2532,8 @@ class EscalationQueue:
            terminal tier anything else; a refusal carries the parsed record.
         4. ``mutate(record)``; False → ``unchanged``, nothing written.
         5. Write in place at the located path. With *archive_after*, then move
-           the record into the archive; a mutate that left it pending raises
+           the record into the archive and ensure its task's landing index has
+           a line for it (``_index_record``); a mutate that left it pending raises
            ``ValueError`` before the write (as does a missing ``resolved_at``),
            since an archived pending record would vanish from the root scan.
 
@@ -2629,6 +2588,9 @@ class EscalationQueue:
             self._atomic_write_path(path, esc.to_json(), durable=durable)
             if archive_after and resolved_at is not None:
                 self._archive_resolved(escalation_id, resolved_at)
+                # A record filed by an index-unaware writer has no line yet, and
+                # the archive tier finds a record only through its line.
+                self._index_record(esc, ensure=True)
         return MutationResult('mutated', esc)
 
     def _mutate_pending(
@@ -2719,8 +2681,30 @@ class EscalationQueue:
         """
         with escalation_id_lock(self.queue_dir, escalation.id):
             self._atomic_write(escalation.id, escalation.to_json(), durable=True)
+            self._index_record(escalation, ensure=False)
             if escalation.status != 'pending' and escalation.resolved_at is not None:
                 self._archive_resolved(escalation.id, escalation.resolved_at)
+
+    def _index_record(self, escalation: Escalation, *, ensure: bool) -> None:
+        """Append *escalation*'s landing-index line; with *ensure*, only when its id has none.
+
+        Called under the record's lock, after the record is durable.  A failed
+        append is a WARNING, never a raise: the record is already written, the
+        root glob still finds it while pending, and the startup sweep's pass 0
+        indexes it.  A record with no task_id is never indexed.
+        """
+        entry = IndexEntry.of(escalation)
+        if entry is None:
+            return
+        try:
+            if ensure and any(e.id == entry.id for e in self._landing_index.read(entry.task_id).entries):
+                return
+            self._landing_index.append_entry(entry)
+        except OSError as exc:
+            logger.warning(
+                'Failed to index escalation %s (task %r) in the landing index: %s; '
+                "indexed by the next startup sweep's pass 0", entry.id, entry.task_id, exc,
+            )
 
     def _archive_resolved(self, escalation_id: str, resolved_at: str) -> None:
         """Best-effort move ``queue_dir/{escalation_id}.json`` into the dated archive subdir.
