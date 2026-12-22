@@ -127,6 +127,8 @@ from orchestrator.merge_lane.docs_landing import (
     DocsHeld,
     DocsMerge,
     DocsReturned,
+    DocsRoute,
+    docs_route,
     land_docs_request,
 )
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
@@ -7210,12 +7212,12 @@ class SpeculativeMergeWorker:
         whose outcome is already decided (its result future is done) and one
         whose next dispatch must verify un-chained (task 10617). That is the
         twin invariant's second caveat: it holds item for item only while none
-        of these is live. The docs lane is never chained: a docs-lane request
-        lands alone on the main tip (task 10996), the twin invariant's third caveat.
-        Nor is a train (:class:`GroupMergeRequest`): it lands through its own
-        path with its member bookkeeping, never as a link, so it is not a
-        batch candidate (``plans/merge-pool-batches-prd.md`` 6.5, task 11055),
-        the twin invariant's fourth caveat.
+        of these is live. Nor is a train (:class:`GroupMergeRequest`): it
+        lands through its own path with its member bookkeeping, never as a
+        link, so it is not a batch candidate
+        (``plans/merge-pool-batches-prd.md`` 6.5, task 11055), the twin
+        invariant's third caveat. A docs-lane request is a candidate like any
+        other, verified by the chain's full gate (task 14035).
 
         Returns the UNFROZEN suffix only (the lane buffers) — never
         frozen/in-flight items.  The frozen prefix is the immutable head that
@@ -7223,8 +7225,7 @@ class SpeculativeMergeWorker:
         """
         return tuple(
             entry.request for entry in self._intake.pool_order()
-            if entry.lane != 'docs' and not self.is_lane_halted(entry.lane)
-            and self._chainable(entry.request)
+            if not self.is_lane_halted(entry.lane) and self._chainable(entry.request)
         )
 
     def _chainable(self, req: MergeRequest) -> bool:
@@ -7333,10 +7334,12 @@ class SpeculativeMergeWorker:
         )
 
     def _fresh_dequeue_offer(self, req: MergeRequest) -> LiveTip | None:
-        """The base offered to a fresh dequeue of *req*: none for a train or a
-        docs-lane request, which skip the speculative pipeline, else
-        :func:`fresh_dequeue_offer`'s."""
-        if isinstance(req, GroupMergeRequest) or req.lane == 'docs':
+        """The base offered to a fresh dequeue of *req*: none for a train, which
+        skips the speculative pipeline, else :func:`fresh_dequeue_offer`'s.
+
+        A docs-lane request is offered one too: an inline (idle-lane) landing
+        ignores it, and a rider is stacked on it (task 14035)."""
+        if isinstance(req, GroupMergeRequest):
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
@@ -11378,6 +11381,24 @@ class SpeculativeMergeWorker:
                 return f'recent_terminal_{rec["state"]}'
         return None
 
+    def _docs_route(self, req: MergeRequest) -> DocsRoute | None:
+        """Where picked *req* goes, by :func:`docs_route` over the lane's live facts; None off the docs lane."""
+        if req.lane != 'docs':
+            return None
+        # A request that arrived during the pick's awaits is still on the queue,
+        # neither buffered nor registered: drain it, as the next pick would.
+        self._harvest_pending_get()
+        self._drain_queue_into_lanes()
+        return docs_route(
+            picked_id=req.request_id,
+            in_flight_ids=[
+                rid for rid, state in self._lifecycle.non_terminal_items().items()
+                if state not in _REQUEUED_STATES
+            ],
+            waiting_by_lane={lane: len(self._intake.buffered(lane)) for lane in MERGE_LANES},
+            lane_halted=self.is_lane_halted,
+        )
+
     async def _land_docs_lane_request(self, req: MergeRequest, actual_main: str, started: float) -> None:
         """Land docs-lane *req* through :func:`land_docs_request`, outside the speculative pipeline.
 
@@ -12060,6 +12081,7 @@ class SpeculativeMergeWorker:
                     self._retire_item(req.request_id)
                     merging = None
                     continue
+                route = self._docs_route(req)
                 if self._event_store is not None:
                     self._event_store.emit(
                         EventType.merge_dequeued,
@@ -12068,6 +12090,7 @@ class SpeculativeMergeWorker:
                         data={
                             **self._intake.take_pick_record(req.request_id),
                             'branch': req.branch.bare_id,
+                            'docs_route': route,
                             **pipeline_depth_field(
                                 self.pipeline_depth, request_id=req.request_id,
                             ),
@@ -12178,9 +12201,12 @@ class SpeculativeMergeWorker:
                         merging = None
                         continue
 
-                    # ── Docs lane: lands alone on the main tip (task 10996), so no
-                    # look-ahead ever stacks on its merge commit.
-                    if req.lane == 'docs':
+                    # ── Docs lane, idle: lands alone on the main tip (task 10996),
+                    # so no look-ahead ever stacks on its merge commit.  Only when
+                    # the lane is idle (docs_route); a docs-lane request picked
+                    # while the pipeline is busy falls through to the ordinary
+                    # speculative path below (task 14035).
+                    if route is DocsRoute.INLINE:
                         await self._land_docs_lane_request(req, actual_main, t0)
                         # Returned: handed to the verifier, requeued or retired.
                         merging = None

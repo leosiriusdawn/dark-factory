@@ -266,6 +266,11 @@ class _VerifyTarget:
     is_warm_path: bool
 
 
+def _narrow_gate_base(item: RealMergeItem) -> str | None:
+    """A docs-lane request in the pipeline rides the full gate (task 14035, docs/narrow-merge-gate.md)."""
+    return None if item.request.lane == 'docs' else item.base_sha
+
+
 def _requeued() -> InflightVerifyResult:
     return InflightVerifyResult(outcome=None, merge_wt=None, status=InflightStatus.REQUEUED)
 
@@ -463,7 +468,7 @@ class InflightVerifyRun:
             merge_base_sha=verify_base.merge_base_sha,
             main_sha=verify_base.main_sha,
             dispatch_facts=self._dispatch_facts,
-            narrow_gate_base=self._item.base_sha,
+            narrow_gate_base=_narrow_gate_base(self._item),
             schedule_tree=self._schedule_tree(),
         )
 
