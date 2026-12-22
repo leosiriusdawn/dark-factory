@@ -1082,7 +1082,6 @@ _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 # destroy one and every one must land on its own; a storm record is a rate alarm about a
 # condition, so a second one while the first is still open is noise.  One shared
 # anchor would force a single answer to both.
-_MARKUP_STORM_ANCHOR_TASK_ID = 'mcp-markup-storm'
 
 # The sentinel role these records are filed under.  A born-at-L2 record must
 # carry a role in ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES`` — the same contract
@@ -1094,7 +1093,7 @@ _MARKUP_STORM_ANCHOR_TASK_ID = 'mcp-markup-storm'
 _MARKUP_GUARD_AGENT_ROLE = 'harness-markup-guard'
 
 _MARKUP_STORM_ALARM = GuardStormAlarm(
-    anchor_task_id=_MARKUP_STORM_ANCHOR_TASK_ID,
+    anchor=SentinelSubject(Sentinel.MCP_MARKUP_STORM),
     category=EscalationCategory.MCP_MARKUP_STORM,
     agent_role=_MARKUP_GUARD_AGENT_ROLE,
     condition='the serialization leak is ACTIVE',
@@ -1165,13 +1164,13 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'stamp_triage',
 })
 
-# The uuid-prefix guard's burst alarm: a synthetic anchor for the same reason as
-# the markup storm's, and its own category and sentinel role, because dedup and
-# the L2 watcher both tell the two alarms apart by them.
-_UUID_PREFIX_STORM_ANCHOR_TASK_ID = 'uuid-prefix-storm'
+# The uuid-prefix guard's burst alarm: a synthetic anchor
+# (``Sentinel.UUID_PREFIX_STORM``) for the same reason as the markup storm's,
+# and its own category and sentinel role, because dedup and the L2 watcher both
+# tell the two alarms apart by them.
 _UUID_PREFIX_GUARD_AGENT_ROLE = 'harness-uuid-prefix-guard'
 _UUID_PREFIX_STORM_ALARM = GuardStormAlarm(
-    anchor_task_id=_UUID_PREFIX_STORM_ANCHOR_TASK_ID,
+    anchor=SentinelSubject(Sentinel.UUID_PREFIX_STORM),
     category=EscalationCategory.UUID_PREFIX_STORM,
     agent_role=_UUID_PREFIX_GUARD_AGENT_ROLE,
     condition='truncated-uuid citations are being forwarded unresolved',
@@ -1712,7 +1711,7 @@ def create_server(
         """
         error_type = record.get('error_type')
         if error_type == MARKUP_STORM_ERROR_TYPE:
-            return file_storm_once(queue, _MARKUP_STORM_ALARM, record)
+            return await file_storm_once(system_filer, _MARKUP_STORM_ALARM, record)
         try:
             draft, level = _markup_residue_draft(record)
             outcome = await system_filer.file(draft, FilingPolicy.none(level=min(level, 1)))
@@ -1758,8 +1757,9 @@ def create_server(
             prefix_project_for,
             exempt_tools=frozenset(),
             forward_on_ambiguity_tools=_ESCALATION_SERVER_TOOL_NAMES | frozenset(composed_tool_names),
+            # An awaitable: call_sink awaits it (shared/boundary_storm_escape.py).
             escalation_sink=lambda record: file_storm_once(
-                queue, _UUID_PREFIX_STORM_ALARM, record
+                system_filer, _UUID_PREFIX_STORM_ALARM, record
             ),
             fact_sink=_emit_uuid_prefix_fact,
         ))

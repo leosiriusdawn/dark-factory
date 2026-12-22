@@ -822,7 +822,7 @@ class TestCorpusReplayAgainstRealServer:
 
 
 #: The synthetic anchor every burst alarm is filed under
-#: (``server._MARKUP_STORM_ANCHOR_TASK_ID``) and the category that identifies an
+#: (``Sentinel.MCP_MARKUP_STORM``) and the category that identifies an
 #: alarm AS one. Spelled out rather than imported for the same reason
 #: ``RESIDUE_CATEGORY`` is: these tests assert the registration site really put
 #: this vocabulary on a real record, and importing both sides of a contract lets

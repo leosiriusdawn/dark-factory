@@ -23,6 +23,8 @@ from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.models import Escalation, Sentinel
 from escalation.queue import AmendResult, EscalationQueue
 
+pytestmark = pytest.mark.asyncio
+
 ALARM = GuardStormAlarm(
     anchor=SentinelSubject(Sentinel.UUID_PREFIX_STORM),
     category=EscalationCategory.UUID_PREFIX_STORM,
