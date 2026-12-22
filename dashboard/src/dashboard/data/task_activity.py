@@ -40,7 +40,7 @@ from dashboard.data.ttl_cache import TASK_ACTIVITY_POLICY, caches
 # A project's activity is served without reading its runs.db again while it
 # is younger than the TTL of ``ttl_cache.py::TASK_ACTIVITY_POLICY``.
 
-ACTIVITY_FRESHNESS_BOUND_SECONDS = int(3 * TASK_ACTIVITY_POLICY.resolve_ttl())
+ACTIVITY_FRESHNESS_BOUND_SECONDS = int(3 * TASK_ACTIVITY_POLICY.ttl_seconds)
 """The activity Datum's freshness bound, three TTLs."""
 
 ACTIVITY_REQUEST_WAIT_SECONDS = 4.0

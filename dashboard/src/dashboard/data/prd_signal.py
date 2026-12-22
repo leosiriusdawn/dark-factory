@@ -33,7 +33,7 @@ from dashboard.data.ttl_cache import PRD_DOCUMENTS_POLICY, caches
 # A root's documents are served without statting its files again while they
 # are younger than the TTL of ``ttl_cache.py::PRD_DOCUMENTS_POLICY``.
 
-PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS = int(3 * PRD_DOCUMENTS_POLICY.resolve_ttl())
+PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS = int(3 * PRD_DOCUMENTS_POLICY.ttl_seconds)
 """The documents Datum's freshness bound, three TTLs."""
 
 PRD_DOCUMENTS_REQUEST_WAIT_SECONDS = 4.0

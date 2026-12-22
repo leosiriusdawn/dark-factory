@@ -203,7 +203,7 @@ none of which fetches a 5 000-task tree. ``test_tasks_budget.py`` assertion
 # both reach this unit costs one unit's reads per root per 15 s rather than one
 # set per poll.
 
-FRESHNESS_BOUND_SECONDS = int(2 * TASK_SNAPSHOT_POLICY.resolve_ttl())
+FRESHNESS_BOUND_SECONDS = int(2 * TASK_SNAPSHOT_POLICY.ttl_seconds)
 """The age past which a half of this unit stops calling itself fresh.
 
 Twice the unit's TTL (``ttl_cache.py::TASK_SNAPSHOT_POLICY``), and derived from

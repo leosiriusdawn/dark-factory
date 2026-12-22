@@ -182,7 +182,7 @@ CHECK_OWNER: DeliveredCheckOwner = {
 }
 """The delivered_check_owner of the one dependency_capability record the check-owner scenario files."""
 
-CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': ESCALATION_CORPUS_POLICY.resolve_ttl(), 'b': 3600.0}
+CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': ESCALATION_CORPUS_POLICY.ttl_seconds, 'b': 3600.0}
 """Each corpus generation's TTL; the counts must not depend on it."""
 
 MEMORY_OPS: tuple[tuple[str, str], ...] = (

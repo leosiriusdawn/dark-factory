@@ -55,7 +55,7 @@ _TaskKey = TypeVar('_TaskKey', str, int)
 # One walk is served for the TTL of ``ttl_cache.py::ESCALATION_CORPUS_POLICY``
 # before the next request walks again.
 
-CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * ESCALATION_CORPUS_POLICY.resolve_ttl())
+CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * ESCALATION_CORPUS_POLICY.ttl_seconds)
 """Twice the walk TTL, so a walk served at any age inside it is still fresh."""
 
 

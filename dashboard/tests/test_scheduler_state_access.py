@@ -178,4 +178,4 @@ def test_the_whole_read_bound_sits_above_the_scheduler_tabs_handler_deadline():
     handler_deadline = TASKS_BUDGET.total
 
     assert handler_deadline < sched.SCHEDULER_STATE_READ_TIMEOUT
-    assert SCHEDULER_STATE_POLICY.resolve_ttl() < sched.SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS
+    assert SCHEDULER_STATE_POLICY.ttl_seconds < sched.SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS

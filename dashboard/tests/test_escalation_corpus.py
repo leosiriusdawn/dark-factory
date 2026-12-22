@@ -556,7 +556,7 @@ class TestAcquireCorpus:
         assert corpus_datum.as_of == NOW
         assert corpus_datum.state is DatumState.FRESH
         assert corpus_datum.reason is None
-        assert corpus_datum.freshness_bound_seconds == 2 * ESCALATION_CORPUS_POLICY.resolve_ttl()
+        assert corpus_datum.freshness_bound_seconds == 2 * ESCALATION_CORPUS_POLICY.ttl_seconds
         validate_datum(corpus_datum, NOW)
 
     async def test_a_partial_walk_is_a_lower_bound_naming_the_queue(self, tmp_path):

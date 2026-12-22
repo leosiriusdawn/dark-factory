@@ -101,8 +101,8 @@ def test_the_confirmation_and_documents_stages_fit_after_the_snapshot_reads() ->
 
 def test_the_lineage_read_releases_its_slot_before_the_next_refresh() -> None:
     cold_read = len(tasks.COLD_SESSION_POSTS) * task_lineage.LINEAGE_PER_CALL_TIMEOUT
-    assert LINEAGE_POLICY.resolve_ttl() < task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS
-    assert cold_read <= task_lineage.LINEAGE_READ_TIMEOUT < LINEAGE_POLICY.resolve_ttl()
+    assert LINEAGE_POLICY.ttl_seconds < task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS
+    assert cold_read <= task_lineage.LINEAGE_READ_TIMEOUT < LINEAGE_POLICY.ttl_seconds
 
 
 def test_a_slow_lineage_read_is_joined_not_re_run() -> None:
@@ -129,7 +129,7 @@ def test_a_stand_in_view_states_the_loosest_input_bound() -> None:
 
 
 def test_the_open_question_1_figures_are_pinned() -> None:
-    assert LINEAGE_POLICY.resolve_ttl() == 300
+    assert LINEAGE_POLICY.ttl_seconds == 300
     assert task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS == 900
     assert task_lineage.LINEAGE_PER_CALL_TIMEOUT == 15.0
     assert prds.PRDS_BUDGET.total == 20.0

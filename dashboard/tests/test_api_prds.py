@@ -175,7 +175,7 @@ def test_done_tasks_are_counted_from_the_lineage_read(client, tmp_path):
 def test_a_task_closed_inside_the_lineage_ttl_is_confirmed_by_one_ids_read(client, tmp_path):
     tree = prd_tree()
     later = T0 + timedelta(seconds=20)
-    assert (later - T0).total_seconds() < LINEAGE_POLICY.resolve_ttl()
+    assert (later - T0).total_seconds() < LINEAGE_POLICY.ttl_seconds
     with canned_prd_roots(client, tmp_path, {ROOT: tree}) as render:
         render_prds_settled(client, T0)
         before = len(_ids_reads(tree))

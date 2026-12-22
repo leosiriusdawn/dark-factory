@@ -50,11 +50,10 @@ DEFAULT_REWARN_EVERY = 100
 class CachePolicy:
     """How one :class:`TTLCache` behaves, fixed when the cache is built.
 
-    Every numeric field must be > 0. A callable *ttl_seconds* is resolved at
-    each freshness and eviction check and is not validated.
+    Every numeric field must be a number > 0.
     """
 
-    ttl_seconds: float | Callable[[], float]
+    ttl_seconds: float
     lock_acquire_timeout_seconds: float = DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
     max_live_bypasses_per_key: int = 3
     rewarn_every: int = DEFAULT_REWARN_EVERY
@@ -63,22 +62,18 @@ class CachePolicy:
     """The monotonic time source freshness, ages and eviction are measured on; bypass ages are on the running loop's clock instead."""
 
     def __post_init__(self) -> None:
-        checked: dict[str, float] = {
+        checked: dict[str, object] = {
+            'ttl_seconds': self.ttl_seconds,
             'lock_acquire_timeout_seconds': self.lock_acquire_timeout_seconds,
             'max_live_bypasses_per_key': self.max_live_bypasses_per_key,
             'rewarn_every': self.rewarn_every,
             'eviction_ttl_multiple': self.eviction_ttl_multiple,
         }
-        if not callable(self.ttl_seconds):
-            checked = {'ttl_seconds': self.ttl_seconds, **checked}
         for name, value in checked.items():
+            if not isinstance(value, (int, float)):
+                raise TypeError(f'CachePolicy.{name} must be a number, got {value!r}')
             if not value > 0:  # a NaN fails this comparison too
                 raise ValueError(f'CachePolicy.{name} must be > 0, got {value!r}')
-
-    def resolve_ttl(self) -> float:
-        """The TTL now: the float, or what the callable returns."""
-        ttl = self.ttl_seconds
-        return ttl() if callable(ttl) else ttl
 
 
 class SlotPhase(StrEnum):
@@ -296,7 +291,7 @@ class TTLCache(Generic[V, K]):
         entry = slot.entry
         if slot.retired or entry is None:
             return None
-        return entry if self._policy.clock() - entry[0] < self._policy.resolve_ttl() else None
+        return entry if self._policy.clock() - entry[0] < self._policy.ttl_seconds else None
 
     async def _acquire(self, slot: _Slot[V]) -> bool:
         """Wait for *slot*'s lock within the bound; False when the bound expired.
@@ -447,15 +442,14 @@ class TTLCache(Generic[V, K]):
         """The one removal decision for *key*'s slot.
 
         A value past ``ttl * eviction_ttl_multiple`` is dropped even from a
-        slot still in use, so a callable TTL that grows later cannot revive
-        it. The slot itself goes when it is retired, or holds no value and
-        nobody holds, waits on or bypasses its lock.
+        slot still in use. The slot itself goes when it is retired, or holds
+        no value and nobody holds, waits on or bypasses its lock.
         """
         slot = self._slots.get(key)
         if slot is None:
             return
         entry = slot.entry
-        horizon = self._policy.resolve_ttl() * self._policy.eviction_ttl_multiple
+        horizon = self._policy.ttl_seconds * self._policy.eviction_ttl_multiple
         if entry is not None and self._policy.clock() - entry[0] >= horizon:
             slot.entry = None
         if slot.retired or self._unused(slot):

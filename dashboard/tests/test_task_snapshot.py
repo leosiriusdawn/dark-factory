@@ -472,7 +472,7 @@ class TestAcquireSnapshotHappyPath:
         from dashboard.data.datum import DatumContractError, DatumInvariant, validate_datum
         from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
-        assert 2 * TASK_SNAPSHOT_POLICY.resolve_ttl() == FRESHNESS_BOUND_SECONDS
+        assert 2 * TASK_SNAPSHOT_POLICY.ttl_seconds == FRESHNESS_BOUND_SECONDS
 
         rows, status_map = _tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)

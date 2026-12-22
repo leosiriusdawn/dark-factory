@@ -175,7 +175,7 @@ _SCHEDULER_CACHE_KEY = 'scheduler'
 # than the TTL of ``ttl_cache.py::SCHEDULER_STATE_POLICY``: the collection's
 # own TTL.
 
-SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS = int(6 * SCHEDULER_STATE_POLICY.resolve_ttl())
+SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS = int(6 * SCHEDULER_STATE_POLICY.ttl_seconds)
 """The scheduler-state Datum's freshness bound, six TTLs."""
 
 SCHEDULER_STATE_READ_TIMEOUT = 45.0

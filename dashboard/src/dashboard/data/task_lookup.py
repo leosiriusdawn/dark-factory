@@ -74,7 +74,7 @@ LOOKUP_MISS_CAP = 64
 # ``ttl_cache.py::TASK_LOOKUP_POLICY``, whose lock bound ``test_tasks_budget.py``
 # pins above :data:`LOOKUP_BUDGET_SECONDS`.
 
-FETCHED_ROW_FRESHNESS_BOUND_SECONDS = int(2 * TASK_LOOKUP_POLICY.resolve_ttl())
+FETCHED_ROW_FRESHNESS_BOUND_SECONDS = int(2 * TASK_LOOKUP_POLICY.ttl_seconds)
 """Twice the per-id TTL, so a held row served at any age inside it is still fresh.
 
 The snapshot unit's rule (``task_snapshot.FRESHNESS_BOUND_SECONDS``): a bound

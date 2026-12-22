@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # read still in flight waits for it, success or failure, rather than
 # bypassing the lock and running a read of its own.
 
-LINEAGE_FRESHNESS_BOUND_SECONDS = int(3 * LINEAGE_POLICY.resolve_ttl())
+LINEAGE_FRESHNESS_BOUND_SECONDS = int(3 * LINEAGE_POLICY.ttl_seconds)
 """The lineage Datum's freshness bound, three TTLs.
 
 It must exceed the TTL of ``ttl_cache.py::LINEAGE_POLICY``, because a cached
