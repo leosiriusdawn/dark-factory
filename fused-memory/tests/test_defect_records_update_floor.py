@@ -34,6 +34,7 @@ from shared.defects import (
     mint_human_ref,
 )
 from shared.project_layout import tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import (
@@ -98,9 +99,11 @@ class FloorStack:
             ).fetchone()
         return row[0]
 
-    async def update(self, metadata: dict[str, Any], **kwargs: Any) -> Any:
+    async def update(
+        self, metadata: dict[str, Any], *, metadata_mode: MetadataMode = 'merge', **kwargs: Any,
+    ) -> Any:
         return await self.backend.update_task(
-            self.task_id, self.root, metadata=json.dumps(metadata), **kwargs
+            self.task_id, self.root, metadata=json.dumps(metadata), metadata_mode=metadata_mode, **kwargs
         )
 
 
@@ -147,8 +150,8 @@ def _assert_refusal_shape(wire: dict[str, Any], task_id: str, key: str) -> None:
 @pytest.mark.parametrize('value_source', [_SEEDED, _CHANGED], ids=['echo', 'change'])
 @pytest.mark.parametrize(
     'mode',
-    [{}, {'metadata_mode': 'merge'}, {'append': True}, {'metadata_mode': 'additive'}],
-    ids=['default', 'merge', 'append', 'additive'],
+    [{'metadata_mode': 'merge'}, {'metadata_mode': 'additive'}],
+    ids=['merge', 'additive'],
 )
 async def test_update_task_refuses_a_defect_key_outside_replace(
     stack: FloorStack, key: str, value_source: dict[str, Any], mode: dict[str, Any]
@@ -260,7 +263,7 @@ async def test_the_interceptor_returns_the_refusal_for_every_caller(
         stack.task_id,
         stack.root,
         agent_id=agent_id,
-        metadata=json.dumps({DEFECTS_METADATA_KEY: _SEEDED[DEFECTS_METADATA_KEY]}),
+        metadata=json.dumps({DEFECTS_METADATA_KEY: _SEEDED[DEFECTS_METADATA_KEY]}), metadata_mode='merge',
     )
 
     _assert_refusal_shape(dict(wire), stack.task_id, DEFECTS_METADATA_KEY)

@@ -53,6 +53,7 @@ from shared.cancel_dispositions import (
 )
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.mcp_envelope import write_failure_reason
+from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
@@ -815,7 +816,7 @@ class TaskWriter(Protocol):
         *,
         agent_id: str | None = None,
         metadata: str,
-        metadata_mode: str,
+        metadata_mode: MetadataMode,
         tag: str | None,
     ) -> dict: ...
 

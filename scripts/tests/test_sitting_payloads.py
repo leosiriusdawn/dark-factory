@@ -297,10 +297,12 @@ class TestRouteFindingToOwner:
 
         assert payload.tool == 'update_task'
         assert _args(payload)['id'] == '5255'
-        assert _args(payload)['append'] is True
+        assert _args(payload)['text_mode'] == 'append'
+        assert 'append' not in _args(payload)
         assert FINDING.detail in _args(payload)['details']
         assert 'esc-6798-1' in _args(payload)['details']
         assert 'metadata' not in _args(payload)
+        assert 'metadata_mode' not in _args(payload)
         assert not payload.put_to_leo
 
     @pytest.mark.parametrize('status', ['in-progress', 'blocked', 'done', 'deferred', 'cancelled', 'review', ''])

@@ -42,7 +42,7 @@ from shared.git_async import run_git
 from shared.mcp_envelope import error_envelope, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
 from shared.task_metadata import DoneProvenance, ExternalDep
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_metadata_wire import MetadataMode, TextMode, WriteModeError, coerce_task_metadata
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import is_legal_transition
@@ -4624,16 +4624,8 @@ class TaskInterceptor:
                     # then dispatched to an architect — a human decision gate
                     # handed to an agent.
                     #
-                    # Do NOT "restore" 'replace'. It was never a design choice:
-                    # bc4344db10 (task 2751 step-6) mechanically migrated a legacy
-                    # bare append=False onto the explicit co-signal the task-2180
-                    # metadata-wipe guard demands, annotated "Behaviour-
-                    # preserving" — i.e. it inherited the pre-2180 destructive
-                    # default rather than selecting it.
-                    #
-                    # append stays None, so the task-2180 bare-append=False
-                    # rejection in _resolve_metadata_mode is still satisfied and
-                    # the details path is unaffected (append falsy → replace).
+                    # Do NOT "restore" 'replace': it was inherited from a
+                    # mechanical migration, never chosen.
                     metadata_mode='merge',
                     priority=rt.priority,
                     **rewrite,
@@ -5915,6 +5907,7 @@ class TaskInterceptor:
                     await tm.update_task(
                         task_id=task_id_str,
                         metadata=metadata_json,
+                        metadata_mode='merge',
                         project_root=project_root,
                     )
                 except Exception as e:
@@ -6712,6 +6705,8 @@ class TaskInterceptor:
         agent_id: str | None = None,
         client_op_id: str | None = None,
         expected_text_fp: str | None = None,
+        metadata_mode: MetadataMode | None = None,
+        text_mode: TextMode = 'replace',
         **kwargs: Any,
     ) -> dict:
         """Write task metadata through all interceptor gates.
@@ -6781,9 +6776,10 @@ class TaskInterceptor:
         Callers must use :func:`interceptor_write_succeeded` to distinguish a successful
         write from a gate rejection — do NOT re-implement the formula inline.
 
-        ``metadata_mode`` and ``append`` pass through unchanged via ``**kwargs`` to
-        the backend, which single-sources mode resolution via
-        :func:`~fused_memory.backends.sqlite_task_backend._resolve_metadata_mode`.
+        ``metadata_mode`` and ``text_mode`` join the forwarded write kwargs, so
+        the gates and the backend read one dict; the backend resolves them through
+        :func:`shared.task_metadata_wire.write_modes`, and its ``WriteModeError``
+        is returned as a dict.
 
         ``client_op_id`` is an optional client-supplied idempotency key (task
         2712). Declared explicitly (like ``agent_id``) so it is never swept into
@@ -6793,6 +6789,7 @@ class TaskInterceptor:
         """
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
+        kwargs = {**kwargs, 'metadata_mode': metadata_mode, 'text_mode': text_mode}
         if err := _reject_directory_locks_in_update_metadata(
             task_id,
             kwargs.get('metadata'),
@@ -6976,6 +6973,7 @@ class TaskInterceptor:
                 MetadataNotAnObjectError,
                 PinnedPriorityRefusedError,
                 DependencyCycle,
+                WriteModeError,
             ) as e:
                 # The typed SqliteTaskBackend refusals update_task returns as a
                 # dict; each class documents what it refuses.

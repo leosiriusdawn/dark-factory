@@ -578,6 +578,7 @@ async def _copy_delivered_checks(
                 tid,
                 batch.project_root,
                 metadata=json.dumps(payload),
+                metadata_mode='merge',
                 agent_id=batch.agent_id,
             )
         except Exception as exc:

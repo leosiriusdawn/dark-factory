@@ -29,9 +29,10 @@ from _provenance_stamp_clock import FIXED_STAMP, fixed_stamp_clock
 from shared.async_sqlite_base import CheckpointResult
 from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
+from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
 
-from fused_memory.backends.sqlite_task_backend import _merge_metadata, _resolve_metadata_mode
+from fused_memory.backends.sqlite_task_backend import _merge_metadata
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
 from fused_memory.config.schema import (
     CuratorConfig,
@@ -741,16 +742,10 @@ async def test_curator_combine_updates_target_and_returns_id(
     # Do NOT "restore" 'replace': it was never chosen, it was inherited from a
     # legacy bare append=False by commit bc4344db10 (task 2751 step-6),
     # annotated "Behaviour-preserving".
-    #
-    # The bare append=False assertion below is separate and still load-bearing:
-    # the task-2180 metadata-wipe guard rejects that signal outright, so
-    # combine must state its intent through metadata_mode only.
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
     taskmaster.add_task.assert_not_called()
 
 
@@ -1761,16 +1756,17 @@ def _record_merged_metadata(taskmaster, existing_raw: str | None) -> dict:
 
     async def _update(**kwargs):
         incoming = kwargs.get('metadata')
-        recorded['mode'] = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        recorded['mode'], _ = write_modes(
             metadata_present=incoming is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
-        # Narrow for _merge_metadata's `incoming: str`. The None case is
-        # already meaningful ABOVE — it is what metadata_present resolves the
-        # mode from — but combine always passes a blob, so reaching here with
-        # None is a regression in the caller, not a shape this helper models.
+        # Narrow for _merge_metadata's `incoming: str` and `mode: str`:
+        # combine always passes a blob, so reaching here with None is a
+        # regression in the caller, not a shape this helper models.
         assert incoming is not None, 'combine called update_task without metadata'
+        assert recorded['mode'] is not None
         recorded['stored'] = json.loads(
             _merge_metadata(existing_raw, incoming, mode=recorded['mode'])
         )
@@ -1863,11 +1859,7 @@ async def test_curator_combine_uses_merge_not_replace(
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    # Still not a bare append=False — the task-2180 metadata-wipe guard
-    # rejects that signal outright.
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
 
 
 @pytest.mark.asyncio
@@ -1895,10 +1887,11 @@ async def test_curator_combine_corrupt_target_metadata_aborts(
     )
 
     async def _update(**kwargs):
-        mode = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        mode, _ = write_modes(
             metadata_present=kwargs.get('metadata') is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
         if mode != 'replace':
             # Mirrors _merge_metadata's refusal for merge/additive.
@@ -6234,7 +6227,7 @@ async def test_update_task_rejects_metadata_done_provenance(event_buffer, tmp_pa
             str(tmp_path),
             metadata=json.dumps(
                 {'done_provenance': {'kind': 'merged', 'commit': 'abc123'}},
-            ),
+            ), metadata_mode='merge',
         )
 
         assert result == done_provenance_via_update_task_error('1')
@@ -6315,7 +6308,7 @@ async def test_update_task_allows_other_metadata(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result
@@ -6337,7 +6330,7 @@ async def test_update_task_rejects_directory_in_files(taskmaster, reconciler, ev
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/']}),
+        metadata=json.dumps({'files': ['orchestrator/']}), metadata_mode='merge',
     )
 
     assert result.get('error_type') == 'LockCharterViolation', (
@@ -6358,7 +6351,7 @@ async def test_update_task_accepts_file_level_files(taskmaster, reconciler, even
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, f'Expected success; got {result}'
@@ -6393,7 +6386,7 @@ async def test_update_task_accepts_manifest_file(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}),
+        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, (

@@ -181,7 +181,7 @@ class TestTaskToolAgreement:
             result = await stack.call(
                 'update_task',
                 _with_agent(
-                    {'id': task_id, 'project_root': stack.root, 'metadata': {'probe_note': 'b7'}},
+                    {'id': task_id, 'project_root': stack.root, 'metadata': {'probe_note': 'b7'}, 'metadata_mode': 'merge'},
                     agent_id,
                 ),
             )

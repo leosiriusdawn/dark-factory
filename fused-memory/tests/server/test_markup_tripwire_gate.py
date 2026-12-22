@@ -733,7 +733,7 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
                 'project_root': '/project',
                 'description': f'The leak emits {_LEAKED_CONTENT}',
                 'agent_id': 'a',
-                'metadata': {'allow_mcp_markup': True},
+                'metadata': {'allow_mcp_markup': True}, 'metadata_mode': 'merge',
             },
         ))
         assert result.get('error') != _RETIRED_ERROR, f'got: {result!r}'
@@ -761,7 +761,7 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
                 'project_root': '/project',
                 'description': f'The leak emits {_LEAKED_CONTENT}',
                 'agent_id': 'a',
-                'metadata': {'allow_mcp_markup': True, 'execution_class': 'code_tdd'},
+                'metadata': {'allow_mcp_markup': True, 'execution_class': 'code_tdd'}, 'metadata_mode': 'merge',
             },
         )
         forwarded = interceptor.update_task.call_args.kwargs.get('metadata')

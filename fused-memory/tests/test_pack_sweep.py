@@ -284,7 +284,7 @@ class TestNoRejudge:
             str(pool.pack_a[1]), world.root, description='second a, reworded',
         )
         await world.backend.update_task(
-            str(pool.pack_b[0]), world.root, metadata=json.dumps({'x_note': 'stamped'}),
+            str(pool.pack_b[0]), world.root, metadata=json.dumps({'x_note': 'stamped'}), metadata_mode='merge',
         )
         calls = world.invoke.await_count
 
@@ -373,7 +373,7 @@ class TestReimage:
         world.ledger.record_outcome(PackOutcome(
             proposal_id=stale.proposal_id, state=ProposalState.STALE, at=world.sweep_now,
         ))
-        await world.backend.update_task(str(member), world.root, metadata=json.dumps(metadata))
+        await world.backend.update_task(str(member), world.root, metadata=json.dumps(metadata), metadata_mode='merge')
         calls = world.invoke.await_count
 
         await sweep.tick()

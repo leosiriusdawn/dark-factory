@@ -111,6 +111,7 @@ async def test_a_second_open_chain_is_refused_until_the_first_is_superseded(
                 'metadata': {
                     'trigger_chain': {**_chain(role, 'review-p-1'), 'superseded_by': 'review-p-2'},
                 },
+                'metadata_mode': 'merge',
             })
             assert 'error' not in updated, updated
 

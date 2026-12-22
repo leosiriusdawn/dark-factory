@@ -543,7 +543,7 @@ class TestRecurringGateError:
         from fused_memory.middleware.recurring_gate_guard import recurring_gate_error
 
         hint = recurring_gate_error(self._existing(), '5879')['hint']
-        assert 'append=True' in hint
+        assert "text_mode='append'" in hint
         assert 'description' in hint
         assert 'updated_task' in hint
 
