@@ -44,7 +44,11 @@ from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import (
+    ConflictEvidence,
+    MergeBlockCategory,
+    StaleCandidate,
+)
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -1493,6 +1497,11 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    stale_candidate: StaleCandidate | None = None
+    """The tip a red verify merged and the tip its branch has moved to since,
+    set only on a ``blocked`` red whose branch has moved past the verified tip
+    (task 3962). The workflow re-verifies at the new tip instead of
+    escalating."""
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""

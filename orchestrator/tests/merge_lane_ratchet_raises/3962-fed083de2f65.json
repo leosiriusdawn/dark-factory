@@ -1,0 +1,24 @@
+{
+  "task_id": "3962",
+  "reason": "stale-candidate arm: a red of a candidate its branch has moved past is not blamed on the branch (task 3962, recurrence of 1658)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 56,
+      "current": 61
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome",
+      "baseline": 6,
+      "current": 9
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6743,
+      "current": 6748
+    }
+  ]
+}
