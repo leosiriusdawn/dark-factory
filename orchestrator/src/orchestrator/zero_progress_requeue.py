@@ -161,7 +161,7 @@ class ZeroProgressRequeueTracker:
         #: 0, so the counter stays proportional to the number of tasks
         #: CURRENTLY looping (zero, for a healthy fleet) instead of growing one
         #: entry per task ever dispatched over a weeks-long run.
-        self._streaks = StreakCounter()
+        self._streaks: StreakCounter[str] = StreakCounter()
 
     def record(
         self,

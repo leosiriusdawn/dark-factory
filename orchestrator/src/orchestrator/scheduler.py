@@ -2136,7 +2136,7 @@ class Scheduler:
         self._streak_local_backfill = StreakCounter(key_fn=lambda k: k[0])
         self._streak_hold = StreakCounter()
         self._streak_resolver_degraded = StreakCounter()
-        self._streak_starvation = StreakCounter()
+        self._streak_starvation: StreakCounter[str] = StreakCounter()
         # Delivered-check dep-gate hold-visibility streak (task 2580, delta
         # of the capability-delivered-checks PRD). Dedicated counter — kept
         # separate from _streak_hold (the external-dep gate's own hold

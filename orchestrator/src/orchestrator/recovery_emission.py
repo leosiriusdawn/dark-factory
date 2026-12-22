@@ -708,7 +708,7 @@ class RecoveryVetoStreakTracker:
         #: so the counter stays proportional to the tasks CURRENTLY held
         #: (zero, on a healthy fleet) instead of growing one entry per task
         #: ever swept over a weeks-long run.
-        self._streaks = StreakCounter()
+        self._streaks: StreakCounter[tuple[str, str]] = StreakCounter()
 
     @staticmethod
     def _key(site: RecoverySite | str, task_id: str) -> tuple[str, str]:

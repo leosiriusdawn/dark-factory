@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Hashable, Iterable
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from shared.streak import KeyedStreaks, StreakStep
 
@@ -38,8 +38,10 @@ logger = logging.getLogger(__name__)
 #: so ``fired`` is never true and the call site compares the count itself.
 _NEVER_REACHED = sys.maxsize
 
+K = TypeVar('K', bound=Hashable)
 
-class StreakCounter:
+
+class StreakCounter(Generic[K]):
     """One family of consecutive-tick streaks, keyed by any hashable.
 
     ``key_fn`` extracts the task-id component of a key for :meth:`gc`
@@ -54,28 +56,28 @@ class StreakCounter:
         key_fn: Callable[[Any], Any] = lambda k: k,
     ) -> None:
         self.key_fn = key_fn
-        self._streaks: KeyedStreaks[Hashable] = KeyedStreaks(
+        self._streaks: KeyedStreaks[K] = KeyedStreaks(
             threshold=_NEVER_REACHED if threshold is None else threshold,
         )
-        self._causes: dict[Hashable, str] = {}
-        self._stamps: dict[Hashable, float] = {}
-        self._escalated: set[Hashable] = set()
+        self._causes: dict[K, str] = {}
+        self._stamps: dict[K, float] = {}
+        self._escalated: set[K] = set()
 
     # -- count layer -----------------------------------------------------
 
-    def failure(self, key: Hashable) -> StreakStep:
+    def failure(self, key: K) -> StreakStep:
         """Extend ``key``'s run by one; ``fired`` only at a fixed threshold's crossing."""
         return self._streaks.failure(key)
 
-    def bump(self, key: Hashable) -> int:
+    def bump(self, key: K) -> int:
         """Extend ``key``'s run by one and return the new count."""
         return self._streaks.failure(key).count
 
-    def value(self, key: Hashable) -> int:
+    def value(self, key: K) -> int:
         """``key``'s current run length; 0 when it has none."""
         return self._streaks.count(key)
 
-    def clear(self, key: Hashable) -> None:
+    def clear(self, key: K) -> None:
         """End ``key``'s run and drop its cause, stamp and escalation mark."""
         self._streaks.success(key)
         self._causes.pop(key, None)
@@ -84,7 +86,7 @@ class StreakCounter:
 
     # -- cause layer -----------------------------------------------------
 
-    def touch(self, key: Hashable, *, cause: str) -> int:
+    def touch(self, key: K, *, cause: str) -> int:
         """Extend ``key``'s run under ``cause``; a changed cause ends the run first.
 
         The first touch, and any touch whose cause differs from the last
@@ -96,41 +98,41 @@ class StreakCounter:
         self._causes[key] = cause
         return self.bump(key)
 
-    def cause(self, key: Hashable) -> str | None:
+    def cause(self, key: K) -> str | None:
         """The cause of ``key``'s current run, or None when it has none."""
         return self._causes.get(key)
 
     # -- first-seen layer ------------------------------------------------
 
-    def stamp(self, key: Hashable, now: float) -> float:
+    def stamp(self, key: K, now: float) -> float:
         """Anchor ``key``'s run at ``now`` once; later calls return the first anchor.
 
         A stamped key is tracked even at count 0, until :meth:`clear`.
         """
         return self._stamps.setdefault(key, now)
 
-    def age(self, key: Hashable, now: float) -> float:
+    def age(self, key: K, now: float) -> float:
         """``now`` minus ``key``'s anchor, or 0.0 when it is unstamped."""
         anchor = self._stamps.get(key)
         return 0.0 if anchor is None else now - anchor
 
     # -- escalation layer ------------------------------------------------
 
-    def mark_escalated(self, key: Hashable) -> None:
+    def mark_escalated(self, key: K) -> None:
         """Record that ``key`` currently has an open escalation."""
         self._escalated.add(key)
 
-    def is_escalated(self, key: Hashable) -> bool:
+    def is_escalated(self, key: K) -> bool:
         """Whether ``key`` currently has an open escalation."""
         return key in self._escalated
 
-    def escalated_keys(self) -> frozenset[Hashable]:
+    def escalated_keys(self) -> frozenset[K]:
         """The keys currently marked escalated, as a read-only snapshot."""
         return frozenset(self._escalated)
 
     # -- whole-counter views ---------------------------------------------
 
-    def tracked(self) -> frozenset[Hashable]:
+    def tracked(self) -> frozenset[K]:
         """Every key holding any state (count, cause, stamp or mark), as a snapshot."""
         return self._streaks.tracked_keys.union(self._causes, self._stamps, self._escalated)
 
@@ -138,7 +140,7 @@ class StreakCounter:
         """Drop every key whose ``key_fn``-extracted task id is in ``stale_ids``."""
         stale = stale_ids if isinstance(stale_ids, (set, frozenset)) else set(stale_ids)
 
-        def keep(key: Hashable) -> bool:
+        def keep(key: K) -> bool:
             return self.key_fn(key) not in stale
 
         self._streaks.retain(keep)
@@ -159,12 +161,12 @@ class StreakRegistry:
     """
 
     def __init__(self) -> None:
-        self._counters: dict[str, tuple[StreakCounter, Callable[[Any], Awaitable[None]] | None]] = {}
+        self._counters: dict[str, tuple[StreakCounter[Any], Callable[[Any], Awaitable[None]] | None]] = {}
 
     def register(
         self,
         name: str,
-        counter: StreakCounter,
+        counter: StreakCounter[Any],
         *,
         on_gc: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
@@ -176,7 +178,7 @@ class StreakRegistry:
         """
         self._counters[name] = (counter, on_gc)
 
-    def tracked(self) -> dict[str, frozenset[Hashable]]:
+    def tracked(self) -> dict[str, frozenset[Any]]:
         """Each registered counter's tracked keys, by registered name."""
         return {name: counter.tracked() for name, (counter, _) in self._counters.items()}
 
