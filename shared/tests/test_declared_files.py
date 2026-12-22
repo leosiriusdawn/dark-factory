@@ -5,7 +5,9 @@ it and nothing else: a ``str`` is one path, a list or tuple keeps its
 non-blank ``str`` entries in order, and every other value declares nothing.
 The retired ``metadata.files_to_modify`` is never read; a caller sending it is
 refused by :func:`refuse_retired_files_key` with a
-:class:`FilesToModifyRetiredError` whose repair moves the paths into ``files``.
+:class:`FilesToModifyRetiredError`, whose repair follows the write's
+``metadata_mode``: it moves the paths into ``files``, after the stored files in
+a merge, and in a replace it only drops the key.
 """
 from __future__ import annotations
 
@@ -226,3 +228,80 @@ def test_the_repair_does_not_share_state_with_the_incoming_mapping() -> None:
 
     assert incoming == {'files': ['a.py'], 'files_to_modify': ['b.py'], 'x_note': 1}
     assert _refusal(incoming).to_error_dict()['repaired_call']['metadata']['files'] == ['a.py', 'b.py']
+
+
+# ---------------------------------------------------------------------------
+# The repair follows update_task's metadata_mode
+# ---------------------------------------------------------------------------
+
+
+def _repaired_call(incoming: dict[str, Any], **repair: Any) -> dict[str, Any]:
+    with pytest.raises(FilesToModifyRetiredError) as refused:
+        refuse_retired_files_key(incoming, **repair)
+    return refused.value.to_error_dict()['repaired_call']
+
+
+def test_a_submit_repair_carries_no_metadata_mode() -> None:
+    assert 'metadata_mode' not in _repaired_call({'files_to_modify': ['a.py']})
+
+
+def test_an_additive_repair_moves_the_paths_and_ignores_the_stored_files() -> None:
+    """An additive write unions its files with the stored list, so the repair need not carry it."""
+    repaired = _repaired_call(
+        {'files_to_modify': ['b.py']}, metadata_mode='additive', stored_files=('a.py',),
+    )
+
+    assert repaired == {'metadata': {'files': ['b.py']}, 'metadata_mode': 'additive'}
+
+
+def test_a_merge_repair_without_files_keeps_the_stored_files_first() -> None:
+    """A merge write replaces the stored list with the one it sends, so the repair carries it forward."""
+    repaired = _repaired_call(
+        {'files_to_modify': ['b.py', 'a.py'], 'x_note': 1},
+        metadata_mode='merge', stored_files=('a.py', 'c.py'),
+    )
+
+    assert repaired == {
+        'metadata': {'x_note': 1, 'files': ['a.py', 'c.py', 'b.py']}, 'metadata_mode': 'merge',
+    }
+
+
+def test_a_merge_repair_sending_files_keeps_the_caller_s_files_not_the_stored_ones() -> None:
+    """The caller's own files already replace the stored list; the repair adds only the retired paths."""
+    repaired = _repaired_call(
+        {'files': ['c.py'], 'files_to_modify': ['b.py']},
+        metadata_mode='merge', stored_files=('a.py',),
+    )
+
+    assert repaired == {'metadata': {'files': ['c.py', 'b.py']}, 'metadata_mode': 'merge'}
+
+
+def test_a_replace_repair_drops_the_key_and_changes_nothing_else() -> None:
+    """A replace write echoes a stored legacy key; moving its paths into files would re-key the task."""
+    incoming = {'files': ['a.py', 7], 'files_to_modify': ['b.py'], 'x_note': {'k': [1]}}
+
+    repaired = _repaired_call(incoming, metadata_mode='replace', stored_files=('z.py',))
+
+    assert repaired == {
+        'metadata': {'files': ['a.py', 7], 'x_note': {'k': [1]}}, 'metadata_mode': 'replace',
+    }
+
+
+def test_a_replace_repair_adds_no_files_key() -> None:
+    repaired = _repaired_call({'files_to_modify': ['b.py'], 'x_note': 1}, metadata_mode='replace')
+
+    assert repaired == {'metadata': {'x_note': 1}, 'metadata_mode': 'replace'}
+
+
+@pytest.mark.parametrize(
+    ('metadata_mode', 'names'),
+    [(None, 'moves'), ('additive', 'moves'), ('merge', 'stored'), ('replace', 'drops')],
+)
+def test_each_mode_s_hint_says_what_its_repair_does(metadata_mode: str | None, names: str) -> None:
+    with pytest.raises(FilesToModifyRetiredError) as refused:
+        refuse_retired_files_key({'files_to_modify': ['b.py']}, metadata_mode=metadata_mode)
+
+    hint = refused.value.to_error_dict()['hint']
+    assert 'metadata.files' in hint
+    assert names in hint
+    assert hint in str(refused.value)

@@ -6608,10 +6608,11 @@ class TaskInterceptor:
            ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
            from then on every gate and the backend read the one resolved dict.
            A resolved payload carrying the retired ``metadata.files_to_modify``
-           is then refused (incoming keys only; a stored row still carrying it is
-           never judged) with ``FilesToModifyRetiredError.to_error_dict()``:
-           ``error='files_to_modify_retired'`` and a ``repaired_call`` whose
-           metadata moves the paths into ``metadata.files``.
+           is then refused (incoming keys only; a write that does not resend it
+           is never refused, whatever the stored row carries) with
+           ``FilesToModifyRetiredError.to_error_dict()``:
+           ``error='files_to_modify_retired'`` and a ``repaired_call`` that
+           follows ``metadata_mode`` (:func:`_refuse_retired_files_key_on_update`).
         2. ``_backlog_gate`` — before the write lock, rejects when the reconciliation
            backlog exceeds the project threshold; returns ``BacklogVerdict.to_error_dict()``
            which has the shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
@@ -6788,7 +6789,7 @@ class TaskInterceptor:
         """
         if 'metadata' in kwargs:
             kwargs = {**kwargs, 'metadata': update_metadata_payload(task_id, kwargs['metadata'])}
-            refuse_retired_files_key(kwargs['metadata'])
+            await _refuse_retired_files_key_on_update(tm, task_id, project_root, kwargs)
         if err := _reject_directory_locks_in_update_metadata(task_id, kwargs.get('metadata')):
             return err
         tag = kwargs.get('tag')
@@ -7891,6 +7892,30 @@ class _UpdateWritten:
 
     result: dict[str, Any]
     promotion: UpdatePromotion
+
+
+async def _refuse_retired_files_key_on_update(
+    tm: TaskBackendProtocol, task_id: str, project_root: str, kwargs: Mapping[str, Any],
+) -> None:
+    """Raise ``FilesToModifyRetiredError`` when update_task's resolved metadata carries the retired key.
+
+    The judgement is :func:`shared.declared_files.refuse_retired_files_key`'s,
+    on the incoming keys only. Once it refuses, the stored row is read for its
+    declared files, which a ``metadata_mode='merge'`` repair carries forward,
+    and the refusal is raised again with the write's mode, so its
+    ``repaired_call`` is exact for this write (the error class names each
+    mode's repair).
+    """
+    metadata = kwargs['metadata']
+    try:
+        refuse_retired_files_key(metadata)
+    except FilesToModifyRetiredError:
+        stored = await tm.get_task(task_id, project_root, kwargs.get('tag'))
+        raise FilesToModifyRetiredError(
+            metadata,
+            metadata_mode=kwargs.get('metadata_mode'),
+            stored_files=declared_files(coerce_task_metadata(stored.get('metadata'))),
+        ) from None
 
 
 @runtime_checkable

@@ -47,6 +47,16 @@ class TestSimpleTaskFilesErrorRejects:
     def test_simple_without_files_rejects(self, metadata):
         _assert_simple_task_files_rejection(simple_task_files_error(metadata))
 
+    def test_a_bare_str_files_value_rejects_until_the_orchestrator_reads_it(self):
+        """declared_files reads a str as one path, but the orchestrator's scheduler
+        and simple_task briefing do not yet (tasks 9209 and 14946), so a simple
+        task declaring one is refused."""
+        result = simple_task_files_error({'complexity': 'simple', 'files': 'widget/src/widget/app.py'})
+
+        _assert_simple_task_files_rejection(result)
+        assert result is not None
+        assert 'as a list' in result['hint']
+
     def test_empty_files_list_rejects(self):
         """``files=[]`` defers scope to the architect, and a simple task never
         dispatches one, so the empty list does not satisfy the requirement."""
@@ -75,7 +85,6 @@ class TestSimpleTaskFilesErrorAccepts:
         'metadata',
         [
             {'complexity': 'simple', 'files': ['widget/src/widget/app.py']},
-            {'complexity': 'simple', 'files': 'widget/src/widget/app.py'},
             {},
             {'complexity': 'full'},
             {'complexity': None},
@@ -83,8 +92,7 @@ class TestSimpleTaskFilesErrorAccepts:
             {'task_kind': 'normal'},
         ],
         ids=[
-            'simple-with-files', 'simple-with-one-str-path', 'empty', 'full', 'null',
-            'list-of-simple', 'no-complexity',
+            'simple-with-files', 'empty', 'full', 'null', 'list-of-simple', 'no-complexity',
         ],
     )
     def test_accepts(self, metadata):
