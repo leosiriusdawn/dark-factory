@@ -7986,8 +7986,9 @@ async def _deterministic_update_refusal(
         if stored is None:
             return None
     merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
-    return deterministic_task_error(
-        merged.get('task_kind', 'normal'), merged, project_root,
+    # The guard may stat the before_done script, so it runs off the event loop.
+    return await asyncio.to_thread(
+        deterministic_task_error, merged.get('task_kind', 'normal'), merged, project_root,
         stat_script=not _SCRIPT_STAT_KEYS.isdisjoint(delta),
     )
 

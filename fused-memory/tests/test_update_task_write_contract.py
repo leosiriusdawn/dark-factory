@@ -99,7 +99,7 @@ _BACKEND_REFUSALS = [
         False, 'DuplicateCandidateKeyError', id='duplicate_candidate_key',
     ),
     pytest.param(
-        lambda: LeakedEnvelopeMarkupError('details', '</parameter>', {}, None),
+        lambda: LeakedEnvelopeMarkupError('details', '\x3c/parameter>', {}, None),
         False, 'LeakedEnvelopeMarkupError', id='leaked_envelope_markup',
     ),
     pytest.param(_validation_error, False, 'ValidationError', id='pydantic_validation_error'),
@@ -140,7 +140,8 @@ async def test_every_backend_refusal_is_returned_as_one_rendered_dict(
     backend.update_task.assert_awaited_once()
     assert isinstance(result, dict)
     if structured:
-        assert result == exc.to_error_dict()  # type: ignore[attr-defined]
+        assert isinstance(exc, (WriteModeError, StatusWriteAuthorityError))
+        assert result == exc.to_error_dict()
     else:
         assert result == error_envelope(exc)
         assert result['error_type'] == error_type
