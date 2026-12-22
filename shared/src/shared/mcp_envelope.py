@@ -151,6 +151,7 @@ class McpErrorType(enum.StrEnum):
     PROMOTION_DEFERRED = 'PromotionDeferredError'
     WRITE_MODE = 'WriteModeError'
     PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
+    FILES_TO_MODIFY_RETIRED = 'FilesToModifyRetiredError'
 
 
 def wire_error_type(exc: BaseException) -> str:
