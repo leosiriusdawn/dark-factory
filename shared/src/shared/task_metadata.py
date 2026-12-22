@@ -1359,9 +1359,14 @@ class SchemaWarning(BaseModel):
     ``task_metadata.schema_warning`` census line (PRD §1/§5).
     """
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     field: str
     code: str
     message: str
+    # The exception parse_metadata raises for this finding under enforce=True;
+    # None for a finding enforce mode accepts (unknown_key). Never serialised.
+    enforced_as: BaseException | None = Field(default=None, exclude=True, repr=False)
 
 
 # Sentinel `field` for a SchemaWarning that cannot be pinned to one top-level
@@ -1877,6 +1882,7 @@ def parse_metadata(
                     field=_WHOLE_METADATA_FIELD,
                     code='unparseable_json',
                     message=f'metadata is not valid JSON: {exc}',
+                    enforced_as=exc,
                 )
             )
             return TaskMetadata(), warnings
@@ -1884,13 +1890,15 @@ def parse_metadata(
         decoded = blob
 
     if not isinstance(decoded, dict):
+        not_an_object = TypeError(f'metadata must be a JSON object, got {type(decoded).__name__}')
         if direction == 'write' and enforce:
-            raise TypeError(f'metadata must be a JSON object, got {type(decoded).__name__}')
+            raise not_an_object
         warnings.append(
             SchemaWarning(
                 field=_WHOLE_METADATA_FIELD,
                 code='not_an_object',
                 message=f'metadata is not a JSON object: got {type(decoded).__name__}',
+                enforced_as=not_an_object,
             )
         )
         return TaskMetadata(), warnings
@@ -1924,13 +1932,15 @@ def parse_metadata(
             #
             # A shape violation is not an element failure, so it gets its own
             # code rather than 'invalid_submodel'.
+            wrong_shape = TypeError(_cardinality_mismatch_message(key, cardinality, raw))
             if direction == 'write' and enforce:
-                raise TypeError(_cardinality_mismatch_message(key, cardinality, raw))
+                raise wrong_shape
             warnings.append(
                 SchemaWarning(
                     field=key,
                     code='wrong_cardinality',
-                    message=_cardinality_mismatch_message(key, cardinality, raw),
+                    message=str(wrong_shape),
+                    enforced_as=wrong_shape,
                 )
             )
             # No reassignment of `parsed`: the raw value survives into
@@ -1963,7 +1973,9 @@ def parse_metadata(
         except (TypeError, ValueError) as exc:
             if direction == 'write' and enforce:
                 raise
-            warnings.append(SchemaWarning(field=key, code='invalid_submodel', message=str(exc)))
+            warnings.append(
+                SchemaWarning(field=key, code='invalid_submodel', message=str(exc), enforced_as=exc)
+            )
 
     try:
         model = TaskMetadata(**parsed)
@@ -2006,6 +2018,7 @@ def parse_metadata(
                         field=key,
                         code='invalid_field',
                         message='; '.join(errors_by_field[key]),
+                        enforced_as=exc,
                     )
                 )
         else:
@@ -2015,7 +2028,10 @@ def parse_metadata(
             model = TaskMetadata.model_construct(**parsed)
             warnings.append(
                 SchemaWarning(
-                    field=_WHOLE_METADATA_FIELD, code='invalid_metadata', message=str(exc)
+                    field=_WHOLE_METADATA_FIELD,
+                    code='invalid_metadata',
+                    message=str(exc),
+                    enforced_as=exc,
                 )
             )
 
