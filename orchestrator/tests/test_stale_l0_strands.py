@@ -12,6 +12,10 @@ from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+from orchestrator.stale_l0_strand_identity import (
+    STALE_L0_SURFACE_ROLE,
+    STALE_L0_SURFACE_SENTINEL,
+)
 from orchestrator.stale_l0_strands import (
     StaleL0Strand,
     StaleL0SurfaceSweep,
@@ -20,6 +24,7 @@ from orchestrator.stale_l0_strands import (
 
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
 THRESHOLD_SECS = 3600.0
+FILER = 'run-x/harness/pid=1'
 
 
 def _escalation(
@@ -131,12 +136,13 @@ def _run(
     event_store: _RecordingEventStore | None,
 ):
     return sweep.run_pass(
-        queue.get_pending(),
+        queue,
         now=NOW,
         threshold_secs=THRESHOLD_SECS,
         router_enabled=True,
         attended=attended,
         event_store=event_store,
+        filing_claimant_run_id=FILER,
     )
 
 
@@ -194,7 +200,7 @@ class TestStaleL0SurfaceSweep:
         record = queue.get(esc.id)
         assert record is not None
         assert (record.status, record.level) == ('pending', 0)
-        assert [e.id for e in queue.get_pending()] == [esc.id]
+        assert [e.id for e in queue.get_pending() if e.level == 0] == [esc.id]
 
     def test_a_young_l0_is_not_surfaced(self, queue: EscalationQueue) -> None:
         _submit(queue, '5189', seconds_ago=THRESHOLD_SECS - 60)
@@ -244,3 +250,78 @@ class TestStaleL0SurfaceSweep:
         assert len(warnings) == 1
         assert esc.id in warnings[0]
         assert '5189' in warnings[0]
+
+
+def _surface_l1s(queue: EscalationQueue) -> list[Escalation]:
+    return [
+        e for e in queue.get_pending()
+        if e.level == 1 and e.task_id == STALE_L0_SURFACE_SENTINEL
+    ]
+
+
+def _strand_line(esc: Escalation, *, attended: bool) -> str:
+    return (
+        f'  - {esc.id} (task {esc.task_id}): pending 7200s, attended={attended}, '
+        f'severity=blocking, workflow_blocked=True, category=design_concern, '
+        f'agent_role=implementer'
+    )
+
+
+class TestStaleL0SurfaceRecord:
+    @pytest.mark.defect('explore:20261220T224439:1')
+    def test_an_attended_strand_files_exactly_one_surface_l1_across_passes(
+        self, queue: EscalationQueue,
+    ) -> None:
+        esc = _submit(queue, '5189')
+        sweep = StaleL0SurfaceSweep()
+
+        _run(sweep, queue, event_store=None)
+        _run(sweep, queue, event_store=None)
+
+        (record,) = _surface_l1s(queue)
+        assert record.task_id == STALE_L0_SURFACE_SENTINEL
+        assert record.agent_role == STALE_L0_SURFACE_ROLE
+        assert record.level == 1
+        assert record.severity == 'blocking'
+        assert record.category == 'risk_identified'
+        assert record.filing_claimant_run_id == FILER
+        assert _strand_line(esc, attended=True) in record.detail
+        l0 = queue.get(esc.id)
+        assert l0 is not None
+        assert (l0.status, l0.level) == ('pending', 0)
+
+    def test_a_pass_with_no_new_strand_files_nothing(self, queue: EscalationQueue) -> None:
+        _submit(queue, '5189', seconds_ago=THRESHOLD_SECS - 60)
+
+        _run(StaleL0SurfaceSweep(), queue, event_store=None)
+
+        assert _surface_l1s(queue) == []
+
+    def test_one_pass_lists_every_new_strand_in_one_record(
+        self, queue: EscalationQueue,
+    ) -> None:
+        attended = _submit(queue, '5189')
+        unattended = _submit(queue, '7001')
+
+        _run(StaleL0SurfaceSweep(), queue, event_store=None)
+
+        (record,) = _surface_l1s(queue)
+        assert _strand_line(attended, attended=True) in record.detail
+        assert _strand_line(unattended, attended=False) in record.detail
+
+    def test_an_open_earlier_record_does_not_suppress_a_new_strand(
+        self, queue: EscalationQueue,
+    ) -> None:
+        first = _submit(queue, '5189')
+        sweep = StaleL0SurfaceSweep()
+        _run(sweep, queue, event_store=None)
+        second = _submit(queue, '7001')
+
+        _run(sweep, queue, event_store=None)
+
+        records = sorted(_surface_l1s(queue), key=lambda e: int(e.id.rsplit('-', 1)[1]))
+        assert len(records) == 2
+        assert first.id in records[0].detail
+        assert second.id not in records[0].detail
+        assert second.id in records[1].detail
+        assert first.id not in records[1].detail
