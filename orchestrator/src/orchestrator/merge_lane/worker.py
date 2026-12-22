@@ -2460,12 +2460,14 @@ async def reconcile_landed_row(
       ancestor of ``main_sha`` and the task is parked: its status is in
       ``WORKFLOW_PRESERVE_STATUSES - TERMINAL_STATUSES`` (``deferred``,
       ``blocked`` or ``merge-deferred``). RC-3 writes nothing and keeps the
-      row, the durable proof that the task's merge landed. A
-      still-``'merge-deferred'`` train member's flip-to-done stays owned by
-      the train-merge worker. The exit owner is leaf η's landed reconciler
-      (task 4651, ``docs/prds/landed-not-done-recovery.md``); the next pass
-      consumes the row once the task is terminal. The hold's age bound is
-      the L1 ``Harness._reconcile_landed_outbox`` files.
+      row, the durable proof that the task's merge landed. The row leaves
+      once the task is terminal, when the next startup pass consumes it. A
+      ``blocked`` task's done-flip is the stranded sweep's, a
+      still-``'merge-deferred'`` train member's stays the train-merge
+      worker's, and leaf η's landed reconciler (task 4651, not yet landed,
+      ``docs/prds/landed-not-done-recovery.md``) is to own the other
+      ``merge-deferred`` tasks. The hold's age bound, and the exit for every
+      parked status, is ``orchestrator/src/orchestrator/parked_landed_rows.py``.
     * ``'marked_done'`` (RC-2) — ``advanced_sha`` IS an ancestor of
       ``main_sha`` and the task's status is NOT in
       ``WORKFLOW_PRESERVE_STATUSES``: the process crashed between the CAS
@@ -2562,7 +2564,7 @@ async def reconcile_landed_row(
     # task 3057 — delivered-capability guard on the RC-2 done-write. Ancestry
     # above proves the branch TIP reached main; it never proves THIS task's
     # declared capability rode along with it. Placed last so the cheap
-    # dispositions ('skipped'/'already_done_pruned'/'stale_conflict') still
+    # dispositions ('skipped'/'already_done_pruned'/'skipped_parked'/'stale_conflict') still
     # short-circuit with zero check work, and structurally immediately before
     # the mark_done it guards so a later refactor cannot drift them apart.
     # *delivered_checks_enabled* is part of the ARMING condition, not merely
@@ -2702,8 +2704,9 @@ async def reconcile_landed_task(
     ``MergeProvenance.consume`` the moment ``mark_done`` succeeds (task
     2681/ζ). The only rows that outlive that window are the RC-3-backstopped
     paths — crash-interrupted completions and the (out-of-scope) train-member
-    callbacks — which persist until the next startup reconcile prunes them
-    (see :func:`reconcile_landed_outbox`). Either way the overwhelmingly
+    callbacks — which persist until a startup reconcile prunes them, the
+    first one after the task is terminal for a parked task's row (see
+    :func:`reconcile_landed_outbox`). Either way the overwhelmingly
     common case (no row) returns ``False`` with zero git I/O and zero
     scheduler calls — keeping the per-candidate cost of the scheduler's
     dispatch-gate consult to one dict lookup on the hot path.
