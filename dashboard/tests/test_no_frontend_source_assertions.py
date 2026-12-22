@@ -93,6 +93,9 @@ class ServedFixtures(NamedTuple):
 
 
 NO_SERVED_FIXTURES = ServedFixtures(frozenset(), MappingProxyType({}))
+# Each sibling module's module-level names that render under static/redux, by dotted module name.
+SiblingExports = Mapping[str, Mapping[str, frozenset[str]]]
+NO_SIBLING_EXPORTS: SiblingExports = MappingProxyType({})
 
 
 class _Bound(Enum):
@@ -240,8 +243,10 @@ def _unpacked(targets: Sequence[ast.expr], row: ast.expr) -> list[tuple[ast.expr
 class _Binder(ast.NodeVisitor):
     """Every name binding per scope, and every text-read site with its scope."""
 
-    def __init__(self) -> None:
+    def __init__(self, siblings: SiblingExports) -> None:
+        self._siblings = siblings
         self._scope = _Scope(None)
+        self.module = self._scope
         self._function: str | None = None
         self._fixture: str | None = None
         self._defs: dict[str, list[tuple[_Scope, ast.arguments]]] = {}
@@ -397,6 +402,18 @@ class _Binder(ast.NodeVisitor):
         self._bind_target(node.target, node.iter, bound=_Bound.ELEMENTS)
         self.generic_visit(node)
 
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Bind each name imported from a sibling module to what it renders as there."""
+        exported = self._siblings.get(node.module or '', {}) if node.level == 0 else {}
+        for alias in node.names:
+            if alias.name == '*':
+                pairs = [(name, name) for name in exported]
+            else:
+                pairs = [(alias.asname or alias.name, alias.name)]
+            for local, name in pairs:
+                for string in sorted(exported.get(name, ())):
+                    self._scope.bind(local, ast.Constant(string), self._scope)
+
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         if isinstance(func, ast.Name):
@@ -428,6 +445,11 @@ def _joined(parts: Sequence[frozenset[str]], separator: str) -> frozenset[str]:
     return _capped(frozenset(separator.join(combo) for combo in product(*parts)))
 
 
+def _under_redux(strings: frozenset[str]) -> bool:
+    """Whether any of *strings* names static/redux or something under it."""
+    return any(_REDUX_DIR in string for string in strings)
+
+
 class _Renderer:
     """The literal path or URL strings an expression can denote; unknown parts are '\\x00'."""
 
@@ -449,6 +471,10 @@ class _Renderer:
     def bound(self, binding: _Binding, depth: int = 0) -> frozenset[str]:
         """What a name bound by *binding* renders as."""
         return self._cached(binding.expr, binding.env, depth, binding.bound)
+
+    def denoted(self, binding: _Binding) -> frozenset[str]:
+        """What a name bound by *binding* renders as, and what it yields when iterated."""
+        return self.bound(binding) | self._binding_elements(binding, 0)
 
     def _cached(self, expr: ast.expr, env: _Scope, depth: int, bound: _Bound) -> frozenset[str]:
         if depth > _MAX_DEPTH:
@@ -524,8 +550,7 @@ class _Renderer:
         )
 
     def _derive(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
-        strings = self.renderings(expr, env, depth) | self.elements(expr, env, depth)
-        if any(_REDUX_DIR in string for string in strings):
+        if _under_redux(self.renderings(expr, env, depth) | self.elements(expr, env, depth)):
             return _DERIVED_SET
         match expr:
             case ast.Tuple(elts=parts) | ast.List(elts=parts) | ast.Set(elts=parts):
@@ -591,9 +616,9 @@ def _shown(rendering: str) -> str:
     return rendering.replace(_UNKNOWN, '<?>')
 
 
-def _bind(tree: ast.Module, fixtures: ServedFixtures) -> _Binder:
-    """Every binding in *tree*, including the ones made by callers and by pytest."""
-    binder = _Binder()
+def _bind(tree: ast.Module, fixtures: ServedFixtures, siblings: SiblingExports) -> _Binder:
+    """Every binding in *tree*, including the ones made by imports, callers and pytest."""
+    binder = _Binder(siblings)
     binder.visit(tree)
     binder.seed_fixtures(fixtures.renderings)
     binder.bind_call_sites()
@@ -636,43 +661,113 @@ def _helper_offences(tree: ast.Module, fixtures: frozenset[str]) -> Iterator[Off
                 yield Offence(node.lineno, Clause.HELPER, f'names the served-script fixture {value}')
 
 
-def offences(source: str, *, fixtures: ServedFixtures) -> tuple[Offence, ...]:
+def offences(
+    source: str, *, fixtures: ServedFixtures, siblings: SiblingExports = NO_SIBLING_EXPORTS
+) -> tuple[Offence, ...]:
     """Every site in *source* that names a source-text helper or reads a frontend script.
 
-    *fixtures* are the conftest's served-script fixtures (:func:`served_script_fixtures`).
+    *fixtures* are the conftest's served-script fixtures (:func:`served_script_fixtures`),
+    and *siblings* the redux paths its sibling modules export (:func:`sibling_exports`).
 
     Raises:
         SyntaxError: *source* does not parse.
     """
-    tree = ast.parse(source)
-    binder = _bind(tree, fixtures)
+    return _tree_offences(ast.parse(source), fixtures, siblings)
+
+
+def _tree_offences(tree: ast.Module, fixtures: ServedFixtures, siblings: SiblingExports) -> tuple[Offence, ...]:
+    binder = _bind(tree, fixtures, siblings)
     reads = (offence for offence, _ in _read_offences(binder, _Renderer(binder.fixtures)))
     found = [*_helper_offences(tree, fixtures.text), *reads]
     return tuple(sorted(found, key=lambda o: (o.line, o.clause.name, o.detail)))
 
 
-def served_script_fixtures(conftest_source: str) -> ServedFixtures:
-    """The fixtures of a conftest that read a frontend script's text or hand one over.
+def served_script_fixtures(
+    conftest_source: str, *, siblings: SiblingExports = NO_SIBLING_EXPORTS
+) -> ServedFixtures:
+    """The fixtures of a conftest that read a frontend script's text or hand over a redux path.
 
     Raises:
         SyntaxError: *conftest_source* does not parse.
     """
-    binder = _bind(ast.parse(conftest_source), NO_SERVED_FIXTURES)
+    return _served_fixtures(ast.parse(conftest_source), siblings)
+
+
+def _served_fixtures(conftest: ast.Module, siblings: SiblingExports) -> ServedFixtures:
+    binder = _bind(conftest, NO_SERVED_FIXTURES, siblings)
     renderer = _Renderer(binder.fixtures)
     text = frozenset(f for _, f in _read_offences(binder, renderer) if f is not None)
-    return ServedFixtures(text, _script_fixture_renderings(binder.fixtures, renderer))
+    return ServedFixtures(text, _redux_fixture_renderings(binder.fixtures, renderer))
 
 
-def _script_fixture_renderings(
+def _redux_fixture_renderings(
     fixtures: Mapping[str, Sequence[_Binding]], renderer: _Renderer
 ) -> Mapping[str, frozenset[str]]:
-    """Each fixture whose value renders as a frontend script, with all its renderings."""
+    """Each fixture whose value renders under static/redux, with all its renderings.
+
+    A consumer's read is judged by :func:`_is_frontend_script`, so a fixture handing over
+    the directory, index.html or a stylesheet offends only where a script is read through it.
+    """
     found: dict[str, frozenset[str]] = {}
     for name, bindings in fixtures.items():
         strings = frozenset().union(*(renderer.bound(binding) for binding in bindings))
-        if any(_is_frontend_script(string) for string in strings):
+        if _under_redux(strings):
             found[name] = strings
     return MappingProxyType(found)
+
+
+def _module_exports(tree: ast.Module, siblings: SiblingExports) -> Mapping[str, frozenset[str]]:
+    """The module-level names of *tree* that render, or yield, something under static/redux."""
+    binder = _bind(tree, NO_SERVED_FIXTURES, siblings)
+    renderer = _Renderer(binder.fixtures)
+    found: dict[str, frozenset[str]] = {}
+    for name, bindings in binder.module.bindings.items():
+        strings = frozenset().union(*(renderer.denoted(binding) for binding in bindings))
+        if _under_redux(strings):
+            found[name] = strings
+    return MappingProxyType(found)
+
+
+def _statements(nodes: Sequence[ast.AST]) -> Iterator[ast.AST]:
+    """Each statement of *nodes* and of the blocks nested in them, leaving expressions unvisited."""
+    for node in nodes:
+        yield node
+        for block in ('body', 'orelse', 'finalbody', 'handlers', 'cases'):
+            inner: object = getattr(node, block, None)
+            if isinstance(inner, list):
+                yield from _statements([n for n in inner if isinstance(n, ast.AST)])
+
+
+def _imported_modules(tree: ast.Module) -> frozenset[str]:
+    """The modules *tree* imports names from absolutely, at any depth."""
+    return frozenset(
+        node.module
+        for node in _statements(tree.body)
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None
+    )
+
+
+def sibling_exports(modules: Mapping[str, ast.Module]) -> SiblingExports:
+    """The redux-rendering module-level names of each of *modules* another one imports from.
+
+    A module's exports are derived after those of each sibling it imports from, so a
+    name one sibling builds from another's is followed. An import cycle leaves the
+    module reached second without the first's exports.
+    """
+    imports = {name: sorted(modules.keys() & _imported_modules(tree)) for name, tree in modules.items()}
+    exports: dict[str, Mapping[str, frozenset[str]]] = {}
+
+    def derive(module: str, active: frozenset[str]) -> None:
+        if module in exports or module in active:
+            return
+        for dependency in imports[module]:
+            derive(dependency, active | {module})
+        exports[module] = _module_exports(modules[module], exports)
+
+    for imported in imports.values():
+        for module in imported:
+            derive(module, frozenset())
+    return MappingProxyType(exports)
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -698,9 +793,16 @@ def _is_scanned(key: str) -> bool:
     return not key.startswith(_EXCLUDED_SUBTREE) and key not in EXCLUDED
 
 
-def _module_offences(path: Path, fixtures: ServedFixtures) -> tuple[Offence, ...]:
-    found = offences(path.read_text(encoding='utf-8'), fixtures=fixtures)
-    if path.stem in SOURCE_TEXT_HELPER_MODULES:
+def _module_name(key: str) -> str:
+    """The dotted name a tests-dir-relative path is imported under, as ``fixtures.x``."""
+    return key.removesuffix('.py').replace('/', '.')
+
+
+def _module_offences(
+    key: str, tree: ast.Module, fixtures: ServedFixtures, siblings: SiblingExports
+) -> tuple[Offence, ...]:
+    found = _tree_offences(tree, fixtures, siblings)
+    if Path(key).stem in SOURCE_TEXT_HELPER_MODULES:
         return (Offence(1, Clause.HELPER, 'is a source-text helper module'), *found)
     return found
 
@@ -710,17 +812,11 @@ def measure(tests_dir: Path) -> Measurement:
 
     Keys are POSIX paths relative to *tests_dir*. A module that cannot be read or
     parsed is named in ``unreadable`` and makes the enumeration incomplete, so a
-    ratchet comparison refuses rather than passing.
+    ratchet comparison refuses rather than passing. A redux path a module imports
+    from a scanned sibling, conftest included, is followed (:func:`sibling_exports`).
     """
     unreadable: list[str] = []
-    fixtures = NO_SERVED_FIXTURES
-    conftest = tests_dir / 'conftest.py'
-    if conftest.exists():
-        try:
-            fixtures = served_script_fixtures(conftest.read_text(encoding='utf-8'))
-        except _UNREADABLE:
-            unreadable.append('conftest.py')
-    found: dict[str, tuple[Offence, ...]] = {}
+    trees: dict[str, ast.Module] = {}
     scanned: list[str] = []
     for path in sorted(tests_dir.rglob('*.py')):
         key = path.relative_to(tests_dir).as_posix()
@@ -728,13 +824,18 @@ def measure(tests_dir: Path) -> Measurement:
             continue
         scanned.append(key)
         try:
-            module_offences = _module_offences(path, fixtures)
+            trees[key] = ast.parse(path.read_text(encoding='utf-8'))
         except _UNREADABLE:
             unreadable.append(key)
-            continue
+    siblings = sibling_exports({_module_name(key): tree for key, tree in trees.items()})
+    conftest = trees.get('conftest.py')
+    fixtures = NO_SERVED_FIXTURES if conftest is None else _served_fixtures(conftest, siblings)
+    found: dict[str, tuple[Offence, ...]] = {}
+    for key, tree in trees.items():
+        module_offences = _module_offences(key, tree, fixtures, siblings)
         if module_offences:
             found[key] = module_offences
-    skipped = tuple(dict.fromkeys(unreadable))
+    skipped = tuple(unreadable)
     enumeration = Enumeration(
         counts={key: 1 for key in found},
         params=PARAMS,
@@ -1555,6 +1656,12 @@ def test_measure_follows_a_redux_path_imported_from_a_sibling_module(tmp_path: P
                 def test_x(tabs_path):
                     tabs_path.read_text()
                 """,
+            'test_wildcard_import.py': """
+                from _paths import *
+
+                def test_x():
+                    (REDUX / 'data.js').read_text()
+                """,
             'test_stylesheet.py': """
                 from _paths import REDUX
 
@@ -1568,6 +1675,7 @@ def test_measure_follows_a_redux_path_imported_from_a_sibling_module(tmp_path: P
         'test_imported.py': 1,
         'test_imported_as.py': 1,
         'test_imported_through_a_sibling.py': 1,
+        'test_wildcard_import.py': 1,
     }
 
 
