@@ -543,9 +543,11 @@ A **declared deliverable** can, so it is what the advisory is attributed on.
 The annotation is suppressed when your declared deliverables attest local
 work — meaning **both** of:
 
-- at least one entry across `metadata.files` or `metadata.files_to_modify`
-  is owned by the project you are filing into, **and**
-- **no** entry across those two keys is owned by a *different* project.
+- at least one declared deliverable path is owned by the project you are
+  filing into, **and**
+- **no** declared deliverable path is owned by a *different* project.
+
+Declare those paths in `metadata.files` (S10/OQ-9).
 
 `metadata.modules` is retired: it is not read here, and a new submission
 carrying it is rejected (see §8 Tier-A).
@@ -588,11 +590,7 @@ the cost of a genuinely recurring legitimate override stays low.
 None of this relaxes the rule above. A submission whose **`metadata.files`**
 mix local and foreign entries is still a hard reject — attribution is
 consulted only after that check has already passed, so a locally-owned entry
-can never buy a mixed `files` list past it. A foreign entry that the reject
-never classified (one in `metadata.files_to_modify` when `metadata.files` is
-also present and takes precedence) does not reject,
-but it *does* fail the second condition above, so such a submission keeps the
-annotation and the escalation rather than being silently suppressed.
+can never buy a mixed `files` list past it.
 
 ### 3.3 Delivered-check dependency gate (`metadata.delivered_checks`)
 
@@ -1636,6 +1634,18 @@ RC-2), which task 13053 covers. Name fix branches for the fix, never
 `task_kind` is a first-class `submit_task` parameter (`'normal'` default |
 `'deterministic'`), persisted to `metadata.task_kind`.
 
+**`update_task` holds the same invariants.** When a write's metadata delta
+touches a key the guard reads (`task_kind`, `before_done`, `always_escalates`,
+`milestone`, `recurrence`, `trigger_chain`, `x_finding_run`), the metadata the
+write would leave behind is judged, and the write is refused for every
+violation one of those touched keys causes; a violation the stored row already
+carried through keys the write leaves alone does not block it. The
+`before_done.script` existence and executable-bit check re-runs only when the
+delta touches `task_kind` or `before_done`, so a re-arm that rewrites only
+`milestone` never stats the script
+(`fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`,
+`GUARDED_METADATA_KEYS`, `SCRIPT_STAT_KEYS`).
+
 **`metadata.before_done`** — committed-script reference (set at
 `submit_task`):
 
@@ -2646,8 +2656,9 @@ dominant key manufactures the census noise the scan exists to surface.
   `metadata.files` with FILE paths, or `[]` to defer to the architect.
 - `update_task` and `commit_planning` stay tolerant, so existing carriers can
   be re-written whole.
-- Lock derivation and the §3.2.1 attestation read `files` /
-  `files_to_modify` only.
+- Lock derivation and the §3.2.1 attestation do not read `modules`.
+  Declare scope in `metadata.files` only (S10/OQ-9,
+  `plans/review-all-s10-task-write-contract-metadata-modes-success-signal-and-registry-prd.md`).
 - Quoting the key in prose, or nesting it under an `x_` key, never trips the
   guard, which is why there is no bypass flag.
 - Retained readers: the `orchestrator/src/orchestrator/cli.py` task listing
@@ -3712,13 +3723,26 @@ were prose.
 
 ### Mechanics
 
+- **Every `update_task` write states its axes.** `metadata_mode` is
+  required whenever `metadata` is sent and refused when it is not:
+  `'merge'` (a shallow merge: each top-level key you send replaces the
+  stored one), `'additive'` (a union that only grows the blob: it unions
+  lists and dicts, keeps the stored value on any scalar collision, and
+  never removes a key) or `'replace'` (the complete new blob). `text_mode`
+  is `'replace'` (the default) or `'append'`: `'append'` concatenates
+  `details` or `prompt` onto the stored column, and is refused when neither
+  is sent. There is no `append` argument; one is refused as
+  `append_retired`. The refusal carries a `repaired_call` when resending is
+  safe; when it does not, follow its `hint`. The contract's one home is
+  `shared/src/shared/task_metadata_wire.py` (`MetadataMode`, `TextMode`,
+  `write_modes`).
 - `metadata_mode='replace'` is the only way to REMOVE a metadata key;
-  the default shallow merge can add and overwrite but never delete. Send
-  the complete new blob — a `replace` drops every key you omit, including
-  the gate markers (`task_kind`, `operational_mode`, `always_escalates`,
-  `execution_class`). It keeps the stored `pending_since` and
-  `pending_since_backfilled` whatever the blob carries, since no caller may
-  write or remove them (§8).
+  `merge` and `additive` can add, overwrite or grow but never delete.
+  Send the complete new blob — a `replace` drops every key you omit,
+  including the gate markers (`task_kind`, `operational_mode`,
+  `always_escalates`, `execution_class`). It keeps the stored
+  `pending_since` and `pending_since_backfilled` whatever the blob carries,
+  since no caller may write or remove them (§8).
 - Five keys are the exception: a `replace` must carry `done_provenance`,
   `defects` and `defect_test_retirements` (§8), `deferral` (§9
   "Deferring a task") and `cancel_reason` (§9 "Retiring a task") exactly
@@ -3728,13 +3752,10 @@ were prose.
   as you read them (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
   `sqlite_task_backend.py::_assert_status_owned_keys_unchanged`).
 - `title`, `description` and `priority` are replace-only. Combining any of
-  them with `append=True` is refused with `AppendUnsupportedFieldError`
-  (task 4039), and nothing is written. `append=True` concatenates onto
-  `details`. With `metadata` and no `metadata_mode` it selects the additive
-  merge, which only grows the blob: it unions lists, keeps the stored value
-  on any scalar collision, and never removes a key. So append to `details`
-  in one call, and rotate `description` and `metadata` in a separate call
-  with `append` omitted and `metadata_mode='replace'`.
+  them with `text_mode='append'` is refused (`text_append_to_replace_only`)
+  and nothing is written. So append to `details` in one call, and rotate
+  `description` and `metadata` in a separate call with `text_mode` omitted
+  and `metadata_mode='replace'`.
 - A call that supplies none of `prompt`, `metadata`, `title`, `description`,
   `details`, `priority` or `dependencies` is refused with
   `NoFieldsToUpdateError` (task 4867), and nothing is written.

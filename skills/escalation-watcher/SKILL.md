@@ -1509,7 +1509,7 @@ offset: the gate subtracts it from an aware clock, so a naive timestamp
 
 When the sub-agent returns `{proposal_text, files_referenced, risk_label}`, build a proposal
 entry mirroring `_build_entry` success-path keys and append it via
-`mcp__fused-memory__update_task(id=<task_id>, project_root=<project_root>, metadata={"dry_run_proposals": [entry]}, append=true)`:
+`mcp__fused-memory__update_task(id=<task_id>, project_root=<project_root>, metadata={"dry_run_proposals": [entry]}, metadata_mode="additive")`:
 
 ```json
 {
@@ -2562,7 +2562,7 @@ hold**:
 - `resolve_issue(action='close_only')`, which leaves the task untouched. The `resolution` names
   the deviation and the evidence checked, and says "accepted under the standing rule (Leo,
   2026-09-17)".
-- Append a one-line dated note to the task's `details` (`update_task(..., append=True)`) so the
+- Append a one-line dated note to the task's `details` (`update_task(..., details=<note>, text_mode='append')`) so the
   acceptance is visible from the task record. An escalation's resolution is not reachable from the
   task.
 - Report it to the human in the next message as one line: id, what was accepted, what was
