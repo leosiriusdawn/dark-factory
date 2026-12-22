@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 from _null_task_escalation import submit_null_task_escalation
 from _packaged_defaults import load_packaged_defaults
+from escalation.queue import EscalationQueue
 
 from orchestrator.workflow import WorkflowOutcome
 
@@ -261,28 +262,21 @@ def _default_kwargs(
     }
 
 
-def _queue_classes():
-    from escalation.queue import EscalationQueue
+class _FindOpenCountingQueue(EscalationQueue):
+    """A real queue counting calls to the dedup scan the filing door runs."""
 
-    class FindOpenCounting(EscalationQueue):
-        """A real queue counting calls to the dedup scan the filing door runs."""
+    find_open_calls = 0
 
-        find_open_calls = 0
-
-        def find_open(self, *args, **kwargs):
-            self.find_open_calls += 1
-            return super().find_open(*args, **kwargs)
-
-    class SubmitRaises(EscalationQueue):
-        """A real queue whose disk refuses every write."""
-
-        def submit(self, escalation):
-            raise OSError('disk full')
-
-    return FindOpenCounting, SubmitRaises
+    def find_open(self, *args, **kwargs):
+        self.find_open_calls += 1
+        return super().find_open(*args, **kwargs)
 
 
-_FindOpenCountingQueue, _SubmitRaisesQueue = _queue_classes()
+class _SubmitRaisesQueue(EscalationQueue):
+    """A real queue whose disk refuses every write."""
+
+    def submit(self, escalation):
+        raise OSError('disk full')
 
 
 class TestEmitZeroProgressRequeueAlert:

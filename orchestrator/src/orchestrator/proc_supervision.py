@@ -311,7 +311,10 @@ class EscalationSpec:
 async def _file_inprocess_escalation(
     spec: EscalationSpec, *, summary: str | None = None, detail: str | None = None,
 ) -> bool:
-    """File *spec*'s L2 escalation in-process (RP-1/RP-5 filing path).
+    """File *spec*'s escalation in-process (RP-1/RP-5 filing path).
+
+    The filing door stamps its level: born at L2 under a harness sentinel
+    role (every production spec), a downgraded level-1 record otherwise.
 
     Reused by both the RP-1 fail-closed refuse and the RP-5 verify-fail/
     restart-fail branches — one filing routine for every in-process escalation
@@ -329,13 +332,13 @@ async def _file_inprocess_escalation(
     ``DeterministicRunner._file_infra_issue_and_block`` (deterministic_runner.py:
     611-620): if a pending escalation already exists for ``spec.task_id`` +
     ``spec.agent_role``, filing is skipped so a crash-safe re-dispatch of the
-    same plan does not double-file L2 escalations.
+    same plan does not double-file its escalation.
 
     Returns ``True`` iff a NEW escalation was actually submitted this call,
     ``False`` when the dedup guard skipped filing because a pending
     escalation for ``spec.task_id``+``spec.agent_role`` already existed.
     Callers propagate this into ``RestartOutcome.escalated`` so ``escalated``
-    means "this call filed a new L2 escalation", never "an escalation exists
+    means "this call filed a new escalation", never "an escalation exists
     for this task" (which could also be true from an earlier call).
     """
     if summary is not None or detail is not None:
@@ -357,14 +360,14 @@ async def _file_inprocess_escalation(
         return False
     if not isinstance(outcome, Filed):
         logger.warning(
-            'proc_supervision: filing an L2 %s escalation for task %s did not '
+            'proc_supervision: filing a %s escalation for task %s did not '
             'confirm a new record: %r',
             spec.category, spec.task_id, outcome,
         )
         return False
     logger.info(
-        'proc_supervision: filed L2 %s escalation %s for task %s',
-        spec.category, outcome.id, spec.task_id,
+        'proc_supervision: filed L%d %s escalation %s for task %s',
+        outcome.level, spec.category, outcome.id, spec.task_id,
     )
     return True
 
@@ -427,7 +430,8 @@ class RestartDisposition(StrEnum):
 class RestartOutcome:
     """Result of a ``RestartPlan.execute()`` call.
 
-    ``escalated`` means "this call itself filed a NEW L2 escalation" — not
+    ``escalated`` means "this call itself filed a NEW escalation" (born at L2
+    under a harness sentinel role, see ``_file_inprocess_escalation``) — not
     "an escalation exists for this task". When ``on_failure_escalation`` is
     configured but ``_file_inprocess_escalation``'s dedup guard skips filing
     because a pending escalation for the same task_id+agent_role already

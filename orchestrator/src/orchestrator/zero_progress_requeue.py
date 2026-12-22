@@ -122,7 +122,7 @@ _CATEGORY = EscalationCategory.RISK_IDENTIFIED
 
 #: One alarm per unresolved incident: skip while a level-1 record of this
 #: category is open on the sentinel, checked inside the filing door's subject lock.
-_ALARM_POLICY = FilingPolicy.open_l1(category=EscalationCategory.RISK_IDENTIFIED)
+_ALARM_POLICY = FilingPolicy.open_l1(category=_CATEGORY)
 
 #: agent_role stamped on both the alarm and its resolution.
 #:

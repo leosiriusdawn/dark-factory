@@ -41,6 +41,7 @@ from escalation.models import (
     ParkStopTripFacts,
     ResolutionEvent,
     ResolveAction,
+    Sentinel,
 )
 from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
@@ -13817,7 +13818,7 @@ class Harness:
             on_failure_escalation = (
                 EscalationSpec(
                     queue_dir=str(self._escalation_queue.queue_dir),
-                    task_id='orchestrator-self-redeploy',
+                    task_id=Sentinel.ORCHESTRATOR_SELF_REDEPLOY.value,
                     summary='Orchestrator self-restart fire-time failure',
                     detail=(
                         f'systemd-run transient unit {transient_unit} exited '

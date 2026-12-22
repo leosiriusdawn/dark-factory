@@ -9,6 +9,7 @@ Shared proc_supervision test scaffolding lives in _proc_supervision_doubles.
 
 from __future__ import annotations
 
+import logging
 import shlex
 from pathlib import Path
 
@@ -1266,7 +1267,9 @@ class TestInProcessFilingGoesThroughTheDoor:
         assert esc.detail == outcome.detail
         assert 'new MainPID=0' in esc.detail
 
-    async def test_a_non_sentinel_role_cannot_file_born_at_l2(self, tmp_queue_dir: Path) -> None:
+    async def test_a_non_sentinel_role_cannot_file_born_at_l2(
+        self, tmp_queue_dir: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
         from orchestrator.proc_supervision import EscalationSpec
 
         spec = EscalationSpec(
@@ -1277,15 +1280,50 @@ class TestInProcessFilingGoesThroughTheDoor:
             agent_role='implementer',
         )
 
-        outcome = await _rp1_refuse_plan(spec).execute(
-            runner=FakeRunner(), inspector=make_fake_inspector({}),
-        )
+        with caplog.at_level(logging.INFO, logger='orchestrator.proc_supervision'):
+            outcome = await _rp1_refuse_plan(spec).execute(
+                runner=FakeRunner(), inspector=make_fake_inspector({}),
+            )
 
         assert outcome.escalated is True
         [esc] = read_escalations(tmp_queue_dir, 'task-door-3', status='pending')
         assert esc.level == 1
         assert esc.severity == 'blocking'
         assert esc.summary.endswith('[downgraded:critical]')
+        filed = [r.getMessage() for r in caplog.records if 'filed L' in r.getMessage()]
+        assert filed == [f'proc_supervision: filed L1 infra_issue escalation {esc.id} for task task-door-3']
+
+    async def test_a_filing_the_door_cannot_confirm_is_not_reported_escalated(
+        self, tmp_queue_dir: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from orchestrator.proc_supervision import EscalationSpec
+
+        spec = EscalationSpec(
+            queue_dir=str(tmp_queue_dir),
+            task_id='task-door-4',
+            summary='a refuse whose record the re-read cannot see',
+        )
+        real_get = EscalationQueue.get
+
+        def blind_get(self, escalation_id):
+            found = real_get(self, escalation_id)
+            if found is not None and found.task_id == 'task-door-4':
+                return None
+            return found
+
+        monkeypatch.setattr(EscalationQueue, 'get', blind_get)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.proc_supervision'):
+            outcome = await _rp1_refuse_plan(spec).execute(
+                runner=FakeRunner(), inspector=make_fake_inspector({}),
+            )
+
+        assert outcome.escalated is False
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            'task-door-4' in m and 'did not confirm a new record' in m and 'Unpersisted' in m
+            for m in warnings
+        )
 
 
 # ---------------------------------------------------------------------------
