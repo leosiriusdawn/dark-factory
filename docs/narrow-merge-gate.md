@@ -357,15 +357,19 @@ lanes in pick order, high, docs, normal.
 - **The cost to the merger.** Only an inline landing holds the merger: the
   wait for the local host, the merge, the docs checks and the CAS run on the
   merger coroutine, as a train's do. It is taken only when nothing is in
-  flight and nothing else waits, so no other request waits behind it at the
-  pick; code submitted during it waits until it ends. A rider costs the merger
-  no more than a code request. The case left for task 12601 to measure is the
-  idle-lane landing.
-- **Overtaking.** Only an inline landing can move main under code, when code
-  is dispatched while it runs. To such a request the landing is one more move
-  of main, which its re-verify gate meets as it meets any other; where that
-  gate would run the full gate, its docs-class arm below (task 6661) runs only
-  the docs checks. A rider never overtakes: it lands in pipeline order.
+  flight and no high or normal request waits in an unhalted lane, so no code
+  waits behind it at the pick. Other docs-lane requests may wait behind it, and
+  so may code held in a halted lane; code submitted during it waits until it
+  ends. A rider costs the merger no more than a code request. The case left for
+  task 12601 to measure is the idle-lane landing.
+- **Overtaking.** Neither route overtakes lane code. A rider lands in
+  pipeline order. An inline landing starts only when no lane request is in
+  flight, and the merger runs it itself, so no lane code is built or dispatched
+  while it runs. Main moves under an in-flight code request only from outside
+  the lane, for example a red-main commit; its re-verify gate meets that move
+  as it meets any other, and where that gate would run the full gate on a
+  docs-only move, its docs-class arm below (task 6661) runs only the docs
+  checks.
 - **Failing closed.** A decision other than docs on the request's own change,
   at the merge or on the rebased tree against the new main tip, returns the
   request to the normal lane at its original age. A main moved by code does not
@@ -385,11 +389,13 @@ lanes in pick order, high, docs, normal.
   killed: its result is discarded at the next point. One window stays open.
   In-process advances of main take turns
   (`orchestrator/src/orchestrator/git_ops.py::GitOps.advance_main`), so the
-  last halt check can pass while the docs advance waits for a code request's
-  advance to finish. A halt that arrives in that wait does not stop the docs
-  advance, and neither does a WIP halt raised by the code request's advance.
-  The window is one advance of main long. A rider follows the pipeline's
-  halts like any code request.
+  last halt check can pass while the docs advance waits for another advance
+  to finish. A halt that arrives in that wait does not stop the docs advance.
+  Since task 14035 the inline route starts only with no lane request in
+  flight, and the merger builds nothing while it runs, so no lane code
+  request's advance can be the one it waits for: the window stays open only
+  for an in-process advance from outside the pipeline. It is one advance of
+  main long. A rider follows the pipeline's halts like any code request.
 - **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
   the `merge_heartbeat` head of line, `get_merge_queue` entries and
   `merge_status`'s live answer. `merge_dequeued` records the route as
