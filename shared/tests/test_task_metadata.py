@@ -47,6 +47,7 @@ from shared.followup_hold_records import (
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
+from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RiderLedger
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
 from shared.task_metadata import (
@@ -1322,6 +1323,7 @@ class TestSliceTable:
             DEFECTS_METADATA_KEY: (DefectDeclaration, 'list'),
             DEFECT_TEST_RETIREMENTS_METADATA_KEY: (Retirement, 'list'),
             FOLLOWUP_ITEMS_METADATA_KEY: (FollowupItem, 'list'),
+            RIDER_LEDGER_METADATA_KEY: (RiderLedger, 'dict'),
         }
 
     def test_an_injected_slice_validates_and_leaves_the_table_unchanged(self):

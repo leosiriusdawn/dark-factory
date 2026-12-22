@@ -65,6 +65,7 @@ from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RiderLedger
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
@@ -1130,7 +1131,8 @@ def slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
 # §4.2-§4.3); trigger_chain (plans/completion-driven-triggers-prd.md C2);
 # early_start (plans/early-start-on-predecessor-branch-prd.md §5.3);
 # deploy_state (plans/harness-supervision-prd.md §5.2); delivered_checks and
-# delivered_checks_stamp (plans/capability-delivered-checks-prd.md).
+# delivered_checks_stamp (plans/capability-delivered-checks-prd.md);
+# rider_ledger (plans/followup-riders-prd.md §4.4).
 SLICES: Mapping[str, SliceSpec] = slice_table(
     SliceSpec('milestone', Milestone, 'dict'),
     SliceSpec('routing', RoutingState, 'dict'),
@@ -1153,6 +1155,7 @@ SLICES: Mapping[str, SliceSpec] = slice_table(
     SliceSpec(DEFECTS_METADATA_KEY, DefectDeclaration, 'list'),
     SliceSpec(DEFECT_TEST_RETIREMENTS_METADATA_KEY, Retirement, 'list'),
     SliceSpec(FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, 'list'),
+    SliceSpec(RIDER_LEDGER_METADATA_KEY, RiderLedger, 'dict'),
 )
 
 
