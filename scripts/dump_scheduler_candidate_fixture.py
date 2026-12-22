@@ -93,7 +93,12 @@ def fixture_from_tasks(tasks: list[dict], db_path: Path, tag: str) -> dict:
 
 
 def candidate_as_task(candidate: Mapping[str, Any]) -> dict:
-    """One fixture candidate as the scheduler task dict a tick scores it from."""
+    """One fixture candidate as the scheduler task dict a tick scores it from.
+
+    Mirrors orchestrator/tests/_scheduler_candidate_fixture.py::fixture_as_tasks,
+    which orchestrator/tests use because they cannot import scripts/: a field
+    the dump gains for the score must reach both.
+    """
     anchor = candidate['pending_since']
     return {
         'id': candidate['id'],
@@ -115,18 +120,22 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_db_path(args: argparse.Namespace) -> Path:
-    if args.db is not None:
-        return Path(args.db)
-    if args.project_root is not None:
-        return tasks_db_path(args.project_root)
+def resolve_db_path(db: str | None, project_root: str | None) -> Path:
+    """The store to read: *db* as named, else *project_root*'s store, else the live one for the cwd's checkout.
+
+    Raises :class:`MainCheckoutUnresolved` when neither is given and the cwd is in no git checkout.
+    """
+    if db is not None:
+        return Path(db)
+    if project_root is not None:
+        return tasks_db_path(project_root)
     return resolve_live_db_path(Path.cwd())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        db_path = _resolve_db_path(args)
+        db_path = resolve_db_path(args.db, args.project_root)
         conn = connect_ro(db_path)
         try:
             fixture = build_fixture(conn, db_path, args.tag)

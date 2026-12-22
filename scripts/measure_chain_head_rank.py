@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -35,12 +36,12 @@ from enum import StrEnum
 from pathlib import Path
 
 import _checkout as _checkout
-from _task_db_scan import tasks_db_path
 from dump_scheduler_candidate_fixture import (
     EmptyPopulation,
     candidate_as_task,
     fixture_from_tasks,
     read_tag,
+    resolve_db_path,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
 from orchestrator.config import ConfigRequiredError, OrchestratorConfig, load_config
@@ -48,7 +49,7 @@ from orchestrator.dependency_verdict import deps_verdict
 from orchestrator.pending_age import AnchorReading, read_pending_age
 from orchestrator.scheduler import Scheduler, TickContext
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
-from tasks_db_schema import EXIT_UNREADABLE, MainCheckoutUnresolved, resolve_live_db_path
+from tasks_db_schema import EXIT_UNREADABLE, MainCheckoutUnresolved
 
 CHAIN_HEAD_TIER = 'high'
 CHAIN_HEAD_MIN_TRANSITIVE_COUNT = 9
@@ -57,10 +58,19 @@ EXIT_INSIDE_WINDOW = 0
 EXIT_OUTSIDE_WINDOW = 1
 FIXTURE_DIR = _checkout.ROOT / 'orchestrator' / 'tests' / 'fixtures' / 'scheduler_candidates'
 DEFAULT_CONFIG = _checkout.ROOT / 'dark-factory-orchestrator.yaml'
-SOURCE_AUTO = 'auto'
 
 
 class Source(StrEnum):
+    """Where a measured population came from."""
+
+    LIVE = 'live'
+    FIXTURE = 'fixture'
+
+
+class RequestedSource(StrEnum):
+    """What ``--source`` asks for: one source, or ``AUTO``, live falling back to the fixture."""
+
+    AUTO = 'auto'
     LIVE = 'live'
     FIXTURE = 'fixture'
 
@@ -72,6 +82,7 @@ class PopulationKind(StrEnum):
 
 class Unmeasurable(StrEnum):
     STORE_UNREADABLE = 'store_unreadable'
+    FIXTURE_UNREADABLE = 'fixture_unreadable'
     UNARMED = 'unarmed'
     NO_QUALIFYING_CANDIDATE = 'no_qualifying_candidate'
 
@@ -121,9 +132,10 @@ class Report:
 
 
 def newest_fixture() -> Path:
+    """The last dump by name: the rule orchestrator/tests/_scheduler_candidate_fixture.py::load_candidate_fixture also applies."""
     dumps = sorted(FIXTURE_DIR.glob('*.json'))
     if not dumps:
-        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'no committed candidate fixture under {FIXTURE_DIR}')
+        raise NotMeasurable(Unmeasurable.FIXTURE_UNREADABLE, f'no committed candidate fixture under {FIXTURE_DIR}')
     return dumps[-1]
 
 
@@ -135,29 +147,29 @@ def load_fixture(path: Path | None) -> Population:
         scored_at = datetime.fromisoformat(fixture['provenance']['captured_at'])
         candidates = tuple(fixture['candidates'])
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'{path}: unreadable candidate fixture: {exc}') from exc
+        raise NotMeasurable(Unmeasurable.FIXTURE_UNREADABLE, f'{path}: unreadable candidate fixture: {exc}') from exc
     return Population(Source.FIXTURE, str(path.resolve()), scored_at, PopulationKind.ALL_PENDING, candidates)
 
 
-def live_db_path(db: str | None, project_root: str | None) -> Path:
-    """The store to read, resolved as the dump script resolves it."""
-    if db is not None:
-        return Path(db)
-    if project_root is not None:
-        return tasks_db_path(project_root)
-    return resolve_live_db_path(Path.cwd())
-
-
-def load_live(db_path: Path, tag: str) -> Population:
-    """The ready pending tasks of *tag*: those the scheduler's own dependency predicate passes."""
+def _read_live_tag(db_path: Path, tag: str) -> list[dict]:
+    """Every task of *tag* in the store, or STORE_UNREADABLE when it cannot be opened or queried."""
     try:
         conn = connect_ro(db_path)
     except TaskDbUnreadable as exc:
         raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'{db_path}: {exc}') from exc
     try:
-        tasks = read_tag(conn, tag)
+        return read_tag(conn, tag)
+    except sqlite3.Error as exc:
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'{db_path}: {exc}') from exc
     finally:
         conn.close()
+
+
+def load_live(db_path: Path, tag: str) -> Population:
+    """The ready pending tasks of *tag*: those the scheduler's own dependency predicate passes."""
+    tasks = _read_live_tag(db_path, tag)
     try:
         fixture = fixture_from_tasks(tasks, db_path, tag)
     except EmptyPopulation as exc:
@@ -247,7 +259,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Rank a high, deep, long-waiting chain head against max_concurrent_tasks (read-only).'
     )
-    parser.add_argument('--source', choices=[SOURCE_AUTO, *(source.value for source in Source)], default=SOURCE_AUTO,
+    parser.add_argument('--source', type=RequestedSource, choices=list(RequestedSource), default=RequestedSource.AUTO,
                         help='where the population comes from; auto measures live and falls back to the fixture '
                              'when live is unmeasurable (default: auto)')
     where = parser.add_mutually_exclusive_group()
@@ -263,21 +275,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def measure_live(db: str | None, project_root: str | None, tag: str, config: OrchestratorConfig) -> Report:
     try:
-        db_path = live_db_path(db, project_root)
+        db_path = resolve_db_path(db, project_root)
     except MainCheckoutUnresolved as exc:
         raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, str(exc)) from exc
     return measure(load_live(db_path, tag), config)
 
 
 def _measure_requested(args: argparse.Namespace, config: OrchestratorConfig) -> Report:
-    """The source *args* asks for; only auto falls back, carrying the live reason into the report."""
-    if args.source == Source.FIXTURE:
-        return measure(load_fixture(args.fixture), config)
+    """The source *args* asks for; only auto falls back."""
+    source: RequestedSource = args.source
+    match source:
+        case RequestedSource.FIXTURE:
+            return measure(load_fixture(args.fixture), config)
+        case RequestedSource.LIVE:
+            return measure_live(args.db, args.project_root, args.tag, config)
+        case RequestedSource.AUTO:
+            return _measure_live_else_fixture(args, config)
+
+
+def _measure_live_else_fixture(args: argparse.Namespace, config: OrchestratorConfig) -> Report:
+    """Live, or the fixture when live is unmeasurable, carrying the live reason into the report."""
     try:
         return measure_live(args.db, args.project_root, args.tag, config)
     except NotMeasurable as live:
-        if args.source == Source.LIVE:
-            raise
         print(f'live store unmeasurable, measuring the fixture instead: {live}', file=sys.stderr)
         return replace(measure(load_fixture(args.fixture), config), live_unmeasurable=live.reason)
 

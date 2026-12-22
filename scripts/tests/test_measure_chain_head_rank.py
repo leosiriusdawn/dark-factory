@@ -70,8 +70,7 @@ def test_the_default_fixture_is_the_newest_committed_dump(tmp_path, capsys):
     code, report = _measure(capsys, '--source', 'fixture', '--config', str(_config(tmp_path, 36)))
 
     assert code == 0
-    assert Path(report['origin']).parent == FIXTURE_DIR
-    assert Path(report['origin']) == sorted(FIXTURE_DIR.glob('*.json'))[-1]
+    assert Path(report['origin']) == FIXTURE
 
 
 # --- The live store ----------------------------------------------------------
@@ -103,9 +102,10 @@ def _chain_dependencies() -> list[tuple[int, int]]:
     return [(X, P), *((tid, H) for tid in H_DEPENDENTS), *((tid, X) for tid in X_DEPENDENTS)]
 
 
-def _store(make_tasks_db, rows: list[dict], dependencies: list[tuple[int, int]]) -> Path:
+def _store(make_tasks_db, rows: list[dict], dependencies: list[tuple[int, int]],
+           directory: Path | None = None) -> Path:
     """A tasks.db with a dependencies table, as test_dump_scheduler_candidate_fixture.py builds one."""
-    db = make_tasks_db(rows)
+    db = make_tasks_db(rows, directory=directory)
     conn = sqlite3.connect(db)
     conn.execute(
         'CREATE TABLE dependencies (tag TEXT NOT NULL, task_id INTEGER NOT NULL, '
@@ -146,6 +146,45 @@ def test_a_live_head_outside_the_window_exits_one(chain_store, tmp_path, capsys)
     assert report['inside_window'] is False
 
 
+def test_a_project_root_reads_its_own_task_store(make_tasks_db, tmp_path, capsys):
+    root = tmp_path / 'project'
+    store_dir = root / '.taskmaster' / 'tasks'
+    store_dir.mkdir(parents=True)
+    db = _store(make_tasks_db, _chain_rows(), _chain_dependencies(), directory=store_dir)
+
+    code, report = _measure(
+        capsys, '--source', 'live', '--project-root', str(root), '--config', str(_config(tmp_path, 36)),
+    )
+
+    assert code == 0
+    assert (report['source'], report['origin']) == ('live', str(db.resolve()))
+    assert report['chain_head']['id'] == str(H)
+
+
+def test_a_cwd_in_no_checkout_leaves_live_unmeasurable(tmp_path, capsys, monkeypatch):
+    outside = tmp_path / 'not-a-repo'
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    code = rank.main(['--source', 'live', '--config', str(_config(tmp_path, 36))])
+
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ''
+    assert 'store_unreadable' in captured.err
+
+
+def test_an_unreadable_fixture_is_unmeasurable(tmp_path, capsys):
+    code = rank.main([
+        '--source', 'fixture', '--fixture', str(tmp_path / 'missing.json'), '--config', str(_config(tmp_path, 36)),
+    ])
+
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ''
+    assert 'fixture_unreadable' in captured.err
+
+
 # --- Falling back to the fixture ---------------------------------------------
 
 
@@ -163,10 +202,16 @@ def _store_unreadable(make_tasks_db, tmp_path: Path) -> Path:
     return tmp_path / 'nowhere' / 'tasks.db'
 
 
+def _no_dependencies_table(make_tasks_db, tmp_path: Path) -> Path:
+    """A tasks table that connect_ro opens, but no dependencies table to query."""
+    return make_tasks_db([_row(1, 'high')])
+
+
 LIVE_UNMEASURABLE = [
     pytest.param(_no_qualifying_candidate, 'no_qualifying_candidate', id='no-qualifying-candidate'),
     pytest.param(_unarmed, 'unarmed', id='unarmed'),
     pytest.param(_store_unreadable, 'store_unreadable', id='store-unreadable'),
+    pytest.param(_no_dependencies_table, 'store_unreadable', id='no-dependencies-table'),
 ]
 
 
