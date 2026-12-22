@@ -44,7 +44,7 @@ from _canned_mcp import CannedMCP
 from escalation.archive import archive_dir_for_date
 from escalation.classify import effective_benign
 from escalation.models import NOTE_TO_FILE_CLASS, RESOLUTION_CLASSES, Escalation
-from escalation.note_to_file import file_note_to_file
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from starlette.testclient import (
@@ -74,7 +74,7 @@ SRC_ROW4 = 'gate-src-row4'          # PENDING (rejected class) → unclassified
 SRC_ROW5 = 'gate-src-row5'          # benign, stamped (L0 age-out auto-dismiss)
 SRC_STRAND = 'gate-src-strand'      # stale-strand, stamped (L0 strand sweep)
 SRC_MOOT = 'gate-src-moot'          # moot-terminal-subject, stamped (via the server)
-SRC_NOTE = 'gate-src-note-to-file'  # note-to-file, stamped (filed resolved by file_note_to_file)
+SRC_NOTE = 'gate-src-note-to-file'  # note-to-file, stamped (seeded resolved, as the filing door files a note)
 SRC_SKETCH = 'gate-src-sketch10'    # PENDING, root and archive (PRD sketch #10)
 
 # Deterministic escalation ids (task_id embedded per the esc-{task}-{seq} form).
@@ -325,7 +325,8 @@ async def _build_every_class_archive(queue: EscalationQueue, server: Any) -> _Li
     (``dismiss_all_pending`` with a strand threshold, the reaper's path) stamps
     ``'stale-strand'``, the server's ``resolve_issue`` stamps
     ``'moot-terminal-subject'`` and every remaining class except
-    ``'note-to-file'``, which ``file_note_to_file`` files already resolved.
+    ``'note-to-file'``, which is seeded already resolved with the note-to-file
+    vocabulary, as the filing door's note step writes it.
     """
     arch = await _build_live_boundary_archive(queue, server)
 
@@ -355,12 +356,20 @@ async def _build_every_class_archive(queue: EscalationQueue, server: Any) -> _Li
             esc_id, source, 0, 'resolved', cls, 'stamped', resolved_by='interactive',
         ))
 
-    file_note_to_file(queue, Escalation(
-        id=ID_NOTE, task_id='gnote', agent_role=SRC_NOTE, severity='info',
-        category='design_concern', summary=f'boundary gate {ID_NOTE}',
-        timestamp=_iso(_BASE + timedelta(hours=30)), status='pending', level=0,
-        note_to_file=True,
-    ))
+    # A reader fixture: the archive builder pins the note's explicit id and its
+    # seeded timestamp, which the filing door would mint and stamp itself, so
+    # the note is seeded through the queue with the note-to-file vocabulary.
+    queue.submit_resolved(
+        Escalation(
+            id=ID_NOTE, task_id='gnote', agent_role=SRC_NOTE, severity='info',
+            category='design_concern', summary=f'boundary gate {ID_NOTE}',
+            timestamp=_iso(_BASE + timedelta(hours=30)), status='pending', level=0,
+            note_to_file=True, resolution_action='close_only',
+        ),
+        NOTE_TO_FILE_RESOLUTION,
+        resolved_by=NOTE_TO_FILE_RESOLVER,
+        resolution_class=NOTE_TO_FILE_CLASS,
+    )
     arch.records.append(_RecordExpectation(
         ID_NOTE, SRC_NOTE, 0, 'resolved', NOTE_TO_FILE_CLASS, 'stamped',
         resolved_by='escalation-server',

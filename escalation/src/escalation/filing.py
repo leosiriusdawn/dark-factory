@@ -54,7 +54,7 @@ from escalation.models import (
     is_sentinel_subject,
     parse_severity,
 )
-from escalation.note_to_file import write_note_to_file
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import (
     REFRESH_FIELDS,
     EscalationQueue,
@@ -865,13 +865,7 @@ class EscalationFiler:
         if decided.contained is not None:
             return self._contain(draft, policy, self._mint(draft), decided.contained)
         if draft.note_to_file:
-            noted = write_note_to_file(queue, _record_from_draft(
-                draft, esc_id=self._mint(draft), decided=decided, resolution_action='close_only',
-            ))
-            return NotedToFile(
-                id=noted.id, level=noted.level, status=noted.status,
-                resolution_class=noted.resolution_class,
-            )
+            return self._note(draft, decided)
         if decided.task_status in _TERMINAL_TASK_STATUSES:
             record = queue.submit_resolved(
                 _record_from_draft(draft, esc_id=self._mint(draft), decided=decided),
@@ -929,6 +923,18 @@ class EscalationFiler:
                     return Refreshed(id=refreshed.id, level=refreshed.level)
             return None
         return None
+
+    def _note(self, draft: EscalationDraft, decided: _Decided) -> NotedToFile:
+        """C2 step 6: a note to file, written resolved ``close_only`` and archived, requesting nothing."""
+        noted = self._queue.submit_resolved(
+            _record_from_draft(draft, esc_id=self._mint(draft), decided=decided, resolution_action='close_only'),
+            NOTE_TO_FILE_RESOLUTION,
+            resolved_by=NOTE_TO_FILE_RESOLVER,
+            resolution_class=NOTE_TO_FILE_CLASS,
+        )
+        return NotedToFile(
+            id=noted.id, level=noted.level, status=noted.status, resolution_class=noted.resolution_class,
+        )
 
     def _contain(self, draft: EscalationDraft, policy: FilingPolicy, esc_id: str, reason: str) -> Contained:
         """C2 step 5: the draft as filed (caller severity, no marker, policy.level), resolved close_only."""

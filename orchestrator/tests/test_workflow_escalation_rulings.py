@@ -24,8 +24,14 @@ from _replanning_review_stub import ReplanningReviewStub
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing
 from _workflow_run import WorkflowRun as _WorkflowRun
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    NotedToFile,
+    TaskSubject,
+)
 from escalation.models import Escalation
-from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
 from test_plan_revalidation_skip import (
@@ -157,12 +163,13 @@ class _NoteFilingImplementerStub(AgentStub):
     async def _implementer(self, cwd: Path) -> AgentResult:
         if not self.notes:
             assert self.queue is not None
-            filed = file_note_to_file(self.queue, Escalation(
-                id=self.queue.make_id(TASK_ID), task_id=TASK_ID, agent_role='implementer',
+            filed = await EscalationFiler(self.queue).file(EscalationDraft(
+                subject=TaskSubject(TASK_ID), agent_role='implementer',
                 severity='info', category='design_concern',
                 summary='deviated from step-1: kept the helper private', note_to_file=True,
-            ))
-            self.notes.append(filed['id'])
+            ), FilingPolicy.none(level=0))
+            assert isinstance(filed, NotedToFile)
+            self.notes.append(filed.id)
         return await super()._implementer(cwd)
 
 
