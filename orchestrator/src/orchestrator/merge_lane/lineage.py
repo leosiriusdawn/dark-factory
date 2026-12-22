@@ -310,23 +310,10 @@ class Lineage:
         owners: dict[str, _Owner] = {}
         below: dict[str, str] = {}
         deaths: dict[str, Death] = {}
-        sources = [(_entry_owner(e), e) for e in entries] + [(_item_owner(i), i) for i in built_items]
-        for owner, source in sources:
-            if owner is None:
-                continue
+        for owner, source in _owned_sources(entries, built_items):
             own = _index(owner, owners, below)
-            if isinstance(source, InflightEntry):
-                found = _entry_deaths(source, owner.commits)
-            else:
-                found = _item_deaths(source, owner.commits)
-            for commit in own:
-                death = recorded.death(commit, owner.request_id) or found.get(commit)
-                if death is not None:
-                    deaths[commit] = death
-        for commit in recorded.commits():
-            death = None if commit in owners else recorded.death(commit, None)
-            if death is not None:
-                deaths[commit] = death
+            deaths.update(_owned_deaths(recorded, owner, own, _source_deaths(source, owner.commits)))
+        deaths.update(_unowned_deaths(recorded, owners))
         return cls(main_sha.strip(), tuple(entries), tuple(built_items), owners, below, deaths)
 
     def landable(self, commit: str) -> Landability:
@@ -418,6 +405,45 @@ def verify_running(entry: InflightEntry) -> bool:
     task = entry.verify_task
     gate = entry.gate
     return (task is not None and not task.done()) or (gate is not None and not gate.task.done())
+
+
+def _owned_sources(
+    entries: Sequence[InflightEntry], built_items: Sequence[RealMergeItem],
+) -> list[tuple[_Owner, InflightEntry | RealMergeItem]]:
+    """Each entry and built item that owns a commit, with its owner, entries first."""
+    sources: list[tuple[_Owner | None, InflightEntry | RealMergeItem]] = [
+        *((_entry_owner(entry), entry) for entry in entries),
+        *((_item_owner(item), item) for item in built_items),
+    ]
+    return [(owner, source) for owner, source in sources if owner is not None]
+
+
+def _source_deaths(source: InflightEntry | RealMergeItem, commits: tuple[str, ...]) -> dict[str, Death]:
+    if isinstance(source, InflightEntry):
+        return _entry_deaths(source, commits)
+    return _item_deaths(source, commits)
+
+
+def _owned_deaths(
+    recorded: _Recorded, owner: _Owner, own: tuple[str, ...], found: Mapping[str, Death],
+) -> dict[str, Death]:
+    """The deaths of *owner*'s *own* commits: a recorded one first, else one its own state decided."""
+    deaths: dict[str, Death] = {}
+    for commit in own:
+        death = recorded.death(commit, owner.request_id) or found.get(commit)
+        if death is not None:
+            deaths[commit] = death
+    return deaths
+
+
+def _unowned_deaths(recorded: _Recorded, owners: Mapping[str, _Owner]) -> dict[str, Death]:
+    """The recorded deaths of commits no entry or built item owns."""
+    deaths: dict[str, Death] = {}
+    for commit in recorded.commits():
+        death = None if commit in owners else recorded.death(commit, None)
+        if death is not None:
+            deaths[commit] = death
+    return deaths
 
 
 def _index(owner: _Owner, owners: dict[str, _Owner], below: dict[str, str]) -> tuple[str, ...]:
