@@ -83,6 +83,18 @@ class Offence(NamedTuple):
     detail: str
 
 
+class ServedFixtures(NamedTuple):
+    """What a conftest's fixtures hand their consumers that comes from a frontend script."""
+
+    # Fixtures whose value is a frontend script's text; requesting one names a helper.
+    text: frozenset[str]
+    # Every fixture whose value renders as a frontend script (a response, a path or text).
+    renderings: Mapping[str, frozenset[str]]
+
+
+NO_SERVED_FIXTURES = ServedFixtures(frozenset(), MappingProxyType({}))
+
+
 class _Bound(Enum):
     """How a name bound to an expression renders."""
 
@@ -226,6 +238,13 @@ class _Binder(ast.NodeVisitor):
                 for keyword in call.keywords:
                     if keyword.arg in by_keyword:
                         scope.bind(keyword.arg, keyword.value, env)
+
+    def seed_fixtures(self, renderings: Mapping[str, frozenset[str]]) -> None:
+        """Add each fixture defined outside this module, bound to its renderings."""
+        for name, strings in renderings.items():
+            for string in sorted(strings):
+                binding = _Binding(ast.Constant(string), self._scope, _Bound.VALUE)
+                self.fixtures.setdefault(name, []).append(binding)
 
     def bind_fixture_parameters(self) -> None:
         """Bind each parameter named like a fixture to that fixture's return and yield values."""
@@ -388,7 +407,8 @@ class _Renderer:
         """An unknown file under static/redux when *expr* is computed from one, else unknown."""
         return self._cached(expr, env, depth, _Bound.DERIVED)
 
-    def _bound(self, binding: _Binding, depth: int) -> frozenset[str]:
+    def bound(self, binding: _Binding, depth: int = 0) -> frozenset[str]:
+        """What a name bound by *binding* renders as."""
         return self._cached(binding.expr, binding.env, depth, binding.bound)
 
     def _cached(self, expr: ast.expr, env: _Scope, depth: int, bound: _Bound) -> frozenset[str]:
@@ -417,7 +437,7 @@ class _Renderer:
                 parts = [self.renderings(left, env, depth), self.renderings(right, env, depth)]
                 return _joined(parts, separator)
             case ast.Name(id=name):
-                return frozenset().union(*(self._bound(b, depth) for b in env.lookup(name)))
+                return frozenset().union(*(self.bound(b, depth) for b in env.lookup(name)))
             case ast.Attribute(value=receiver, attr='text' | 'content'):
                 return self.renderings(receiver, env, depth)
             case ast.Call():
@@ -458,7 +478,7 @@ class _Renderer:
         """The values of the fixtures a ``request.getfixturevalue(name)`` can fetch."""
         return frozenset().union(
             *(
-                self._bound(binding, depth)
+                self.bound(binding, depth)
                 for rendering in self.renderings(name, env, depth)
                 for binding in self._fixtures.get(rendering, ())
             )
@@ -515,7 +535,7 @@ class _Renderer:
 
     def _binding_elements(self, binding: _Binding, depth: int) -> frozenset[str]:
         if binding.bound is _Bound.DERIVED:
-            return self._bound(binding, depth)
+            return self.bound(binding, depth)
         return self.elements(binding.expr, binding.env, depth)
 
 
@@ -532,19 +552,18 @@ def _shown(rendering: str) -> str:
     return rendering.replace(_UNKNOWN, '<?>')
 
 
-def _bind(tree: ast.Module) -> _Binder:
+def _bind(tree: ast.Module, fixtures: ServedFixtures) -> _Binder:
     """Every binding in *tree*, including the ones made by callers and by pytest."""
     binder = _Binder()
     binder.visit(tree)
+    binder.seed_fixtures(fixtures.renderings)
     binder.bind_call_sites()
     binder.bind_fixture_parameters()
     return binder
 
 
-def _read_offences(tree: ast.Module) -> Iterator[tuple[Offence, str | None]]:
+def _read_offences(binder: _Binder, renderer: _Renderer) -> Iterator[tuple[Offence, str | None]]:
     """Each READ offence, with the outermost function it sits in."""
-    binder = _bind(tree)
-    renderer = _Renderer(binder.fixtures)
     for site in binder.reads:
         scripts = sorted(r for r in renderer.renderings(site.target, site.env) if _is_frontend_script(r))
         if scripts:
@@ -578,26 +597,43 @@ def _helper_offences(tree: ast.Module, fixtures: frozenset[str]) -> Iterator[Off
                 yield Offence(node.lineno, Clause.HELPER, f'names the served-script fixture {value}')
 
 
-def offences(source: str, *, fixtures: frozenset[str]) -> tuple[Offence, ...]:
+def offences(source: str, *, fixtures: ServedFixtures) -> tuple[Offence, ...]:
     """Every site in *source* that names a source-text helper or reads a frontend script.
 
-    *fixtures* are the served-script fixture names (:func:`served_script_fixtures`).
+    *fixtures* are the conftest's served-script fixtures (:func:`served_script_fixtures`).
 
     Raises:
         SyntaxError: *source* does not parse.
     """
     tree = ast.parse(source)
-    found = [*_helper_offences(tree, fixtures), *(offence for offence, _ in _read_offences(tree))]
+    binder = _bind(tree, fixtures)
+    reads = (offence for offence, _ in _read_offences(binder, _Renderer(binder.fixtures)))
+    found = [*_helper_offences(tree, fixtures.text), *reads]
     return tuple(sorted(found, key=lambda o: (o.line, o.clause.name, o.detail)))
 
 
-def served_script_fixtures(conftest_source: str) -> frozenset[str]:
-    """The top-level functions of a conftest whose body reads a frontend script's text."""
-    return frozenset(
-        function
-        for _, function in _read_offences(ast.parse(conftest_source))
-        if function is not None
-    )
+def served_script_fixtures(conftest_source: str) -> ServedFixtures:
+    """The fixtures of a conftest that read a frontend script's text or hand one over.
+
+    Raises:
+        SyntaxError: *conftest_source* does not parse.
+    """
+    binder = _bind(ast.parse(conftest_source), NO_SERVED_FIXTURES)
+    renderer = _Renderer(binder.fixtures)
+    text = frozenset(f for _, f in _read_offences(binder, renderer) if f is not None)
+    return ServedFixtures(text, _script_fixture_renderings(binder.fixtures, renderer))
+
+
+def _script_fixture_renderings(
+    fixtures: Mapping[str, Sequence[_Binding]], renderer: _Renderer
+) -> Mapping[str, frozenset[str]]:
+    """Each fixture whose value renders as a frontend script, with all its renderings."""
+    found: dict[str, frozenset[str]] = {}
+    for name, bindings in fixtures.items():
+        strings = frozenset().union(*(renderer.bound(binding) for binding in bindings))
+        if any(_is_frontend_script(string) for string in strings):
+            found[name] = strings
+    return MappingProxyType(found)
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -623,7 +659,7 @@ def _is_scanned(key: str) -> bool:
     return not key.startswith(_EXCLUDED_SUBTREE) and key not in EXCLUDED
 
 
-def _module_offences(path: Path, fixtures: frozenset[str]) -> tuple[Offence, ...]:
+def _module_offences(path: Path, fixtures: ServedFixtures) -> tuple[Offence, ...]:
     found = offences(path.read_text(encoding='utf-8'), fixtures=fixtures)
     if path.stem in SOURCE_TEXT_HELPER_MODULES:
         return (Offence(1, Clause.HELPER, 'is a source-text helper module'), *found)
@@ -638,7 +674,7 @@ def measure(tests_dir: Path) -> Measurement:
     ratchet comparison refuses rather than passing.
     """
     unreadable: list[str] = []
-    fixtures: frozenset[str] = frozenset()
+    fixtures = NO_SERVED_FIXTURES
     conftest = tests_dir / 'conftest.py'
     if conftest.exists():
         try:
