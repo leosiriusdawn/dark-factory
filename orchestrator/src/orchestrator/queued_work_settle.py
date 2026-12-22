@@ -249,13 +249,19 @@ class EdgeState(StrEnum):
 
 @dataclass(frozen=True)
 class EdgeAnswer:
-    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED."""
+    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED.
+
+    *landing* is the commit the edge task's recorded landing names, for a
+    landed answer whose row names one: the carry needs it for an edge whose
+    task landed rebased (task 14988).
+    """
 
     edge: BaseEdge
     state: EdgeState
     attempt: AttemptId | None = None
     tip: str | None = None
     detail: str = ''
+    landing: str | None = None
 
     def __post_init__(self) -> None:
         if (self.state is EdgeState.LIVE_RESUBMITTED) != (self.tip is not None):
@@ -311,10 +317,11 @@ async def _answer_one(
     except Exception as exc:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'the landings of task {edge.task} are unreadable: {exc}')
     verdict = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=recorded)
+    landing = next((landed.commit for landed in recorded if landed.commit is not None), None)
     if verdict.answer is LandedAnswer.LANDED_AS_BUILT_ON:
-        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON)
+        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON, landing=landing)
     if verdict.answer is LandedAnswer.LANDED_CHANGED:
-        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail)
+        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail, landing=landing)
     if verdict.answer is LandedAnswer.UNKNOWN:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=verdict.detail)
     attempt = attempts.get(edge.task)
@@ -1047,6 +1054,7 @@ class QueuedWorkSettle:
         evidence = await read_carry_evidence(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
             main_ref=self._git_ops.config.main_branch,
+            edge_landings={answer.edge.task: answer.landing for answer in answers if answer.landing is not None},
         )
         match evidence.kind:
             case CarryEvidenceKind.NO_MAIN_MERGE:
@@ -1093,7 +1101,7 @@ class QueuedWorkSettle:
         """Carry the resolved tree of a branch that merged main onto that main.
 
         Every edge of this round must have landed as built on, though the git
-        evidence already holds every edge tip on that main: the landing rows
+        evidence already holds every edge's work on that main: the landing rows
         and git are two sources, and either refuses alone (heuristic 10).
         """
         unlanded = [answer for answer in answers if answer.state is not EdgeState.LANDED_AS_BUILT_ON]

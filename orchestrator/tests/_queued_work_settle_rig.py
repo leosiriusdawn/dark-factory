@@ -246,14 +246,38 @@ class SettleScene:
         merge_sha = await commit_files(
             self.root, {own_file(task_id): f'{task_id} as landed\n'}, f'land task/{task_id} changed',
         )
+        self.record_landing(task_id, state=state, merge_sha=merge_sha if state == 'done' else None)
+        return merge_sha
+
+    async def land_rebased(self, task_id: str, *, with_row: bool = True) -> str:
+        """Land *task_id*'s work rebased onto a moved main, as advance_main's
+        rebased landing does, and (when *with_row*) write the lane's
+        merge_finalized row naming the merge; returns the merge sha.
+
+        Main moves; the task's branch is reset onto it and its one recorded
+        edge commit is cherry-picked; main then merges the branch --no-ff.  So
+        the built-on tip is never on main, though its patch is (task 14988).
+        """
+        [edge] = [edge for edge in self.edges if edge.task == task_id]
+        await self.advance_main(f'before-{task_id.lower()}.txt')
+        worktree = self.worktree(task_id)
+        await git(worktree, 'reset', '--hard', 'main')
+        await git(worktree, 'cherry-pick', edge.tip)
+        await git(self.root, 'merge', '--no-ff', '-m', f'Merge task/{task_id} into main', f'task/{task_id}')
+        merge_sha = await self.main()
+        if with_row:
+            self.record_landing(task_id, state='done', merge_sha=merge_sha)
+        return merge_sha
+
+    def record_landing(self, task_id: str, *, state: str, merge_sha: str | None) -> None:
+        """Write the lane's merge_finalized row for *task_id*, naming *merge_sha*."""
         self.store.emit(
             EventType.merge_finalized, task_id=task_id,
             data={
                 'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': state,
-                'merge_sha': merge_sha if state == 'done' else None,
+                'merge_sha': merge_sha,
             },
         )
-        return merge_sha
 
     def reopen(self, task_id: str) -> None:
         """*task_id*'s request was answered failed: its attempt works again."""
