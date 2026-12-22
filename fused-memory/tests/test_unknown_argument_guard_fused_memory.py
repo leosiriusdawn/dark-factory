@@ -146,7 +146,7 @@ async def test_a_call_naming_only_declared_arguments_runs_unchanged(server, task
 
     assert result == {'success': True}
     task_interceptor.update_task.assert_awaited_once()
-    assert task_interceptor.update_task.call_args.kwargs['metadata'] == '{"owner": "x"}'
+    assert task_interceptor.update_task.call_args.kwargs['metadata'] == {'owner': 'x'}
 
 
 @pytest.mark.asyncio
