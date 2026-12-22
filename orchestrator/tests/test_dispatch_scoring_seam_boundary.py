@@ -29,6 +29,7 @@ from fused_memory.config.schema import TaskmasterConfig
 from shared.scheduler_overrides import OverrideSource, OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_timestamp import format_task_timestamp
+from shared.task_transitions import ActorClass
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
@@ -87,7 +88,7 @@ async def _row_2_only_a_cancel_resets_the_anchor(world: _SeamWorld) -> None:
     await world.cancel('C')
     await world.block('D')
     world.advance(_HOUR)
-    await world.pend('C')
+    await world.reopen('C')
     await world.pend('D')
 
     assert await world.anchor_of('C') == format_task_timestamp(t1 + timedelta(hours=3))
@@ -394,14 +395,19 @@ class _SeamWorld:
         self._names[task_id] = name
         return task_id
 
-    async def _write(self, task_id: str, status: str) -> None:
+    async def _write(self, task_id: str, status: str, *, reopen_reason: str | None = None) -> None:
         result = await self.backend.set_task_status(
             task_id, status, self.root, pending_since_now=format_task_timestamp(self.now),
+            actor=ActorClass.HUMAN, reopen_reason=reopen_reason,
         )
         assert result.get('success') is not False, result
 
     async def pend(self, name: str) -> None:
         await self._write(self.id_of(name), 'pending')
+
+    async def reopen(self, name: str) -> None:
+        """Re-pend a terminal (cancelled) task: the backend refuses a terminal exit without a reason."""
+        await self._write(self.id_of(name), 'pending', reopen_reason='seam rig: re-pend a cancelled task')
 
     async def cancel(self, name: str) -> None:
         await self._write(self.id_of(name), 'cancelled')
