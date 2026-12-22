@@ -43,6 +43,7 @@ from reconciliation.stage_builders import (
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.escalation_project_scope import escalation_project_headers
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
 import fused_memory.reconciliation.stages.base as base_module
@@ -476,10 +477,12 @@ class TestDisallowedToolLists:
 
         The stage gating is a DENY list only — there is no allow-list — so any
         tool added to ``escalation.server.create_server`` becomes visible and
-        callable from Stage 1/2/3 the moment it is registered, against the
-        RECONCILIATION queue.  That is how ``get_task_escalations`` shipped
-        reachable from exactly the three agents that must not have it (task
-        3023 review).  A constant-only test cannot catch that: it pins what the
+        callable from Stage 2, the one stage that connects the reconciliation
+        escalation server, the moment it is registered.  Stages 1 and 3 get no
+        escalation server (task 14138); their DISALLOW_ESCALATION_* folds stay
+        as redundant enforcement.  That is how ``get_task_escalations`` shipped
+        reachable from exactly the agents that must not have it (task 3023
+        review).  A constant-only test cannot catch that: it pins what the
         list says, not what the server exposes.
 
         So enumerate the live tool surface and require every name to be
@@ -487,7 +490,17 @@ class TestDisallowedToolLists:
         as reviewed-and-safe.  A new tool fails here until a human decides
         which bucket it belongs in.  Adding a name to ``_REVIEWED_STAGE_SAFE``
         is that decision; it is not a formality.
+
+        The connected set is read off the class flag; that the flag is what
+        decides the MCP config is TestMcpConfig's boundary row.
         """
+        connected = {
+            cls
+            for cls in (MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck)
+            if cls.CONNECTS_ESCALATION_SERVER
+        }
+        assert connected == {TaskKnowledgeSync}
+
         pytest.importorskip(
             'escalation.server',
             reason='sibling escalation package not installed (standalone checkout)',
@@ -521,7 +534,8 @@ class TestDisallowedToolLists:
                 'anything that READS per-task escalation state, since a stage is wired '
                 'to the reconciliation queue and would read a categorical [] as proof '
                 'of absence — or to DISALLOW_ESCALATION_WRITES if it FILES an '
-                'escalation (denied in Stage 1/3, kept by Stage 2 for FIX D), or to '
+                'escalation (kept by Stage 2 for FIX D; Stages 1 and 3 have no '
+                'escalation server), or to '
                 '_REVIEWED_STAGE_SAFE here once you have confirmed it is harmless '
                 'against that store.'
             ),
@@ -818,6 +832,21 @@ class TestEscalationBoundaryNote:
                 f'{label} must not carry the build_stage2_system_prompt sentinel'
             )
 
+    @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
+    def test_a_stage_prompt_renders_the_clause_its_connection_flag_implies(self, stage_cls):
+        """The sanctioned-action clause follows BaseStage.CONNECTS_ESCALATION_SERVER.
+
+        Each stage prompt picks its clause with a hard-coded ``can_escalate``,
+        while the connection is the class flag. The no-action clause states
+        that the stage has no ``mcp__escalation__*`` connection, so a flag
+        flipped without the prompt would make the prompt false.
+        """
+        connected = stage_cls.CONNECTS_ESCALATION_SERVER
+        prompt = build_stage(stage_cls, _mock_stage_deps()).get_system_prompt()
+
+        assert render_escalation_boundary_note(can_escalate=connected) in prompt
+        assert render_escalation_boundary_note(can_escalate=not connected) not in prompt
+
     def test_stage1_and_stage3_prompts_never_name_the_escalation_write_tool(self):
         """A stage with no sanctioned escalation action must not be told about one.
 
@@ -1056,15 +1085,31 @@ class TestMcpConfig:
         assert 'mcpServers' in config
         assert 'fused-memory' in config['mcpServers']
 
-    def test_mcp_config_no_escalation_by_default(self, stage):
-        config = stage._build_mcp_config()
-        assert 'escalation' not in config['mcpServers']
+    def test_mcp_config_no_escalation_by_default(self):
+        """The connecting stage still gets no server when no URL is configured.
 
-    def test_mcp_config_with_escalation_url(self, stage):
-        set_stage_inputs(stage, escalation_url='http://127.0.0.1:8103/mcp')
-        config = stage._build_mcp_config()
-        assert 'escalation' in config['mcpServers']
-        assert config['mcpServers']['escalation']['url'] == 'http://127.0.0.1:8103/mcp'
+        Built as TaskKnowledgeSync, the one class that sets
+        CONNECTS_ESCALATION_SERVER, so this fails if the URL half of
+        BaseStage._build_mcp_config's gate is dropped; the Stage 1/3 row below
+        fails if the flag half is.
+        """
+        stage = build_stage(TaskKnowledgeSync, _mock_stage_deps())
+
+        assert 'escalation' not in stage._build_mcp_config()['mcpServers']
+
+    @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, IntegrityCheck])
+    def test_stage1_and_stage3_get_no_escalation_server_with_a_url_configured(self, stage_cls):
+        stage = build_stage(stage_cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+
+        assert 'escalation' not in stage._build_mcp_config()['mcpServers']
+
+    def test_stage2_keeps_its_escalation_server(self):
+        stage = build_stage(TaskKnowledgeSync, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+
+        entry = stage._build_mcp_config()['mcpServers']['escalation']
+
+        assert entry['url'] == 'http://127.0.0.1:8103/mcp'
+        assert entry['headers'] == escalation_project_headers('test_project')
 
 
 class TestStage3PromptAlignment:
