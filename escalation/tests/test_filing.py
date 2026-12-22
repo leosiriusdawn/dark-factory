@@ -32,6 +32,7 @@ from escalation.filing import (
     FilingLookups,
     FilingMisuse,
     FilingOnLoopThread,
+    FilingOutcome,
     FilingPolicy,
     Fingerprint,
     Folded,
@@ -46,8 +47,11 @@ from escalation.filing import (
     Suppressed,
     TaskSubject,
     TerminalTask,
+    UnexpectedFilingOutcome,
     Unpersisted,
+    expect_written,
     subject_for,
+    written_id,
 )
 from escalation.models import (
     EVAL_LANE_CONTAINMENT_RESOLVER,
@@ -373,6 +377,41 @@ class TestToolResponses:
         assert Refreshed(id='esc-1-1', level=1).tool_response() == {
             'id': 'esc-1-1', 'status': 'refreshed', 'level': 1,
         }
+
+
+_WROTE_OWN_RECORD: list[FilingOutcome] = [
+    Filed(id='esc-1-1', level=0, status='pending'),
+    Unpersisted(id='esc-1-1', persist_check='absent', level=1),
+    Contained(
+        id='esc-1-1', reason='eval worktree', level=1, status='resolved',
+        resolution='contained', resolved_by='escalation-eval-lane-containment',
+    ),
+    AutoResolved(
+        id='esc-1-1', task_status='done', level=0, status='resolved',
+        resolution='task already done', resolved_by='escalation-mcp-pre-submit-check',
+    ),
+    NotedToFile(id='esc-1-1', level=0, status='resolved', resolution_class='note-to-file'),
+]
+_WROTE_NO_RECORD: list[FilingOutcome] = [
+    Folded(parent_id='esc-1-0', child_id='esc-1-1', level=0),
+    Suppressed(open_id='esc-1-0', level=1),
+    Refreshed(id='esc-1-0', level=1),
+]
+
+
+class TestWrittenId:
+    """The one home of "which outcomes wrote a record of their own"."""
+
+    @pytest.mark.parametrize('outcome', _WROTE_OWN_RECORD, ids=lambda o: type(o).__name__)
+    def test_an_outcome_that_wrote_its_own_record_names_it(self, outcome: FilingOutcome):
+        assert written_id(outcome) == 'esc-1-1'
+        assert expect_written(outcome, 'a test filing') == 'esc-1-1'
+
+    @pytest.mark.parametrize('outcome', _WROTE_NO_RECORD, ids=lambda o: type(o).__name__)
+    def test_an_outcome_naming_another_record_names_none(self, outcome: FilingOutcome):
+        assert written_id(outcome) is None
+        with pytest.raises(UnexpectedFilingOutcome, match='a test filing returned'):
+            expect_written(outcome, 'a test filing')
 
 
 # ---------------------------------------------------------------------------

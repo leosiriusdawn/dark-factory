@@ -83,8 +83,6 @@ from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
     EvalLaneScope,
-    Filed,
-    FilingFailed,
     FilingLookups,
     FilingPolicy,
     Fingerprint,
@@ -92,6 +90,7 @@ from escalation.filing import (
     Suppressed,
     TerminalTask,
     Unpersisted,
+    expect_written,
     subject_for,
 )
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
@@ -1710,19 +1709,21 @@ def create_server(
         error_type = record.get('error_type')
         if error_type == MARKUP_STORM_ERROR_TYPE:
             return await file_storm_once(system_filer, _MARKUP_STORM_ALARM, record)
+        # Every failure, not only a refused draft or a failed write, reaches the
+        # custody log: it holds the last copy of the caller's raw payload, and
+        # the middleware's own handler would log only the record's error_type.
+        # That covers a malformed record (a TypeError building the draft), a
+        # to_thread refused at shutdown and an outcome NoDedup never produces.
         try:
             draft, level = _markup_residue_draft(record)
             outcome = await system_filer.file(draft, FilingPolicy.none(level=1 if level >= 1 else 0))
-        except (ValueError, FilingFailed):
+            return expect_written(outcome, 'markup residue filing under NoDedup')
+        except Exception:
             log_unpreserved_residue(
                 logger, record,
                 why='the escalation queue could not take it', exc_info=True,
             )
             return None
-        if isinstance(outcome, Filed | Unpersisted | Contained):
-            return outcome.id
-        # NoDedup on a sentinel subject reaches none of the other outcomes.
-        raise AssertionError(f'markup residue filing returned {outcome!r} under NoDedup')
 
     mcp.add_middleware(MarkupGuardMiddleware(
         policy=RepairPolicy.FORWARD_REPAIR,
@@ -3605,14 +3606,6 @@ def create_server(
         lost: list[str] = []
         while len(lost) < 2:
             outcome = await system_filer.file(draft, FilingPolicy.promoted_l2())
-            if isinstance(outcome, Filed | Unpersisted):
-                return {
-                    'id': outcome.id,
-                    'status': 'created',
-                    'members': list(draft.members),
-                    'severity': str(draft.severity),
-                    **_already_clustered_fact(ctx),
-                }
             if isinstance(outcome, Contained):
                 return {
                     'error': (
@@ -3623,10 +3616,15 @@ def create_server(
                     'code': 'eval_lane_contained',
                 }
             if not isinstance(outcome, Suppressed):
-                raise RuntimeError(
-                    f'promote_to_l2 create for task_id={ctx.task_id!r} returned {outcome!r}, '
-                    'which FilingPolicy.promoted_l2() never produces'
-                )
+                return {
+                    'id': expect_written(
+                        outcome, f'promote_to_l2 create for task_id={ctx.task_id!r} under promoted_l2()',
+                    ),
+                    'status': 'created',
+                    'members': list(draft.members),
+                    'severity': str(draft.severity),
+                    **_already_clustered_fact(ctx),
+                }
             if (folded := await _fold_into_l2(outcome.open_id, ctx, framing)) is not None:
                 return folded
             logger.warning(

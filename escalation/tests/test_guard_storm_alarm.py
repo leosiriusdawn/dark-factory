@@ -78,6 +78,17 @@ class _ResolvedMeanwhileQueue(EscalationQueue):
         )
 
 
+class _UnrereadableQueue(EscalationQueue):
+    """A real queue whose re-read of one named record fails, as an unreadable record file would."""
+
+    unreadable: frozenset[str] = frozenset()
+
+    def get(self, escalation_id: str) -> Escalation | None:
+        if escalation_id in self.unreadable:
+            raise OSError(f'cannot read {escalation_id}')
+        return super().get(escalation_id)
+
+
 def _pending_alarms(queue_dir: Path) -> list[Escalation]:
     return sorted(
         EscalationQueue(queue_dir).get_by_task(ALARM.anchor.task_id, status='pending'),
@@ -153,6 +164,30 @@ async def test_a_new_outcome_that_cannot_be_noted_files_an_alarm_of_its_own(
     assert second is not None and second != first
     [own] = [esc for esc in _pending_alarms(tmp_path) if esc.id == second]
     assert ' resolver_unavailable (unreachable) MCP call(s) ' in own.summary
+
+
+async def test_a_failed_re_read_of_the_open_alarm_files_the_burst_rather_than_raising(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    """_folded's queue.get is guarded like its amend: the alarm is never lost to it."""
+    caplog.set_level(logging.ERROR, logger=guard_storm_alarm.__name__)
+    queue = _UnrereadableQueue(tmp_path)
+    filer = EscalationFiler(queue)
+    first = await file_storm_once(filer, ALARM, TIMED_OUT)
+    assert first is not None
+    queue.unreadable = frozenset({first})
+
+    second = await file_storm_once(filer, ALARM, UNREACHABLE)
+
+    assert second is not None and second != first
+    [own] = [esc for esc in _pending_alarms(tmp_path) if esc.id == second]
+    assert ' resolver_unavailable (unreachable) MCP call(s) ' in own.summary
+    [error] = [
+        record for record in caplog.records
+        if record.name == guard_storm_alarm.__name__ and record.levelno == logging.ERROR
+    ]
+    assert first in error.getMessage()
+    assert error.exc_info is not None
 
 
 async def test_the_summary_names_the_reason_when_the_record_carries_one(tmp_path: Path):

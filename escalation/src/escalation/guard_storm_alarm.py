@@ -22,16 +22,13 @@ from shared.boundary_storm_escape import storm_outcome_label
 
 from escalation.categories import EscalationCategory
 from escalation.filing import (
-    Contained,
     EscalationDraft,
     EscalationFiler,
-    Filed,
     FilingFailed,
-    FilingOutcome,
     FilingPolicy,
     Subject,
     Suppressed,
-    Unpersisted,
+    expect_written,
 )
 from escalation.queue import EscalationQueue
 
@@ -72,10 +69,11 @@ async def file_storm_once(
     category-blind test: it "filed nothing 2026-08-16..2026-08-19 while 41
     rejections occurred" because another producer held its anchor open.
 
-    A failed dedup read (``FilingFailed``) falls THROUGH to filing with
-    ``FilingPolicy.none()``: losing duplicate suppression is strictly better
-    than losing the alarm for an active defect. So does a burst of a new
-    outcome that cannot be noted on the open alarm (:func:`_folded`).
+    A failed ``open_l1`` filing (``FilingFailed``: its dedup read or its
+    write raised) falls THROUGH to filing with ``FilingPolicy.none()``: losing
+    duplicate suppression is strictly better than losing the alarm for an
+    active defect. So does a burst that cannot be noted on the open alarm
+    (:func:`_folded`).
 
     Level 1 and 'blocking': a rate alarm about a condition, not a hold on any
     one caller's payload. Unstamped by design (task 3550): the filer is
@@ -97,24 +95,18 @@ async def file_storm_once(
         )
     except FilingFailed:
         logger.exception(
-            '%s: could not check for an open storm record; filing a new one rather '
-            'than dropping the alarm', alarm.agent_role,
+            '%s: the open_l1 storm filing failed (its dedup read or its write); filing '
+            'the burst under NoDedup rather than dropping the alarm', alarm.agent_role,
         )
     else:
-        if isinstance(outcome, Suppressed):
-            if await asyncio.to_thread(_folded, filer.queue, alarm, outcome.open_id, record):
-                return outcome.open_id
-        else:
-            return _filed_id(outcome)
-    return _filed_id(await filer.file(draft, FilingPolicy.none()))
-
-
-def _filed_id(outcome: FilingOutcome) -> str | None:
-    """The id of the record a NoDedup or OpenAtLevel filing wrote."""
-    if isinstance(outcome, Filed | Unpersisted | Contained):
-        return outcome.id
-    logger.error('storm alarm filing returned an unexpected outcome %r', outcome)
-    return None
+        if not isinstance(outcome, Suppressed):
+            return expect_written(outcome, f'{alarm.agent_role} storm alarm filing under open_l1')
+        if await asyncio.to_thread(_folded, filer.queue, alarm, outcome.open_id, record):
+            return outcome.open_id
+    return expect_written(
+        await filer.file(draft, FilingPolicy.none()),
+        f'{alarm.agent_role} storm alarm filing under NoDedup',
+    )
 
 
 def _outcome_phrase(record: Mapping[str, Any]) -> str:
@@ -143,11 +135,18 @@ def _folded(
     first, so it is appended to the alarm as an amendment and logged at
     WARNING. A burst whose outcome the alarm already names folds at INFO.
 
-    A note that cannot land (the amend raised, or the alarm closed or vanished
-    after the filer found it open) returns False, so the burst is filed as an
-    alarm of its own.
+    A note that cannot land (the re-read or the amend raised, or the alarm
+    closed or vanished after the filer found it open) returns False, so the
+    burst is filed as an alarm of its own.
     """
-    open_alarm = queue.get(open_id)
+    try:
+        open_alarm = queue.get(open_id)
+    except Exception:
+        logger.exception(
+            '%s: could not re-read the open alarm %s; filing the burst as an alarm of its own',
+            alarm.agent_role, open_id,
+        )
+        return False
     if open_alarm is None or open_alarm.status != 'pending':
         return False
     phrase = _outcome_phrase(record)

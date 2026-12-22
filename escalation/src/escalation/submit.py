@@ -33,9 +33,8 @@ from escalation.filing import (
     Contained,
     EscalationDraft,
     EscalationFiler,
-    Filed,
     FilingPolicy,
-    Unpersisted,
+    expect_written,
     subject_for,
 )
 from escalation.models import (
@@ -161,10 +160,15 @@ def main(argv: list[str] | None = None) -> int:
     # exist_ok=True), matching the detached OnFailure context where the dir
     # may not yet exist.
     outcome = EscalationFiler.for_queue_dir(args.queue_dir).file_blocking(draft, FilingPolicy.none())
-    if not isinstance(outcome, Filed | Unpersisted | Contained):
-        # NoDedup on a lookup-less filer never folds, refreshes or auto-resolves.
-        raise RuntimeError(f'unexpected filing outcome under FilingPolicy.none(): {outcome!r}')
-    logger.info('Submitted born-at-L2 escalation: %s [%s]', outcome.id, draft.severity)
+    filed = expect_written(outcome, 'escalation submit under FilingPolicy.none()')
+    if isinstance(outcome, Contained):
+        logger.info(
+            'Contained born-at-L2 escalation as an eval-lane artifact (%s): %s [%s] was '
+            'written resolved close_only',
+            outcome.reason, filed, draft.severity,
+        )
+    else:
+        logger.info('Submitted born-at-L2 escalation: %s [%s]', filed, draft.severity)
     return 0
 
 

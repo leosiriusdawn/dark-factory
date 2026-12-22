@@ -542,6 +542,35 @@ class Unpersisted:
 FilingOutcome = Filed | Folded | Suppressed | Refreshed | Contained | AutoResolved | NotedToFile | Unpersisted
 
 
+class UnexpectedFilingOutcome(RuntimeError):
+    """A filing returned an outcome its policy and filer can never produce."""
+
+
+def written_id(outcome: FilingOutcome) -> str | None:
+    """The id of the record this filing wrote of its own, or None when it wrote none.
+
+    The one home of "which outcomes wrote a record": every member but Folded,
+    Suppressed and Refreshed, which name another filing's record.  Of those
+    written, only Filed and Unpersisted can still be open; Contained,
+    AutoResolved and NotedToFile were written closed
+    (:meth:`EscalationFiler.resolve_filed` acts on the open ones only).
+    """
+    if isinstance(outcome, Filed | Unpersisted | Contained | AutoResolved | NotedToFile):
+        return outcome.id
+    return None
+
+
+def expect_written(outcome: FilingOutcome, context: str) -> str:
+    """:func:`written_id` for a filing whose policy can only write; raise UnexpectedFilingOutcome otherwise.
+
+    *context* names the filing and its policy, for the error message.
+    """
+    filed = written_id(outcome)
+    if filed is None:
+        raise UnexpectedFilingOutcome(f'{context} returned {outcome!r}, which wrote no record of its own')
+    return filed
+
+
 # ---------------------------------------------------------------------------
 # Lookups and errors
 # ---------------------------------------------------------------------------
@@ -725,10 +754,12 @@ class EscalationFiler:
     async def resolve_filed(
         self, outcome: FilingOutcome, resolution: str, *, resolution_class: str, resolved_by: str,
     ) -> bool:
-        """Resolve the record this filing wrote (Filed or Unpersisted only), off the loop.
+        """Resolve the record this filing wrote open (Filed or Unpersisted only), off the loop.
 
-        Every other outcome names a record that carries other filings' history,
-        so it is left alone and this returns False.
+        Folded, Suppressed and Refreshed name a record that carries other
+        filings' history, and Contained, AutoResolved and NotedToFile wrote
+        their record already closed (:func:`written_id`), so every other
+        outcome is left alone and this returns False.
         """
         if not isinstance(outcome, Filed | Unpersisted):
             return False

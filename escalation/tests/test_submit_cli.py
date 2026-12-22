@@ -81,6 +81,30 @@ class TestSubmitCli:
         assert (esc.level, esc.severity, esc.summary) == (2, 'urgent', 'self-restart OnFailure')
         assert esc.filing_claimant_run_id is None
 
+    def test_a_contained_filing_is_not_logged_as_submitted(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        """An eval-fixture --task is written resolved close_only, and the log line says so."""
+        with caplog.at_level('INFO', logger=submit.__name__):
+            rc = submit.main([
+                'submit',
+                '--queue-dir', str(tmp_path),
+                '--task', 'df_task_7',
+                '--severity', 'critical',
+                '--category', 'infra_issue',
+                '--summary', 'an eval fixture filing',
+            ])
+
+        assert rc == 0
+        queue = EscalationQueue(tmp_path)
+        assert queue.get_pending() == []
+        [esc] = queue.get_by_task('df_task_7')
+        assert esc.status != 'pending'
+        lines = [r.getMessage() for r in caplog.records if r.name == submit.__name__]
+        assert not [line for line in lines if line.startswith('Submitted')]
+        [line] = [line for line in lines if line.startswith('Contained born-at-L2 escalation')]
+        assert esc.id in line and 'fixture-task-id:df_task_7' in line
+
     @pytest.mark.parametrize(
         ('flag', 'value'),
         [('--category', 'no_such_category'), ('--task', '__no_such_sentinel__')],

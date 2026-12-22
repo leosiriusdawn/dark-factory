@@ -1656,3 +1656,35 @@ class TestAResidueTheQueueCannotTakeSurvivesInTheLog:
         assert line.exc_info[0] is FilingFailed
         assert isinstance(line.exc_info[1].__cause__, OSError)
         assert len(queue.get_by_task(REQUIRED['task_id'])) == call.caller_records_filed
+
+    @pytest.mark.asyncio
+    async def test_a_record_the_sink_cannot_draft_is_logged_whole(self, tmp_path: Path, caplog):
+        """Any failure, not only a refused draft or a failed write, reaches the custody log.
+
+        A non-numeric ``level`` raises ``ValueError`` from ``int()``, and a
+        list-typed one ``TypeError``; the latter is outside the draft's own
+        refusals, so it would otherwise escape to the middleware, which logs
+        only the record's error_type and loses the payload.
+        """
+        queue, server = build(tmp_path)
+        sink = guard_of(server)._escalation_sink
+        assert sink is not None
+        record = {
+            'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
+            'category': RESIDUE_CATEGORY,
+            'owner': RESIDUE_OWNER,
+            'level': [2],
+            'tool': 'escalate_info',
+            'field': 'detail',
+            'raw_value': 'the payload that must survive',
+        }
+
+        with caplog.at_level('ERROR', logger='escalation.server'):
+            preserved_in = await sink(record)
+
+        assert preserved_in is None
+        assert queue.get_pending() == []
+        [line] = [r for r in caplog.records if 'residue_record' in r.__dict__]
+        assert line.__dict__['residue_record']['raw_value'] == 'the payload that must survive'
+        assert line.exc_info is not None
+        assert line.exc_info[0] is TypeError
