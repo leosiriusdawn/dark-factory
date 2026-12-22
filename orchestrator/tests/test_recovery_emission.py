@@ -463,6 +463,22 @@ class TestRecoveryVetoStreakTrackerAdopt:
         assert obs.streak == 1
         assert obs.changed is True
 
+    def test_span_runs_from_adoption_until_the_first_observe_restarts_it(self):
+        now = [100.0]
+        tracker = _tracker(clock=lambda: now[0])
+        site = RecoverySite.reconcile_sweep
+
+        tracker.adopt(site, 'T1')
+        now[0] = 150.0
+        assert tracker.streak(site, 'T1') == 0
+        assert tracker.span(site, 'T1') == 50.0
+
+        now[0] = 200.0
+        obs = tracker.observe(site, 'T1', 'pinned|esc-1')
+        assert (obs.streak, obs.changed) == (1, True)
+        now[0] = 230.0
+        assert tracker.span(site, 'T1') == 30.0
+
     def test_adopt_never_overwrites_a_live_streak(self):
         tracker = _tracker()
         tracker.observe(RecoverySite.reconcile_sweep, 'T1', 'pinned|esc-1')
