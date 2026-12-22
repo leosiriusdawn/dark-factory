@@ -157,6 +157,7 @@ def _str_values(node: ast.AST) -> list[str]:
 
 
 def _joined(values: Iterable[str]) -> str | None:
+    """One site, one finding: the literals one call or comparison spells, joined with ', '."""
     return ', '.join(dict.fromkeys(values)) or None
 
 

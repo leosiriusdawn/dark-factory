@@ -14,6 +14,7 @@ import config_dir_archival_allowlist
 import governed_list_agreement
 import loop_blocking_allowlist
 import pytest
+import shared_leaf_spellings_allowlist
 import silent_fallthrough_allowlist
 import test_design_invariants_consistency as design_invariants_consistency
 from shared.governed_exceptions import (
@@ -114,6 +115,26 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
         'fused-memory/src/fused_memory/services/overreach_shadow.py::OverreachShadowStore.open_read_only::fa698adde643': Debt(TaskRef(7572)),
     },
 )
+
+SHARED_LEAF_SPELLING_DEBT = governed_exceptions(
+    'tests.repo_guards.shared_leaf_spellings_allowlist.DEBT_SITES',
+    'A string constant or shell line spelling a shared-leaf fact outside its home module, '
+    'tolerated until its owner repoints it at that home.',
+    shared_leaf_spellings_allowlist.DEBT_SITES,
+    dispositions={
+        'fused-memory/src/fused_memory/server/tools.py::error-type-literal::CascadeCitationGateRejected': Debt(TicketRef('tkt_0RYE3ZGGGYSTPRKSGHNP73R6MK')),
+        'orchestrator/src/orchestrator/t3_mcp_client.py::mcp-initialize-handshake::protocolVersion': Debt(TicketRef('tkt_0RYE3ZCK4C0B5K7YYXTCEVXXK5')),
+        'scripts/allowance_reserve_report.py::runs-db-path::data/orchestrator/runs.db': Debt(TicketRef('tkt_0RYE3Z1FMPA0V81N3MF7C7A719')),
+        'scripts/query-events.sh::runs-db-path::DB="${1:-$REPO_ROOT/data/orchestrator/runs.db}"': Debt(TicketRef('tkt_0RYE3Z6PAHHVZ93AH75X0FNYDZ')),
+        'scripts/restart-orchestrators-unless-task-landed.sh::merge-subject::--grep="Merge ${branch} into ${MAIN_BRANCH}" \\': Debt(TicketRef('tkt_0RYE3Z6PAHHVZ93AH75X0FNYDZ')),
+        'scripts/resume_project_scheduler.py::mcp-initialize-handshake::protocolVersion': Debt(TicketRef('tkt_0RYE3ZCK4C0B5K7YYXTCEVXXK5')),
+        'scripts/sitting/ownership.py::escalation-queue-path::data/escalations/l2-handover.md': Debt(TicketRef('tkt_0RYE3Z1FMPA0V81N3MF7C7A719')),
+        'scripts/verify_host_hygiene.py::tasks-db-path::.taskmaster/tasks/tasks.db': Debt(TicketRef('tkt_0RYE3Z1FMPA0V81N3MF7C7A719')),
+        'scripts/watcher-rearm.sh::escalation-queue-path::QUEUE_DIR="$PROJECT_ROOT/data/escalations"': Debt(TicketRef('tkt_0RYE3Z6PAHHVZ93AH75X0FNYDZ')),
+        'skills/review-all/scripts/program/state.py::mcp-initialize-handshake::protocolVersion': Debt(TaskRef(14810)),
+    },
+)
+
 
 def _loop_blocking_mismatch(
     key: str, owner: TaskRef | TicketRef | None, override: Disposition | None
