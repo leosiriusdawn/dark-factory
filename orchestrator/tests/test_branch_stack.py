@@ -906,14 +906,18 @@ class TestForeignCommitCut:
 
 
 async def _branch_with_one_commit_picked(s: Stacked) -> tuple[str, str, str]:
-    """task/X from main with x1 then x2; x1 is cherry-picked onto main.
+    """task/X from main with x1 then x2; x1 is cherry-picked onto a moved main.
 
+    Main moves first so the pick is a new sha: picked onto x1's own parent in
+    the same second, it would reproduce x1 exactly and make x1 an ancestor.
     Returns (x1, x2, x tip), the BRANCH-side shas.
     """
     x_wt = await _add_branch(s.git_ops, 'X', 'main')
     x1 = await _commit_file(x_wt, 'x1.txt', 'x1\n')
     x2 = await _commit_file(x_wt, 'x2.txt', 'x2\n')
+    await _commit_file(s.repo, 'moved.txt', 'main moved\n')
     await _git(s.repo, 'cherry-pick', x1)
+    assert await _rev_parse(s.repo, 'main') != x1
     return x1, x2, x2
 
 
