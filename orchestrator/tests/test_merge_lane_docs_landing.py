@@ -46,7 +46,7 @@ from orchestrator.merge_lane.docs_landing import (
     land_docs_request,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeRequest
+from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.verify_runner import HostLease
@@ -457,8 +457,8 @@ _PICKED = 'req-d'
 
 
 def _route(
-    *, in_flight: tuple[str, ...] = (), waiting: dict[str, int] | None = None,
-    halted: frozenset[str] = frozenset(),
+    *, in_flight: tuple[str, ...] = (), waiting: dict[MergeLaneName, int] | None = None,
+    halted: frozenset[MergeLaneName] = frozenset(),
 ) -> DocsRoute:
     return docs_route(
         picked_id=_PICKED, in_flight_ids=in_flight, waiting_by_lane=waiting or {},
@@ -477,7 +477,7 @@ class TestTheDocsRouteRule:
         pytest.param((_PICKED,), {}, id='only-the-picked-request-in-flight'),
         pytest.param((), {'docs': 2, 'high': 0, 'normal': 0}, id='only-docs-waiting'),
     ])
-    async def test_an_idle_lane_lands_it_inline(self, in_flight: tuple[str, ...], waiting: dict[str, int]) -> None:
+    async def test_an_idle_lane_lands_it_inline(self, in_flight: tuple[str, ...], waiting: dict[MergeLaneName, int]) -> None:
         assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.INLINE
 
     @pytest.mark.parametrize(('in_flight', 'waiting'), [
@@ -486,7 +486,9 @@ class TestTheDocsRouteRule:
         pytest.param((), {'normal': 1}, id='a-normal-request-waiting'),
         pytest.param((), {'high': 1}, id='a-high-request-waiting'),
     ])
-    async def test_a_busy_lane_sends_it_down_the_pipeline(self, in_flight: tuple[str, ...], waiting: dict[str, int]) -> None:
+    async def test_a_busy_lane_sends_it_down_the_pipeline(
+        self, in_flight: tuple[str, ...], waiting: dict[MergeLaneName, int],
+    ) -> None:
         assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.PIPELINE
 
     async def test_a_request_waiting_in_a_halted_lane_does_not_make_it_busy(self) -> None:
@@ -518,11 +520,18 @@ class _Lane:
     recorder: NarrowGateRecorder
     entered: dict[str, asyncio.Event]
 
-    async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+    async def prepare(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+        """A request for *task_id*'s branch carrying *files*, not yet submitted."""
         worktree = (await self.git_ops.create_worktree(task_id)).path
         _commit(worktree, files, f'task {task_id}')
-        req = merge_request(self.config, task_id, worktree)
+        return merge_request(self.config, task_id, worktree)
+
+    async def enqueue(self, req: MergeRequest) -> None:
         await intake.enqueue_merge_request(self.queue, req, self.store)
+
+    async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+        req = await self.prepare(task_id, files)
+        await self.enqueue(req)
         return req
 
     def rows(self, kind: EventType, req: MergeRequest) -> list[dict[str, Any]]:
@@ -590,6 +599,22 @@ class _AdvanceHeldGitOps(GitOps):
             merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
             expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
         )
+
+
+class _MainReadHookGitOps(GitOps):
+    """GitOps that runs *hook* once, at the first main read made while *armed* holds."""
+
+    def __init__(self, config: GitConfig, repo: Path) -> None:
+        super().__init__(config, repo)
+        self.armed: Callable[[], bool] = lambda: False
+        self.hook: Callable[[], Awaitable[None]] | None = None
+
+    async def get_main_sha(self) -> str:
+        hook = self.hook
+        if hook is not None and self.armed():
+            self.hook = None
+            await hook()
+        return await super().get_main_sha()
 
 
 @contextlib.asynccontextmanager
@@ -813,6 +838,73 @@ class TestAnIdleLaneLandsADocsRequestInline:
         [gate] = run.docs_lane_gates(req_d)
         assert gate['resolution'] == 'docs_gate'
         assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestACodeArrivalNotYetDrainedMakesTheLaneBusy:
+    """Code submitted after the merger drained the queue, but before it picked the docs request, still counts (task 14035)."""
+
+    async def test_the_docs_request_rides_the_pipeline(self, scene: _Scene) -> None:
+        hooked = _MainReadHookGitOps(GIT_CONFIG, scene.repo)
+        async with _running_lane(dataclasses.replace(scene, git_ops=hooked)) as run:
+            req_d = await run.prepare('dl-d', _DOCS_CHANGE)
+            req_b = await run.prepare('dl-b', _CODE_CHANGE)
+            # The merger reads main between its queue drain and its pick: B arrives there.
+            hooked.armed = lambda: req_d.request_id in run.lane.unfrozen_suffix()
+            hooked.hook = lambda: run.enqueue(req_b)
+            await run.enqueue(req_d)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            outcome_b = await run.outcome(req_b)
+
+        assert hooked.hook is None, 'B was never submitted between the drain and the pick'
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert run.docs_lane_gates(req_d) == []
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestAnInlineLandingThatHasStartedIsNotSwitched:
+    """Code arriving while an inline landing waits does not switch it: it lands on the docs gate first (task 14035)."""
+
+    async def test_the_docs_request_lands_first_and_the_code_is_merged_onto_it(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            req_d, lease = await run.docs_waiting_for_the_local_host()
+            req_b = await run.submit('dl-b', _CODE_CHANGE)
+            await run.lane.ensure_host_allocator(run.config).release(lease)
+            outcome_d = await run.outcome(req_d)
+            outcome_b = await run.outcome(req_b)
+
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['inline']
+        assert len(run.docs_lane_gates(req_d)) == 1
+        assert run.docs_routes(req_b) == [None]
+        assert git(run.repo, 'rev-parse', 'main') == outcome_b.merge_sha
+        assert git(run.repo, 'rev-parse', 'main^1') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestCodeWaitingInAHaltedLaneLeavesTheLaneIdle:
+    """The worker reads its own lane halts into the rule: code held by a halt does not make the lane busy (task 14035)."""
+
+    async def test_the_docs_request_lands_inline_and_the_code_lands_once_unhalted(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            run.lane.halt_lane('normal', 'hold the code request')
+            req_b = await run.submit('dl-b', _CODE_CHANGE)
+            await poll_responsive(
+                lambda: req_b.request_id in run.lane.unfrozen_suffix(),
+                timeout=_SETTLE_SECS, label='B to be buffered in the halted lane',
+            )
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            assert not req_b.result.done()
+            run.lane.unhalt_lane('normal', 'release the code request')
+            outcome_b = await run.outcome(req_b)
+
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['inline']
+        assert len(run.docs_lane_gates(req_d)) == 1
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)

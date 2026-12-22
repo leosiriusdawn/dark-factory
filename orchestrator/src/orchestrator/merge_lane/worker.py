@@ -11385,6 +11385,10 @@ class SpeculativeMergeWorker:
         """Where picked *req* goes, by :func:`docs_route` over the lane's live facts; None off the docs lane."""
         if req.lane != 'docs':
             return None
+        # A request that arrived during the pick's awaits is still on the queue,
+        # neither buffered nor registered: drain it, as the next pick would.
+        self._harvest_pending_get()
+        self._drain_queue_into_lanes()
         return docs_route(
             picked_id=req.request_id,
             in_flight_ids=[

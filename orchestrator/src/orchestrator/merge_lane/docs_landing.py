@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason, is_docs_path
 from orchestrator.verify import narrow_merge_gate_decision
 
@@ -46,8 +46,8 @@ def docs_route(
     *,
     picked_id: str,
     in_flight_ids: Collection[str],
-    waiting_by_lane: Mapping[str, int],
-    lane_halted: Callable[[str], bool],
+    waiting_by_lane: Mapping[MergeLaneName, int],
+    lane_halted: Callable[[MergeLaneName], bool],
 ) -> DocsRoute:
     """The busy/idle rule for a picked docs-lane request; rationale: docs/narrow-merge-gate.md."""
     if any(request_id != picked_id for request_id in in_flight_ids):
