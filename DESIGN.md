@@ -511,7 +511,7 @@ which has subtler resume semantics than same-task folding.
 When task 99 submits a blocker that dedupes into task 42's pending parent:
 
 - No escalation file is written under task 99.  The child's escalation object
-  exists only in memory during the `_submit_or_dedupe` call; the on-disk change
+  exists only in memory during the `EscalationFiler.file` call; the on-disk change
   is a mutation of task 42's parent file (incrementing `dedupe_count` and
   appending the child's synthetic id to `dedupe_children`).
 - Task 99's agent receives `{'status': 'dedup_skipped', 'action': 'terminate_cleanly'}`

@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, TypeVar, assert_never, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never, cast
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
@@ -79,6 +79,17 @@ from escalation.categories import (
 )
 from escalation.dedupe import DedupeConfig
 from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    EvalLaneScope,
+    FilingLookups,
+    FilingPolicy,
+    Fingerprint,
+    TerminalTask,
+    Unpersisted,
+    subject_for,
+)
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.ladder_gates import (
@@ -114,13 +125,8 @@ from escalation.models import (
     ACTION_KEEP_DRIVING,
     ACTION_TERMINATE_CLEANLY,
     AGENT_FILABLE_LEVELS,
-    BORN_AT_L2_SEVERITIES,
-    EVAL_LANE_CONTAINMENT_RESOLVER,
     KNOWN_SEVERITIES,
-    NOTE_TO_FILE_CLASS,
-    PRE_SUBMIT_CHECK_RESOLVER,
     RESOLUTION_CLASSES,
-    STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EvidenceEntry,
     MainFixTaskRefusal,
@@ -132,7 +138,7 @@ from escalation.models import (
     read_caller_headers,
     recut_action_conflict,
 )
-from escalation.note_to_file import file_note_to_file, note_to_file_refusal
+from escalation.note_to_file import note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
     cascade_candidates,
@@ -147,7 +153,6 @@ from escalation.queue import (
     ResolveOutcome,
     blank_resolve_outcome,
 )
-from escalation.queue import observed_submit_response as _observed_submit_response
 from escalation.related_pending import related_pending
 from escalation.ruling_target import (
     ruled_task_ids,
@@ -1047,8 +1052,8 @@ _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS = 3600.0  # 1 h
 # several tasks, so filing it against whichever promote happened to cross the
 # threshold would be arbitrary attribution with two real costs:
 # ``get_task_escalations(that_task)`` would surface an infra record unrelated to
-# the task, and because this helper calls ``_submit_or_dedupe`` directly (it
-# must never fail the promote) it bypasses the terminal-task chokepoint, so the
+# the task, and because this helper calls ``dedupe.submit_or_dedupe_off_loop``
+# directly (it must never fail the promote) it bypasses the terminal-task gate, so the
 # report could land PENDING on an already-terminal task.
 # The affected L2 ids stay named in the summary and detail, which is where the
 # attribution belongs.  The ids also form one greppable
@@ -1103,7 +1108,7 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # (``orchestrator.mcp.markup_sink.file_residue``), and that is ONE rule
 # resolving two ways, not two sites disagreeing.  The rule is the sentinel-role
 # gate ``escalation/models.py::is_harness_sentinel_role`` — which this repo applies
-# wherever a born-at-L2 severity is minted: ``_chokepoint_or_submit`` downgrades
+# wherever a born-at-L2 severity is minted: ``escalation/filing.py::EscalationFiler`` downgrades
 # critical/urgent to 'blocking' for any non-sentinel role, and ``submit.py``
 # rejects a non-sentinel ``--agent-role`` outright.  This guard runs INSIDE the
 # escalation server and files as ``harness-markup-guard``, a sentinel; the
@@ -1240,7 +1245,7 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
     ])
     # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: filed
     # under the synthetic _MARKUP_RESIDUE_ANCHOR_TASK_ID and bypassing
-    # _chokepoint_or_submit entirely, so no task-workflow incarnation filed it
+    # escalation/filing.py::EscalationFiler entirely, so no task-workflow incarnation filed it
     # and there is no honest identity to record.
     return Escalation(
         id=esc_id,
@@ -1451,6 +1456,48 @@ def _render_cancel_states(fn: _Fn) -> _Fn:
     return fn
 
 
+def _mcp_draft(
+    *, task_id: str, agent_role: str, severity: str, category: str, summary: str,
+    detail: str, suggested_action: str, worktree: str | None, workflow_state: str | None,
+    evidence: list[dict[str, Any]] | None, note_to_file: bool = False,
+) -> EscalationDraft:
+    """The draft an ``escalate_*`` call files; raises ValueError for an input the draft refuses."""
+    return EscalationDraft(
+        subject=subject_for(task_id),
+        agent_role=agent_role,
+        severity=severity,
+        category=EscalationCategory(category),
+        summary=summary,
+        detail=detail,
+        suggested_action=suggested_action,
+        worktree=worktree,
+        workflow_state=workflow_state,
+        evidence=tuple(cast(list[EvidenceEntry], evidence or [])),
+        note_to_file=note_to_file,
+    )
+
+
+def _mcp_policy(
+    cfg: DedupeConfig, *, level: Literal[0, 1], category: str, terminal_state_is_the_bug: bool,
+) -> FilingPolicy:
+    """The MCP door's policy: the server's fingerprint fold, eval-lane containment at every level.
+
+    A filing about a terminal task is auto-resolved unless the caller says the
+    terminal state is the bug, or the category is ``review_suggestions`` (A4b
+    owns that category's lifecycle).
+    """
+    return FilingPolicy(
+        dedup=Fingerprint(cfg),
+        level=level,
+        terminal_task=(
+            TerminalTask.FILE
+            if terminal_state_is_the_bug or category == 'review_suggestions'
+            else TerminalTask.AUTO_RESOLVE
+        ),
+        eval_lane=EvalLaneScope.ALL_LEVELS,
+    )
+
+
 def create_server(
     queue: EscalationQueue,
     merge_queue: asyncio.Queue | None = None,
@@ -1637,7 +1684,7 @@ def create_server(
         * NOT through ``escalate_info``/``escalate_blocker``.  Those re-enter
           this same middleware, and a residue payload is BY CONSTRUCTION full of
           envelope markup — it would be detected, refused, and recursed on.
-        * NOT through ``_submit_or_dedupe``.  Folding a residue record into a
+        * NOT through ``dedupe.submit_or_dedupe_off_loop``.  Folding a residue record into a
           pending parent destroys the raw payload the record exists to preserve.
           (Its born-at-L2 branch would in fact bypass dedupe for this severity;
           calling ``queue.submit`` directly is that branch's own mechanism, used
@@ -1702,6 +1749,10 @@ def create_server(
 
     cfg = dedupe_config if dedupe_config is not None else DedupeConfig()
     queue_kind = queue_kind_of(store_identity)
+    # The MCP door's one filing entry point (escalation/filing.py, C2).
+    filer = EscalationFiler(queue, lookups=FilingLookups(
+        task_status=task_status_lookup, task_claimant=task_claimant_lookup,
+    ))
 
     # --- Optional project_root assertion (PRD §6.3) ---
     # Sync tools call check() directly: FastMCP already runs them on a worker
@@ -1738,60 +1789,6 @@ def create_server(
     # entry resolves or is cancelled.  β2 (merge_cancel) looks up entries here
     # to cancel a specific in-flight request by id.
     _waiters: dict[str, Any] = {}
-
-    # --- Shared submit/dedupe helper ---
-
-    async def _submit_or_dedupe(esc: Escalation) -> dict[str, Any]:
-        """Submit *esc* to the queue, or fold it into an existing pending parent.
-
-        Delegates to ``dedupe.submit_or_dedupe_off_loop``, which centralises
-        the gate + TOCTOU logic — its sync sibling ``submit_or_dedupe`` is the
-        same composition, so recon (A7b) reuses the orchestration without
-        duplication.  The off-loop variant is the one this server wants
-        because every tool here runs on the ORCHESTRATOR's event loop; which
-        half hops and why the other must not is stated once beside that
-        function.
-
-        Born-at-L2 escalations (``esc.severity in BORN_AT_L2_SEVERITIES``) are
-        bypassed from deduplication: they need their own on-disk record stamped
-        ``level=2``.  Folding them into an existing parent (which retains its
-        original lower level) would silently drop the L2 routing signal.
-
-        Response shapes (from dedupe.submit_or_dedupe).  ``level`` is present on
-        every branch:
-        - Queued:        ``{'id': esc_id, 'status': 'queued', 'level': <persisted>}``
-        - Auto-resolved/dismissed (the record was NOT pending after the write,
-          e.g. a concurrent sweep won the race): ``{'id', 'status',
-          'resolution', 'resolved_by', 'level'}``.  Task 3236: both this
-          function's L2 branch and dedupe.submit_or_dedupe report OBSERVED
-          post-write state rather than write intent.
-        - Unpersisted: ``{'id', 'status': 'accepted_unpersisted',
-          'persist_check', 'level'}`` when the post-write re-read could not
-          confirm the write, so the filer keeps driving its blocked task rather
-          than standing down; see
-          ``escalation/src/escalation/dedupe.py::submit_or_dedupe``, which
-          produces it, and through it
-          ``queue.py::observed_submit_response`` (task 5368).  Local to THIS
-          function: the L2 branch above never consults the dedupe gate, so an
-          L2 re-file cannot fold either.
-        - Dedup-skipped: ``{'id': parent_id, 'status': 'dedup_skipped',
-                            'parent_id': parent_id, 'child_id': esc.id,
-                            'level': esc.level}``
-          (never returned for L2 escalations — they always produce 'queued')
-
-        Cross-task resume contract: see DESIGN.md "Escalation cross-task dedupe"
-        — the child re-runs on its next workflow invocation; no per-child wake
-        signal is emitted.
-        """
-        # L2 escalations bypass deduplication: their level=2 stamp must be
-        # preserved on an independent on-disk record (see docstring above).
-        if esc.severity in BORN_AT_L2_SEVERITIES:
-            esc_id = queue.submit(esc)
-            # Task 3236: this branch does NOT route through dedupe, so it needs
-            # the observed-state response separately (still carrying esc.level,
-            # so the 'level' echo is never missing).
-            return _observed_submit_response(queue, esc_id, fallback_level=esc.level)
-        return await _dedupe_submit_or_dedupe_off_loop(queue, esc, cfg)
 
     # --- Amendment-truncation storm escape (INV-4, task 3997) ---
 
@@ -1912,7 +1909,7 @@ def create_server(
             esc_id = await asyncio.to_thread(
                 queue.make_id, _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
             )
-            await _submit_or_dedupe(Escalation(
+            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
                 # Filed under the synthetic anchor, NOT the triggering promote's
                 # task_id — see _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID.
                 id=esc_id,
@@ -1947,7 +1944,7 @@ def create_server(
                     'escalation/src/escalation/amendments.py::MAX_AMENDMENTS or tighten '
                     'root-cause matching.'
                 ),
-            ))
+            ), cfg)
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'amendment-truncation storm report failed for L2 %s (non-fatal): %s',
@@ -1981,7 +1978,7 @@ def create_server(
         at five or six distinct causes — exactly the range this one hears.
 
         Fleet-wide burst control is still present and free: ``severity='info'`` /
-        ``category='infra_issue'`` routes through ``_submit_or_dedupe``, so a
+        ``category='infra_issue'`` routes through ``dedupe.submit_or_dedupe_off_loop``, so a
         hundred simultaneous crossings fold under ``summary_dedupe_key``'s
         first-three-token key.  That is why the summary's LEADING tokens are kept
         stable and the L2 id placed later in the string.
@@ -1993,7 +1990,7 @@ def create_server(
             esc_id = await asyncio.to_thread(
                 queue.make_id, _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
             )
-            await _submit_or_dedupe(Escalation(
+            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
                 # Synthetic anchor, NOT the triggering promote's task_id — see
                 # _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID.
                 id=esc_id,
@@ -2036,199 +2033,12 @@ def create_server(
                     'into separate L2s; if they are re-spellings of one cause, '
                     'this is working as intended and the report can be dismissed.'
                 ),
-            ))
+            ), cfg)
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'root-cause over-fold report failed for L2 %s (non-fatal): %s',
                 l2_id, e,
             )
-
-    # --- Terminal-task chokepoint helper ---
-
-    async def _chokepoint_or_submit(
-        esc: Escalation,
-        terminal_state_is_the_bug: bool,
-    ) -> dict[str, Any]:
-        """Auto-resolve *esc* if the target task is already terminal, else submit normally.
-
-        Gate order (first match wins, all others fall through to _submit_or_dedupe):
-          0. eval-lane provenance (shared.eval_lane) → contain: file as resolved
-               with resolution_action='close_only' via submit_resolved before
-               ANY other gate or lookup, so no argument can mint it pending or
-               at L2
-          (claimant stamp, then) esc.note_to_file → file_note_to_file: resolved
-               note-to-file, archived; no downgrade, gate 1-4 or dedupe runs
-          1. terminal_state_is_the_bug=True  → bypass (submit normally)
-          2. category == 'review_suggestions' → bypass (A4b owns this category)
-          3. task_status_lookup is None       → bypass (chokepoint disabled)
-          4. await task_status_lookup(task_id):
-               done/cancelled → auto-resolve via submit_resolved (single write,
-                              single callback), return minimal {id, status,
-                              resolution, resolved_by} dict; blocker adds 'action'
-               any other status or None → submit normally
-          On any exception from the lookup: fail-open to _submit_or_dedupe (never drop).
-        """
-        eval_lane_reason = eval_lane_provenance(esc.task_id, esc.worktree)
-        if eval_lane_reason is not None:
-            logger.info(
-                'Eval-lane containment: filing %s as resolved (%s); task_id=%r '
-                'agent_role=%r severity=%r level=%r',
-                esc.id, eval_lane_reason, esc.task_id, esc.agent_role,
-                esc.severity, esc.level,
-            )
-            esc.resolution_action = 'close_only'
-            contained = queue.submit_resolved(
-                esc,
-                f'contained: eval-lane artifact ({eval_lane_reason}); not a '
-                'production signal, the eval measurement is scored from the '
-                'cell result artifacts',
-                resolved_by=EVAL_LANE_CONTAINMENT_RESOLVER,
-                resolution_class=NOTE_TO_FILE_CLASS if esc.note_to_file else 'benign',
-            )
-            return {
-                'id': contained.id,
-                'status': contained.status,
-                'resolution': contained.resolution,
-                'resolved_by': contained.resolved_by,
-                'level': contained.level,
-            }
-
-        # Task 3550 — stamp the FILING incarnation, ABOVE everything else that
-        # can leave a record OPEN.
-        #
-        # Placement is the whole design: this runs before the C4/D3 downgrade,
-        # before the born-at-L2 `esc.level = 2` assignment, and before all four
-        # numbered gates, so every exit path that can leave a record open
-        # carries the identity — the two bypass gates, the lookup-disabled
-        # gate, _submit_or_dedupe, the fail-open except branch below — and so
-        # does the terminal-task submit_resolved auto-resolve.  Only Gate 0
-        # above precedes it: a contained record is filed resolved, and
-        # `escalation.pins.classify_pins` reads only open records.
-        #
-        # `escalation.pins` Link 4 reads this to tell a LIVE agent handoff from
-        # one filed by a dead incarnation.  None means UNKNOWN, which pins
-        # fails safe to pinning — so every degraded path here leaves it None
-        # rather than inventing a value.
-        if task_claimant_lookup is not None and not esc.filing_claimant_run_id:
-            # Never overwrite a caller-supplied value.
-            try:
-                _claimant = await task_claimant_lookup(esc.task_id)
-            except Exception as exc:
-                # Same fail-open discipline as gate 4's status lookup: a
-                # filing must NEVER be dropped because an identity lookup
-                # broke.  Loud, not silent — the record is named at WARNING.
-                logger.warning(
-                    'task_claimant_lookup raised for task %s, leaving filing '
-                    'identity unknown: %s',
-                    esc.task_id, exc,
-                )
-            else:
-                # Normalise blank/whitespace-only to None so an empty string
-                # never reaches pins._norm_id as a pseudo-value.
-                esc.filing_claimant_run_id = (_claimant or '').strip() or None
-
-        if esc.note_to_file:
-            return file_note_to_file(queue, esc)
-
-        # C4/D3: Agent-role severity downgrade — runs FIRST, before the born-at-L2
-        # stamp, so the existing level=2 gate and the _submit_or_dedupe L2-bypass
-        # both naturally observe 'blocking' and route the downgraded record through
-        # the normal L0 + dedupe path.  Harness sentinel roles (harness-* /
-        # orchestrator-*) are exempt and keep their born-at-L2 routing.
-        if esc.severity in BORN_AT_L2_SEVERITIES and not is_harness_sentinel_role(esc.agent_role):
-            _original_severity = esc.severity
-            esc.severity = 'blocking'
-            # Marker appended (not prepended) so summary_dedupe_key's first-three-token
-            # slice stays equal to the original summary's key.  Downgraded criticals
-            # then fold into the equivalent normally-filed 'blocking' parent, and
-            # unrelated issues with the same first two words don't false-merge on a
-            # constant leading '[downgraded:...]' token (PRD C4 — marker on the
-            # summary line, placed at the suffix to preserve the key).
-            # Known edge case: summaries with fewer than 3 real tokens have the
-            # marker leak into the dedupe key (e.g. 'lost link' → key becomes
-            # ('lost','link','downgradedcritical') vs. ('lost','link')), so a
-            # downgraded short-summary won't fold into its blocking parent.
-            # Impact: missed dedupe for short one-line summaries only (no data
-            # corruption).  A marker-aware fix in summary_dedupe_key (dedupe.py)
-            # — stripping a trailing '[downgraded:...]' before the 3-token slice —
-            # would close this gap; out of scope for α2.
-            esc.summary = f'{esc.summary} [downgraded:{_original_severity}]'
-            logger.warning(
-                'Downgraded severity %r → blocking for agent_role=%r task_id=%r (C4/D3)',
-                _original_severity, esc.agent_role, esc.task_id,
-            )
-
-        # Severity gate: critical/urgent escalations are born at L2, bypassing
-        # the auto-watcher and routing straight to a human (BORN_AT_L2_SEVERITIES).
-        # This runs before all other gates so the on-disk record is stamped level=2
-        # on every path: queued normally, auto-resolved via submit_resolved, or any
-        # gate bypass.  L2 escalations also skip deduplication in _submit_or_dedupe
-        # so they are never silently folded into a lower-level parent.
-        # After the downgrade above, only sentinel-filed criticals/urgents reach here.
-        #
-        # Task 3236 ordering dependency — do NOT move this above the Escalation
-        # construction in escalate_blocker.  That tool now accepts an explicit
-        # `level` (restricted to {0, 1}), stamped at construction time; because
-        # this assignment runs AFTER construction, the born-at-L2 severity route
-        # keeps precedence over any explicitly passed level, which is the
-        # intended precedence and is pinned by
-        # test_server.py::TestEscalateBlockerLevelParam.
-        if esc.severity in BORN_AT_L2_SEVERITIES:
-            esc.level = 2
-
-        # Gate 1: semantic bypass — this escalation is expected even for terminal tasks
-        if terminal_state_is_the_bug:
-            return await _submit_or_dedupe(esc)
-
-        # Gate 2: review_suggestions is owned by A4b
-        if esc.category == 'review_suggestions':
-            return await _submit_or_dedupe(esc)
-
-        # Gate 3: chokepoint disabled (no lookup injected)
-        if task_status_lookup is None:
-            return await _submit_or_dedupe(esc)
-
-        # Gate 4: query task status; fail-open on any error
-        try:
-            status = await task_status_lookup(esc.task_id)
-        except Exception as exc:
-            logger.warning(
-                'task_status_lookup raised for task %s, failing open: %s',
-                esc.task_id, exc,
-            )
-            return await _submit_or_dedupe(esc)
-
-        if status in {'done', 'cancelled'}:
-            # Atomic submit-as-resolved: single file write, single resolve callback,
-            # no transient pending intermediate.  Bypass _submit_or_dedupe to avoid
-            # folding into a dedupe parent and resolving the wrong record.
-            # Returns minimal shape: {id, status, resolution, resolved_by}.
-            # The blocker wrapper adds 'action' separately.
-            # resolution_class='benign' is explicit (not left to the tier-default
-            # fallback): the underlying task was already terminal at filing time,
-            # so no action was needed or taken beyond this auto-close — the Seam-1
-            # definition of benign — and this resolver isn't in the reaper-sweep
-            # tier, so an unstamped record here would otherwise be misread as
-            # 'actionable' by the effective_benign() proxy.
-            resolved = queue.submit_resolved(
-                esc,
-                f'auto-resolved: task already terminal (status={status})',
-                resolved_by=PRE_SUBMIT_CHECK_RESOLVER,
-                resolution_class='benign',
-            )
-            return {
-                'id': resolved.id,
-                'status': resolved.status,
-                'resolution': resolved.resolution,
-                'resolved_by': resolved.resolved_by,
-                # Task 3236: `resolved` is the persisted record, so echoing its
-                # level costs no read and keeps the documented 'level' echo
-                # present on this branch too.
-                'level': resolved.level,
-            }
-
-        # Non-terminal or unknown status → submit normally
-        return await _submit_or_dedupe(esc)
 
     # --- Agent-side tools ---
 
@@ -2330,24 +2140,21 @@ def create_server(
             return {'error': str(exc)}
         if note_to_file and (refusal := note_to_file_refusal(severity)) is not None:
             return refusal
-        esc_id = await asyncio.to_thread(queue.make_id, task_id)
-        esc = Escalation(
-            id=esc_id,
-            task_id=task_id,
-            agent_role=agent_role,
-            severity=severity,
-            category=category,
-            summary=summary,
-            detail=detail,
-            suggested_action=suggested_action,
-            worktree=worktree,
-            workflow_state=workflow_state,
-            evidence=cast(list[EvidenceEntry], evidence or []),
-            note_to_file=note_to_file,
-        )
-        # Returns {id, status} or resolved record.
+        try:
+            draft = _mcp_draft(
+                task_id=task_id, agent_role=agent_role, severity=severity, category=category,
+                summary=summary, detail=detail, suggested_action=suggested_action,
+                worktree=worktree, workflow_state=workflow_state, evidence=evidence,
+                note_to_file=note_to_file,
+            )
+        except ValueError as exc:
+            return {'error': str(exc)}
         # No 'action' key — that is only on the blocker path.
-        return await _chokepoint_or_submit(esc, terminal_state_is_the_bug)
+        outcome = await filer.file(draft, _mcp_policy(
+            cfg,
+            level=0, category=category, terminal_state_is_the_bug=terminal_state_is_the_bug,
+        ))
+        return outcome.tool_response()
 
     @mcp.tool(description=ESCALATE_BLOCKER_DESCRIPTION)
     async def escalate_blocker(
@@ -2462,7 +2269,7 @@ def create_server(
           driving the blocked task, re-file ONCE on the next iteration, then
           terminate cleanly regardless — the repeat is NOT generally folded,
           so the retry has to be bounded here rather than by the dedupe gate.
-          ``_submit_or_dedupe`` folds only the categories in this server's
+          ``EscalationFiler`` folds only the categories in this server's
           ``DedupeConfig`` (stock: ``('infra_issue',)``, 600s window), and a
           born-at-L2 severity bypasses dedupe altogether; on every other path
           a repeat mints a NEW record, and on that one a NEW page to the
@@ -2508,32 +2315,25 @@ def create_server(
         # fail-dangerous); an unexpected filer is made observable instead.
         if level == 1:
             _warn_if_unexpected_l1_filer(agent_role, task_id, category)
-        esc_id = await asyncio.to_thread(queue.make_id, task_id)
-        esc = Escalation(
-            id=esc_id,
-            task_id=task_id,
-            agent_role=agent_role,
-            severity=severity,
-            category=category,
-            summary=summary,
-            detail=detail,
-            suggested_action=suggested_action,
-            worktree=worktree,
-            workflow_state=workflow_state,
-            evidence=cast(list[EvidenceEntry], evidence or []),
-            level=level,
-        )
-        result = await _chokepoint_or_submit(esc, terminal_state_is_the_bug)
+        try:
+            draft = _mcp_draft(
+                task_id=task_id, agent_role=agent_role, severity=severity, category=category,
+                summary=summary, detail=detail, suggested_action=suggested_action,
+                worktree=worktree, workflow_state=workflow_state, evidence=evidence,
+            )
+        except ValueError as exc:
+            return {'error': str(exc)}
+        outcome = await filer.file(draft, _mcp_policy(
+            cfg,
+            level=cast(Literal[0, 1], level), category=category,
+            terminal_state_is_the_bug=terminal_state_is_the_bug,
+        ))
         # The instruction must follow the observed state, not the intent to
         # file.  When persistence is unconfirmed there may be nothing on disk
         # for L1 or L2 to drain, so standing the filer down would strand its
         # task in silence (task 5368).
-        action = (
-            ACTION_KEEP_DRIVING
-            if result.get('status') == STATUS_ACCEPTED_UNPERSISTED
-            else ACTION_TERMINATE_CLEANLY
-        )
-        return {**result, 'action': action}
+        action = ACTION_KEEP_DRIVING if isinstance(outcome, Unpersisted) else ACTION_TERMINATE_CLEANLY
+        return {**outcome.tool_response(), 'action': action}
 
     # --- Handler-side tools ---
 
@@ -3878,7 +3678,7 @@ def create_server(
         **Bypasses chokepoint**: this tool calls ``queue.submit()`` directly
         (create path) or ``queue.add_members_to_l2()`` (update path).  The
         terminal-task auto-resolve gate and severity→level=2 gate in
-        ``_chokepoint_or_submit`` are intentionally bypassed — L2 is set
+        ``escalation/filing.py::EscalationFiler`` are intentionally bypassed — L2 is set
         explicitly by this tool.  Because that severity→level gate is bypassed
         by design, nothing else reconciles an L2's severity with the records it
         clusters; the inherited default below is what does it.  The one
@@ -5441,7 +5241,7 @@ def create_server(
         task_id: str, request_id: str, branch: str | None,
     ) -> None:
         """File the L1 a TaskWorkflow would have filed for an operator's cancel."""
-        await _submit_or_dedupe(Escalation(
+        await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
             id=await asyncio.to_thread(queue.make_id, task_id),
             task_id=task_id,
             agent_role='escalation-server',
@@ -5460,7 +5260,7 @@ def create_server(
                 'whose submitter is gone).'
             ),
             level=1,
-        ))
+        ), cfg)
 
     # ── merge_cancel — explicit cancellation via waiter-future cancel (PRD β2 / task 1632) ──
 

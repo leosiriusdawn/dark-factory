@@ -202,8 +202,8 @@ class TestTerminalAutoResolve:
     async def test_dedupe_eligible_terminal_task_auto_resolves(self, tmp_path: Path):
         """dedupe-eligible infra_issue + terminal task → auto-resolve wins over dedupe.
 
-        Characterization test: the explicit _submit_or_dedupe bypass at
-        server.py:153-155 (inside the status-in-done/cancelled branch) ensures
+        Characterization test: the filer's terminal-task step (C2 step 7 in
+        escalation/filing.py::EscalationFiler, before the dedup step) ensures
         that even when DedupeConfig is active and a matching pending parent exists,
         Gate 4 auto-resolve fires first and the child is NOT folded into the parent.
         """
@@ -240,7 +240,7 @@ class TestTerminalAutoResolve:
         """dedupe-eligible + terminal → pre-seeded parent's dedupe_count stays 0 (not folded).
 
         Characterization test: the bypass ensures the child is auto-resolved via
-        submit_resolved (or submit+resolve), never routed through _submit_or_dedupe,
+        submit_resolved (or submit+resolve), never routed through the dedup step,
         so the parent's dedupe_children and dedupe_count remain at their initial values.
         """
         queue = EscalationQueue(tmp_path / 'esc')
