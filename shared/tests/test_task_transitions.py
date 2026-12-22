@@ -46,8 +46,10 @@ from shared.task_transitions import (
     TRANSITIONS,
     WORKFLOW_OUTCOMES,
     ActorClass,
+    TransitionVerdict,
     is_legal_transition,
     outcome_allows_status,
+    transition_verdict,
 )
 
 # ---------------------------------------------------------------------------
@@ -498,6 +500,97 @@ class TestOutcomeAllowsStatus:
 
 
 # ---------------------------------------------------------------------------
+# transition_verdict — the one D7 policy function the fused-memory backend
+# enforces (task 9248): terminal exits refused regardless of the enforce flag,
+# edges refused iff enforced, out-of-vocabulary statuses left to the backend's
+# separate vocabulary floor.
+# ---------------------------------------------------------------------------
+
+
+class TestTransitionVerdict:
+    @pytest.mark.parametrize('status', ['done', 'cancelled', 'pending', 'in-progress'])
+    @pytest.mark.parametrize('enforce', [True, False])
+    def test_same_status_is_legal(self, status, enforce):
+        verdict = transition_verdict(
+            status, status, ActorClass.RECONCILIATION, reopen_reason=None, enforce=enforce
+        )
+        assert verdict is TransitionVerdict.LEGAL
+
+    @pytest.mark.parametrize('frm', ['done', 'cancelled'])
+    @pytest.mark.parametrize('reason', [None, '', '   '])
+    @pytest.mark.parametrize('enforce', [True, False])
+    def test_terminal_exit_without_reason_is_refused_whatever_enforce_says(
+        self, frm, reason, enforce
+    ):
+        verdict = transition_verdict(
+            frm, 'pending', ActorClass.HUMAN, reopen_reason=reason, enforce=enforce
+        )
+        assert verdict is TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN
+
+    @pytest.mark.parametrize('frm', ['done', 'cancelled'])
+    @pytest.mark.parametrize('enforce', [True, False])
+    def test_terminal_exit_with_reason_is_legal(self, frm, enforce):
+        verdict = transition_verdict(
+            frm, 'pending', ActorClass.HUMAN, reopen_reason='re-scope', enforce=enforce
+        )
+        assert verdict is TransitionVerdict.LEGAL
+
+    def test_actor_edge_refused_only_when_enforced(self):
+        enforced = transition_verdict(
+            'in-progress', 'pending', ActorClass.RECONCILIATION, reopen_reason=None, enforce=True
+        )
+        unenforced = transition_verdict(
+            'in-progress', 'pending', ActorClass.RECONCILIATION, reopen_reason=None, enforce=False
+        )
+        assert enforced is TransitionVerdict.ILLEGAL_EDGE
+        assert unenforced is TransitionVerdict.UNENFORCED_ILLEGAL_EDGE
+
+    def test_human_on_the_same_edge_is_legal(self):
+        verdict = transition_verdict(
+            'in-progress', 'pending', ActorClass.HUMAN, reopen_reason=None, enforce=True
+        )
+        assert verdict is TransitionVerdict.LEGAL
+
+    @pytest.mark.parametrize(('frm', 'to'), [('in_progress', 'pending'), ('pending', 'in_progress')])
+    def test_out_of_vocabulary_status_is_legal(self, frm, to):
+        verdict = transition_verdict(
+            frm, to, ActorClass.RECONCILIATION, reopen_reason=None, enforce=True
+        )
+        assert verdict is TransitionVerdict.LEGAL
+
+    def test_refuses_marks_exactly_the_two_refusing_members(self):
+        refusing = {v for v in TransitionVerdict if v.refuses}
+        assert refusing == {
+            TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN,
+            TransitionVerdict.ILLEGAL_EDGE,
+        }
+
+    def test_refusing_members_carry_the_wire_tokens(self):
+        assert TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN.value == 'terminal_exit_rejected'
+        assert TransitionVerdict.ILLEGAL_EDGE.value == 'illegal_transition'
+
+    @pytest.mark.parametrize('reopen', [True, False])
+    def test_is_legal_transition_agrees_with_the_enforced_verdict(self, reopen):
+        for frm in TaskStatus:
+            for to in TaskStatus:
+                for actor in ActorClass:
+                    verdict = transition_verdict(
+                        frm,
+                        to,
+                        actor,
+                        reopen_reason='why' if reopen else None,
+                        enforce=True,
+                    )
+                    assert is_legal_transition(frm, to, actor, reopen=reopen) == (
+                        verdict is TransitionVerdict.LEGAL
+                    ), (frm, to, actor, reopen)
+
+    def test_is_legal_transition_on_out_of_vocabulary_status_is_true(self):
+        assert is_legal_transition('in_progress', 'pending', ActorClass.RECONCILIATION) is True
+        assert is_legal_transition('pending', 'bogus', ActorClass.HUMAN) is True
+
+
+# ---------------------------------------------------------------------------
 # Pair 6 — module contract: exact __all__, TRANSITIONS completeness, purity
 # (test-contract RED / impl-contract GREEN)
 # ---------------------------------------------------------------------------
@@ -508,6 +601,8 @@ _EXPECTED_PUBLIC_API = {
     'is_legal_transition',
     'outcome_allows_status',
     'WORKFLOW_OUTCOMES',
+    'TransitionVerdict',
+    'transition_verdict',
 }
 
 
