@@ -17,9 +17,10 @@ from __future__ import annotations
 import ast
 import math
 import textwrap
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from enum import Enum
 from itertools import product
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -532,3 +533,69 @@ def test_a_helper_offence_names_its_line_and_the_imported_name() -> None:
     assert offence.line == 3
     assert offence.clause is Clause.HELPER
     assert 'extract_function_body' in offence.detail
+
+
+def test_the_seeded_violator_is_flagged_by_both_clauses() -> None:
+    seeded = (TESTS_DIR / 'fixtures' / 'source_text_assertion_seeded.py').read_text()
+    found = offences(seeded, fixtures=frozenset())
+    helper = [o for o in found if o.clause is Clause.HELPER]
+    read = [o for o in found if o.clause is Clause.READ]
+    assert len(helper) == 1
+    assert 'extract_function_body' in helper[0].detail
+    assert len(read) == 1
+    assert 'static/redux/tabs.jsx' in read[0].detail
+
+
+def _write_tree(root: Path, files: Mapping[str, str]) -> None:
+    for relative, text in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text))
+
+
+_HELPER_IMPORT = 'from _jsx_source_helpers import extract_function_body\n'
+
+
+def test_measure_keys_offending_modules_relative_to_the_tests_dir(tmp_path: Path) -> None:
+    _write_tree(
+        tmp_path,
+        {
+            'conftest.py': """
+                import pytest
+
+
+                @pytest.fixture
+                def tabs_jsx_body(_client):
+                    return _client.get('/static/redux/tabs.jsx').text
+                """,
+            'test_reads.py': """
+                def test_reads(tabs_jsx_body):
+                    assert 'TasksTab' in tabs_jsx_body
+                """,
+            'test_plain.py': """
+                def test_plain(client):
+                    assert client.get('/static/redux/tabs.jsx').status_code == 200
+                """,
+            '_jsx_source_helpers.py': '',
+            'js/x.py': _HELPER_IMPORT,
+            'test_no_frontend_source_assertions.py': _HELPER_IMPORT,
+            'fixtures/source_text_assertion_seeded.py': _HELPER_IMPORT,
+        },
+    )
+    measurement = measure(tmp_path)
+    assert dict(measurement.enumeration.counts) == {
+        'conftest.py': 1,
+        'test_reads.py': 1,
+        '_jsx_source_helpers.py': 1,
+    }
+    assert measurement.enumeration.complete is True
+    assert 'test_plain.py' in measurement.scanned
+    for skipped in ('js/x.py', 'test_no_frontend_source_assertions.py', 'fixtures/source_text_assertion_seeded.py'):
+        assert skipped not in measurement.scanned
+
+
+def test_measure_names_an_unparsable_module_instead_of_skipping_it(tmp_path: Path) -> None:
+    _write_tree(tmp_path, {'test_plain.py': 'x = 1\n', 'test_broken.py': 'def (:\n'})
+    enumeration = measure(tmp_path).enumeration
+    assert enumeration.complete is False
+    assert 'test_broken.py' in enumeration.unreadable
