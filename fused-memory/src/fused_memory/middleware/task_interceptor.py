@@ -1735,10 +1735,7 @@ class TaskInterceptor:
                     reason_required=reason is None and enforce_reason,
                 )
                 results.append({'task_id': tid, 'result': per_result})
-            all_ok = all(
-                isinstance(r.get('result'), dict) and r['result'].get('error') is None
-                for r in results
-            )
+            all_ok = all(write_failure_reason(r['result']) is None for r in results)
             csv_result = {'success': all_ok, 'results': results}
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
@@ -8344,14 +8341,7 @@ def _consolidation_not_closed_error(
     waived: list[dict] | None = None,
     message: str = '',
 ) -> dict:
-    """Structured error returned when the consolidation-closure gate trips.
-
-    Mirrors :func:`_terminal_exit_error` / :func:`_done_gate_error` in shape so
-    MCP callers handle the rejection uniformly. The ``'error'`` key is
-    MANDATORY, not decorative: the CSV branch computes ``all_ok`` from
-    ``r['result'].get('error') is None``, so a refusal lacking it would be
-    reported to the caller as a SUCCESS.
-    """
+    """The ``consolidation_not_closed`` refusal dict the consolidation-closure gate returns."""
     return {
         'success': False,
         'error': 'consolidation_not_closed',
