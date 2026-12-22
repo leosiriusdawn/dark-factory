@@ -58,7 +58,7 @@ from shared.task_metadata_wire import (
 )
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
-from shared.task_transitions import ActorClass, is_legal_transition
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends import defect_ref_lookup
 from fused_memory.backends.defect_records import (
@@ -842,7 +842,8 @@ class TaskInterceptor:
         self._backlog_policy = backlog_policy
         # Task 918: defence-in-depth bulk-reset circuit-breaker.  When set,
         # _apply_status_transition calls observe_attempt after the same-status
-        # no-op check and before the terminal-exit gate.  Rejections
+        # no-op check and before the status write, where the backend's
+        # transition verdict runs.  Rejections
         # short-circuit without any taskmaster mutation, event emission, or
         # reconciliation scheduling.
         self._bulk_reset_guard = bulk_reset_guard
@@ -1613,9 +1614,11 @@ class TaskInterceptor:
         so every existing caller is unaffected. Purely a pass-through: no
         gate logic, event payload, or reconciliation behavior is added here.
 
-        ``agent_id`` (task 2175/rho1b) classifies the caller into an
-        :class:`~shared.task_transitions.ActorClass` for the transition-
-        legality gate in ``_apply_status_transition``. Keyword-optional and
+        ``agent_id`` (task 2175/rho1b) is parsed into the
+        :class:`~shared.task_transitions.ActorClass` that the backend's
+        transition verdict judges (task 9248;
+        ``sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify``).
+        Keyword-optional and
         forwarded per-id through the CSV loop so a comma-separated call is
         classified identically to a single-id call; every existing internal
         caller omits it and is unaffected (``None`` -> HUMAN, safe-open).
@@ -2017,7 +2020,8 @@ class TaskInterceptor:
                 # signature below.
                 assert isinstance(agent_id, str)
                 # Read under the same _write_lock as `before`: a local dependency's write
-                # and the orchestrator's dispatch write both queue behind this one
+                # and the orchestrator's dispatch write both queue behind this one, so a
+                # dispatch that lost the race meets the backend's terminal-exit refusal
                 # (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
                 dependency_statuses = await recon_write_policy.read_dependency_statuses(
                     tm, before, project_root=project_root, tag=tag, target_status=status,
@@ -2134,8 +2138,9 @@ class TaskInterceptor:
                 )
 
             # 2a-pre. Bulk-reset circuit-breaker (task 918, refined task 1016):
-            # observe the attempt before the terminal-exit gate so the guard
-            # catches reversal patterns regardless of whether individual attempts
+            # observe the attempt before the status write, whose backend
+            # transition verdict refuses a terminal exit without a
+            # reopen_reason, so the guard catches reversal patterns regardless of whether individual attempts
             # carry a reopen_reason.  The 2026-04 bulk resets DID carry
             # reopen_reason — the guard fires on the *pattern*, not the per-id
             # legitimacy check.
@@ -2151,10 +2156,11 @@ class TaskInterceptor:
             # counter has a higher default (100/60 s) to allow large startup
             # reconciles while still catching pathological runaways.
             #
-            # Trade-off: placing the guard BEFORE the terminal-exit gate means
-            # that done→pending attempts *without* a reopen_reason also consume
-            # window slots, even though the terminal-exit gate below would
-            # reject them anyway.  In a pathological burst of unauthorised
+            # Trade-off: placing the guard BEFORE the status write means that
+            # done→pending attempts *without* a reopen_reason also consume
+            # window slots, even though the backend's transition verdict
+            # (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify)
+            # would reject them anyway.  In a pathological burst of unauthorised
             # (no-reopen_reason) done→pending attempts, the guard will trip and
             # emit an escalation even though no actual reversals were allowed.
             # This is intentional: the *attempt pattern* is the signal.
@@ -2165,7 +2171,7 @@ class TaskInterceptor:
             # distinguishing authorised from unauthorised reversals.
             #
             # IMPORTANT: This block MUST remain outside (before) the
-            # ``if old_status in TERMINAL_STATUSES:`` check below.  Moving it
+            # ``if old_status in TERMINAL_STATUSES:`` branch below.  Moving it
             # inside that branch would leave in-progress→pending reversals
             # (which are non-terminal and bypass that gate entirely) completely
             # unguarded.  The guard's _reversal_kind classifier handles its own
@@ -2183,14 +2189,13 @@ class TaskInterceptor:
                 if _brg_verdict.is_rejection:
                     return _brg_verdict.to_error_dict()
 
-            # 2a. Terminal-exit gate: reject done→non-done and cancelled→non-done
-            # unless a non-empty reopen_reason is provided. Moves the terminal
-            # FSM server-side so two independent writers (scheduler + steward)
-            # can no longer race past a stale client cache.
-            if old_status in TERMINAL_STATUSES:
-                reason = (reopen_reason or '').strip()
-                if not reason:
-                    return _terminal_exit_error(task_id, old_status, status)
+            # 2a. Reopen audit: leaving done/cancelled needs a non-empty
+            # reopen_reason, which the backend's transition verdict enforces
+            # (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify)
+            # on the row it reads inside its write unit. Here the reason is
+            # only resolved for the audit fields, the breaker and the event.
+            reason = (reopen_reason or '').strip()
+            if old_status in TERMINAL_STATUSES and reason:
                 resolved_reopen_reason = reason
                 # reopen_* are WRITE-AUTHORITY audit fields. Accumulated here
                 # rather than persisted immediately: task 2649 merges them
@@ -2244,7 +2249,7 @@ class TaskInterceptor:
                     # Task 5241: the done-provenance VERDICT is journaled with
                     # the caller — this refusal, and the acceptance below.
                     # SCOPE, deliberately: the other done-write refusals
-                    # (terminal-exit, phantom-done, bulk-reset, backlog policy,
+                    # (backend transition verdict, phantom-done, bulk-reset, backlog policy,
                     # pre-done hook) keep their own existing surfaces. PRD C5's
                     # promise is about the PROVENANCE write, which is the one
                     # seam where the caller identity was the missing fact
@@ -2312,7 +2317,7 @@ class TaskInterceptor:
 
             # 2d. Pre-done hook gate: invoke a configurable subprocess validator.
             # Runs after all cheap/deterministic gates (same-status guard,
-            # bulk-reset, terminal-exit, done-provenance, phantom-done) and
+            # bulk-reset, done-provenance, phantom-done) and
             # before the actual write — only fires on status == 'done'.
             # Non-zero exit refuses the transition (fail-closed).
             # Unconfigured (env var unset or empty) → no-op with zero overhead.
@@ -2325,7 +2330,8 @@ class TaskInterceptor:
             # deliberately: the pre-done hook gate above is the closest
             # existing analogue — likewise status == 'done'-scoped, likewise
             # returning error-dict-or-None — and this must run BEFORE the
-            # transition-legality gate and inside the write lock, reusing the
+            # status write (whose backend verdict judges the transition) and
+            # inside the write lock, reusing the
             # `before` snapshot already fetched rather than re-reading.
             #
             # Unconditional when wired AND marked, but dormant by construction
@@ -2341,41 +2347,6 @@ class TaskInterceptor:
                 )
                 if _closure_err is not None:
                     return _closure_err
-
-            # 2e. Transition-legality gate (Table A, task 2175/rho1b).
-            # Classifies the caller into an ActorClass and checks the
-            # (old_status, status, actor) triple against the shared transition
-            # authority (shared.task_transitions). Runs after every other gate
-            # and immediately before the write so old_status/status/actor are
-            # all in scope. An out-of-vocabulary old/new status (ValueError
-            # from TaskStatus coercion) is a vocabulary rejection — rho1a's
-            # job, not this gate's — so it is treated as legal (never brick).
-            # reopen mirrors the terminal-exit gate above (2a): a terminal->X
-            # write that already cleared that gate (resolved_reopen_reason set)
-            # is treated as a legal reopen by the table, not double-flagged.
-            # Default (task_status.enforce_transitions=False) is LOG-MODE: an
-            # illegal verdict logs a grep-stable WARNING and the write still
-            # proceeds. Set True only after the Gamma soak: a typed
-            # illegal_transition rejection short-circuits before the write.
-            actor = identity.actor_class
-            try:
-                _legal_transition = is_legal_transition(
-                    old_status,
-                    status,
-                    actor,
-                    reopen=(resolved_reopen_reason is not None),
-                )
-            except ValueError:
-                _legal_transition = True
-            if not _legal_transition:
-                if self._enforce_transitions():
-                    return _illegal_transition_error(task_id, old_status, status, str(actor))
-                logger.warning(
-                    'illegal_transition would-reject %s->%s actor=%s',
-                    old_status,
-                    status,
-                    actor,
-                )
 
             if cancel_plan is not None:
                 if (refusal := await self._cancel_gate.verify(cancel_plan, tm)) is not None:
@@ -2405,9 +2376,11 @@ class TaskInterceptor:
                     reason_record = dict(stamp.record)
                     audit_fields.update(stamp.audit_fields())
 
-            # 2f. The deferral gate runs last, so a refusal's self-correction
-            # hint never sends the caller into a gate above that refuses the
-            # retry (a terminal exit with no reopen_reason, an illegal edge).
+            # 2f. The deferral gate runs last among the interceptor's gates, so
+            # its self-correction hint never sends the caller into a gate above
+            # that refuses the retry. A corrected retry can still meet the
+            # backend's transition refusal at the write (a terminal exit with
+            # no reopen_reason, an enforced illegal edge).
             deferral_write = deferral_gate.plan_status_change(
                 old_status=old_status,
                 status=status,
@@ -7583,20 +7556,6 @@ class TaskInterceptor:
         recon = getattr(cfg, 'reconciliation', None)
         return bool(getattr(recon, 'file_host_half_successors', True))
 
-    def _enforce_transitions(self) -> bool:
-        """True when the transition-legality gate is enforcing (reject illegal).
-
-        False during phased rollout (log-mode default) — in that mode an
-        illegal ``(from, to, actor)`` transition logs a
-        ``illegal_transition would-reject`` WARNING and the transition
-        proceeds. Mirrors :meth:`_require_done_provenance`.
-        """
-        cfg = self._config
-        if cfg is None:
-            return False
-        task_status = getattr(cfg, 'task_status', None)
-        return bool(getattr(task_status, 'enforce_transitions', False))
-
     def _reject_stale_done_evidence_mode(self) -> StaleEvidenceMode:
         """Return the reopen-freshness gate mode: ``'warn'`` or ``'enforce'``.
 
@@ -7663,58 +7622,6 @@ def _missing_files(project_root: str, declared: list[str]) -> list[str]:
     """Return the subset of ``declared`` that does not exist under ``project_root``."""
     root = Path(project_root)
     return [f for f in declared if not (root / f).exists()]
-
-
-def _terminal_exit_error(task_id: str, from_status: str, to_status: str) -> dict:
-    """Structured error returned when the terminal-exit gate trips.
-
-    Mirrors :func:`_done_gate_error` in shape so MCP callers (scheduler,
-    steward, human un-defer scripts) can handle the rejection uniformly.
-    """
-    return {
-        'success': False,
-        'error': 'terminal_exit_rejected',
-        'task_id': task_id,
-        'from_status': from_status,
-        'to_status': to_status,
-        'hint': (
-            f'Cannot transition task from {from_status!r} to {to_status!r} '
-            'without reopen_reason. Terminal statuses (done, cancelled) are '
-            'server-side frozen; pass reopen_reason="<short explanation>" to '
-            "override — e.g. 'un-defer script', 'manual re-scope', "
-            "'reconciliation: re-implementation required'. The reason is "
-            'persisted as task metadata for audit.'
-        ),
-    }
-
-
-def _illegal_transition_error(
-    task_id: str, from_status: str, to_status: str, actor: str,
-) -> dict:
-    """Structured error returned when the transition-legality gate rejects (enforce-mode).
-
-    Mirrors :func:`_terminal_exit_error` in shape so MCP callers handle the
-    rejection uniformly. Only returned when
-    ``task_status.enforce_transitions=True``; in the default log-mode the
-    same illegal verdict instead logs a ``illegal_transition would-reject``
-    WARNING and the transition proceeds.
-    """
-    return {
-        'success': False,
-        'error': 'illegal_transition',
-        'task_id': task_id,
-        'from_status': from_status,
-        'to_status': to_status,
-        'actor': actor,
-        'hint': (
-            f'Transition from {from_status!r} to {to_status!r} is not permitted '
-            f'for actor {actor!r} (task-status-authority Table A). This is '
-            'enforced because task_status.enforce_transitions=True; during the '
-            'phased log-mode rollout the same verdict only logs a warning and '
-            'proceeds. If this transition should be legal, the shared Table A '
-            '(shared/src/shared/task_transitions.py) needs updating, not this gate.'
-        ),
-    }
 
 
 def _done_gate_error(task_id: str, declared: list[str], missing: list[str]) -> dict:

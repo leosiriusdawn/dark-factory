@@ -30,8 +30,9 @@ set by the hook's expected latency budget, and an upper bound set by the
 tolerable head-of-line blocking on concurrent ``set_task_status``,
 ``update_task``, and dependency calls for the same project.
 
-Error shapes mirror ``_terminal_exit_error`` / ``_done_gate_error`` in
-``task_interceptor.py`` — same ``{'success': False, 'error': …, 'task_id':
+Error shapes mirror
+``backends/task_backend_errors.py::IllegalTransitionError.to_error_dict`` and
+``task_interceptor.py::_done_gate_error`` — same ``{'success': False, 'error': …, 'task_id':
 …, 'hint': …}`` skeleton so MCP callers can handle them uniformly.
 """
 

@@ -565,8 +565,8 @@ def _done_evidence_stale_error(
 
     Structured fields only, no prose — MCP callers (scheduler, steward)
     branch on ``error`` uniformly, matching the flat refusal shape of the
-    interceptor's other done-write gates
-    (``middleware/task_interceptor.py::_terminal_exit_error``,
+    other done-write refusals
+    (``backends/task_backend_errors.py::IllegalTransitionError.to_error_dict``,
     ``middleware/task_interceptor.py::_done_gate_error``).
     """
     return {

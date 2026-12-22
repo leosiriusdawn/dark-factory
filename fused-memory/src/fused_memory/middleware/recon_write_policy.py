@@ -300,9 +300,10 @@ def _rule_6_applies_to_target(target_status: str | None) -> bool:
 
     Terminal targets only: since start on queued work (task 12586) the
     scheduler may start the task on a sealed dependency, and only a terminal
-    write refuses a dispatch write that raced it, at the interceptor's
-    terminal-exit gate
-    (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
+    write refuses a dispatch write that raced it, through the backend's
+    transition verdict
+    (fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify;
+    tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
     """
     return target_status in TERMINAL_STATUSES
 
