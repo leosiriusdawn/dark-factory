@@ -1020,7 +1020,10 @@ class TestRecordNamesTheCheckOwner:
             'check_name': _OWNER_CAP,
             'sidecar': None,
         }
-        assert f'Sidecar: none (task {self._PRODUCER} has no prd_path)' in escs[0].detail
+        assert (
+            f'Sidecar: none (task {self._PRODUCER} has no prd_path naming a sidecar in this project)'
+            in escs[0].detail
+        )
 
     @pytest.mark.asyncio
     async def test_the_filed_record_is_one_the_stale_premise_sweep_judges(
