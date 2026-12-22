@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from _merge_lane_fakes import VerifyTask, VerifyTasks
-from shared.merge_evidence import Evidence, FailingChecks, ScanBlocker, VerdictFacts
+from shared.merge_evidence import Evidence, FailingChecks, NoEvidence, ScanBlocker, VerdictFacts
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import MergeResult
@@ -55,6 +55,14 @@ def pass_facts(duration_secs: float = 1.0) -> VerdictFacts:
     """The verdict facts of a passing verify."""
     return VerdictFacts(
         evidence=Evidence.PASS, no_evidence=None, failing=None,
+        duration_secs=duration_secs, host='host-a',
+    )
+
+
+def no_evidence_facts(kind: NoEvidence, duration_secs: float = 1.0) -> VerdictFacts:
+    """The verdict facts of a verify that showed no evidence: a trivial pass, a timeout, an infra fault or a skip."""
+    return VerdictFacts(
+        evidence=Evidence.NONE, no_evidence=kind, failing=None,
         duration_secs=duration_secs, host='host-a',
     )
 

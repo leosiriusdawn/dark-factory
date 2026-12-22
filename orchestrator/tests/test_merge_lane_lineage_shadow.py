@@ -9,16 +9,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _lineage_scene import MAIN, LineageScene, Link, docs_entry, red_facts, train_entry
+from _lineage_scene import (
+    MAIN,
+    LineageScene,
+    Link,
+    docs_entry,
+    no_evidence_facts,
+    red_facts,
+    train_entry,
+)
 from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
-from shared.merge_evidence import MergeEvidenceDecodeError
+from shared.merge_evidence import MergeEvidenceDecodeError, NoEvidence, VerdictFacts
 from shared.run_events import EventType
 
 from orchestrator.config import GitConfig
@@ -83,7 +92,7 @@ def _kill(lane: Lane, sha: str, site: DeadBaseSite = DeadBaseSite.HEAD_FAILED) -
 
 _SAMPLES = [
     ShadowRow(ShadowSite.BASE_CHOICE, ShadowFinding.DIFFERENCE, 1.5, BaseChoiceDifference(
-        chooser=Chooser.MERGER, request_id=None, today_tip=None, today_reason='tip_dead',
+        chooser=Chooser.OFFER, request_id=None, today_tip=None, today_reason='tip_dead',
         lineage_tip='sha-n', lineage_owner='mr-n',
     )),
     ShadowRow(ShadowSite.LAUNCH, ShadowFinding.DIFFERENCE, 2.0, LaunchDifference(
@@ -151,7 +160,7 @@ class TestRowCodec:
     def test_the_closed_vocabularies(self) -> None:
         assert {s.value for s in ShadowSite} == {'base_choice', 'launch', 'death', 'cascade', 'detector'}
         assert {f.value for f in ShadowFinding} == {'difference', 'not_judged', 'failed'}
-        assert {c.value for c in Chooser} == {'claim', 'dispatch', 'merger'}
+        assert {c.value for c in Chooser} == {'claim', 'dispatch', 'offer', 'reanchor', 'detector'}
 
     def test_a_body_that_does_not_fit_its_site_and_finding_is_refused(self) -> None:
         with pytest.raises(ValueError, match=r'body'):
@@ -177,10 +186,10 @@ class TestBaseChoice:
         shadow = lane.shadow()
         anchor = choose_remerge_base(MAIN, lane.ledger, lane.entries, permit_available=True)
         for _ in range(3):
-            shadow.on_base_choice(Chooser.MERGER, None, anchor, lane.entries, frozenset(), MAIN)
+            shadow.on_base_choice(Chooser.REANCHOR, None, anchor, lane.entries, frozenset(), MAIN)
         assert lane.rows() == [ShadowRow(
             ShadowSite.BASE_CHOICE, ShadowFinding.DIFFERENCE, 1000.0, BaseChoiceDifference(
-                chooser=Chooser.MERGER, request_id=None, today_tip=None, today_reason='tip_dead',
+                chooser=Chooser.REANCHOR, request_id=None, today_tip=None, today_reason='tip_dead',
                 lineage_tip='sha-n', lineage_owner=newer.item.request.request_id,
             ),
         )]
@@ -211,8 +220,22 @@ class TestBaseChoice:
             shadow.on_base_choice(Chooser.DISPATCH, 'mr-x', anchor, lane.entries, (), MAIN)
         assert lane.rows() == [ShadowRow(
             ShadowSite.BASE_CHOICE, ShadowFinding.NOT_JUDGED, 1000.0,
-            NotJudgedFinding(reason=NotJudgedReason.TRAIN, request_id='mr-x', commit=None),
+            NotJudgedFinding(reason=NotJudgedReason.TRAIN, request_id='mr-x', commit='sha-t'),
         )]
+
+    async def test_each_unjudged_entry_is_its_own_not_judged_row(self, scene: LineageScene) -> None:
+        """The merger's choosers name no request, so the row's commit tells one train from the next."""
+        lane = Lane(entries=[train_entry(scene, 't1', base=MAIN, commit='sha-t1')])
+        shadow = lane.shadow()
+        anchor = RemergeBase(None, RemergeReason.NO_TIP)
+        shadow.on_base_choice(Chooser.OFFER, None, anchor, lane.entries, (), MAIN)
+        lane.entries.append(train_entry(scene, 't2', base=MAIN, commit='sha-t2'))
+        shadow.on_base_choice(Chooser.OFFER, None, anchor, lane.entries, (), MAIN)
+        shadow.on_base_choice(Chooser.OFFER, None, anchor, lane.entries, (), MAIN)
+        assert [row.body for row in lane.rows()] == [
+            NotJudgedFinding(reason=NotJudgedReason.TRAIN, request_id=None, commit='sha-t1'),
+            NotJudgedFinding(reason=NotJudgedReason.TRAIN, request_id=None, commit='sha-t2'),
+        ]
 
 
 @pytest.mark.asyncio
@@ -309,14 +332,25 @@ class TestDeath:
         a = scene.entry('a', base=MAIN, commit='sha-a', verdict=red_facts())
         b = scene.entry('b', base='sha-a', commit='sha-b')
         lane = Lane(entries=[a, b])
-        verdict = EntryVerdict(
-            members=(), passed=False, facts=red_facts(), observation_id=None, tree=None,
-            result=None, owner=a.item.request, origin_is_local=True,
-        )
-        lane.shadow().on_verdict(verdict)
+        lane.shadow().on_verdict(_verdict(a, red_facts()))
         [death] = _death_rows(lane)
         assert (death.dead_commit, death.cause, death.detail) == ('sha-a', DeathCause.RED, 'red')
         assert [d.request_id for d in death.dependents] == [b.item.request.request_id]
+
+    @pytest.mark.parametrize(('kind', 'passed'), [
+        (NoEvidence.TRIVIAL, True), (NoEvidence.TIMED_OUT, False), (NoEvidence.INFRA, False),
+    ])
+    async def test_a_verdict_with_no_evidence_is_no_death(
+        self, scene: LineageScene, kind: NoEvidence, passed: bool,
+    ) -> None:
+        facts = no_evidence_facts(kind)
+        a = scene.entry('a', base=MAIN, commit='sha-a', verdict=facts)
+        b = scene.entry('b', base='sha-a', commit='sha-b')
+        lane = Lane(entries=[a, b])
+        shadow = lane.shadow()
+        shadow.on_verdict(_verdict(a, facts, passed=passed))
+        shadow.on_dispatch(scene.item('x', base='sha-a', commit='sha-x'), MAIN, expected_tip='sha-b')
+        assert lane.rows() == []
 
     async def test_a_withdrawn_link_is_a_death_at_its_callback(self, scene: LineageScene) -> None:
         batch = scene.chained(
@@ -326,7 +360,7 @@ class TestDeath:
         upper = scene.entry('u', base='sha-l2', commit='sha-u', started_at=1200.0)
         lane = Lane(entries=[batch, upper])
         shadow = lane.shadow()
-        shadow.watch_links(batch)
+        shadow.watch_decisions(batch)
         plan = batch.chain_plan
         assert plan is not None
         seen = asyncio.Event()
@@ -341,6 +375,33 @@ class TestDeath:
                 dependents=(DependentRecord(upper.item.request.request_id, 'u', running=True, started_at=1200.0),),
             ),
         )]
+
+    async def test_a_withdrawn_owner_is_a_death_at_its_callback(self, scene: LineageScene) -> None:
+        """An in-flight owner's own request decided mid-verify kills its commits at that moment."""
+        owner = scene.entry('o', base=MAIN, commit='sha-o')
+        upper = scene.entry('u', base='sha-o', commit='sha-u', started_at=1200.0)
+        lane = Lane(entries=[owner, upper])
+        shadow = lane.shadow()
+        shadow.watch_decisions(owner)
+        seen = asyncio.Event()
+        owner.item.request.result.add_done_callback(lambda _f: seen.set())
+        lane.clock = 1500.0
+        owner.item.request.result.cancel()
+        await seen.wait()
+        assert lane.rows() == [ShadowRow(
+            ShadowSite.DEATH, ShadowFinding.DIFFERENCE, 1500.0, DeathDifference(
+                dead_commit='sha-o', cause=DeathCause.OWNER_DECIDED, detail='withdrawn',
+                death_request_id=owner.item.request.request_id,
+                dependents=(DependentRecord(upper.item.request.request_id, 'u', running=True, started_at=1200.0),),
+            ),
+        )]
+
+
+def _verdict(entry: InflightEntry, facts: VerdictFacts, *, passed: bool = False) -> EntryVerdict:
+    return EntryVerdict(
+        members=(), passed=passed, facts=facts, observation_id=None, tree=None,
+        result=None, owner=entry.item.request, origin_is_local=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -389,17 +450,13 @@ class TestFailSoft:
         )
         a = scene.entry('a', base=MAIN, commit='sha-a')
         anchor = RemergeBase(None, RemergeReason.NO_TIP)
-        verdict = EntryVerdict(
-            members=(), passed=False, facts=red_facts(), observation_id=None, tree=None,
-            result=None, owner=a.item.request, origin_is_local=True,
-        )
-        broken.on_base_choice(Chooser.MERGER, None, anchor, [a], (), MAIN)
+        broken.on_base_choice(Chooser.DETECTOR, None, anchor, [a], (), MAIN)
         broken.on_dispatch(a.item, MAIN, expected_tip=MAIN)
         broken.on_ledger_death(('sha-a',))
-        broken.on_verdict(verdict)
+        broken.on_verdict(_verdict(a, red_facts()))
         broken.on_cascade(a, [])
         batch = scene.chained('own', base=MAIN, commit='sha-own', links=[Link('l1', 'sha-l1')])
-        broken.watch_links(batch)
+        broken.watch_decisions(batch)
         plan = batch.chain_plan
         assert plan is not None
         seen = asyncio.Event()
@@ -416,9 +473,14 @@ class TestFailSoft:
             (ShadowSite.DEATH, failure),
         ]
 
-    async def test_an_emit_port_that_raises_is_swallowed(self, scene: LineageScene) -> None:
+    async def test_an_emit_port_that_raises_is_swallowed(
+        self, scene: LineageScene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Neither hook raises; each row it could not write is one warning naming its site."""
         def explode(_task_id: str | None, _data: dict[str, Any]) -> None:
             raise OSError('disk full')
+
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane.lineage_shadow')
 
         a = scene.entry('a', base=MAIN, commit='sha-a')
         lane = Lane(entries=[a, scene.entry('b', base='sha-a', commit='sha-b')])
@@ -430,4 +492,7 @@ class TestFailSoft:
             emit=explode, now=lambda: lane.clock, cap=8,
         )
         broken.on_dispatch(a.item, MAIN, expected_tip=MAIN)
-        assert lane.written == []
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, 'merge_lineage_shadow row at death not written'),
+            (logging.WARNING, 'merge_lineage_shadow row at launch not written'),
+        ]

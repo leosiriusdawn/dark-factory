@@ -19,6 +19,7 @@ from _lineage_scene import (
     LineageScene,
     Link,
     docs_entry,
+    no_evidence_facts,
     pass_facts,
     red_facts,
     resolve,
@@ -26,6 +27,7 @@ from _lineage_scene import (
 )
 from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from shared.merge_evidence import NoEvidence
 
 from orchestrator.config import GitConfig
 from orchestrator.merge_lane import contained_entries, remerge_base, tested_tree
@@ -179,6 +181,28 @@ class TestRedDeaths:
         lineage = _lineage([green, running, cancelled, raised])
         for commit in ('sha-g', 'sha-p', 'sha-c', 'sha-x'):
             assert _landable(lineage, commit), commit
+
+    async def test_a_trivial_pass_is_landable(self, scene: LineageScene) -> None:
+        """verify.py's trivial pass publishes Evidence.NONE/TRIVIAL; it passed, so nothing died."""
+        trivial = scene.chained(
+            't', base=MAIN, commit='sha-t', links=[Link('l1', 'sha-l1')],
+            verdict=no_evidence_facts(NoEvidence.TRIVIAL),
+        )
+        upper = scene.entry('u', base='sha-l1', commit='sha-u')
+        lineage = _lineage([trivial, upper])
+        for commit in ('sha-t', 'sha-l1', 'sha-u'):
+            assert lineage.landable(commit) == Landability(Verdict.LANDABLE), commit
+        assert lineage.deaths() == {}
+
+    @pytest.mark.parametrize('kind', [NoEvidence.TIMED_OUT, NoEvidence.INFRA, NoEvidence.SKIPPED])
+    async def test_a_verify_with_no_evidence_is_not_a_red_death(
+        self, scene: LineageScene, kind: NoEvidence,
+    ) -> None:
+        """Only Evidence.RED kills: a verdict the lane gives up on reaches the ledger instead."""
+        unknown = scene.entry('n', base=MAIN, commit='sha-n', verdict=no_evidence_facts(kind))
+        lineage = _lineage([unknown])
+        assert _landable(lineage, 'sha-n')
+        assert lineage.deaths() == {}
 
 
 def _batch(scene: LineageScene) -> InflightEntry:
@@ -377,7 +401,7 @@ class TestLiveTip:
         older = scene.entry('o', base=MAIN, commit='sha-o')
         train = train_entry(scene, 't', base='sha-o', commit='sha-t')
         assert _lineage([older, train]).live_tip() == TipJudgement(
-            None, None, NotJudgedReason.TRAIN,
+            None, None, NotJudgedReason.TRAIN, unjudged_base='sha-t',
         )
 
     async def test_a_decided_link_skips_its_entry_for_the_next_older(self, scene: LineageScene) -> None:

@@ -164,7 +164,7 @@ class TestReplayReify20261207:
         # (1) 20:52:39.305: the batch's middle link mr-2200bbdb is abandoned.
         batch, fad = _batch(scene), _fad(scene)
         replay.entries = [batch, fad]
-        replay.shadow.watch_links(batch)
+        replay.shadow.watch_decisions(batch)
         plan = batch.chain_plan
         assert plan is not None
         withdrawn = next(r for r in plan.links if r.request_id == link)
@@ -185,7 +185,8 @@ class TestReplayReify20261207:
         )]
         assert tip == '6005c04b7570b197d6688a47c4351eda0af2d595'
 
-        # (2) 21:38:41: the batch landed, its tip is dead, 6795 re-merged on main.
+        # (2) 21:38:41: the batch landed, its tip is dead, 6795 re-merged on main; the merger's
+        # offer to the fresh dequeue of mr-514bbe87 names no request, as the worker's does.
         killed = _data(_FAD_VOIDED)
         replay.ledger.record(
             killed['dead_link'],
@@ -194,12 +195,12 @@ class TestReplayReify20261207:
         red = _red(scene, verdict=False)
         replay.entries = [fad, red]
         replay.clock = _at(_DEQUEUED_ON_MAIN)
-        dequeued = _data(_DEQUEUED_ON_MAIN)['request_id']
+        assert _data(_DEQUEUED_ON_MAIN)['request_id'] == 'mr-514bbe87'
         anchor = choose_remerge_base('', replay.ledger, replay.entries, permit_available=True)
-        replay.shadow.on_base_choice(Chooser.MERGER, dequeued, anchor, replay.entries, frozenset(), '')
+        replay.shadow.on_base_choice(Chooser.OFFER, None, anchor, replay.entries, frozenset(), '')
         assert replay.take() == [ShadowRow(
             ShadowSite.BASE_CHOICE, ShadowFinding.DIFFERENCE, _at(_DEQUEUED_ON_MAIN), BaseChoiceDifference(
-                chooser=Chooser.MERGER, request_id='mr-514bbe87', today_tip=None,
+                chooser=Chooser.OFFER, request_id=None, today_tip=None,
                 today_reason='tip_dead', lineage_tip=_data(_RED_VERIFY)['merge_sha'],
                 lineage_owner='mr-6582e10a',
             ),

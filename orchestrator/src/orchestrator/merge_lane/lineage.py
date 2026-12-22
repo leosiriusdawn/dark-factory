@@ -18,7 +18,7 @@ from enum import StrEnum
 
 from shared.merge_evidence import Evidence
 
-from orchestrator.merge_lane.contained_entries import built_on_commits
+from orchestrator.merge_lane.contained_entries import LANDED_STATUSES, built_on_commits
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseLedger
 from orchestrator.merge_lane.remerge_base import (
     entry_bases,
@@ -53,7 +53,8 @@ class DeathCause(StrEnum):
 
     #: The INV-3 dead-base ledger holds it, or the lane is about to record it.
     LEDGER = 'ledger'
-    #: The verify of the entry it stands for came back other than PASS.
+    #: The verify of the entry it stands for came back red (Evidence.RED), as every lane reader of red
+    #: reads it; a trivial pass and a verify with no evidence (timed out, infra, skipped) kill nothing.
     RED = 'red'
     #: A reserved chain link at or below it in its tree was decided elsewhere.
     LINK_DECIDED = 'link_decided'
@@ -77,7 +78,13 @@ class Verdict(StrEnum):
 
 @dataclass(frozen=True)
 class Death:
-    """A commit recorded dead: its cause, the cause's detail, and the request that decided it."""
+    """A commit recorded dead: its cause, the cause's detail, and a request.
+
+    *request_id* is the decided link's request for LINK_DECIDED; for every
+    other cause it is the request that owns the dead commit (which for RED and
+    OWNER_DECIDED is also the request that decided it), None for a LEDGER
+    death of a commit no entry or built item owns.
+    """
 
     commit: str
     cause: DeathCause
@@ -107,11 +114,13 @@ _LANDABLE = Landability(Verdict.LANDABLE)
 @dataclass(frozen=True)
 class TipJudgement:
     """The newest landable successor base and the request that owns it; *not_judged* when an
-    unjudged entry was met first.  All three are None when the walk found nothing to stack on."""
+    unjudged entry was met first, with that entry's successor base as *unjudged_base*.  All are
+    None when the walk found nothing to stack on."""
 
     tip: str | None
     owner_request_id: str | None
     not_judged: NotJudgedReason | None
+    unjudged_base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +131,6 @@ class Dependent:
     task_id: str
     running: bool
     started_at: float | None
-_LANDED = frozenset({'done', 'already_merged'})
 
 
 @dataclass(frozen=True)
@@ -208,12 +216,12 @@ def _link_death(entry: InflightEntry, commits: tuple[str, ...]) -> dict[str, Dea
     plan = entry.chain_plan
     if plan is None:
         return {}
-    owner_landed = _decision(entry.item.request.result) in _LANDED
+    owner_landed = _decision(entry.item.request.result) in LANDED_STATUSES
     members = _member_commits(entry)
     earliest: tuple[int, str, str] | None = None
     for link in plan.links:
         detail = _decision(link.result)
-        if detail in _LANDED:
+        if detail in LANDED_STATUSES:
             detail = None if owner_landed else 'landed_elsewhere'
         commit = members.get(link.request_id)
         if detail is None or commit not in commits:
@@ -232,7 +240,7 @@ def _owner_decided(request: MergeRequest, vacated: str | None) -> str | None:
     if vacated is not None:
         return vacated
     decided = _decision(request.result)
-    return decided if decided is not None and decided not in _LANDED else None
+    return decided if decided is not None and decided not in LANDED_STATUSES else None
 
 
 def _entry_deaths(entry: InflightEntry, commits: tuple[str, ...]) -> dict[str, Death]:
@@ -240,7 +248,7 @@ def _entry_deaths(entry: InflightEntry, commits: tuple[str, ...]) -> dict[str, D
     rid = entry.item.request.request_id
     deaths: dict[str, Death] = {}
     facts = entry.verdict_facts
-    if facts is not None and facts.evidence is not Evidence.PASS:
+    if facts is not None and facts.evidence is Evidence.RED:
         for commit in entry_bases(entry):
             deaths[commit] = Death(commit, DeathCause.RED, facts.evidence.value, rid)
     for commit, death in _link_death(entry, commits).items():
@@ -353,7 +361,7 @@ class Lineage:
                 break
             judged = self.landable(base)
             if judged.verdict is Verdict.NOT_JUDGED:
-                return TipJudgement(None, None, judged.not_judged)
+                return TipJudgement(None, None, judged.not_judged, base.strip())
             if judged.verdict is Verdict.LANDABLE:
                 return TipJudgement(base.strip(), entry.item.request.request_id, None)
         return TipJudgement(None, None, None)

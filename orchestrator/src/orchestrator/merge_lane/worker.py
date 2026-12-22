@@ -7271,11 +7271,11 @@ class SpeculativeMergeWorker:
         held = [sha for sha in shas if self._speculation_controller.holds_base(sha)]
         if not held:
             return
-        live_tip = self._newest_live_tip(doomed)
+        live_tip = self._newest_live_tip(Chooser.REANCHOR, doomed)
         for sha in held:
             self._speculation_controller.on_base_invalidated(sha, live_tip)
 
-    def _newest_live_tip(self, doomed: Collection[str] = ()) -> LiveTip | None:
+    def _newest_live_tip(self, chooser: Chooser, doomed: Collection[str] = ()) -> LiveTip | None:
         """The base policy's newest live frontier tip, with its owner, else
         None; *doomed* commits count as dead, and it reads no main
         (plans/merge-lane-policy-prd.md D1 as amended by task 11002)."""
@@ -7283,7 +7283,7 @@ class SpeculativeMergeWorker:
         anchor = choose_remerge_base(
             '', {*self._dead_base_commits, *doomed}, frontier, permit_available=True,
         )
-        self._lineage_shadow.on_base_choice(Chooser.MERGER, None, anchor, frontier, set(doomed), '')
+        self._lineage_shadow.on_base_choice(chooser, None, anchor, frontier, set(doomed), '')
         tip = anchor.tip
         if tip is None:
             return None
@@ -7299,7 +7299,7 @@ class SpeculativeMergeWorker:
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
-            self._newest_live_tip(),
+            self._newest_live_tip(Chooser.OFFER),
         )
 
     def _merger_build_awaiting_dispatch(self) -> LiveTip | None:
@@ -8692,7 +8692,7 @@ class SpeculativeMergeWorker:
         one computation.  The policy, fell-to-main carve-out included, is
         :func:`detect_verify_base_divergence`.
         """
-        live_tip = self._newest_live_tip()
+        live_tip = self._newest_live_tip(Chooser.DETECTOR)
         self._lineage_shadow.on_dispatch(item, main_sha, expected_tip=self.frozen_prefix_tip(main_sha))
         divergence = detect_verify_base_divergence(
             item,
@@ -12604,7 +12604,7 @@ class SpeculativeMergeWorker:
             ItemLifecycleState.VERIFYING, live_obj=entry,
         )
         self._inflight.append(entry)
-        self._lineage_shadow.watch_links(entry)
+        self._lineage_shadow.watch_decisions(entry)
 
         # ── PRD C4 / task 2930 η: serial-lane tripwire (DETECTION ONLY) ──
         # Runs AFTER the append (never before) so no existing transition or

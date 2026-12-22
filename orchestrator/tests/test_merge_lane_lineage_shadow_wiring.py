@@ -4,7 +4,9 @@ A lane whose decisions agree with the lineage judge writes no
 ``merge_lineage_shadow`` row. A head that verifies red while a stacked
 successor's verify runs on it writes one death row naming that successor, at
 the verdict, and the lane's own outcome rows are those it writes without the
-shadow: the successor's verify is still cancelled by the cascade.
+shadow: the successor's verify is still cancelled by the cascade. A head the
+operator cancels mid-verify writes one death row at the cancel, through the
+watch the worker set on the head's own request.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from typing import Any
 
 import pytest
 from _merge_deep_scene import LiveLaneScene, lane_requests, live_lane_scene, running_live_lane
-from _merge_lane_fakes import FakeVerifier, TreeKeyedRemote, hangs_until
+from _merge_lane_fakes import FakeVerifier, TreeKeyedRemote, hangs_until, passes
 from _orch_helpers import wait_responsive
 from _scan_scene import holding, red_on
 
@@ -117,3 +119,47 @@ async def test_a_red_head_with_a_stacked_verify_running_on_it_writes_one_death_r
     )
     assert [row for row in shadow_rows(scene) if row.site is ShadowSite.CASCADE] == []
     assert [row for row in shadow_rows(scene) if row.finding is ShadowFinding.FAILED] == []
+
+
+
+async def test_an_operator_cancel_of_a_verifying_head_is_a_death_row_at_the_cancel(
+    scene: LiveLaneScene,
+) -> None:
+    """H verifies held on the head host; S, stacked on H, verifies locally, held.
+
+    The operator cancels H through the lane. The shadow watches H's own
+    request (it watched it when H entered the frontier), so H's commit dies
+    with cause owner_decided at the cancel, naming S running; the lane's later
+    ledger record of the same commit writes no second row, and S still lands.
+    """
+    reqs = await lane_requests(scene, 'H', 'S')
+    h_entered, release_h = asyncio.Event(), asyncio.Event()
+    s_entered, release_s = asyncio.Event(), asyncio.Event()
+    head_host = TreeKeyedRemote(
+        HEAD_HOST, scene.git_ops.project_root, verdict=lambda _files: passes().result,
+        hold=holding('H'), release=release_h, entered=h_entered,
+    )
+    verifier = FakeVerifier(sequence=[hangs_until(release_s, entered=s_entered)])
+
+    async with running_live_lane(scene, verifier=verifier, remotes=[head_host], speculation_depth=2) as run:
+        run.put(reqs['H'])
+        await wait_responsive(h_entered.wait(), label="H's verify under way on the head host")
+        run.put(reqs['S'])
+        await wait_responsive(s_entered.wait(), label="S's verify under way, stacked on H")
+        assert run.lane.cancel_request(reqs['H'].request_id).cancelled
+        release_h.set()
+        release_s.set()
+        s_outcome = await run.lane_run.outcome(reqs['S'])
+
+    assert s_outcome.status == 'done', s_outcome
+    h_commit = head_host.calls[0]
+    rows = shadow_rows(scene)
+    assert [(row.site, row.finding) for row in rows] == [(ShadowSite.DEATH, ShadowFinding.DIFFERENCE)], rows
+    (death,) = rows
+    assert isinstance(death.body, DeathDifference)
+    assert (death.body.dead_commit, death.body.cause, death.body.detail, death.body.death_request_id) == (
+        h_commit, DeathCause.OWNER_DECIDED, 'withdrawn', reqs['H'].request_id,
+    )
+    assert [(d.request_id, d.task_id, d.running) for d in death.body.dependents] == [
+        (reqs['S'].request_id, 'S', True),
+    ]

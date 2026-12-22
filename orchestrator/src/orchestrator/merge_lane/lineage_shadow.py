@@ -89,11 +89,18 @@ class ShadowFinding(StrEnum):
 
 
 class Chooser(StrEnum):
-    """Which worker wrapper reached choose_remerge_base."""
+    """Which worker decision reached choose_remerge_base."""
 
+    #: A re-merge claimed its base (worker.py::SpeculativeMergeWorker._claim_remerge_base).
     CLAIM = 'claim'
+    #: A dispatch restacked its item (worker.py::SpeculativeMergeWorker._dispatch_anchor).
     DISPATCH = 'dispatch'
-    MERGER = 'merger'
+    #: The live tip offered to the merger for a fresh dequeue.
+    OFFER = 'offer'
+    #: The live tip the merger re-anchors on after a base it holds died.
+    REANCHOR = 'reanchor'
+    #: The live tip the verify-base detector compares a dispatch with.
+    DETECTOR = 'detector'
 
 
 def _opt(row: Mapping[str, Any], key: str, kind: type = str) -> Any:
@@ -133,7 +140,10 @@ class BaseChoiceDifference:
 
 @dataclass(frozen=True)
 class LaunchDifference:
-    """A verify launched on a base the lineage judges dead, and the nearest death below it."""
+    """A verify launched on a base the lineage judges dead, and the nearest death below it.
+
+    *death_request_id* is that death's lineage.py::Death.request_id.
+    """
 
     request_id: str
     task_id: str
@@ -216,7 +226,10 @@ class DependentRecord:
 
 @dataclass(frozen=True)
 class DeathDifference:
-    """A commit died, first seen here, while verifies stood on it: the lane learns of it later or never."""
+    """A commit died, first seen here, while verifies stood on it: the lane learns of it later or never.
+
+    *death_request_id* is that death's lineage.py::Death.request_id.
+    """
 
     dead_commit: str
     cause: DeathCause
@@ -460,13 +473,17 @@ class LineageShadow:
         self._guard(ShadowSite.DEATH, None, lambda: self._deaths(shas))
 
     def on_verdict(self, verdict: EntryVerdict) -> None:
-        """After an entry's verdict was published on it; a pass kills nothing."""
+        """After an entry's verdict was published on it; a pass kills nothing, and only a red one kills."""
         if verdict.passed:
             return
         self._guard(ShadowSite.DEATH, None, lambda: self._deaths(()))
 
-    def watch_links(self, entry: InflightEntry) -> None:
-        """Run the death check when one of *entry*'s undecided reserved links is decided."""
+    def watch_decisions(self, entry: InflightEntry) -> None:
+        """Run the death check when *entry*'s own request, or one of its reserved links, is decided.
+
+        Either decision can kill commits verifies stand on (OWNER_DECIDED,
+        LINK_DECIDED) at a moment no lane hook observes.
+        """
         self._guard(ShadowSite.DEATH, None, lambda: self._watch(entry))
 
     def on_cascade(self, head: InflightEntry, downstream: Sequence[InflightEntry]) -> None:
@@ -478,9 +495,9 @@ class LineageShadow:
     def _watch(self, entry: InflightEntry) -> None:
         plan = entry.chain_plan
         links = () if plan is None else plan.links
-        for link in links:
-            if not link.result.done():
-                link.result.add_done_callback(
+        for request in (entry.item.request, *links):
+            if not request.result.done():
+                request.result.add_done_callback(
                     lambda _f: self._guard(ShadowSite.DEATH, None, lambda: self._deaths(())),
                 )
 
@@ -503,7 +520,7 @@ class LineageShadow:
     ) -> None:
         tip = self._lineage(frontier, main_sha, pending_dead).live_tip()
         if tip.not_judged is not None:
-            self._not_judged(ShadowSite.BASE_CHOICE, None, tip.not_judged, request_id, None)
+            self._not_judged(ShadowSite.BASE_CHOICE, None, tip.not_judged, request_id, tip.unjudged_base)
             return
         lineage_tip = None if tip.tip == main_sha.strip() else tip.tip
         if anchor.reason in self._NOT_COMPARED or anchor.tip == lineage_tip:
@@ -539,7 +556,9 @@ class LineageShadow:
         request = item.request
         tip = lineage.live_tip()
         if tip.not_judged is not None:
-            self._not_judged(ShadowSite.DETECTOR, request.task_id, tip.not_judged, request.request_id, None)
+            self._not_judged(
+                ShadowSite.DETECTOR, request.task_id, tip.not_judged, request.request_id, tip.unjudged_base,
+            )
             return
         lineage_tip = tip.tip or main
         if lineage_tip == expected:
