@@ -5017,22 +5017,40 @@ def _merge_metadata(
         ) from err
     if not isinstance(old, dict):
         return incoming
+    return json.dumps(
+        merged_metadata(old, new, mode='merge' if mode == 'merge' else 'additive', task_id=task_ref)
+    )
+
+
+def merged_metadata(
+    old: Mapping[str, Any],
+    new: Mapping[str, Any],
+    *,
+    mode: MetadataMode,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """The metadata a write of *new* under *mode* leaves over the stored *old*: the one home of the mode rule.
+
+    ``replace`` is *new*; ``merge`` is shallow last-write-wins; ``additive`` is
+    the recursive :func:`_merge_values` union, with the legacy ``memory_hints``
+    list shape normalised only when both sides carry it, and raises
+    :class:`MetadataTooDeepError` for a collision nested too deeply to recurse.
+    Pure: neither argument is mutated.
+    """
+    if mode == 'replace':
+        return dict(new)
     if mode == 'merge':
-        # Shallow last-write-wins: every supplied key overwrites wholesale.
-        return json.dumps({**old, **new})
-    # mode == 'additive': recursive _merge_values with memory_hints normalization.
-    # Normalize legacy memory_hints list shape on both sides before merging.
-    # Only fires when BOTH sides carry memory_hints — i.e. on the merge collision
-    # path — so a write that omits memory_hints does not silently migrate the
-    # stored legacy shape.
-    if "memory_hints" in old and "memory_hints" in new:
-        old = {**old, "memory_hints": apply_migrations({"memory_hints": old["memory_hints"]})["memory_hints"]}
-        new = {**new, "memory_hints": apply_migrations({"memory_hints": new["memory_hints"]})["memory_hints"]}
+        return {**old, **new}
+    old, new = dict(old), dict(new)
+    if 'memory_hints' in old and 'memory_hints' in new:
+        old['memory_hints'] = apply_migrations({'memory_hints': old['memory_hints']})['memory_hints']
+        new['memory_hints'] = apply_migrations({'memory_hints': new['memory_hints']})['memory_hints']
     try:
         merged = _merge_values(old, new)
     except RecursionError:
-        raise MetadataTooDeepError(task_ref) from None
-    return json.dumps(merged)
+        raise MetadataTooDeepError(task_id) from None
+    assert isinstance(merged, dict)
+    return merged
 
 
 # ── reserved control-flag key stripping (task 2735) ────────────────────

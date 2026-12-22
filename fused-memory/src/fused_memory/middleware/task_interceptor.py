@@ -41,8 +41,14 @@ from shared.followup_items import (
 from shared.git_async import run_git
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.task_metadata import DoneProvenance, ExternalDep
-from shared.task_metadata_wire import MetadataMode, TextMode, WriteModeError, coerce_task_metadata
+from shared.task_metadata import TRIGGER_CHAIN_KEY, DoneProvenance, ExternalDep
+from shared.task_metadata_wire import (
+    METADATA_MODES,
+    MetadataMode,
+    TextMode,
+    WriteModeError,
+    coerce_task_metadata,
+)
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import is_legal_transition
@@ -56,6 +62,7 @@ from fused_memory.backends.defect_records import (
 from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import (
+    merged_metadata,
     status_owned_creation_refusal,
     task_timestamp_now,
 )
@@ -132,6 +139,7 @@ from fused_memory.middleware.curator_zot_duplicate_sweep import (
     sweep_zot_duplicate,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
+from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 from fused_memory.middleware.done_provenance import (
     GitProbeRunner,
     StaleEvidenceMode,
@@ -7021,6 +7029,11 @@ class TaskInterceptor:
                 return err
             if (carried := carry_hold_record(guarded.stored, guarded.payload, replace=guarded.replace)):
                 kwargs = {**kwargs, 'metadata': carried}
+        known_row = before if before is not None else (
+            None if guarded is None else {'metadata': guarded.stored}
+        )
+        if err := await _deterministic_update_refusal(tm, task_id, project_root, kwargs, known_row):
+            return err
         promotion = await judge_update(
             tm, project_root, task_id, before,
             metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
@@ -7966,6 +7979,44 @@ def update_metadata_payload(task_id: str, metadata: object) -> dict[str, Any] | 
     if resolved is None:
         raise MetadataNotAnObjectError.for_payload(metadata, task_id)
     return resolved
+
+
+# The metadata keys deterministic_task_error reads, and the ones whose change re-stats the script.
+_DETERMINISTIC_GUARD_KEYS: frozenset[str] = frozenset(
+    {'task_kind', 'before_done', 'always_escalates', 'milestone', 'recurrence', TRIGGER_CHAIN_KEY}
+)
+_SCRIPT_STAT_KEYS: frozenset[str] = frozenset({'task_kind', 'before_done'})
+
+
+async def _deterministic_update_refusal(
+    tm: TaskBackendProtocol,
+    task_id: str,
+    project_root: str,
+    kwargs: Mapping[str, Any],
+    known_row: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """``deterministic_task_error``'s refusal of the metadata this update leaves behind, or None.
+
+    Runs only when the delta touches a key the guard reads, on the stored row merged with the
+    delta under the call's mode (*known_row* reused when the call already read it). The script is
+    stat'ed only for a ``task_kind`` or ``before_done`` delta. An unreadable stored blob is left
+    to the backend, which refuses a merge into it.
+    """
+    delta = kwargs.get('metadata')
+    mode = kwargs.get('metadata_mode')
+    if not isinstance(delta, dict) or mode not in METADATA_MODES or _DETERMINISTIC_GUARD_KEYS.isdisjoint(delta):
+        return None
+    stored: dict[str, Any] | None = {}
+    if mode != 'replace':
+        row = known_row if known_row is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
+        stored = coerce_task_metadata(row.get('metadata'))
+        if stored is None:
+            return None
+    merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
+    return deterministic_task_error(
+        merged.get('task_kind', 'normal'), merged, project_root,
+        stat_script=not _SCRIPT_STAT_KEYS.isdisjoint(delta),
+    )
 
 
 @dataclasses.dataclass(frozen=True)
