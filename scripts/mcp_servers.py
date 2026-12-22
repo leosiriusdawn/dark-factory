@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar
 
+import _checkout as _checkout
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
 from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession

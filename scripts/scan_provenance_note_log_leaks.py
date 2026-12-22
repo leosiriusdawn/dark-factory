@@ -63,6 +63,7 @@ import re
 import sys
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import (
     SCAN_EXIT_CODE_EPILOG,
     ScanExit,

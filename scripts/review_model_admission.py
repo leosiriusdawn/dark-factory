@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
+import _checkout as _checkout
 from _report_stats import nearest_rank_percentile
 from audit_model_admission import (
     MERGER_ROLE,

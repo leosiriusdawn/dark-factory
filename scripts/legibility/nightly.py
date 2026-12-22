@@ -35,15 +35,8 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import NamedTuple, assert_never
 
-# Self-bootstrap for standalone `python scripts/legibility/nightly.py` runs
-# (and the systemd ExecStart, which invokes this file directly) -- must run
-# BEFORE the `legibility.*` imports below, since a direct script invocation
-# puts only scripts/legibility/ (not scripts/) on sys.path. Skipped under
-# pytest/normal package import: __name__ is 'legibility.nightly'. Mirrors
-# sampling.py/census_trigger.py's identical guard.
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 from legibility import (
     alarm,
     census_trigger,

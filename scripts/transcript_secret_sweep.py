@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Protocol
 
 try:
+    import _checkout as _checkout
     import orchestrator_projects
     import yaml
     from dashboard.config import DashboardConfig

@@ -49,6 +49,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import (
     tasks_db_path,
 )

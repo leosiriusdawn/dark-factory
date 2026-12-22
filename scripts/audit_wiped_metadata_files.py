@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _exit_table import render_exit_table
 
 # The plan-scope decoders and event lens, shared with the census and the repair.

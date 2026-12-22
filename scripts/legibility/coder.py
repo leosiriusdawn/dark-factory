@@ -62,38 +62,13 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would scan cap-banner text using
-# the MAIN checkout's marker list rather than its own. Same reasoning and same
-# form as census.py:74-88 (itself citing tasks 2881/2882/3329), with
-# parents[2] because coder.py sits at the same depth as census.py
-# (scripts/legibility/, not scripts/). Unconditional -- deliberately NOT
-# inside a `__main__` guard -- because the `shared.cap_markers` import it
-# enables is module-level, so it must resolve under pytest and package import
-# too. orchestrator/src is bound the same way, for the code-quality
-# Definition accessor `orchestrator.agents.code_quality` (stdlib-only): under
-# `uv run --project shared` nothing else puts it on sys.path.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-_ORCH_SRC = Path(__file__).resolve().parents[2] / "orchestrator" / "src"
-if str(_ORCH_SRC) not in sys.path:
-    sys.path.insert(0, str(_ORCH_SRC))
-
-# Self-bootstrap for a standalone `python scripts/legibility/coder.py` run --
-# must precede the `legibility.*` import below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/) on sys.path. Skipped
-# under pytest/package import. Mirrors census.py/nightly.py's identical guard.
-if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import yaml  # noqa: E402
-from legibility import codebook as codebook_mod  # noqa: E402  # debt: task 6760
-from legibility import invariants, session_runner  # noqa: E402
-from orchestrator.agents import code_quality  # noqa: E402
-from shared.cap_markers import looks_like_blocking_banner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+import yaml
+from legibility import codebook as codebook_mod
+from legibility import invariants, session_runner
+from orchestrator.agents import code_quality
+from shared.cap_markers import looks_like_blocking_banner
 
 logger = logging.getLogger("legibility.coder")
 

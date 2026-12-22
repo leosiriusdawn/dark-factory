@@ -44,6 +44,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 import mcp_servers
 from _report_stats import parse_instant
 from junit_case_marks import CaseMarks, Unresolved

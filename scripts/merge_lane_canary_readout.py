@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _checkout as _checkout
 import merge_lane_canary as canary
 import merge_lane_throughput as mlt
 from _report_stats import WINDOW_GRAMMAR, parse_window
