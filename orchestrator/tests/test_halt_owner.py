@@ -703,8 +703,9 @@ class TestHaltMergeQueue:
         worker = SpeculativeMergeWorker(git_ops=MagicMock(), queue=asyncio.Queue())
         harness._merge_worker = worker  # type: ignore[assignment]
 
-        # Initially un-halted.
-        assert harness.get_merge_halt_status() == {
+        # Initially un-halted. The schedule entry (task 12427) is test_harness_merge_halt_status.py's.
+        initial = harness.get_merge_halt_status()
+        assert {key: value for key, value in initial.items() if key != 'schedule'} == {
             'wired': True, 'halted': False, 'lane_halted': False,
             'owner_esc_id': None, 'admission_halt': None,
             'lane_halt_kind': None, 'operator_halt': None,

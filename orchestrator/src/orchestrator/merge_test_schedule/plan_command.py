@@ -15,7 +15,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from orchestrator.flake_ledger import FlakeOccurrenceRow, ledger_db_path, read_occurrences
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import FileClass, Mode, RunReason
@@ -33,6 +32,7 @@ from orchestrator.merge_test_schedule.state import (
     read_mode_state,
     read_model_fit,
     read_snapshot,
+    recent_red_rows,
     schedule_db_path,
 )
 from orchestrator.verify_plan import effective_merge_module_configs
@@ -59,7 +59,7 @@ async def _plan_report(config: OrchestratorConfig, tip: str, now: datetime) -> l
         return [*header, _unavailable_line(tree)]
     modules = effective_merge_module_configs(config, list(config.module_configs_or_empty.values()))
     since = now - timedelta(days=schedule.older_red_days)
-    flake_rows = await asyncio.to_thread(_recent_reds, project_root, since)
+    flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
     snapshot = await read_snapshot(
         store, git, flake_rows, tree, 0, modules, frozenset(), False, now, config=schedule,
     )
@@ -81,12 +81,6 @@ def _tree_for_tip(git: GitCli, tip: str) -> TestedTree | ScheduleUnavailable:
         )
     own = TreeMember(request_id=_REQUEST_ID, task_id=_REQUEST_ID, merge_commit=sha, tip=None, own=True)
     return TestedTree(base_commit=root, root_commit=root, members=(own,))
-
-
-def _recent_reds(project_root: Path, since: datetime) -> list[FlakeOccurrenceRow]:
-    """The flake ledger's rows since *since*; none when the project has no runs.db, which is never created."""
-    ledger = ledger_db_path(project_root)
-    return read_occurrences(ledger, since=since.isoformat()) if ledger.exists() else []
 
 
 def _header(configured: Mode, state: ModeState | ScheduleUnavailable) -> list[str]:

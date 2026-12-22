@@ -104,8 +104,23 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        '520097e371c01f7432699ae80ba110d61743eee8d5f8fe39d06701c06cc7b68e'
+        'dee8d69d23f7b451e6dde79f79a113720f9bcb1f44dc9b34bbc4ec0f2563afde'
     )
+
+
+def test_the_schedule_wire_classes_are_wire_classes():
+    from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+
+    assert {WireSelection, ScheduleReport} <= set(wire_classes())
+
+
+def test_the_schedule_dispatch_record_is_off_wire_and_its_report_on_wire():
+    from orchestrator.verify import VerifyResult
+
+    shipped = {f.name for f in wire_fields(VerifyResult)}
+    assert {'schedule_report', 'schedule_dispatch'} <= {f.name for f in dataclasses.fields(VerifyResult)}
+    assert 'schedule_report' in shipped
+    assert 'schedule_dispatch' not in shipped
 
 
 def _one_class(name: str, *fields_: tuple[str, object] | tuple[str, object, object]) -> type:

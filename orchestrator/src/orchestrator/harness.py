@@ -273,6 +273,7 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
 from orchestrator.merge_rejoin import pending_stamps
+from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -20206,7 +20207,7 @@ class Harness:
     def get_merge_halt_status(self) -> dict[str, Any]:
         """Inspect the merge queue's halt state for operator tooling.
 
-        Unwired: ``{'wired': False}``. Wired, seven keys (tasks 6451, 4838):
+        Unwired: ``{'wired': False}``. Wired, eight keys (tasks 6451, 4838, 12427):
         ``halted`` is true while either halt holds new merges, the lane halt
         or the restart drain's admission halt; ``lane_halted`` is the lane
         halt alone, the one :meth:`force_unhalt_merge_queue` lifts;
@@ -20216,7 +20217,9 @@ class Harness:
         ``'operator'`` or ``'unowned'`` (None when it is not:
         ``orchestrator/src/orchestrator/merge_lane/halt.py::HaltKind``);
         ``operator_halt`` is the operator halt's ``{reason, holder,
-        since_ts}``, or None.
+        since_ts}``, or None;
+        ``schedule`` is the rotating merge test schedule's status, from
+        ``merge_test_schedule/record.py::schedule_status`` (task 12427).
         """
         worker = self._merge_worker
         if worker is None:
@@ -20229,6 +20232,9 @@ class Harness:
             'admission_halt': _halt_record_wire(worker.admission_halt),
             'lane_halt_kind': None if (kind := worker.lane_halt_kind) is None else kind.value,
             'operator_halt': _halt_record_wire(worker.operator_halt_record),
+            'schedule': schedule_record.schedule_status(
+                self.config, schedule_record.newest_schedule_row(self.event_store),
+            ),
         }
 
     def task_runtime_snapshot(self) -> list[TaskRuntimeState]:

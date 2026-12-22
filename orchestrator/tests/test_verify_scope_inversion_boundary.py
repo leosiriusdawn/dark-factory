@@ -141,9 +141,9 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, MergeOutcome
 from orchestrator.verify import (
     VerifyResult,
     _mc_attr_for_run_or_none,
+    main_probe_verdict,
     run_scoped_verification,
     seed_main_baseline,
-    verify_failure_is_preexisting_on_main,
 )
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_cmd import render
@@ -859,7 +859,7 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
     reports is already in the baseline. TWO separate merges against the
     SAME main SHA must BOTH route MAIN_HEALTH_RED (the branch is never
     charged). The REAL classification entry point
-    (``verify_failure_is_preexisting_on_main``) — wrapped, not replaced, so
+    (``main_probe_verdict``) — wrapped, not replaced, so
     its real logic genuinely runs — is expected to be invoked ONCE PER
     MERGE (twice total): that entry point is not itself the cache. The
     actual cache-hit guarantee (μ B2) lives one layer inside, in
@@ -881,9 +881,9 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
         # worktree the μ B2 baseline cache is supposed to make unnecessary —
         # can be inspected once, after both merges, below.
         shared_git_ops = _make_git_ops(tmp_path)
-        probe_spy = AsyncMock(wraps=verify_failure_is_preexisting_on_main)
+        probe_spy = AsyncMock(wraps=main_probe_verdict)
         with patch(
-            'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
             new=probe_spy,
         ):
             outcome1 = await _drive_merge_gate(

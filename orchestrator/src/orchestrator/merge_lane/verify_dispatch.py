@@ -298,6 +298,7 @@ class VerifyDispatcher:
             escalation_queue=lane_context.escalation_queue,
             retry_budgets=lane_context.retry_budgets,
             post_merge_verify=lambda *args, **kwargs: self.post_merge_verify(*args, **kwargs),
+            live_trees=lambda: self._frontier.live_trees(),
         )
 
     def note_chain_invalidated(self) -> None:
