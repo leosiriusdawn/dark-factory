@@ -13,7 +13,6 @@ import dataclasses
 import json
 import logging
 import sqlite3
-from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
+from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
     FileClass,
     Mode,
@@ -438,25 +438,6 @@ def _helper_changed_modules(changed: frozenset[str], module_configs: Sequence[Mo
     return frozenset(module for module in (owning_module(path, prefixes) for path in helpers) if module is not None)
 
 
-def _red_candidates(test_id: str, enumerated: frozenset[str], by_suffix: Mapping[str, frozenset[str]]) -> frozenset[str]:
-    """Every enumerated file a flake-ledger test id can name; an ambiguous id names them all."""
-    parts = test_id.split('::')
-    if len(parts) >= 2 and not parts[0].endswith('.py') and parts[1].endswith('.py'):
-        module = parts[0].strip('/')
-        qualified = parts[1] if module in ('', '.') else f'{module}/{parts[1]}'
-        return frozenset({qualified}) & enumerated
-    return by_suffix.get(parts[0], frozenset())
-
-
-def _suffix_index(enumeration: Sequence[str]) -> dict[str, frozenset[str]]:
-    index: defaultdict[str, set[str]] = defaultdict(set)
-    for path in enumeration:
-        segments = path.split('/')
-        for start in range(len(segments)):
-            index['/'.join(segments[start:])].add(path)
-    return {suffix: frozenset(paths) for suffix, paths in index.items()}
-
-
 def _observed_at(row: FlakeOccurrenceRow) -> datetime | None:
     try:
         observed = datetime.fromisoformat(row.observed_at)
@@ -472,14 +453,13 @@ def _last_red_at(
     unheated_since: Mapping[str, datetime],
 ) -> dict[str, datetime]:
     """The newest isolation red of each file; a file's reds at or after its unheated would-leak do not count."""
-    enumerated = frozenset(enumeration)
-    by_suffix = _suffix_index(enumeration)
+    index = LedgerIdIndex(enumeration)
     newest: dict[str, datetime] = {}
     for row in flake_rows:
         observed = _observed_at(row) if row.verdict == FlakeVerdict.fails_in_isolation else None
         if observed is None:
             continue
-        for path in _red_candidates(row.test_id, enumerated, by_suffix):
+        for path in index.files_of(row.test_id):
             if path in unheated_since and observed >= unheated_since[path]:
                 continue
             if path not in newest or observed > newest[path]:
