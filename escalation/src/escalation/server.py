@@ -1769,7 +1769,7 @@ def create_server(
           'persist_check', 'level'}`` when the post-write re-read could not
           confirm the write, so the filer keeps driving its blocked task rather
           than standing down; see
-          ``escalation/src/escalation/dedupe.py::attach_or_submit``, which
+          ``escalation/src/escalation/dedupe.py::submit_or_dedupe``, which
           produces it, and through it
           ``queue.py::observed_submit_response`` (task 5368).  Local to THIS
           function: the L2 branch above never consults the dedupe gate, so an
