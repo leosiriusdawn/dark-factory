@@ -325,3 +325,43 @@ class TestStaleL0SurfaceRecord:
         assert second.id not in records[0].detail
         assert second.id in records[1].detail
         assert first.id not in records[1].detail
+
+
+class _FirstL1SubmitFails(EscalationQueue):
+    """Raises on the first level-1 record it is given; delegates otherwise."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self._failed = False
+
+    def submit(self, escalation: Escalation) -> str:
+        if escalation.level == 1 and not self._failed:
+            self._failed = True
+            raise OSError('disk full')
+        return super().submit(escalation)
+
+
+class TestStaleL0SurfaceRecordFailure:
+    def test_a_failed_filing_is_retried_on_the_next_pass(
+        self, tmp_path: Path, queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        esc = _submit(queue, '5189')
+        failing = _FirstL1SubmitFails(tmp_path / 'escalations')
+        sweep = StaleL0SurfaceSweep()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.stale_l0_strands'):
+            _run(sweep, failing, event_store=None)
+
+        assert _surface_l1s(queue) == []
+        assert any(
+            r.name == 'orchestrator.stale_l0_strands'
+            and r.levelno == logging.WARNING
+            and r.exc_info is not None
+            and esc.id in r.getMessage()
+            for r in caplog.records
+        )
+
+        _run(sweep, failing, event_store=None)
+
+        (record,) = _surface_l1s(queue)
+        assert _strand_line(esc, attended=True) in record.detail
