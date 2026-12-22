@@ -293,15 +293,32 @@ def test_a_replace_repair_adds_no_files_key() -> None:
     assert repaired == {'metadata': {'x_note': 1}, 'metadata_mode': 'replace'}
 
 
-@pytest.mark.parametrize(
-    ('metadata_mode', 'names'),
-    [(None, 'moves'), ('additive', 'moves'), ('merge', 'stored'), ('replace', 'drops')],
-)
-def test_each_mode_s_hint_says_what_its_repair_does(metadata_mode: str | None, names: str) -> None:
+@pytest.mark.parametrize('metadata_mode', [None, 'additive', 'merge', 'replace'])
+def test_every_mode_s_hint_names_metadata_files_and_is_the_message(metadata_mode: str | None) -> None:
     with pytest.raises(FilesToModifyRetiredError) as refused:
         refuse_retired_files_key({'files_to_modify': ['b.py']}, metadata_mode=metadata_mode)
 
     hint = refused.value.to_error_dict()['hint']
     assert 'metadata.files' in hint
-    assert names in hint
     assert hint in str(refused.value)
+
+
+def _hint(incoming: dict[str, Any], **repair: Any) -> str:
+    with pytest.raises(FilesToModifyRetiredError) as refused:
+        refuse_retired_files_key(incoming, **repair)
+    return refused.value.to_error_dict()['hint']
+
+
+def test_each_repair_shape_gets_its_own_hint() -> None:
+    """Every repair that moves the paths onto the incoming files shares one hint; the other two differ."""
+    stored = {'stored_files': ('a.py',)}
+    submit = _hint({'files_to_modify': ['b.py']})
+    additive = _hint({'files_to_modify': ['b.py']}, metadata_mode='additive', **stored)
+    merge_sending_files = _hint(
+        {'files': ['c.py'], 'files_to_modify': ['b.py']}, metadata_mode='merge', **stored,
+    )
+    merge = _hint({'files_to_modify': ['b.py']}, metadata_mode='merge', **stored)
+    replace = _hint({'files_to_modify': ['b.py']}, metadata_mode='replace', **stored)
+
+    assert submit == additive == merge_sending_files
+    assert len({submit, merge, replace}) == 3
