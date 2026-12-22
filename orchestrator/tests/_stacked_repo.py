@@ -334,12 +334,8 @@ async def build_merged_main_scene(
     root = git_ops.project_root
     s_wt = await add_worktree(git_ops, 'S', 'main')
     s_tip = await commit_files(s_wt, {S_FILE: 's\n'}, 's1: write s.txt')
-    built = await build_base(
-        _run, root, main='main', tips=[BaseTip(BaseEdge('S', s_tip, EdgeKind.LOCK), 0.0)],
-    )
-    if not isinstance(built, BuiltBase):
-        raise SceneGitError(f'the base on S did not build: {built}')
-    n_wt = await create_stacked_worktree(git_ops, 'N', built.commit)
+    base = await build_base_on_main(git_ops, BaseEdge('S', s_tip, EdgeKind.LOCK))
+    n_wt = await create_stacked_worktree(git_ops, 'N', base)
     await commit_files(n_wt, {G_FILE: 'n\n'}, 'n1: write g.txt')
 
     async def land_s() -> None:
@@ -353,7 +349,7 @@ async def build_merged_main_scene(
         await land_s()
     n_tip = await commit_files(n_wt, {H_FILE: 'h\n'}, 'n2: write h.txt')
     return MergedMainScene(
-        git_ops=git_ops, base=built.commit, s_tip=s_tip, merged_main=merged_main, n_tip=n_tip,
+        git_ops=git_ops, base=base, s_tip=s_tip, merged_main=merged_main, n_tip=n_tip,
     )
 
 

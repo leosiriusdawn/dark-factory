@@ -678,7 +678,7 @@ class TestCarryEvidenceOfAnEdgeThatLandedRebased:
         self, rebased_scene: RebasedEdgeScene,
     ) -> None:
         scene = rebased_scene
-        assert not await _is_ancestor(scene, scene.r_tip, scene.merged_main)
+        assert await scene.git_ops.is_ancestor_checked(scene.r_tip, scene.merged_main) is False
 
         evidence = await _rebased_evidence(
             scene.n_worktree, scene.ledger, {'R': scene.r_landing},
@@ -742,13 +742,7 @@ class TestCarryEvidenceOfAnEdgeThatLandedRebased:
         assert evidence.kind is CarryEvidenceKind.REJECTED
         assert 'task R' in evidence.detail
         assert scene.r_tip in evidence.detail
-
-
-async def _is_ancestor(scene: RebasedEdgeScene, ancestor: str, descendant: str) -> bool:
-    rc, _, _ = await _run(
-        ['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=scene.root,
-    )
-    return rc == 0
+        assert 'only merges are off it' in evidence.detail
 
 
 async def _carry(

@@ -761,6 +761,7 @@ class TestACarryOverAnEdgeThatLandedRebased:
         assert 'merged main' in verdict.reason
         assert 'task R' in verdict.reason
         assert r_edge.tip in verdict.reason
+        assert 'no landing of task R is recorded' in verdict.reason
         assert await scene.tip(N) == n_tip
         assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
         assert _settled_rows(scene) == []

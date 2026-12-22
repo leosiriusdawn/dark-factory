@@ -956,6 +956,20 @@ class TestReadCherry:
         with pytest.raises(GitReadError):
             await read_cherry(_run, stacked.repo, upstream='main', head='refs/heads/no-such')
 
+    @pytest.mark.parametrize('bad', [f'? {"b" * 40}', '-', f'+{"b" * 40}'])
+    async def test_a_line_it_cannot_parse_raises_naming_it(self, tmp_path: Path, bad: str) -> None:
+        """A misparse is never read as containment: one line that is not
+        ``- <sha>`` or ``+ <sha>`` refuses the whole read, even after a good one."""
+
+        async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            assert cmd == ['git', 'cherry', 'main', 'x-tip']
+            return 0, f'- {"a" * 40}\n{bad}\n', ''
+
+        with pytest.raises(GitReadError) as raised:
+            await read_cherry(run, tmp_path, upstream='main', head='x-tip')
+
+        assert f'unexpected line {bad!r}' in str(raised.value)
+
 
 # ---------------------------------------------------------------------------
 # base_owners

@@ -246,13 +246,7 @@ class SettleScene:
         merge_sha = await commit_files(
             self.root, {own_file(task_id): f'{task_id} as landed\n'}, f'land task/{task_id} changed',
         )
-        self.store.emit(
-            EventType.merge_finalized, task_id=task_id,
-            data={
-                'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': state,
-                'merge_sha': merge_sha if state == 'done' else None,
-            },
-        )
+        self.record_landing(task_id, state=state, merge_sha=merge_sha if state == 'done' else None)
         return merge_sha
 
     async def land_rebased(self, task_id: str, *, with_row: bool = True) -> str:
@@ -272,14 +266,18 @@ class SettleScene:
         await git(self.root, 'merge', '--no-ff', '-m', f'Merge task/{task_id} into main', f'task/{task_id}')
         merge_sha = await self.main()
         if with_row:
-            self.store.emit(
-                EventType.merge_finalized, task_id=task_id,
-                data={
-                    'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': 'done',
-                    'merge_sha': merge_sha,
-                },
-            )
+            self.record_landing(task_id, state='done', merge_sha=merge_sha)
         return merge_sha
+
+    def record_landing(self, task_id: str, *, state: str, merge_sha: str | None) -> None:
+        """Write the lane's merge_finalized row for *task_id*, naming *merge_sha*."""
+        self.store.emit(
+            EventType.merge_finalized, task_id=task_id,
+            data={
+                'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': state,
+                'merge_sha': merge_sha,
+            },
+        )
 
     def reopen(self, task_id: str) -> None:
         """*task_id*'s request was answered failed: its attempt works again."""
