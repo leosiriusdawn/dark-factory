@@ -166,6 +166,20 @@ def test_a_merge_attempt_whose_data_is_not_an_object_names_the_row(tmp_path, pay
     assert "events row 1:" in str(excinfo.value)
 
 
+def test_a_merge_attempt_whose_timestamp_carries_no_offset_names_the_row(tmp_path):
+    """A merge attempt's instant is compared with aware bounds, so a naive one is refused."""
+    db = _db(tmp_path, [
+        {"event_type": _ATTEMPT, "timestamp": _at(0), "data": {"outcome": "done"}},
+        {"event_type": _ATTEMPT, "timestamp": "2026-03-02T12:00:00", "data": {"outcome": "done"}},
+    ])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, merge_attempts_in_window(since=_SINCE))
+
+    assert "events row 2:" in str(excinfo.value)
+    assert "'2026-03-02T12:00:00'" in str(excinfo.value)
+
+
 def test_merge_attempts_in_window_refuses_a_naive_since():
     naive = datetime(2026, 3, 1, 12)
 

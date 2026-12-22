@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from typing import TypeVar
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiosqlite
 import httpx
@@ -133,6 +133,7 @@ from dashboard.data.merge_queue import (  # noqa: E402
     chains_in_window,
     enrich_merges_with_titles,
     landing_rate,
+    merge_attempt_window,
     merge_attempts,
     merge_task_refs,
     queue_depth_timeseries,
@@ -1177,19 +1178,9 @@ class TestRecentMerges:
         with pytest.raises(ValueError):
             await recent_merges(empty_merge_events_store, limit=limit, hours=24)
 
-    @pytest.mark.xfail(
-        reason=(
-            "Known limitation: SQLite uses lexicographic string comparison for "
-            "the 'timestamp >= ?' filter.  A timestamp stored with a large "
-            "positive offset (e.g. +14:00) can appear after the UTC cutoff "
-            "string even though its UTC-equivalent is before the cutoff.  "
-            "Correct fix: normalise timestamps to UTC on write."
-        ),
-        strict=False,
-    )
     @pytest.mark.asyncio
-    async def test_recent_merges_sql_string_comparison_tz_limitation(self, merge_events_db):
-        """Non-UTC offsets can bypass the SQL hours-window filter (known limitation).
+    async def test_recent_merges_excludes_a_positive_offset_row_from_before_the_window(self, merge_events_db):
+        """A non-UTC offset that passes the SQL text filter is still outside the window.
 
         The ``timestamp >= ?`` clause the read model's window builds compares
         stored timestamp strings against
@@ -1203,12 +1194,11 @@ class TestRecentMerges:
             now        = T
             cutoff     = T - 1h  →  stored as  '...T(h-1):MM:SS+00:00'
             event (UTC) = T - 3h  →  stored as  '...(next day)T01:MM:SS+14:00'
-            SQLite: next-day string > today string  →  INCLUDED  (wrong)
+            SQLite: next-day string > today string  →  passes the text filter
             Correct:    T-3h < T-1h                →  EXCLUDED
 
-        This test asserts the *correct* behaviour (0 results) and is marked
-        ``xfail`` because the current implementation will include the event.
-        When the underlying limitation is fixed this test will pass.
+        The recent table is a projection of merge_attempt_window's read, which
+        keeps the window's rows by their parsed instant, so the row is excluded.
         """
         now = datetime.now(UTC)
         event_utc = now - timedelta(hours=3)  # 3 h before now → before 1-h cutoff
@@ -1229,13 +1219,11 @@ class TestRecentMerges:
             result = await recent_merges(db, limit=20, hours=1, now=now)
 
         # The event is 3 h old in UTC — well outside the 1-h window.
-        # With correct UTC comparison it should not appear; with string
-        # comparison it is incorrectly included.
         assert len(result['rows']) == 0, (
             f"Event stored as '{ts_non_utc}' (= event_utc {event_utc.isoformat()}) "
-            "was included by the 1-hour filter despite being 3 h before the cutoff. "
-            "This is the known SQLite string-comparison limitation."
+            "was included by the 1-hour filter despite being 3 h before the cutoff."
         )
+        assert result['total'].value == 0
 
     @pytest.mark.asyncio
     async def test_hours_window_excludes_old_events(self, merge_events_db):
@@ -1898,7 +1886,7 @@ class TestBuildPerProjectMergeQueue:
         counter = [0]        # mutable via list to allow mutation in closure
         max_in_flight = [0]
 
-        async def fake_merge_attempts(db, *, hours=24, now=None):
+        async def fake_merge_attempt_window(db, *, hours=24, now=None):
             counter[0] += 1
             if counter[0] > max_in_flight[0]:
                 max_in_flight[0] = counter[0]
@@ -1906,7 +1894,7 @@ class TestBuildPerProjectMergeQueue:
                 all_entered.set()
             await release.wait()
             counter[0] -= 1
-            return await merge_attempts(_unopened(), hours=hours, now=now)
+            return await merge_attempt_window(_unopened(), hours=hours, now=now)
 
         async with (
             aiosqlite.connect(str(db_paths[0])) as c0,
@@ -1922,8 +1910,8 @@ class TestBuildPerProjectMergeQueue:
             ]
 
             with patch(
-                'dashboard.data.merge_queue.merge_attempts',
-                new=fake_merge_attempts,
+                'dashboard.data.merge_queue.merge_attempt_window',
+                new=fake_merge_attempt_window,
             ):
                 task = asyncio.create_task(
                     build_per_project_merge_queue(
@@ -2016,9 +2004,9 @@ class TestBuildPerProjectMergeQueue:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg, field, sibling', [
-        ('recent_merges', 'recent_total', 'chains'),
-        ('queue_depth_timeseries', 'depth_timeseries', 'chains'),
-        ('merge_attempts', 'attempts', 'chains'),
+        ('recent_of', 'recent_total', 'attempts'),
+        ('depth_of', 'depth_timeseries', 'attempts'),
+        ('attempts_of', 'attempts', 'depth_timeseries'),
         ('train_throughput_stats', 'train_throughput', 'recent_total'),
         ('landing_rate', 'landing_rate', 'recent_total'),
         ('chains_in_window', 'chains', 'recent_total'),
@@ -2030,11 +2018,12 @@ class TestBuildPerProjectMergeQueue:
         now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
         db_path = _make_db(tmp_path, 'raising.db', [])
 
+        mock = AsyncMock if asyncio.iscoroutinefunction(getattr(merge_queue, leg)) else Mock
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             with patch(
                 f'dashboard.data.merge_queue.{leg}',
-                new=AsyncMock(side_effect=RuntimeError('boom')),
+                new=mock(side_effect=RuntimeError('boom')),
             ):
                 result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
 
@@ -2045,6 +2034,62 @@ class TestBuildPerProjectMergeQueue:
         assert project[sibling].state is DatumState.FRESH
         for served in (field, sibling):
             validate_datum(project[served], now)
+
+    @pytest.mark.asyncio
+    async def test_the_merge_attempt_read_serves_its_three_projections_once(self, tmp_path):
+        """Depth, the outcome chart and the recent table are one read of the window (decision 8)."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        db_path = _make_db(tmp_path, 'once.db', [
+            {
+                'event_type': 'merge_attempt', 'timestamp': now - timedelta(minutes=5),
+                'task_id': '7', 'run_id': 'run-7', 'data': {'outcome': 'done'}, 'duration_ms': 100,
+            },
+        ])
+        built = []
+        constructor = merge_queue.merge_attempts_in_window
+
+        def counted(**window):
+            built.append(window)
+            return constructor(**window)
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            with patch('dashboard.data.merge_queue.merge_attempts_in_window', new=counted):
+                result = await build_per_project_merge_queue(
+                    [ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now,
+                )
+
+        project = result['/tmp/P']
+        assert len(built) == 1, built
+        assert sum(fresh_read(project['depth_timeseries'], now)['values']) == 1
+        assert fresh_read(project['attempts'], now).outcomes == {'done': 1}
+        assert [row['task_id'] for row in project['recent']] == ['7']
+        assert fresh_read(project['recent_total'], now) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_raising_merge_attempt_read_is_a_hole_in_its_three_projections(self, tmp_path):
+        """The one read behind depth, attempts and recent fails all three; the other legs stay measured."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        now = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
+        db_path = _make_db(tmp_path, 'raising-window.db', [])
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            with patch(
+                'dashboard.data.merge_queue.merge_attempt_window',
+                new=AsyncMock(side_effect=RuntimeError('boom')),
+            ):
+                result = await build_per_project_merge_queue([ProjectRunsDb('/tmp/P', conn, db_path)], hours=24, now=now)
+
+        project = result['/tmp/P']
+        assert project['recent'] == []
+        for field in ('depth_timeseries', 'attempts', 'recent_total'):
+            assert_unread(project[field], now, '/tmp/P', 'RuntimeError: boom')
+        for sibling in ('chains', 'train_throughput', 'landing_rate'):
+            fresh_read(project[sibling], now)
 
     @pytest.mark.asyncio
     async def test_the_whole_project_fallback_serves_unknown(self, tmp_path):
@@ -2138,7 +2183,7 @@ class TestBuildPerProjectMergeQueue:
         async with aiosqlite.connect(str(db_path)) as conn:
             conn.row_factory = aiosqlite.Row
             with patch(
-                'dashboard.data.merge_queue.queue_depth_timeseries',
+                'dashboard.data.merge_queue.merge_attempt_window',
                 side_effect=_raise_cancelled,
             ), pytest.raises(asyncio.CancelledError):
                 await build_per_project_merge_queue(

@@ -20,8 +20,9 @@ no SQL text of its own.
 
 The malformed-row rule, stated once: a row the producer could not have
 written is named, never skipped. A payload that is not a JSON object, a
-``merge_attempt`` with no outcome string, and a ``train_merged`` whose
-``member_task_ids`` is present but not a list each raise
+``merge_attempt`` with no outcome string or whose timestamp carries no
+offset, and a ``train_merged`` whose ``member_task_ids`` is present but not
+a list each raise
 :class:`~shared.runs_read.events.MalformedEventRow` naming ``events row <id>``.
 A skipped row would be silent; a named one is loud (INV-4).
 
@@ -127,6 +128,12 @@ def _over_events(
 
 
 def _merge_attempt(event: EventRow) -> MergeAttemptRow:
+    if event.timestamp.utcoffset() is None:
+        raise MalformedEventRow(
+            f"events row {event.id}: merge_attempt timestamp "
+            f"{event.timestamp.isoformat()!r} carries no offset, but the producer "
+            "always writes one"
+        )
     outcome = event.data.get('outcome')
     if not isinstance(outcome, str):
         raise MalformedEventRow(

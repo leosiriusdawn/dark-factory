@@ -391,7 +391,36 @@ async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_a
     assert "no such table" in result.reason
 
 
+def _on_the_loop(rows) -> bool:
+    """A decode that answers whether it ran on a thread running an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+_WHERE_DECODED = RunsQuery(sql="SELECT a FROM t", params=(), decode=_on_the_loop)
+
+
+async def test_read_runs_db_async_on_a_pooled_connection_decodes_off_the_event_loop(tmp_path):
+    """A large window's decode must not stall the caller's loop."""
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        result = await read_runs_db_async(conn, _WHERE_DECODED, path=db)
+
+    assert result == Read(False)
+
+
 # --- run_query_async on a caller's aiosqlite connection ----------------------
+
+
+async def test_run_query_async_decodes_off_the_event_loop(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        assert await run_query_async(conn, _WHERE_DECODED) is False
 
 
 async def test_run_query_async_returns_the_decoded_value(tmp_path):

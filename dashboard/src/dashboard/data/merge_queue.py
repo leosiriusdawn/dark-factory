@@ -240,8 +240,82 @@ def _align_bucket(t: datetime, bucket_min: int) -> datetime:
 
 
 # ---------------------------------------------------------------------------
+# 0. The merge-attempt window: one read behind depth, outcomes and recent
+# ---------------------------------------------------------------------------
+
+def _depth_buckets(hours: int, now: datetime) -> tuple[int, datetime, datetime]:
+    """The depth series' bucket width in minutes, its first bucket's start and its last's."""
+    bucket_min = _bucket_minutes_for_window(hours)
+    return (
+        bucket_min,
+        _align_bucket(now - timedelta(hours=hours), bucket_min),
+        _align_bucket(now, bucket_min),
+    )
+
+
+async def merge_attempt_window(
+    store: ProjectRunsDb,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[list[MergeAttemptRow]]:
+    """Every merge attempt from the depth series' first bucket start on, in id order, read ONCE.
+
+    The first bucket starts at or before ``now - hours``, so this one read
+    serves every merge-attempt leg: :func:`depth_of` projects the depth
+    series, and :func:`attempts_of` and :func:`recent_of` the outcome chart,
+    the latency and the recent table over the rows from ``now - hours`` on.
+    No two of them can see different windows, and the dashboard decodes the
+    window once per project rather than once per leg.
+
+    FRESH at *now* when read. With no runs.db, or when the read fails, the
+    Datum is UNKNOWN with a reason saying which, and so is every projection.
+    """
+    effective_now = resolve_now(now)
+    _, first_bucket, _ = _depth_buckets(hours, effective_now)
+    return await _read_leg(
+        store, merge_attempts_in_window(since=first_bucket), 'merge attempts', effective_now,
+    )
+
+
+def _in_window(rows: list[MergeAttemptRow], *, hours: int, now: datetime) -> list[MergeAttemptRow]:
+    """*rows* stamped at or after ``now - hours``: the attempts the outcome chart and recent table count."""
+    since = now - timedelta(hours=hours)
+    return [row for row in rows if row.timestamp >= since]
+
+
+# ---------------------------------------------------------------------------
 # 1. Queue depth timeseries (adaptive BUCKET_LADDER bins)
 # ---------------------------------------------------------------------------
+
+def depth_of(
+    window: Datum[list[MergeAttemptRow]], *, hours: int, now: datetime,
+) -> Datum[ChartData]:
+    """The depth series of :func:`merge_attempt_window`'s *window*, read for *hours* at *now*.
+
+    See :func:`queue_depth_timeseries` for the series; an unknown window is an
+    unknown series.
+    """
+    bucket_min, cutoff_aligned, now_aligned = _depth_buckets(hours, now)
+    num_buckets = (now_aligned - cutoff_aligned) // timedelta(minutes=bucket_min) + 1
+    labels = [
+        (cutoff_aligned + timedelta(minutes=bucket_min * i)).isoformat()
+        for i in range(num_buckets)
+    ]
+
+    def series(rows: list[MergeAttemptRow]) -> ChartData:
+        counts: dict[str, int] = dict.fromkeys(labels, 0)
+        for row in rows:
+            bucket = _align_bucket(row.timestamp, bucket_min).isoformat()
+            # The window is matched on the stored text, so a row whose offset is
+            # not UTC can pass it from outside the series; it is not counted.
+            if row.timestamp <= now and bucket in counts:
+                counts[bucket] += 1
+        values: list[int | float] = [counts[label] for label in labels]
+        return {'labels': labels, 'values': values}
+
+    return map_datum(window, series)
+
 
 async def queue_depth_timeseries(
     store: ProjectRunsDb,
@@ -280,31 +354,8 @@ async def queue_depth_timeseries(
         saying which: an unread series counted nothing.
     """
     effective_now = resolve_now(now)
-    bucket_min = _bucket_minutes_for_window(hours)
-    # Align both ends to bucket boundaries using epoch-based flooring
-    cutoff_aligned = _align_bucket(effective_now - timedelta(hours=hours), bucket_min)
-    now_aligned = _align_bucket(effective_now, bucket_min)
-    num_buckets = (now_aligned - cutoff_aligned) // timedelta(minutes=bucket_min) + 1
-    labels = [
-        (cutoff_aligned + timedelta(minutes=bucket_min * i)).isoformat()
-        for i in range(num_buckets)
-    ]
-
-    def series(rows: list[MergeAttemptRow]) -> ChartData:
-        counts: dict[str, int] = dict.fromkeys(labels, 0)
-        for row in rows:
-            bucket = _align_bucket(row.timestamp, bucket_min).isoformat()
-            # The window is matched on the stored text, so a row whose offset is
-            # not UTC can pass it from outside the series; it is not counted.
-            if row.timestamp <= effective_now and bucket in counts:
-                counts[bucket] += 1
-        values: list[int | float] = [counts[label] for label in labels]
-        return {'labels': labels, 'values': values}
-
-    read = await _read_leg(
-        store, merge_attempts_in_window(since=cutoff_aligned), 'merge attempts', effective_now,
-    )
-    return map_datum(read, series)
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return depth_of(window, hours=hours, now=effective_now)
 
 # ---------------------------------------------------------------------------
 # 1b. Landing rate — landings/day over the trailing window ending at each point
@@ -456,13 +507,20 @@ def _attempts_record(rows: list[MergeAttemptRow]) -> MergeAttempts:
     return MergeAttempts(outcomes=dict(outcomes), durations=tuple(durations))
 
 
+def attempts_of(
+    window: Datum[list[MergeAttemptRow]], *, hours: int, now: datetime,
+) -> Datum[MergeAttempts]:
+    """The :class:`MergeAttempts` of *window*'s attempts from ``now - hours`` on; unknown stays unknown."""
+    return map_datum(window, lambda rows: _attempts_record(_in_window(rows, hours=hours, now=now)))
+
+
 async def merge_attempts(
     store: ProjectRunsDb,
     *,
     hours: int = 24,
     now: datetime | None = None,
 ) -> Datum[MergeAttempts]:
-    """Read every merge attempt in the window with ONE query.
+    """Every merge attempt in the window, from :func:`merge_attempt_window`'s one read.
 
     Args:
         store: The project's runs.db; its connection None when none is open.
@@ -476,11 +534,8 @@ async def merge_attempts(
         the read fails, the Datum is UNKNOWN with a reason saying which.
     """
     effective_now = resolve_now(now)
-    read = await _read_leg(
-        store, merge_attempts_in_window(since=effective_now - timedelta(hours=hours)),
-        'merge attempts', effective_now,
-    )
-    return map_datum(read, _attempts_record)
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return attempts_of(window, hours=hours, now=effective_now)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +559,21 @@ def _recent_row(row: MergeAttemptRow) -> dict:
     }
 
 
+def recent_of(
+    window: Datum[list[MergeAttemptRow]], *, limit: int, hours: int, now: datetime,
+) -> RecentMerges:
+    """The newest ``limit`` of *window*'s attempts from ``now - hours`` on, plus how many there are.
+
+    See :func:`recent_merges` for the shape. Raises ValueError for a
+    ``limit`` below 1.
+    """
+    if limit < 1:
+        raise ValueError(f'recent_merges limit must be at least 1, got {limit}')
+    in_window = map_datum(window, lambda rows: _in_window(rows, hours=hours, now=now))
+    newest = list(reversed(in_window.value or []))[:limit]
+    return {'rows': [_recent_row(row) for row in newest], 'total': map_datum(in_window, len)}
+
+
 async def recent_merges(
     store: ProjectRunsDb,
     *,
@@ -513,10 +583,11 @@ async def recent_merges(
 ) -> RecentMerges:
     """The newest ``limit`` merge attempts of the window, plus the window's total.
 
-    The rows and ``total`` come from one read of the window, so ``total``
-    counts every attempt in it and ``len(rows) <= total`` holds by
-    construction — no second query can see a different window. Newest is
-    by id: the producer appends, so a later attempt has a higher id.
+    The rows and ``total`` come from :func:`merge_attempt_window`'s one
+    read, so ``total`` counts every attempt in the window and ``len(rows) <=
+    total`` holds by construction — no second query can see a different
+    window. Newest is by id: the producer appends, so a later attempt has a
+    higher id.
 
     Args:
         store: The project's runs.db; its connection None when none is open
@@ -541,12 +612,8 @@ async def recent_merges(
     if limit < 1:
         raise ValueError(f'recent_merges limit must be at least 1, got {limit}')
     effective_now = resolve_now(now)
-    read = await _read_leg(
-        store, merge_attempts_in_window(since=effective_now - timedelta(hours=hours)),
-        'merge attempts', effective_now,
-    )
-    newest = list(reversed(read.value or []))[:limit]
-    return {'rows': [_recent_row(row) for row in newest], 'total': map_datum(read, len)}
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return recent_of(window, limit=limit, hours=hours, now=effective_now)
 
 
 # ---------------------------------------------------------------------------
@@ -844,6 +911,14 @@ def _leg_or_unread(result: _Leg | BaseException, unread: Callable[[str], _Leg], 
     return result
 
 
+def _projected(project: Callable[[], _Leg], unread: Callable[[str], _Leg], label: str) -> _Leg:
+    """``project()``, or — when it raises — its leg's unread reading, as :func:`_leg_or_unread` serves."""
+    try:
+        return project()
+    except Exception as exc:
+        return _leg_or_unread(exc, unread, label)
+
+
 def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
     """A project's per-project entry with every runs.db leg read as *unread*."""
     return {
@@ -876,13 +951,18 @@ async def build_per_project_merge_queue(
     the same ``hours`` window every other leg uses, and ``recent_total`` is
     how many that window holds (see :func:`recent_merges`).
 
+    ``depth_timeseries``, ``attempts`` and ``recent`` with ``recent_total``
+    are projections of ONE :func:`merge_attempt_window` read per project.
+
     ``depth_timeseries``, ``attempts``, ``recent_total``, ``train_throughput``,
     ``landing_rate`` and ``chains`` are Datums: a ``db=None`` project, an
     unreadable store, a leg that raises (a malformed row among them, named in
     the reason), or a project whose whole build fails serves them UNKNOWN
-    with a reason rather than zeros that read as measured. A train-events
-    leg that raises serves no rows. ``landing_rate`` reads the file at the
-    project's ``path``, not through the connection.
+    with a reason rather than zeros that read as measured. A raising
+    merge-attempt read is a hole in all three of its projections; a raising
+    projection, in its own field only. A train-events leg that raises serves
+    no rows. ``landing_rate`` reads the file at the project's ``path``, not
+    through the connection.
 
     Args:
         project_dbs: Each project's runs.db, labelled ``str(root)``.
@@ -914,9 +994,7 @@ async def build_per_project_merge_queue(
         try:
             connection_legs, rate_r = await asyncio.gather(
                 asyncio.gather(
-                    queue_depth_timeseries(project, hours=hours, now=now),
-                    merge_attempts(project, hours=hours, now=now),
-                    recent_merges(project, limit=RECENT_MERGES_CAP, hours=hours, now=now),
+                    merge_attempt_window(project, hours=hours, now=now),
                     recent_train_events(project, hours=hours, now=now),
                     train_throughput_stats(project, hours=hours, now=now),
                     chains_in_window(project, hours=hours, now=now),
@@ -927,12 +1005,21 @@ async def build_per_project_merge_queue(
             )
             if isinstance(connection_legs, BaseException):
                 raise connection_legs
-            depth_r, attempts_r, recent_r, train_r, throughput_r, chains_r = connection_legs
-            depth = _leg_or_unread(depth_r, _unread_leg(pid, 'merge depth'), f'{pid}/depth')
-            attempts = _leg_or_unread(attempts_r, _unread_leg(pid, 'merge attempts'), f'{pid}/attempts')
+            window_r, train_r, throughput_r, chains_r = connection_legs
+            window = _leg_or_unread(
+                window_r, _unread_leg(pid, 'merge attempts'), f'{pid}/merge_attempts',
+            )
+            depth = _projected(
+                lambda: depth_of(window, hours=hours, now=now),
+                _unread_leg(pid, 'merge depth'), f'{pid}/depth',
+            )
+            attempts = _projected(
+                lambda: attempts_of(window, hours=hours, now=now),
+                _unread_leg(pid, 'merge attempts'), f'{pid}/attempts',
+            )
             unread_total = _unread_leg(pid, 'recent merges')
-            recent = _leg_or_unread(
-                recent_r,
+            recent = _projected(
+                lambda: recent_of(window, limit=RECENT_MERGES_CAP, hours=hours, now=now),
                 lambda cause: {'rows': [], 'total': unread_total(cause)},
                 f'{pid}/recent',
             )
