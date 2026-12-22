@@ -2007,6 +2007,95 @@ async def test_curator_combine_refuses_gated_candidate_into_ungated_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'target_metadata',
+    [
+        {'execution_class': 'operational'},
+        {'task_kind': 'normal', 'operational_mode': 'gate'},
+    ],
+    ids=['reify-5376-operational-normal-task', 'dark-factory-2963-stray-gate-mode'],
+)
+async def test_curator_combine_refuses_gated_candidate_into_a_target_dispatch_hands_an_agent(
+    make_curator_interceptor,
+    taskmaster,
+    audit_dir,
+    caplog,
+    target_metadata,
+):
+    """A stored target is a gate only by the C6 rule, so these two are ungated targets.
+
+    Neither declares ``task_kind='deterministic'`` with ``always_escalates is True``
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``), so
+    dispatch hands both to an agent: absorbing a human gate into either would
+    lose it the same way absorbing it into plain agent work does.
+    """
+    _set_target(taskmaster, target_metadata)
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('looks like a dup')),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await _submit_and_resolve(
+            curator_interceptor,
+            '/project',
+            title='Human gate: consolidate the duplicate cluster',
+            metadata=dict(_GATE_CANDIDATE_METADATA),
+        )
+
+    assert result == {'id': '2', 'title': 'New Task'}
+    taskmaster.update_task.assert_not_called()
+    taskmaster.add_task.assert_called_once()
+    assert _combine_audit_lines(audit_dir) == []
+    messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(
+        'combine-guard' in msg and '50' in msg and 'does not declare a gate' in msg
+        for msg in messages
+    ), f'expected a WARNING naming target 50 as ungated; got {messages}'
+
+
+@pytest.mark.asyncio
+async def test_curator_combine_refuses_act_then_ask_candidate_into_ungated_target(
+    make_curator_interceptor,
+    taskmaster,
+    audit_dir,
+    caplog,
+):
+    """An act-then-ask candidate is a human gate, though not a pure one: still refused.
+
+    Pins the guard to ``is_human_gate`` against a narrowing to
+    ``is_pure_human_gate``, which would let a gate carrying ``before_done`` be
+    folded into agent work.
+    """
+    _set_target(taskmaster, None)
+    curator_interceptor = make_curator_interceptor(
+        curator_always(_combine_decision('looks like a dup')),
+    )
+    candidate = {
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh', 'timeout_secs': 60},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        result = await _submit_and_resolve(
+            curator_interceptor,
+            '/project',
+            title='Human gate: deploy then rule on the rollout',
+            metadata=candidate,
+        )
+
+    assert result == {'id': '2', 'title': 'New Task'}
+    taskmaster.update_task.assert_not_called()
+    taskmaster.add_task.assert_called_once()
+    assert _combine_audit_lines(audit_dir) == []
+    messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(
+        'combine-guard' in msg and '50' in msg and 'does not declare a gate' in msg
+        for msg in messages
+    ), f'expected a WARNING naming target 50 as ungated; got {messages}'
+
+
+@pytest.mark.asyncio
 async def test_curator_combine_allows_gated_candidate_into_gated_target(
     make_curator_interceptor,
     taskmaster,
@@ -2099,9 +2188,8 @@ async def test_curator_combine_refusal_names_an_unreadable_target_blob(
 ):
     """A gated candidate against a CORRUPT target blob says so in the refusal.
 
-    ``_is_gate_metadata`` is permissive-on-parse-failure, so an unreadable
-    target and a genuinely ungated one both answer False and both refuse
-    identically. Only the WARNING's wording separates them, so only a test on
+    The C6 rule reads an unreadable target as not a gate, so an unreadable
+    target and a genuinely ungated one both refuse identically. Only the WARNING's wording separates them, so only a test on
     that wording can hold the two apart: blaming "does not declare a gate"
     sends an operator hunting a missing gate on a task whose metadata simply
     could not be read. Paired with
