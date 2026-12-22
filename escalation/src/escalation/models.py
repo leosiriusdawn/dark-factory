@@ -941,6 +941,7 @@ class Sentinel(StrEnum):
     BUILD_CACHE_DEGRADED = '__build_cache_degraded__'
     COLD_BUILD_FALLBACK = '__cold_build_fallback__'
     GATE_REAPER_STALE = '__gate_reaper_stale__'
+    INFO_L0_STATUS_INFO = '__info_l0_status_info_'
     LANE_DETACH_REFUSED = '__lane_detach_refused__'
     MERGE_COALESCE_LIVE_ORIGINAL = '__merge_coalesce_live_original__'
     MERGE_LIFECYCLE_TRANSITION_REJECTED = '__merge_lifecycle_transition_rejected__'
@@ -988,6 +989,7 @@ class Sentinel(StrEnum):
     MEMORY_METADATA_REJECTED = 'memory_metadata.rejected'
     MEMORY_METADATA_SCHEMA_WARNING = 'memory_metadata.schema_warning'
     MERGE_FLAKE_SUPPRESSION_STORM = 'merge-flake-suppression-storm'
+    ORCHESTRATOR_SELF_REDEPLOY = 'orchestrator-self-redeploy'
     ORCHESTRATOR_STARTUP_CRASH_LOOP = 'orchestrator-startup-crash-loop'
     OVERTAKEN_CLAIMS_BACKLOG = 'overtaken-claims-backlog'
     OVERTAKEN_CLAIMS_BATCH_FAILURES = 'overtaken-claims-batch-failures'
@@ -1032,6 +1034,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.BUILD_CACHE_DEGRADED,
     Sentinel.COLD_BUILD_FALLBACK,
     Sentinel.GATE_REAPER_STALE,
+    Sentinel.INFO_L0_STATUS_INFO,
     Sentinel.LANE_DETACH_REFUSED,
     Sentinel.MERGE_COALESCE_LIVE_ORIGINAL,
     Sentinel.MERGE_LIFECYCLE_TRANSITION_REJECTED,
