@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -24,9 +26,16 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 
+from shared.eval_lane import eval_lane_provenance
+
+from escalation.canonical import canonical_root_cause
 from escalation.categories import EscalationCategory, require_registered_category
 from escalation.dedupe import DedupeConfig
 from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    EVAL_LANE_CONTAINMENT_RESOLVER,
+    NOTE_TO_FILE_CLASS,
+    PRE_SUBMIT_CHECK_RESOLVER,
     PREFIX_SENTINELS,
     STATUS_ACCEPTED_UNPERSISTED,
     DeliveredCheckOwner,
@@ -42,9 +51,11 @@ from escalation.models import (
     TrainState,
     VerifyFailure,
     check_evidence,
+    is_harness_sentinel_role,
     is_sentinel_subject,
     parse_severity,
 )
+from escalation.note_to_file import write_note_to_file
 from escalation.queue import (
     REFRESH_FIELDS,
     EscalationQueue,
@@ -52,6 +63,11 @@ from escalation.queue import (
     UnconfirmedPersist,
     observe_persisted,
 )
+
+logger = logging.getLogger(__name__)
+
+#: The store statuses a filing about a task auto-resolves against (C2 step 7).
+_TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({'done', 'cancelled'})
 
 # ---------------------------------------------------------------------------
 # Subjects
@@ -550,12 +566,18 @@ class FilingMisuse(TypeError):
 
 @dataclass(frozen=True)
 class _Resolved:
-    """What the steps before the write decided for one filing."""
+    """What the steps before the write decided for one filing.
+
+    *level*, *severity* and *summary* are step 2's; *contained* is step 3's
+    eval-lane provenance; the claimant and *task_status* are step 4's.
+    """
 
     level: int
     severity: str
     summary: str
     filing_claimant_run_id: str | None
+    contained: str | None = None
+    task_status: str | None = None
 
 
 _TD = TypeVar('_TD', bound=Mapping[str, object])
@@ -566,7 +588,10 @@ def _thaw(value: _TD | None, kind: Callable[..., _TD]) -> _TD | None:
     return None if value is None else copy.deepcopy(kind(**value))
 
 
-def _record_from_draft(draft: EscalationDraft, *, esc_id: str, resolved: _Resolved) -> Escalation:
+def _record_from_draft(
+    draft: EscalationDraft, *, esc_id: str, resolved: _Resolved,
+    resolution_action: str | None = None,
+) -> Escalation:
     """The one ``Escalation`` a filing writes: the draft's fields, plus what the filer decided."""
     cancel_children = (
         None if draft.cancel_children is None
@@ -607,6 +632,7 @@ def _record_from_draft(draft: EscalationDraft, *, esc_id: str, resolved: _Resolv
         task_meta_gc_failure=_thaw(draft.task_meta_gc_failure, TaskMetaGcFailureFacts),
         cancel_children=cancel_children,
         target_task_id=draft.target_task_id,
+        resolution_action=resolution_action,
     )
 
 
@@ -629,6 +655,7 @@ class EscalationFiler:
     async def file(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
         """File *draft* from a coroutine; the blocking body runs on a worker thread."""
         resolved = self._resolve(draft, policy)
+        resolved = await self._looked_up(draft, policy, resolved)
         return await asyncio.to_thread(self._write, draft, policy, resolved)
 
     def file_blocking(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
@@ -649,24 +676,136 @@ class EscalationFiler:
         return self._write(draft, policy, self._resolve(draft, policy))
 
     def _resolve(self, draft: EscalationDraft, policy: FilingPolicy) -> _Resolved:
+        """C2 steps 2 and 3, pure: severity and level, the filing-time refusals, eval-lane containment."""
+        task_id = draft.subject.task_id
+        severity, summary = draft.severity, draft.summary
+        if draft.note_to_file:
+            if severity != 'info':
+                raise ValueError(f'note_to_file=True requires severity=info, got {severity!r}')
+        elif (
+            severity in BORN_AT_L2_SEVERITIES and not policy.promotion
+            and not is_harness_sentinel_role(draft.agent_role)
+        ):
+            summary = f'{summary} [downgraded:{severity}]'
+            logger.warning(
+                'Downgraded severity %r → blocking for agent_role=%r task_id=%r (C4/D3)',
+                severity, draft.agent_role, task_id,
+            )
+            severity = 'blocking'
+        level = 2 if policy.promotion or severity in BORN_AT_L2_SEVERITIES else policy.level
+        self._refuse_at_filing_time(draft, policy, level)
+        contained = None
+        if level >= 1 or policy.eval_lane is EvalLaneScope.ALL_LEVELS:
+            contained = eval_lane_provenance(task_id, draft.worktree)
         return _Resolved(
-            level=policy.level,
-            severity=draft.severity,
-            summary=draft.summary,
-            filing_claimant_run_id=draft.filing_claimant_run_id,
+            level=level, severity=severity, summary=summary,
+            filing_claimant_run_id=draft.filing_claimant_run_id, contained=contained,
         )
 
+    @staticmethod
+    def _refuse_at_filing_time(draft: EscalationDraft, policy: FilingPolicy, level: int) -> None:
+        dedup = policy.dedup
+        task_id = draft.subject.task_id
+        if isinstance(dedup, RefreshOpen) and (dedup.level if dedup.level is not None else level) == 0:
+            raise ValueError(
+                f'RefreshOpen for {task_id!r} resolves to level 0; a refreshable alarm files at level 1 or 2'
+            )
+        if isinstance(dedup, OpenAtLevel) and dedup.same_fingerprint and draft.dedupe_fingerprint is None:
+            raise ValueError(
+                f'OpenAtLevel(same_fingerprint=True) for {task_id!r} needs draft.dedupe_fingerprint; got None'
+            )
+        if isinstance(dedup, RootCause) and not canonical_root_cause(draft.root_cause):
+            raise ValueError(
+                f'RootCause() for {task_id!r} needs a non-empty draft.root_cause; got {draft.root_cause!r}'
+            )
+
+    async def _looked_up(self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved) -> _Resolved:
+        """C2 step 4, on the loop: the claimant and status lookups, each fail-open."""
+        if resolved.contained is not None or not isinstance(draft.subject, TaskSubject):
+            return resolved
+        task_id = draft.subject.task_id
+        claimant, status = resolved.filing_claimant_run_id, None
+        claimant_lookup, status_lookup = self._lookups.task_claimant, self._lookups.task_status
+        if claimant_lookup is not None and not claimant and not policy.promotion:
+            try:
+                claimant = (await claimant_lookup(task_id) or '').strip() or None
+            except Exception as exc:
+                logger.warning(
+                    'task_claimant_lookup raised for task %s, leaving filing identity unknown: %s',
+                    task_id, exc,
+                )
+        if (
+            status_lookup is not None and not draft.note_to_file
+            and policy.terminal_task is TerminalTask.AUTO_RESOLVE
+        ):
+            try:
+                status = await status_lookup(task_id)
+            except Exception as exc:
+                logger.warning('task_status_lookup raised for task %s, failing open: %s', task_id, exc)
+        return dataclasses.replace(resolved, filing_claimant_run_id=claimant, task_status=status)
+
     def _write(self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved) -> FilingOutcome:
+        """C2 steps 5-9, on a worker thread."""
         task_id = draft.subject.task_id
         try:
-            esc_id = self._queue.make_id(draft.id_namespace or task_id)
-            self._queue.submit(_record_from_draft(draft, esc_id=esc_id, resolved=resolved))
+            return self._write_unguarded(draft, policy, resolved)
         except Exception as exc:
             raise FilingFailed(
                 f'filing about {task_id!r} (category {draft.category}) failed: {exc}',
                 subject=task_id, category=str(draft.category),
             ) from exc
+
+    def _write_unguarded(
+        self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved,
+    ) -> FilingOutcome:
+        queue = self._queue
+        esc_id = queue.make_id(draft.id_namespace or draft.subject.task_id)
+        if resolved.contained is not None:
+            return self._contain(draft, policy, esc_id, resolved.contained)
+        if draft.note_to_file:
+            noted = write_note_to_file(queue, _record_from_draft(
+                draft, esc_id=esc_id, resolved=resolved, resolution_action='close_only',
+            ))
+            return NotedToFile(
+                id=noted.id, level=noted.level, status=noted.status,
+                resolution_class=noted.resolution_class,
+            )
+        if resolved.task_status in _TERMINAL_TASK_STATUSES:
+            record = queue.submit_resolved(
+                _record_from_draft(draft, esc_id=esc_id, resolved=resolved),
+                f'auto-resolved: task already terminal (status={resolved.task_status})',
+                resolved_by=PRE_SUBMIT_CHECK_RESOLVER,
+                resolution_class='benign',
+            )
+            return AutoResolved(
+                id=record.id, task_status=resolved.task_status, level=record.level,
+                status=record.status, resolution=record.resolution, resolved_by=record.resolved_by,
+            )
+        queue.submit(_record_from_draft(draft, esc_id=esc_id, resolved=resolved))
         return self._observed(esc_id, resolved.level)
+
+    def _contain(self, draft: EscalationDraft, policy: FilingPolicy, esc_id: str, reason: str) -> Contained:
+        """C2 step 5: the draft as filed (caller severity, no marker, policy.level), resolved close_only."""
+        as_filed = _Resolved(
+            level=policy.level, severity=draft.severity, summary=draft.summary,
+            filing_claimant_run_id=draft.filing_claimant_run_id,
+        )
+        logger.info(
+            'Eval-lane containment: filing %s as resolved (%s); task_id=%r '
+            'agent_role=%r severity=%r level=%r',
+            esc_id, reason, draft.subject.task_id, draft.agent_role, draft.severity, policy.level,
+        )
+        record = self._queue.submit_resolved(
+            _record_from_draft(draft, esc_id=esc_id, resolved=as_filed, resolution_action='close_only'),
+            f'contained: eval-lane artifact ({reason}); not a production signal, the eval '
+            'measurement is scored from the cell result artifacts',
+            resolved_by=EVAL_LANE_CONTAINMENT_RESOLVER,
+            resolution_class=NOTE_TO_FILE_CLASS if draft.note_to_file else 'benign',
+        )
+        return Contained(
+            id=record.id, reason=reason, level=record.level, status=record.status,
+            resolution=record.resolution, resolved_by=record.resolved_by,
+        )
 
     def _observed(self, esc_id: str, level: int) -> Filed | Unpersisted:
         observed = observe_persisted(self._queue, esc_id)
