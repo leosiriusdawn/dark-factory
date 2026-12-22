@@ -17,24 +17,24 @@ Two subjects:
   at write-connection bring-up.  Narrowing or widening the scope needs a new
   migration.
 
-Schema edits go through stdlib ``sqlite3`` on the store file after the
-backend has created it.
+Schema edits go through stdlib ``sqlite3`` on the store file after a
+backend has created it and closed.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from shared.project_layout import tasks_db
-from shared.task_store_schema import TASK_STORE_DDL
 
 from fused_memory.backends.sqlite_task_backend import (
-    _SCHEMA_VERSION,
     CANDIDATE_KEY_SCOPE_SQL,
     CandidateKeyIndexScopeError,
     SqliteTaskBackend,
@@ -78,18 +78,32 @@ async def _add(backend: SqliteTaskBackend, project_root: str, title: str, tag: s
     return result['id']
 
 
-def _seed_current_store(project_root: str, index_sql: str) -> None:
-    """A current-schema store whose ux_tasks_candidate_key is *index_sql*, so no migration runs."""
-    db_path = tasks_db(project_root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+async def _seed_store_with_index(project_root: str, index_sql: str) -> None:
+    """A store one backend created and closed, whose ux_tasks_candidate_key is then *index_sql*.
+
+    The store is fully migrated when the seeding backend closes, so the next
+    backend to open it runs no migration and reads the replaced index as is.
+    """
+    seeder = SqliteTaskBackend()
+    await seeder.start()
     try:
-        conn.executescript(TASK_STORE_DDL)
-        conn.execute(index_sql)
-        conn.execute(f'PRAGMA user_version = {_SCHEMA_VERSION}')
-        conn.commit()
+        await _add(seeder, project_root, 'Seed task')
     finally:
-        conn.close()
+        await seeder.close()
+    _raw_execute(project_root, 'DROP INDEX ux_tasks_candidate_key', index_sql)
+
+
+def _open_descriptors_on(path: Path) -> int:
+    """How many of this process's file descriptors resolve to *path*."""
+    target = path.resolve()
+    count = 0
+    for fd in os.listdir('/proc/self/fd'):
+        try:
+            if Path(os.readlink(f'/proc/self/fd/{fd}')) == target:
+                count += 1
+        except OSError:
+            continue
+    return count
 
 
 # ── collision classification (D9) ────────────────────────────────────────
@@ -107,6 +121,7 @@ async def test_a_same_tag_duplicate_names_its_survivor(backend, project_root):
 
     assert excinfo.value.existing_id == int(first_id)
     assert excinfo.value.existing_status == 'pending'
+    assert isinstance(excinfo.value.__cause__, sqlite3.IntegrityError)
 
 
 @pytest.mark.asyncio
@@ -160,7 +175,7 @@ async def test_a_not_null_violation_naming_candidate_key_propagates(backend, pro
 @pytest.mark.asyncio
 async def test_a_narrowed_index_scope_is_refused_naming_both_clauses(backend, project_root):
     """A live index whose WHERE clause differs from the survivor scope fails closed."""
-    _seed_current_store(
+    await _seed_store_with_index(
         project_root,
         'CREATE UNIQUE INDEX ux_tasks_candidate_key ON tasks(tag, candidate_key) '
         'WHERE candidate_key IS NOT NULL',
@@ -176,9 +191,29 @@ async def test_a_narrowed_index_scope_is_refused_naming_both_clauses(backend, pr
 
 
 @pytest.mark.asyncio
+async def test_a_refused_store_leaks_no_connection_and_stays_refused(backend, project_root):
+    """A refused bring-up releases its connection and caches nothing, so a retry is refused too."""
+    await _seed_store_with_index(
+        project_root,
+        'CREATE UNIQUE INDEX ux_tasks_candidate_key ON tasks(tag, candidate_key) '
+        'WHERE candidate_key IS NOT NULL',
+    )
+    db_path = tasks_db(project_root)
+    assert _open_descriptors_on(db_path) == 0
+
+    with pytest.raises(CandidateKeyIndexScopeError):
+        await backend.get_tasks(project_root)
+    assert _open_descriptors_on(db_path) == 0
+
+    with pytest.raises(CandidateKeyIndexScopeError):
+        await backend.get_tasks(project_root)
+    assert _open_descriptors_on(db_path) == 0
+
+
+@pytest.mark.asyncio
 async def test_an_index_scope_split_across_lines_is_accepted(backend, project_root):
     """Whitespace in the stored CREATE INDEX text is not a scope difference."""
-    _seed_current_store(
+    await _seed_store_with_index(
         project_root,
         'CREATE UNIQUE INDEX ux_tasks_candidate_key\n'
         '            ON tasks (tag, candidate_key)\n'
@@ -188,7 +223,7 @@ async def test_an_index_scope_split_across_lines_is_accepted(backend, project_ro
 
     result = await backend.get_tasks(project_root)
 
-    assert result['tasks'] == []
+    assert [task['title'] for task in result['tasks']] == ['Seed task']
 
 
 @pytest.mark.asyncio

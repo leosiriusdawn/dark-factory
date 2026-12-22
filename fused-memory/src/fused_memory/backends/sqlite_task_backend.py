@@ -1003,7 +1003,7 @@ async def _task_row_columns(conn: aiosqlite.Connection) -> tuple[str, ...]:
 CANDIDATE_KEY_SCOPE_SQL: Final[str] = "status != 'cancelled'"
 """The rows a live ``candidate_key`` must be unique among, within one tag.
 
-The survivor lookups (:func:`_raise_candidate_key_collision`) read it, and the
+The survivor lookups (:func:`_raise_if_candidate_key_survivor`) read it, and the
 live ``ux_tasks_candidate_key`` index must carry exactly it
 (:func:`_check_candidate_key_index_scope`). The migrations keep their own
 literal predicates: changing this constant needs a new migration that rebuilds
@@ -1067,10 +1067,11 @@ async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     rows = await conn.execute_fetchall(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_tasks_candidate_key'",
     )
-    for row in rows:
-        _check_candidate_key_index_scope(row[0])
-        return True
-    return False
+    rows = list(rows)
+    if not rows:
+        return False
+    _check_candidate_key_index_scope(rows[0][0])
+    return True
 
 
 def _usable_timestamp(value: Any) -> bool:
@@ -1749,21 +1750,24 @@ _ReadAll = Callable[[str, Iterable[Any]], Awaitable[Iterable[aiosqlite.Row]]]
 
 def _is_unique_violation(exc: sqlite3.IntegrityError) -> bool:
     """True iff *exc* is a UNIQUE index violation (not PRIMARY KEY, NOT NULL, CHECK ...)."""
-    return getattr(exc, 'sqlite_errorname', None) == 'SQLITE_CONSTRAINT_UNIQUE'
+    return exc.sqlite_errorname == 'SQLITE_CONSTRAINT_UNIQUE'
 
 
-async def _raise_candidate_key_collision(
+async def _raise_if_candidate_key_survivor(
     read_all: _ReadAll,
     *,
     tag: str,
     candidate_key: str,
     exclude_id: int | None = None,
+    cause: BaseException | None = None,
 ) -> None:
     """Raise :class:`DuplicateCandidateKeyError` naming the in-scope survivor, if one exists.
 
     The survivor is the lowest-id row of *tag* with *candidate_key* inside
     :data:`CANDIDATE_KEY_SCOPE_SQL`, other than *exclude_id*. Returns when
-    there is none, so the caller re-raises its own error unchanged.
+    there is none: a pre-write guard then goes on to write, and an except
+    site re-raises its own error unchanged. *cause* is chained as the
+    raised error's ``__cause__``.
     """
     sql = (
         'SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? '
@@ -1780,7 +1784,7 @@ async def _raise_candidate_key_collision(
             existing_status=rows[0]['status'],
             tag=tag,
             candidate_key=candidate_key,
-        )
+        ) from cause
 
 
 def _int_task_ids(ids: Iterable[str]) -> list[int]:
@@ -2982,8 +2986,9 @@ class SqliteTaskBackend:
             # lookup sees the same state a post-rollback read would.
             if row_candidate_key is None or not _is_unique_violation(exc):
                 raise
-            await _raise_candidate_key_collision(
+            await _raise_if_candidate_key_survivor(
                 conn.execute_fetchall, tag=tag, candidate_key=row_candidate_key,
+                cause=exc,
             )
             raise
 
@@ -3638,7 +3643,7 @@ class SqliteTaskBackend:
                 if candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    await _raise_candidate_key_collision(
+                    await _raise_if_candidate_key_survivor(
                         conn.execute_fetchall, tag=tag, candidate_key=candidate_key,
                     )
 
@@ -3695,8 +3700,8 @@ class SqliteTaskBackend:
             # (zero orphan rows) by the time this except runs, so the lookup
             # is one atomic read over the same cached connection.
             access = await self._get_write_access(project_root)
-            await _raise_candidate_key_collision(
-                access.read_all, tag=tag, candidate_key=candidate_key,
+            await _raise_if_candidate_key_survivor(
+                access.read_all, tag=tag, candidate_key=candidate_key, cause=exc,
             )
             raise
 
@@ -3907,7 +3912,7 @@ class SqliteTaskBackend:
                 if new_candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    await _raise_candidate_key_collision(
+                    await _raise_if_candidate_key_survivor(
                         conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
                         exclude_id=tid,
                     )
@@ -3937,8 +3942,9 @@ class SqliteTaskBackend:
                 # read would.
                 if new_candidate_key is None or not _is_unique_violation(exc):
                     raise
-                await _raise_candidate_key_collision(
+                await _raise_if_candidate_key_survivor(
                     conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
+                    cause=exc,
                 )
                 raise
 

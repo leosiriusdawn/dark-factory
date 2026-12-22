@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, ClassVar, Literal, get_args
+from typing import Any, ClassVar, Literal
 
 from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelReasonRefusalCode
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, StampViolation
@@ -85,11 +85,6 @@ class StatusCensusUnavailable(TaskmasterError):
     error_type: ClassVar[McpErrorType] = McpErrorType.STATUS_CENSUS_UNAVAILABLE
 
     def __init__(self, project_root: str, db_path: Path, cause: StatusCensusCause) -> None:
-        accepted = get_args(StatusCensusCause)
-        if cause not in accepted:
-            raise ValueError(
-                f'StatusCensusUnavailable cause must be one of {accepted!r}, got {cause!r}'
-            )
         self.project_root = project_root
         self.db_path = db_path
         self.cause: StatusCensusCause = cause
@@ -116,7 +111,7 @@ class DuplicateCandidateKeyError(TaskmasterError):
     ``existing_id``.
 
     The SQLite backend raises it only after reading a survivor
-    (``sqlite_task_backend.py::_raise_candidate_key_collision``); any other
+    (``sqlite_task_backend.py::_raise_if_candidate_key_survivor``); any other
     ``sqlite3.IntegrityError``, a survivorless UNIQUE violation included,
     propagates unchanged.
 
