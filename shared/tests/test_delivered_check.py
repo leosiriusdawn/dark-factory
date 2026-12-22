@@ -27,6 +27,8 @@ from shared.delivered_check import (
 )
 from shared.task_metadata import parse_metadata
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 
 class TestCheckFieldsBase:
     def test_the_sidecar_check_subclasses_the_shared_field_base(self):

@@ -216,7 +216,7 @@ def iter_script_checks(path: Path) -> list[ScriptCheckRef]:
     Walks ``load_capability_manifest(path).tasks[].capabilities[]`` and emits
     one :class:`ScriptCheckRef` per capability whose ``delivered_check`` is
     non-``None`` with ``kind == 'script'``. ``delivered_check.script`` is
-    guaranteed non-empty by ``_check_kind_conditional_fields``' script branch
+    guaranteed non-empty by ``check_kind_conditional_fields``' script branch
     (``script is required when kind='script'``), so it is taken verbatim with
     no re-validation. A capability with no ``delivered_check`` at all, or one
     of ``kind`` ``'grep'``/``'manual'``, contributes nothing.

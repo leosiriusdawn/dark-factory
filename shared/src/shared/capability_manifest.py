@@ -32,30 +32,31 @@ import re
 import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal
 
 import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    SerializerFunctionWrapHandler,
-    model_serializer,
     model_validator,
 )
 
-from shared.delivered_check_premise import CheckPremise
+from shared.delivered_check import (
+    MECHANICAL_CHECK_KINDS,
+    CheckFieldsBase,
+    DeliveredCheckMeta,
+    DeliveredChecksStamp,
+    check_kind_conditional_fields,
+)
 from shared.external_dep import ExternalDep
 from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
-    'MECHANICAL_CHECK_KINDS',
     'SIDECAR_SUFFIX',
     'CapabilityManifestDoc',
     'DeliveredCheck',
-    'DeliveredCheckMeta',
-    'DeliveredChecksStamp',
     'ManifestCapability',
     'ManifestDiscoveryUnavailable',
     'ManifestTask',
@@ -74,7 +75,6 @@ __all__ = [
 ]
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
-_PREMISE_FIELD: Final = 'premise'
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -216,148 +216,7 @@ def read_blob_text(project_root: str | os.PathLike[str], blob_sha: str, *, timeo
         raise ManifestDiscoveryUnavailable(f'blob {blob_sha} in {root} is not UTF-8: {exc}') from exc
 
 
-def _check_kind_conditional_fields(
-    *,
-    model_name: str,
-    kind: str,
-    pattern: str | None,
-    expect: str | None,
-    paths: list[str],
-    script: str | None,
-    args: list[str],
-    timeout_secs: int | None,
-    reason: str | None = None,
-) -> None:
-    """Shared grep/script/path/manual cross-field validation (PRD §Contract).
-
-    Raises ``ValueError`` naming ``model_name`` (the calling model class),
-    ``kind``, and the offending field, so the structured ``ValidationError``
-    a caller sees names the entry and the model it failed on. Shared
-    between :class:`DeliveredCheck` (sidecar; allows ``kind='manual'`` and
-    an optional manual-only ``reason``) and :class:`DeliveredCheckMeta`
-    (``metadata.delivered_checks`` entries; its own ``kind`` type excludes
-    ``'manual'`` and it has no ``reason`` field at all, so those branches
-    are unreachable there but kept here so both models enforce identical
-    mechanical rules). Callers without a ``reason`` field simply omit it
-    (default ``None``), which never trips the ``reason``-forbidden checks
-    below.
-
-    The ``'path'`` arm is an explicit ``elif`` ahead of the trailing
-    ``else:  # manual`` fallback, and that placement is load-bearing: a
-    path check reaching the manual arm would be rejected for carrying
-    ``paths`` — with a message naming ``'manual'``, a kind the author
-    never wrote.
-    """
-    if kind == 'grep':
-        if not pattern:
-            raise ValueError(f'{model_name}: pattern is required when kind={kind!r}.')
-        if expect is None:
-            raise ValueError(f'{model_name}: expect is required when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    elif kind == 'script':
-        if not script:
-            raise ValueError(f'{model_name}: script is required when kind={kind!r}.')
-        if timeout_secs is None or timeout_secs <= 0:
-            raise ValueError(
-                f'{model_name}: timeout_secs is required and must be > 0 when kind={kind!r}.'
-            )
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if expect is not None:
-            raise ValueError(f'{model_name}: expect must not be set when kind={kind!r}.')
-        if paths:
-            raise ValueError(f'{model_name}: paths must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    elif kind == 'path':
-        if expect is None:
-            raise ValueError(f'{model_name}: expect is required when kind={kind!r}.')
-        if not paths:
-            raise ValueError(
-                f'{model_name}: paths is required and must be non-empty when kind={kind!r}.'
-            )
-        for entry in paths:
-            if not entry.strip() or Path(entry).is_absolute() or '..' in Path(entry).parts:
-                raise ValueError(
-                    f'{model_name}: paths entry {entry!r} is invalid when kind={kind!r} — '
-                    'every entry must be a non-empty repo-relative path with no '
-                    "'..' segment. Stricter than kind='grep' on the same field because "
-                    'here the entry IS the assertion: a pathspec git cannot resolve '
-                    'inside the repository exits 128, which the gate maps to ERRORED, '
-                    'and ERRORED is a fail-safe wait with no streak bump and no '
-                    'escalation — a silent indefinite hold on every dependent.'
-                )
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
-        if reason is not None:
-            raise ValueError(f'{model_name}: reason must not be set when kind={kind!r}.')
-    else:  # manual
-        if pattern is not None:
-            raise ValueError(f'{model_name}: pattern must not be set when kind={kind!r}.')
-        if expect is not None:
-            raise ValueError(f'{model_name}: expect must not be set when kind={kind!r}.')
-        if paths:
-            raise ValueError(f'{model_name}: paths must not be set when kind={kind!r}.')
-        if script is not None:
-            raise ValueError(f'{model_name}: script must not be set when kind={kind!r}.')
-        if args:
-            raise ValueError(f'{model_name}: args must not be set when kind={kind!r}.')
-        if timeout_secs is not None:
-            raise ValueError(f'{model_name}: timeout_secs must not be set when kind={kind!r}.')
-
-
-class _CheckFieldsBase(BaseModel):
-    """Shared check-descriptor fields (PRD §Contract).
-
-    Private base for :class:`DeliveredCheck` and :class:`DeliveredCheckMeta`,
-    factoring out the seven descriptor fields common to both so a future field
-    addition only needs to change in one place — the per-kind
-    cross-field *rules* were already centralized in
-    :func:`_check_kind_conditional_fields`, but the field *declarations*
-    were duplicated verbatim between the two models. ``kind`` (the two
-    models use different ``Literal`` vocabularies) and ``DeliveredCheck``-only
-    ``reason``/``DeliveredCheckMeta``-only ``name`` are left to the
-    subclasses, as is the ``model_validator`` itself (it needs a
-    subclass-specific ``model_name`` for error messages, and only
-    ``DeliveredCheck`` has a ``reason`` to pass through).
-
-    ``premise`` is the optional dated claim a world-claim check rests on, valid
-    on every kind and left out of a dump when absent; ``docs/task-authoring.md``
-    §3.3 holds its rules.
-    """
-
-    model_config = ConfigDict(extra='forbid')
-
-    pattern: str | None = None
-    expect: Literal['present', 'absent'] | None = None
-    paths: list[str] = Field(default_factory=list)
-    script: str | None = None
-    args: list[str] = Field(default_factory=list)
-    timeout_secs: int | None = None
-    premise: CheckPremise | None = None
-
-    @model_serializer(mode='wrap')
-    def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        dumped = handler(self)
-        if self.premise is None:
-            dumped.pop(_PREMISE_FIELD, None)
-        return dumped
-
-
-class DeliveredCheck(_CheckFieldsBase):
+class DeliveredCheck(CheckFieldsBase):
     """A single sidecar ``delivered_check`` — the gate δ evaluates (PRD §Contract).
 
     ``kind`` discriminates four mutually exclusive shapes: ``'grep'``
@@ -410,7 +269,7 @@ class DeliveredCheck(_CheckFieldsBase):
 
     @model_validator(mode='after')
     def _check_fields(self) -> DeliveredCheck:
-        _check_kind_conditional_fields(
+        check_kind_conditional_fields(
             model_name='DeliveredCheck',
             kind=self.kind,
             pattern=self.pattern,
@@ -649,55 +508,6 @@ def load_capability_manifest(path: str | Path) -> CapabilityManifestDoc:
     return parse_capability_manifest(data)
 
 
-MechanicalCheckKind = Literal['grep', 'script', 'path']
-
-
-class DeliveredCheckMeta(_CheckFieldsBase):
-    """A single ``metadata.delivered_checks`` entry (PRD §Contract).
-
-    The registered shape for the W10 ``metadata.delivered_checks`` slice
-    (see this module's docstring): ``commit_planning``'s per-capability copy
-    of a sidecar :class:`DeliveredCheck`, minus the ``'manual'`` kind (a
-    manual check is never copied to metadata — it stays sidecar-only and
-    excluded from the automated gate) plus a required ``name`` (the
-    capability name, so a gate-failure escalation can name which capability
-    failed). Shares :class:`DeliveredCheck`'s descriptor fields (via
-    :class:`_CheckFieldsBase`) and per-kind cross-field validation (via
-    :func:`_check_kind_conditional_fields`).
-
-    This ``kind`` Literal is the definition of "mechanical" — see
-    :data:`MECHANICAL_CHECK_KINDS`, which derives from it.
-
-    Shares :class:`DeliveredCheck`'s limits too: passing this model says the
-    entry is well-SHAPED, not that it can ever change verdict. The
-    authoring-time polarity rules that catch the un-satisfiable shapes live in
-    :mod:`shared.delivered_check_polarity` and run against these entries in
-    ``commit_planning`` and ``stamp_capability_manifests`` (task 3500).
-    """
-
-    name: str = Field(min_length=1)
-    kind: MechanicalCheckKind
-
-    @model_validator(mode='after')
-    def _check_fields(self) -> DeliveredCheckMeta:
-        _check_kind_conditional_fields(
-            model_name='DeliveredCheckMeta',
-            kind=self.kind,
-            pattern=self.pattern,
-            expect=self.expect,
-            paths=self.paths,
-            script=self.script,
-            args=self.args,
-            timeout_secs=self.timeout_secs,
-        )
-        return self
-
-    @classmethod
-    def predicate_of(cls, raw: Mapping[str, Any]) -> DeliveredCheckMeta:
-        """Validate *raw* without its premise: a premise annotates a check and never decides its verdict."""
-        return cls.model_validate({k: v for k, v in raw.items() if k != _PREMISE_FIELD})
-
-
 def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
     """The ``metadata.delivered_checks`` entry for sidecar *check* of capability *capability_name*.
 
@@ -730,33 +540,6 @@ def checks_digest(entries: Iterable[Mapping[str, Any]] | None) -> str:
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'))
-
-
-MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(
-    DeliveredCheckMeta.model_fields['kind'].annotation
-)
-"""The check kinds the automated gate evaluates — everything but ``'manual'``.
-
-DERIVED from :class:`DeliveredCheckMeta`'s ``kind`` Literal rather than
-restated, because "mechanical" is not an independent concept that happens
-to coincide with that vocabulary — it IS that vocabulary, definitionally:
-mechanical means "copied into ``metadata.delivered_checks``", and
-:class:`DeliveredCheckMeta` is precisely the model of a metadata entry. So
-the two can never drift, and adding a kind is a one-place edit.
-
-Deriving from :class:`DeliveredCheckMeta` and not :class:`DeliveredCheck`
-is load-bearing: the latter also carries ``'manual'``, the one kind that
-must never be copied into metadata.
-
-The element type is :data:`MechanicalCheckKind`, not ``str``, so a
-``kind in MECHANICAL_CHECK_KINDS`` test narrows a :class:`DeliveredCheck`
-``kind`` to one :class:`DeliveredCheckMeta` accepts.
-
-Consumers: :func:`mechanical_check_entries` (the per-label copy that
-``fused-memory``'s ``manifest_stamping`` and ``manifest_resync`` share) and
-``scripts/audit_combine_gate_marker_loss.py``'s sweep. The stamper and
-that sweep previously hand-kept their own copy of the tuple.
-"""
 
 
 def mechanical_check_entries(block: ManifestTask) -> list[dict[str, Any]]:
@@ -820,26 +603,6 @@ agree so a kind can never be added here and missed there (or vice versa).
 # fail-closed default, so this declaration is what keeps the enforced shape
 # gate from rejecting a well-formed list here.
 register_metadata_submodel('delivered_checks', DeliveredCheckMeta, cardinality='list')
-
-
-class DeliveredChecksStamp(BaseModel):
-    """``metadata.delivered_checks_stamp``: the base the manifest re-sync merges from.
-
-    Written in the same ``update_task`` call as ``delivered_checks``.
-    ``sidecar_digest`` is :func:`checks_digest` of the label's mechanical
-    sidecar entries before polarity screening, ``copied_digest`` of the list
-    actually written, and ``main_at_stamp`` the commit ``main`` resolved to
-    then, which lets the re-sync tell a lagging main from an edited one. The
-    rule is ``fused-memory/src/fused_memory/server/manifest_resync.py``.
-    """
-
-    model_config = ConfigDict(frozen=True, extra='forbid')
-
-    sidecar: str
-    label: str
-    sidecar_digest: str
-    copied_digest: str
-    main_at_stamp: str
 
 
 # Registered beside delivered_checks, for the same circular-import reason.

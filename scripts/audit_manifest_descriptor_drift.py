@@ -131,14 +131,13 @@ from _task_db_scan import (
 from dashboard.data.prd_attribution import PrdKey, coalesce_prd, normalise_prd_key
 from fused_memory.models.scope import resolve_project_id_for_root
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
     DeliveredCheck,
-    DeliveredCheckMeta,
     ManifestTask,
     load_capability_manifest,
     metadata_check_entry,
 )
+from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
 from shared.external_dep import ExternalDep
 from shared.task_statuses import TERMINAL
 from shared.tasks_db_readonly import connect_ro
@@ -414,7 +413,7 @@ def _expected_meta(capability_name: str, check: DeliveredCheck) -> dict:
 
     MAY RAISE, and the caller GUARDS it symmetrically with the task-record
     side. Today it cannot: a validated sidecar mechanical ``DeliveredCheck``
-    shares ``_check_kind_conditional_fields`` with :class:`DeliveredCheckMeta`
+    shares ``check_kind_conditional_fields`` with :class:`DeliveredCheckMeta`
     and ``ManifestCapability.name`` carries ``min_length=1``, so every
     conversion succeeds. But that is an IMPLICIT coupling between two models
     that are free to diverge, and an unguarded ``ValidationError`` here would

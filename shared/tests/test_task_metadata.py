@@ -3026,7 +3026,7 @@ class TestNonListForListSliceRejected:
 class TestListValuedSubmodelSlice:
     """List-valued registered slice support in parse_metadata.
 
-    Pins the behavior needed by capability_manifest.DeliveredCheckMeta
+    Pins the behavior needed by shared.delivered_check.DeliveredCheckMeta
     (plans/capability-delivered-checks-prd.md §Contract): metadata
     .delivered_checks is a LIST, but the splat `submodel(**parsed[key])`
     only handles mapping slices (a list raises TypeError). dict-valued

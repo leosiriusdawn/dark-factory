@@ -609,12 +609,12 @@ cache entry.
 else, and a capability-manifest sidecar is the authored record it is synced
 from. A producer whose checks the stamper copied also carries
 `metadata.delivered_checks_stamp`
-(`shared/src/shared/capability_manifest.py::DeliveredChecksStamp`), the base
+(`shared/src/shared/delivered_check.py::DeliveredChecksStamp`), the base
 of that copy, with which the manifest re-sync tells a sidecar edit from a
 task-record repair
 (`fused-memory/src/fused_memory/server/manifest_resync.py`).
 
-**Descriptor shape** (`shared.capability_manifest.DeliveredCheckMeta`; the
+**Descriptor shape** (`shared.delivered_check.DeliveredCheckMeta`; the
 per-kind fields are mutually exclusive and cross-validated):
 
 ```
@@ -982,7 +982,7 @@ carry a premise, whatever its `expect`. An undated check never warns.
   is never copied into `metadata.delivered_checks`, so it never warns.
   The check's verdict and its dependents' dispatch never change. Even a
   malformed stored premise is ignored for the verdict
-  (`shared/src/shared/capability_manifest.py::DeliveredCheckMeta.predicate_of`).
+  (`shared/src/shared/delivered_check.py::DeliveredCheckMeta.predicate_of`).
   A future `as_of` is never overdue.
 - **The remedy is the recheck.** Re-verify the stated claim, then re-date
   `as_of` on BOTH the sidecar and the task record. If the claim has rotted, fix
