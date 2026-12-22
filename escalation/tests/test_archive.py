@@ -15,12 +15,15 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _landing_index_records import consolidate_archive, index_of, task_record
+from _raw_records import write_raw_record
 from _scan_race_helpers import concurrently_pruned_rmtree, pruning_read_text
 from df_pytest_child_env import workspace_child_env
 
 from escalation import archive
-from escalation.landing_index import LandingIndex
+from escalation.landing_index import IndexTombstone, LandingIndex
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
 
@@ -302,6 +305,72 @@ class TestPruneArchiveTombstones:
 
         assert not old.exists()
         assert report == archive.PruneReport(dirs_removed=0, tombstoned=0, unparseable=0)
+
+
+#: A fixed dated dir for queue-filed records, and a prune time past its retention.
+_PRUNE_DAY = '2026-01-01'
+_PRUNE_NOW = datetime(2026, 3, 1, tzinfo=UTC)
+
+
+class TestPruneTombstonesQueueFiledRecords:
+    """prune_archive over records the queue filed and indexed: each tombstoned before its dir goes (row 14)."""
+
+    def _seed(self, queue: EscalationQueue, day: str = _PRUNE_DAY) -> tuple[list[Escalation], Escalation, Path]:
+        """Two records filed and resolved, plus one written by hand, all in ``archive/<day>/``."""
+        filed = [
+            task_record('esc-9177-1', level=0, severity='blocking', category='task_failure'),
+            task_record('esc-9177-2', level=1, severity='critical', category='infra_issue'),
+        ]
+        for esc in filed:
+            queue.submit(esc)
+            queue.resolve(esc.id, 'handled')
+        dated = consolidate_archive(queue.queue_dir, day)
+        unindexed = task_record('esc-9177-3', level=2, severity='info', category='cleanup_needed')
+        unindexed.status = 'resolved'
+        write_raw_record(dated, unindexed)
+        assert 'esc-9177-3' not in {e.id for e in index_of(queue).read('9177').entries}
+        return filed, unindexed, dated
+
+    def test_prune_tombstones_each_record_before_removing_its_dir(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        filed, unindexed, dated = self._seed(queue)
+        tombstoned_at_rmtree: list[frozenset[str]] = []
+        original = shutil.rmtree
+
+        def watching(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path) == dated:
+                tombstoned_at_rmtree.append(index_of(queue).read('9177').tombstoned_ids)
+            original(path, *args, **kwargs)
+
+        with patch.object(shutil, 'rmtree', watching):
+            report = archive.prune_archive(queue.queue_dir, 30, now=_PRUNE_NOW)
+
+        assert not dated.exists()
+        assert report == archive.PruneReport(dirs_removed=1, tombstoned=3, unparseable=0)
+        assert tombstoned_at_rmtree == [{'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}]
+        tombs = {t.id: t for t in index_of(queue).read('9177').tombstones}
+        for esc in [*filed, unindexed]:
+            assert tombs[esc.id] == IndexTombstone(
+                id=esc.id, task_id='9177', pruned_at=_PRUNE_NOW.isoformat(), filed_at=esc.timestamp,
+                level=esc.level, category=str(esc.category), severity=str(esc.severity),
+            )
+
+        history = queue.get_task_history('9177')
+        assert history.records == ()
+        assert {t.id for t in history.pruned} == {'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}
+        assert [t.id for t in queue.get_task_history('9177', level=2).pruned] == ['esc-9177-3']
+
+    def test_archive_main_tombstones_too(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        _filed, _unindexed, long_ago = self._seed(queue, day='2020-01-01')
+
+        assert archive.main(['--queue-dir', str(queue.queue_dir), '--retention-days', '30']) == 0
+
+        assert not long_ago.exists()
+        history = EscalationQueue(queue.queue_dir).get_task_history('9177')
+        assert history.records == ()
+        assert {t.id for t in history.pruned} == {'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}
+        assert [t.id for t in history.pruned if t.level == 2] == ['esc-9177-3']
 
 
 class TestArchiveCli:

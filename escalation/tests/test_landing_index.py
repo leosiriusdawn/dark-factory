@@ -6,6 +6,10 @@ where that directory is (``queue.py::landing_index_for``) and is the one writer
 of filed lines; ``archive.prune_archive`` writes the tombstones and the startup
 sweep's pass 0 repairs missing lines.
 
+This file tests the store and the queue's reads and writes of it.  Prune's
+tombstones are tested in test_archive.py and pass 0 in test_sweep.py; the
+three share their builders through ``_landing_index_records.py``.
+
 Every test here runs over a real temporary directory.
 """
 
@@ -19,16 +23,15 @@ import shutil
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _landing_index_records import index_of, task_record
 from _raw_records import write_raw_record
 from _scan_race_helpers import relocating_read_text
 
-from escalation import archive, sweep
 from escalation import queue as queue_module
 from escalation.landing_index import (
     IndexEntry,
@@ -37,7 +40,6 @@ from escalation.landing_index import (
     UnparsedTombstone,
     encoded_index_name,
 )
-from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -45,29 +47,14 @@ pytestmark = pytest.mark.medium
 _INDEX_LOGGER = 'escalation.landing_index'
 
 
-def _esc(esc_id: str, task_id: str | None = '9177', **kwargs: object) -> Escalation:
-    """A real record; ``from_dict`` so a ``None`` task_id (a legacy record) can be built."""
-    fields: dict[str, object] = {
-        'id': esc_id,
-        'task_id': task_id,
-        'agent_role': 'orchestrator',
-        'severity': 'blocking',
-        'category': 'task_failure',
-        'summary': 'Something failed',
-        'level': 0,
-    }
-    fields.update(kwargs)
-    return Escalation.from_dict(fields)
-
-
 def _entry(esc_id: str, task_id: str = '9177', level: int = 0) -> IndexEntry:
-    entry = IndexEntry.of(_esc(esc_id, task_id, level=level))
+    entry = IndexEntry.of(task_record(esc_id, task_id, level=level))
     assert entry is not None
     return entry
 
 
 def _tombstone(esc_id: str, task_id: str = '9177', level: int = 0) -> IndexTombstone:
-    tomb = IndexTombstone.of(_esc(esc_id, task_id, level=level), '2026-12-22T00:00:00+00:00')
+    tomb = IndexTombstone.of(task_record(esc_id, task_id, level=level), '2026-12-22T00:00:00+00:00')
     assert tomb is not None
     return tomb
 
@@ -95,7 +82,7 @@ class TestLandingIndexStore:
         assert encoded_index_name(task_id) == expected
 
     def test_entry_round_trips_from_an_escalation(self, index: LandingIndex):
-        esc = _esc('esc-9177-1', level=1, severity='critical', category='task_failure')
+        esc = task_record('esc-9177-1', level=1, severity='critical', category='task_failure')
         entry = IndexEntry.of(esc)
         assert entry is not None
         assert entry == IndexEntry(
@@ -125,7 +112,7 @@ class TestLandingIndexStore:
 
     @pytest.mark.parametrize(('field', 'value'), [('level', '1'), ('timestamp', 7), ('id', 5)])
     def test_of_a_record_a_line_cannot_hold_raises_before_any_append(self, field: str, value: object):
-        esc = _esc('esc-9177-1', '9177', **{field: value})
+        esc = task_record('esc-9177-1', '9177', **{field: value})
         with pytest.raises(ValueError):
             IndexEntry.of(esc)
         with pytest.raises(ValueError):
@@ -133,7 +120,7 @@ class TestLandingIndexStore:
 
     @pytest.mark.parametrize('task_id', [None, ''])
     def test_a_record_without_a_task_id_has_no_line(self, task_id: str | None):
-        esc = _esc('esc-x-1', task_id)
+        esc = task_record('esc-x-1', task_id)
         assert IndexEntry.of(esc) is None
         assert IndexTombstone.of(esc, '2026-12-22T00:00:00+00:00') is None
 
@@ -240,11 +227,6 @@ class TestLandingIndexStore:
 _QUEUE_LOGGER = 'escalation.queue'
 
 
-def _index_of(queue: EscalationQueue) -> LandingIndex:
-    """The queue directory's index, through the queue's one statement of its location."""
-    return queue_module.landing_index_for(queue.queue_dir)
-
-
 def _archive_files(queue: EscalationQueue) -> list[Path]:
     return sorted((queue.queue_dir / 'archive').rglob('esc-*.json'))
 
@@ -274,7 +256,7 @@ class TestQueueLandingIndex:
 
     def test_submit_appends_the_entry_after_the_record_is_written(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        esc = _esc('esc-9177-1')
+        esc = task_record('esc-9177-1')
         record_existed: list[bool] = []
         original = LandingIndex.append_entry
 
@@ -287,18 +269,18 @@ class TestQueueLandingIndex:
 
         assert record_existed == [True], 'the index line must come after the record is on disk'
         expected_file = queue.queue_dir / 'by-task' / f't-{urllib.parse.quote("9177", safe="")}.jsonl'
-        assert _index_of(queue).path_for('9177') == expected_file
+        assert index_of(queue).path_for('9177') == expected_file
         assert expected_file.exists()
-        assert _index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
+        assert index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
 
     def test_index_file_name_quotes_the_task_id(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-curator-1', task_id='task curator/x'))
+        queue.submit(task_record('esc-curator-1', task_id='task curator/x'))
         assert (queue.queue_dir / 'by-task' / 't-task%20curator%2Fx.jsonl').exists()
 
     def test_a_warm_default_read_walks_no_archive(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
+        queue.submit(task_record('esc-9177-1'))
         queue.resolve('esc-9177-1', 'handled')
         fresh = EscalationQueue(queue.queue_dir)  # a cold archive-listing memo
 
@@ -317,9 +299,9 @@ class TestQueueLandingIndex:
 
     def test_resolve_appends_no_second_index_line(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
+        queue.submit(task_record('esc-9177-1'))
         queue.resolve('esc-9177-1', 'handled')
-        assert len(_index_of(queue).read('9177').entries) == 1
+        assert len(index_of(queue).read('9177').entries) == 1
 
     def test_default_read_reads_no_other_tasks_archive_file(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
@@ -327,7 +309,7 @@ class TestQueueLandingIndex:
             ('esc-9177-1', '9177'), ('esc-other-1', 'other'), ('esc-other-2', 'other'),
             ('esc-third-1', 'third'),
         ]:
-            queue.submit(_esc(esc_id, task_id=task_id))
+            queue.submit(task_record(esc_id, task_id=task_id))
             queue.resolve(esc_id, 'handled')
         archive_root = (queue.queue_dir / 'archive').resolve()
         reads: list[Path] = []
@@ -347,23 +329,23 @@ class TestQueueLandingIndex:
 
     def test_submit_resolved_indexes_its_born_closed_record(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit_resolved(_esc('esc-9177-1'), 'filed closed')
+        queue.submit_resolved(task_record('esc-9177-1'), 'filed closed')
         assert not (queue.queue_dir / 'esc-9177-1.json').exists()
-        assert [e.id for e in _index_of(queue).read('9177').entries] == ['esc-9177-1']
+        assert [e.id for e in index_of(queue).read('9177').entries] == ['esc-9177-1']
         assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
 
     def test_resolve_indexes_a_record_its_writer_did_not(self, tmp_path: Path):
         """Ensure-on-archive: a root record with no index line gets one when resolve archives it."""
         queue = EscalationQueue(tmp_path / 'queue')
-        write_raw_record(queue.queue_dir, _esc('esc-9177-1'))
-        assert _index_of(queue).read('9177').entries == ()
+        write_raw_record(queue.queue_dir, task_record('esc-9177-1'))
+        assert index_of(queue).read('9177').entries == ()
 
         queue.resolve('esc-9177-1', 'handled')
 
         assert _archive_files(queue), 'resolve must have archived the record'
         assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
-        assert [e.id for e in _index_of(queue).read('9177').entries] == ['esc-9177-1']
-        lines = _index_of(queue).path_for('9177').read_text().splitlines()
+        assert [e.id for e in index_of(queue).read('9177').entries] == ['esc-9177-1']
+        lines = index_of(queue).path_for('9177').read_text().splitlines()
         assert len(lines) == 1, lines
 
     def test_a_failed_append_does_not_fail_submit(self, tmp_path: Path, caplog):
@@ -373,7 +355,7 @@ class TestQueueLandingIndex:
             caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER),
             patch.object(LandingIndex, 'append_entry', side_effect=boom),
         ):
-            assert queue.submit(_esc('esc-9177-1')) == 'esc-9177-1'
+            assert queue.submit(task_record('esc-9177-1')) == 'esc-9177-1'
 
         assert (queue.queue_dir / 'esc-9177-1.json').exists()
         warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
@@ -383,7 +365,7 @@ class TestQueueLandingIndex:
     def test_a_record_a_line_cannot_hold_is_filed_and_resolved_unindexed(self, tmp_path: Path, caplog):
         queue = EscalationQueue(tmp_path / 'queue')
         with caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER):
-            assert queue.submit(_esc('esc-9177-1', level='1')) == 'esc-9177-1'
+            assert queue.submit(task_record('esc-9177-1', level='1')) == 'esc-9177-1'
             assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
             assert queue.resolve('esc-9177-1', 'handled') is not None
 
@@ -394,16 +376,11 @@ class TestQueueLandingIndex:
             r.getMessage() for r in warnings
         ]
 
-    @pytest.mark.parametrize('writer', ['atomic_write', 'raw_record'])
-    def test_an_index_unaware_writers_pending_record_is_found(self, tmp_path: Path, writer: str):
+    def test_an_index_unaware_writers_pending_record_is_found(self, tmp_path: Path):
         """Row 12b: the root glob stays the ground truth for pending records."""
         queue = EscalationQueue(tmp_path / 'queue')
-        esc = _esc('esc-9177-1', level=1)
-        if writer == 'atomic_write':
-            queue._atomic_write(esc.id, esc.to_json(), durable=True)
-        else:
-            write_raw_record(queue.queue_dir, esc)
-        assert _index_of(queue).read('9177').entries == ()
+        write_raw_record(queue.queue_dir, task_record('esc-9177-1', level=1))
+        assert index_of(queue).read('9177').entries == ()
 
         assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
         assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
@@ -411,8 +388,8 @@ class TestQueueLandingIndex:
 
     def test_a_root_record_moved_to_the_archive_mid_scan_is_still_listed(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
-        queue.submit(_esc('esc-9177-2', status='resolved'))
+        queue.submit(task_record('esc-9177-1'))
+        queue.submit(task_record('esc-9177-2', status='resolved'))
         doomed = queue.queue_dir / 'esc-9177-2.json'
         flaky = relocating_read_text(doomed, queue.queue_dir / 'archive' / '2026-12-22')
 
@@ -426,8 +403,8 @@ class TestQueueLandingIndex:
         self, tmp_path: Path, caplog,
     ):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
-        queue.submit(_esc('esc-9177-2'))
+        queue.submit(task_record('esc-9177-1'))
+        queue.submit(task_record('esc-9177-2'))
         queue.resolve('esc-9177-2', 'handled')
         (archived,) = _archive_files(queue)
         original = Path.read_text
@@ -449,14 +426,14 @@ class TestQueueLandingIndex:
 
     def test_a_tombstoned_id_is_not_read_from_the_archive(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
-        queue.submit(_esc('esc-9177-2'))
+        queue.submit(task_record('esc-9177-1'))
+        queue.submit(task_record('esc-9177-2'))
         resolved = queue.resolve('esc-9177-2', 'handled')
         assert resolved is not None
         (archived,) = _archive_files(queue)
         tomb = IndexTombstone.of(resolved, '2026-12-22T00:00:00+00:00')
         assert tomb is not None
-        _index_of(queue).append_tombstones([tomb])
+        index_of(queue).append_tombstones([tomb])
         shutil.rmtree(archived.parent)
 
         with patch.object(EscalationQueue, 'get', autospec=True, side_effect=EscalationQueue.get) as get:
@@ -476,10 +453,10 @@ class TestTaskHistory:
     """``EscalationQueue.get_task_history``: the default read plus the task's tombstones."""
 
     def _seed(self, queue: EscalationQueue) -> None:
-        queue.submit(_esc('esc-9177-1', level=0))
-        queue.submit(_esc('esc-9177-2', level=1))
+        queue.submit(task_record('esc-9177-1', level=0))
+        queue.submit(task_record('esc-9177-2', level=1))
         queue.resolve('esc-9177-2', 'handled')
-        queue.submit(_esc('esc-other-1', task_id='other'))
+        queue.submit(task_record('esc-other-1', task_id='other'))
 
     def test_records_are_the_default_read(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
@@ -494,7 +471,7 @@ class TestTaskHistory:
         queue = EscalationQueue(tmp_path / 'queue')
         self._seed(queue)
         gone = [_tombstone('esc-9177-8', level=0), _tombstone('esc-9177-9', level=2)]
-        index = _index_of(queue)
+        index = index_of(queue)
         index.append_tombstones(gone)
         index.append_tombstones([gone[0]])  # a duplicate line for one id
         index.append_tombstones([_tombstone('esc-other-9', task_id='other')])
@@ -510,7 +487,7 @@ class TestTaskHistory:
     def test_a_tombstone_for_a_live_record_is_not_reported_pruned(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
         self._seed(queue)
-        _index_of(queue).append_tombstones([_tombstone('esc-9177-1')])
+        index_of(queue).append_tombstones([_tombstone('esc-9177-1')])
 
         history = queue.get_task_history('9177')
 
@@ -521,8 +498,8 @@ class TestTaskHistory:
         queue = EscalationQueue(tmp_path / 'queue')
         self._seed(queue)
         never_indexed = _tombstone('esc-9177-7', level=1)
-        assert 'esc-9177-7' not in {e.id for e in _index_of(queue).read('9177').entries}
-        _index_of(queue).append_tombstones([
+        assert 'esc-9177-7' not in {e.id for e in index_of(queue).read('9177').entries}
+        index_of(queue).append_tombstones([
             _tombstone('esc-9177-8', level=0), never_indexed, _tombstone('esc-9177-9', level=2),
         ])
 
@@ -537,8 +514,8 @@ class TestTaskHistory:
 
     def test_a_record_moved_mid_read_is_a_record_not_pruned(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_esc('esc-9177-1'))
-        queue.submit(_esc('esc-9177-2', status='resolved'))
+        queue.submit(task_record('esc-9177-1'))
+        queue.submit(task_record('esc-9177-2', status='resolved'))
         doomed = queue.queue_dir / 'esc-9177-2.json'
         flaky = relocating_read_text(doomed, queue.queue_dir / 'archive' / '2026-12-22')
 
@@ -552,189 +529,9 @@ class TestTaskHistory:
     def test_task_history_is_frozen_with_tuple_fields(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
         self._seed(queue)
-        _index_of(queue).append_tombstones([_tombstone('esc-9177-9')])
+        index_of(queue).append_tombstones([_tombstone('esc-9177-9')])
         history = queue.get_task_history('9177')
         assert isinstance(history.records, tuple) and isinstance(history.pruned, tuple)
         attr = 'records'
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(history, attr, ())
-
-
-# --------------------------------------------------------------------------
-# prune_archive tombstones (boundary row 14, archive half)
-# --------------------------------------------------------------------------
-
-
-def _archive_dated_dir(queue: EscalationQueue) -> Path:
-    (dated,) = sorted((queue.queue_dir / 'archive').iterdir())
-    return dated
-
-
-class TestPruneTombstones:
-    """``archive.prune_archive`` tombstones every record it deletes, before deleting it."""
-
-    def _seed(self, queue: EscalationQueue) -> tuple[list[Escalation], Escalation]:
-        """Two records filed and resolved into one dated dir, plus one written there by hand."""
-        filed = [
-            _esc('esc-9177-1', level=0, severity='blocking', category='task_failure'),
-            _esc('esc-9177-2', level=1, severity='critical', category='infra_issue'),
-        ]
-        for esc in filed:
-            queue.submit(esc)
-            queue.resolve(esc.id, 'handled')
-        dated = _archive_dated_dir(queue)
-        unindexed = _esc('esc-9177-3', level=2, severity='info', category='cleanup_needed')
-        unindexed.status = 'resolved'
-        write_raw_record(dated, unindexed)
-        assert 'esc-9177-3' not in {e.id for e in _index_of(queue).read('9177').entries}
-        return filed, unindexed
-
-    def test_prune_tombstones_each_record_before_removing_its_dir(self, tmp_path: Path):
-        queue = EscalationQueue(tmp_path / 'queue')
-        filed, unindexed = self._seed(queue)
-        dated = _archive_dated_dir(queue)
-        now = datetime.strptime(dated.name, '%Y-%m-%d').replace(tzinfo=UTC) + timedelta(days=40)
-        tombstoned_at_rmtree: list[frozenset[str]] = []
-        original = shutil.rmtree
-
-        def watching(path: Any, *args: Any, **kwargs: Any) -> None:
-            if Path(path) == dated:
-                tombstoned_at_rmtree.append(_index_of(queue).read('9177').tombstoned_ids)
-            original(path, *args, **kwargs)
-
-        with patch.object(shutil, 'rmtree', watching):
-            report = archive.prune_archive(queue.queue_dir, 30, now=now)
-
-        assert not dated.exists()
-        assert report.dirs_removed == 1 and report.tombstoned == 3 and report.unparseable == 0
-        assert tombstoned_at_rmtree == [{'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}]
-        tombs = {t.id: t for t in _index_of(queue).read('9177').tombstones}
-        for esc in [*filed, unindexed]:
-            assert tombs[esc.id] == IndexTombstone(
-                id=esc.id, task_id='9177', pruned_at=now.isoformat(), filed_at=esc.timestamp,
-                level=esc.level, category=str(esc.category), severity=str(esc.severity),
-            )
-
-        history = queue.get_task_history('9177')
-        assert history.records == ()
-        assert {t.id for t in history.pruned} == {'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}
-        assert [t.id for t in queue.get_task_history('9177', level=2).pruned] == ['esc-9177-3']
-
-    def test_archive_main_tombstones_too(self, tmp_path: Path):
-        queue = EscalationQueue(tmp_path / 'queue')
-        self._seed(queue)
-        long_ago = queue.queue_dir / 'archive' / '2020-01-01'
-        _archive_dated_dir(queue).rename(long_ago)
-
-        assert archive.main(['--queue-dir', str(queue.queue_dir), '--retention-days', '30']) == 0
-
-        assert not long_ago.exists()
-        history = EscalationQueue(queue.queue_dir).get_task_history('9177')
-        assert history.records == ()
-        assert {t.id for t in history.pruned} == {'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}
-        assert [t.id for t in history.pruned if t.level == 2] == ['esc-9177-3']
-
-
-# --------------------------------------------------------------------------
-# Pass 0 of the startup sweep (boundary rows 12b and 13)
-# --------------------------------------------------------------------------
-
-_SWEEP_NOW = datetime(2026, 6, 4, tzinfo=UTC)
-_RECENT_RESOLVED_AT = '2026-05-20T10:00:00+00:00'
-_STALE_RESOLVED_AT = '2026-01-01T00:00:00+00:00'
-
-
-def _drop_archived(queue_dir: Path, esc: Escalation, resolved_at: str) -> Path:
-    """Write *esc*, resolved at *resolved_at*, into its dated archive dir by hand (no index line)."""
-    esc.status = 'resolved'
-    esc.resolved_at = resolved_at
-    dated = queue_dir / 'archive' / resolved_at[:10]
-    dated.mkdir(parents=True, exist_ok=True)
-    return write_raw_record(dated, esc)
-
-
-class TestStartupSweepPassZero:
-    """``run_startup_sweep``'s pass 0 indexes every record on disk that has no filed line."""
-
-    def test_hand_dropped_records_are_indexed_once_and_found(self, tmp_path: Path):
-        queue_dir = tmp_path / 'queue'
-        queue_dir.mkdir()
-        write_raw_record(queue_dir, _esc('esc-9177-1'))
-        _drop_archived(queue_dir, _esc('esc-9177-2'), _RECENT_RESOLVED_AT)
-        _drop_archived(queue_dir, _esc('esc-9177-3', level=1), _RECENT_RESOLVED_AT)
-
-        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
-
-        index = queue_module.landing_index_for(queue_dir)
-        assert sorted(e.id for e in index.read('9177').entries) == [
-            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
-        ]
-        lines = index.path_for('9177').read_text().splitlines()
-        assert len(lines) == 3, lines
-        assert sorted(e.id for e in EscalationQueue(queue_dir).get_by_task('9177')) == [
-            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
-        ]
-
-    def test_a_divergent_id_record_is_found_by_its_task_id(self, tmp_path: Path):
-        queue_dir = tmp_path / 'queue'
-        queue_dir.mkdir()
-        _drop_archived(queue_dir, _esc('esc-curator-1', task_id='task-curator'), _RECENT_RESOLVED_AT)
-
-        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
-
-        found = EscalationQueue(queue_dir).get_by_task('task-curator')
-        assert [e.id for e in found] == ['esc-curator-1']
-
-    def test_a_path_traversing_task_id_is_indexed_inside_by_task(self, tmp_path: Path):
-        queue_dir = tmp_path / 'queue'
-        queue_dir.mkdir()
-        task_id = '../../escape/..'
-        _drop_archived(queue_dir, _esc('esc-escape-1', task_id=task_id), _RECENT_RESOLVED_AT)
-
-        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
-
-        path = queue_module.landing_index_for(queue_dir).path_for(task_id)
-        assert path.exists()
-        assert path.resolve().parent == (queue_dir / 'by-task').resolve()
-        assert [p.name for p in (queue_dir / 'by-task').iterdir()] == [path.name]
-        assert [e.id for e in EscalationQueue(queue_dir).get_by_task(task_id)] == ['esc-escape-1']
-
-    def test_a_record_with_no_task_id_is_not_indexed(self, tmp_path: Path):
-        queue_dir = tmp_path / 'queue'
-        queue_dir.mkdir()
-        _drop_archived(queue_dir, _esc('esc-orphan-1', task_id=None), _RECENT_RESOLVED_AT)
-        _drop_archived(queue_dir, _esc('esc-9177-1'), _RECENT_RESOLVED_AT)
-
-        report = sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
-
-        assert queue_module.landing_index_for(queue_dir).indexed_ids() == {'esc-9177-1'}
-        assert report.index_backfilled == 1
-
-    def test_an_index_unaware_writers_pending_record_is_indexed(self, tmp_path: Path):
-        """Row 12b, second half: the next pass 0 indexes it."""
-        queue = EscalationQueue(tmp_path / 'queue')
-        esc = _esc('esc-9177-1', level=1)
-        queue._atomic_write(esc.id, esc.to_json(), durable=True)
-        assert _index_of(queue).read('9177').entries == ()
-
-        sweep.run_startup_sweep(queue.queue_dir, now=_SWEEP_NOW)
-
-        assert _index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
-        assert queue.has_open_l1('9177')
-
-    def test_a_record_past_retention_is_indexed_then_tombstoned_in_one_run(self, tmp_path: Path):
-        queue_dir = tmp_path / 'queue'
-        queue_dir.mkdir()
-        stale = _esc('esc-9177-1', level=2, severity='critical')
-        _drop_archived(queue_dir, stale, _STALE_RESOLVED_AT)
-
-        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
-
-        assert not (queue_dir / 'archive' / _STALE_RESOLVED_AT[:10]).exists()
-        index = queue_module.landing_index_for(queue_dir)
-        assert [e.id for e in index.read('9177').entries] == ['esc-9177-1']
-        history = EscalationQueue(queue_dir).get_task_history('9177')
-        assert history.records == ()
-        assert [(t.id, t.level, t.severity) for t in history.pruned] == [
-            ('esc-9177-1', 2, 'critical'),
-        ]

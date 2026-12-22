@@ -216,13 +216,18 @@ class TestHistoryReportsPrunedRecords:
         queue.resolve(esc_id, 'handled', resolution_class='actionable')
 
     def _pruned_queue(self, tmp_path: Path) -> EscalationQueue:
-        """Two records of task 3164 filed, resolved into one dated dir, then pruned past retention."""
+        """Two records of task 3164 filed and resolved, then every dated dir pruned past retention.
+
+        The resolves stamp the live clock, so the records may span two dated
+        dirs (UTC midnight between them); the prune clears every one of them.
+        """
         queue = EscalationQueue(tmp_path / 'esc')
         self._file_and_resolve(queue, 'esc-3164-1', level=2)
         self._file_and_resolve(queue, 'esc-3164-2', level=0)
-        (dated,) = (queue.queue_dir / 'archive').iterdir()
-        now = datetime.strptime(dated.name, '%Y-%m-%d').replace(tzinfo=UTC) + timedelta(days=40)
-        assert archive.prune_archive(queue.queue_dir, 30, now=now).dirs_removed == 1
+        dated_dirs = sorted((queue.queue_dir / 'archive').iterdir())
+        newest = datetime.strptime(dated_dirs[-1].name, '%Y-%m-%d').replace(tzinfo=UTC)
+        report = archive.prune_archive(queue.queue_dir, 30, now=newest + timedelta(days=40))
+        assert report.dirs_removed == len(dated_dirs)
         return queue
 
     async def test_a_pruned_only_task_reports_its_pruned_records(self, tmp_path: Path):
