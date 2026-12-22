@@ -217,13 +217,16 @@ async def test_an_undecodable_newest_fit_is_due(store):
     assert (await _stored(store)).fitted_at == NOW + timedelta(hours=1)
 
 
-async def test_a_failed_write_is_failed_and_raises_nothing(tmp_path):
+async def test_a_failed_write_is_failed_and_raises_nothing(tmp_path, caplog):
     directory = tmp_path / 'schedule.db'
     directory.mkdir()
 
-    outcome = await _service(ScheduleStore(directory), _empty_sources()).run_pass()
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        outcome = await _service(ScheduleStore(directory), _empty_sources()).run_pass()
 
-    assert outcome.status is FitStatus.FAILED
+    assert (outcome.status, outcome.gap) == (FitStatus.FAILED, None)
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any('not written' in message and 'stays in force' in message for message in warnings), warnings
 
 
 async def test_fit_hazards_off_writes_the_start_hazards_whatever_the_events_hold(store):

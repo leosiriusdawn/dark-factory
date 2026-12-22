@@ -496,11 +496,15 @@ class TestCatches:
         ('later', 'caught'),
         [
             ({'after': timedelta(days=3)}, 1),
+            ({'after': timedelta(days=3), 'chain_request_ids': ['r9']}, 1),
             ({'after': timedelta(days=8)}, 2),
             ({'task_id': '2', 'chain_request_ids': ['r2']}, 2),
             ({'task_id': '2', 'chain_request_ids': ['r1']}, 1),
         ],
-        ids=['same-task-3-days-later', 'same-task-8-days-later', 'another-task-and-request', 'shared-request-only'],
+        ids=[
+            'same-task-3-days-later', 'same-task-only-3-days-later', 'same-task-8-days-later',
+            'another-task-and-request', 'shared-request-only',
+        ],
     )
     def test_a_later_red_joins_a_counted_catch_under_the_join_rule(self, later, caught):
         events = FakeEventRows()
