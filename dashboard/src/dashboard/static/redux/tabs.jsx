@@ -1047,22 +1047,15 @@ function MergeTab({ projectFilter }) {
                         <tbody>
                           {(d.train_events || []).map((ev, i) => {
                             const dt = (ev.data || {});
-                            const rawDetail = ev.event_type === 'train_member_deferred'
-                              ? `deferred: ${dt.deferred_reason || '—'}`
-                              : ev.event_type === 'train_derailed'
-                              ? `reason: ${dt.derail_reason || '—'}`
-                              : dt.member_task_ids
-                              ? `members: ${(dt.member_task_ids || []).join(', ')}`
-                              : '—';
+                            // The server decides the badge and the detail
+                            // (data/merge_queue.py::recent_train_events), so no event type is spelled here.
+                            const rawDetail = ev.detail || '—';
                             // Truncate long strings (e.g. verify failure reports) to keep
                             // the column width sane; full text is exposed via title attr.
                             const detail = rawDetail.length > 120
                               ? rawDetail.slice(0, 120) + '…'
                               : rawDetail;
-                            const evBadge = ev.event_type === 'train_merged' ? 'ok'
-                              : ev.event_type === 'train_derailed' ? 'bad'
-                              : ev.event_type === 'train_member_deferred' ? 'warn'
-                              : 'info';
+                            const evBadge = ev.badge || 'info';
                             return (
                               <tr key={i}>
                                 <td><span className={`badge ${evBadge}`}>{ev.event_type}</span></td>
