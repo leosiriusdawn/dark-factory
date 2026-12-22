@@ -134,7 +134,8 @@ class TestOvertakenCandidate:
 
     @pytest.mark.asyncio
     async def test_a_deleted_branch_is_not_stale(self, scene: _Scene):
-        await scene.git_ops.cleanup_worktree(scene.worktree, BRANCH)
+        _git(scene.repo, 'worktree', 'remove', '--force', str(scene.worktree))
+        _git(scene.repo, 'branch', '-D', BRANCH)
 
         assert subprocess.run(
             ['git', 'rev-parse', '--verify', f'refs/heads/{BRANCH}'],

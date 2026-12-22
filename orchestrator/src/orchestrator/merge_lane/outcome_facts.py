@@ -50,3 +50,23 @@ class ConflictEvidence:
         if self.counterpart_task_ids is not None:
             payload['counterpart_task_ids'] = list(self.counterpart_task_ids)
         return payload
+
+
+@dataclass(frozen=True)
+class StaleCandidate:
+    """A verified candidate whose branch has since gained content (task 3962).
+
+    ``verified_tip`` is the branch tip the candidate merged (its second
+    parent); ``live_tip`` is the tip the branch has now. Its verdict says
+    nothing about ``live_tip``.
+    """
+
+    verified_tip: str
+    live_tip: str
+
+    def __post_init__(self) -> None:
+        if not self.verified_tip or not self.live_tip or self.verified_tip == self.live_tip:
+            raise ValueError(
+                'StaleCandidate needs two distinct non-empty tips: '
+                f'verified_tip={self.verified_tip!r}, live_tip={self.live_tip!r}'
+            )
