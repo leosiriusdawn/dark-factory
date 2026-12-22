@@ -29,6 +29,7 @@ pytestmark = pytest.mark.medium
 
 TASK_ID = 'stale-1'
 BRANCH = f'task/{TASK_ID}'
+OTHER_ID = 'stale-other'
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -59,6 +60,14 @@ class _Scene:
         return await overtaken_candidate(
             self.git_ops, merge_sha=merge_sha or self.merge_sha, branch=BRANCH,
         )
+
+    async def land_another_task(self) -> str:
+        """Land a second task on main with a ``--no-ff`` merge; main's new tip."""
+        other = (await self.git_ops.create_worktree(OTHER_ID)).path
+        (other / 'other-task.txt').write_text('other task\n')
+        assert await self.git_ops.commit(other, 'Another task') is not None
+        _git(self.repo, 'merge', '--no-ff', '-m', 'Land another task', f'task/{OTHER_ID}')
+        return _git(self.repo, 'rev-parse', 'main')
 
 
 @pytest_asyncio.fixture
@@ -123,10 +132,53 @@ class TestOvertakenCandidate:
         )
 
     @pytest.mark.asyncio
-    async def test_a_commit_with_no_second_parent_is_not_stale(self, scene: _Scene):
+    async def test_a_commit_with_no_second_parent_is_not_stale(
+        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
+    ):
         await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
+        caplog.set_level(logging.DEBUG, logger=_LOGGER)
 
         assert await scene.overtaken(_git(scene.repo, 'rev-parse', 'main')) is None
+        # A solo or rebased re-verify head is linear: routine, not a failure.
+        assert not _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_merge_main_already_holds_is_no_candidate(
+        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
+    ):
+        # A rebase whose every commit is upstream leaves HEAD on main's own
+        # merge of another branch: its second parent is not this branch's tip.
+        main_merge = await scene.land_another_task()
+        caplog.set_level(logging.DEBUG, logger=_LOGGER)
+
+        assert await scene.overtaken(main_merge) is None
+        assert not _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_rebase_onto_a_newer_main_is_not_stale(self, scene: _Scene):
+        await scene.land_another_task()
+        _git(scene.worktree, 'rebase', 'main')
+
+        assert scene.live_tip() != scene.merged_tip
+        assert await scene.overtaken() is None
+
+    @pytest.mark.asyncio
+    async def test_merging_a_newer_main_in_is_not_stale(self, scene: _Scene):
+        await scene.land_another_task()
+        _git(scene.worktree, 'merge', '--no-ff', '-m', 'Merge main in', 'main')
+
+        assert await scene.git_ops.is_ancestor(scene.merged_tip, scene.live_tip())
+        assert await scene.overtaken() is None
+
+    @pytest.mark.asyncio
+    async def test_a_new_commit_after_a_rebase_onto_a_newer_main_is_stale(self, scene: _Scene):
+        await scene.land_another_task()
+        _git(scene.worktree, 'rebase', 'main')
+        live = await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
+
+        assert await scene.overtaken() == StaleCandidate(
+            verified_tip=scene.merged_tip, live_tip=live,
+        )
 
     @pytest.mark.asyncio
     async def test_a_deleted_branch_is_not_stale(self, scene: _Scene):
@@ -141,6 +193,13 @@ class TestOvertakenCandidate:
 
 
 _LOGGER = 'orchestrator.merge_lane.stale_candidate'
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.name == _LOGGER and record.levelno >= logging.WARNING
+    ]
 
 
 def _red_stands_logged(caplog: pytest.LogCaptureFixture) -> bool:
@@ -161,13 +220,13 @@ class TestAGitErrorClaimsNoStaleness:
 
     @pytest.mark.defect('review:3962:6b304ac160e5')
     @pytest.mark.asyncio
-    async def test_a_reset_branch_with_unreadable_ancestry_and_cherry_is_not_stale(
+    async def test_a_reset_branch_with_unreadable_ancestry_and_commit_list_is_not_stale(
         self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ):
         _git(scene.worktree, 'reset', '--hard', 'main')
         fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
-        fail_git(monkeypatch, tmp_path / 'no-cherry', 'cherry*')
+        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None
@@ -175,13 +234,13 @@ class TestAGitErrorClaimsNoStaleness:
 
     @pytest.mark.defect('review:3962:6b304ac160e5')
     @pytest.mark.asyncio
-    async def test_a_patch_equal_rewrite_with_an_unreadable_cherry_is_not_stale(
+    async def test_a_patch_equal_rewrite_with_an_unreadable_commit_list_is_not_stale(
         self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ):
         _git(scene.worktree, 'reset', '--hard', 'main')
         await scene.commit('feature.txt', 'feature\n', 'Add feature, rewritten')
-        fail_git(monkeypatch, tmp_path / 'no-cherry', 'cherry*')
+        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None
@@ -195,6 +254,18 @@ class TestAGitErrorClaimsNoStaleness:
     ):
         await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
         fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
+        caplog.set_level(logging.WARNING, logger=_LOGGER)
+
+        assert await scene.overtaken() is None
+        assert _red_stands_logged(caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_new_commit_with_an_unreadable_commit_list_claims_nothing(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
+        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None

@@ -21,6 +21,7 @@ Harness mirrors ``test_workflow_skew_surfacing.py``'s ``_make_routing_workflow``
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -174,6 +175,57 @@ class TestAStaleCandidateIsReverifiedAtTheNewTip:
 
         mark_blocked_mock.assert_called_once()
         assert mark_blocked_mock.call_args[1]['category'] == 'post_merge_verify'
+
+    def test_a_branch_that_keeps_moving_spends_the_merge_retries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every stale REQUEUED is one of max_merge_retries, so a moving branch cannot loop.
+
+        The merge phase runs for real from its retry loop on; only its entry
+        reads and the pre-enqueue rebase are stood in. A REAL queue carries
+        each submission, and the merger below answers every one stale.
+        """
+        config = _make_routing_config(tmp_path)
+        config.max_merge_retries = 2
+        worktree = tmp_path / 'task-wt'
+        worktree.mkdir()
+        workflow = _make_routing_workflow(config, worktree)
+        for name, stand_in in {
+            '_maybe_defer_as_train_member': AsyncMock(return_value=None),
+            '_read_settle_entry': AsyncMock(return_value=MagicMock(applies=False)),
+            '_stamp_merge_phase_entered': AsyncMock(return_value=None),
+            '_check_scope_invariant': AsyncMock(),
+            '_check_escalations': MagicMock(return_value=[]),
+            '_settle_unmergeable_branch': AsyncMock(return_value=None),
+            '_recover_before_merge': AsyncMock(return_value=None),
+            '_rebase_before_enqueue': AsyncMock(return_value=True),
+            '_write_merge_failure_review': MagicMock(),
+        }.items():
+            monkeypatch.setattr(workflow, name, stand_in)
+        blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        monkeypatch.setattr(workflow, '_mark_blocked', blocked)
+        queue: asyncio.Queue = asyncio.Queue()
+        workflow.merge_queue = queue
+        submissions: list[Any] = []
+
+        async def merger() -> None:
+            while True:
+                request = await queue.get()
+                submissions.append(request)
+                request.result.set_result(_STALE_RED)
+
+        async def merge_phase() -> WorkflowOutcome | None:
+            answering = asyncio.ensure_future(merger())
+            try:
+                return await asyncio.wait_for(workflow._run_merge_phase('task/42'), timeout=10)
+            finally:
+                answering.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await answering
+
+        assert asyncio.run(merge_phase()) == WorkflowOutcome.BLOCKED
+        assert len(submissions) == 2
+        blocked.assert_awaited_once_with('Merge retries exhausted after steward resolutions')
 
 
 class TestGenericMergeBlockedSurfacing:

@@ -269,6 +269,9 @@ class TerminalOutcomeRecord:
     """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
+    stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
+    row of a red ruled stale names both tips."""
 
     @classmethod
     def of_outcome(
@@ -296,12 +299,18 @@ class TerminalOutcomeRecord:
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
+            stale_candidate=outcome.stale_candidate,
         )
 
     def merge_finalized_data(
         self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
     ) -> dict[str, Any]:
-        """The ``merge_finalized`` payload: the one serializer of this record."""
+        """The ``merge_finalized`` payload: the one serializer of this record.
+
+        A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
+        (:meth:`StaleCandidate.to_event_payload`); every other row is unchanged.
+        """
+        stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
             'request_id': self.request_id,
             'branch': self.branch,
@@ -316,6 +325,7 @@ class TerminalOutcomeRecord:
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
+            **stale,
         }
 
 

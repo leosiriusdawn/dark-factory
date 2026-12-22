@@ -43,7 +43,12 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import (
+    MergeOutcome,
+    MergeRequest,
+    QueuedBranch,
+    TerminalOutcomeRecord,
+)
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
@@ -275,6 +280,15 @@ async def _move_the_branch(scene: _Scene) -> None:
     assert await scene.git_ops.commit(scene.req.worktree, 'Fix the bug') is not None
 
 
+def _finalized_data(outcome: MergeOutcome) -> dict[str, Any]:
+    """The ``merge_finalized`` payload a request settled with *outcome* writes."""
+    record = TerminalOutcomeRecord.of_outcome(
+        request_id='mr-1', task_id=TASK_ID, branch=f'task/{TASK_ID}', snapshot_tip=None,
+        generation=1, outcome=outcome, lane=None,
+    )
+    return record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=None)
+
+
 @pytest.mark.asyncio
 class TestARedOfAnOvertakenCandidate:
     """A red of a candidate its branch has moved past is stale, not the branch's fault (task 3962)."""
@@ -300,6 +314,18 @@ class TestARedOfAnOvertakenCandidate:
         assert outcome.failure_cause_hint == red.result.cause_hint
         assert verifier.investigations == []
         assert not scene.merge_wt.exists()
+
+    async def test_the_merge_finalized_row_names_both_tips(self, scene: _Scene) -> None:
+        await _move_the_branch(scene)
+
+        outcome = await scene.verify(FakeVerifier(fails(category='test_failure', summary='2 failed')))
+
+        assert outcome is not None and outcome.stale_candidate is not None
+        assert _finalized_data(outcome) == {
+            **_finalized_data(MergeOutcome('blocked', reason=outcome.reason)),
+            'stale_verified_tip': outcome.stale_candidate.verified_tip,
+            'stale_live_tip': outcome.stale_candidate.live_tip,
+        }
 
     async def test_a_batch_owner_red_is_left_to_the_culprit_scan(self, scene: _Scene) -> None:
         await _move_the_branch(scene)
