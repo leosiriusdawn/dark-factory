@@ -245,7 +245,7 @@ def test_manual_kind_capability_is_skipped_entirely(tmp_path, make_tasks_db):
     """A manual check is never copied to metadata, so it can never drift.
 
     manifest_stamping.py step 5 copies only
-    ``shared.capability_manifest.MECHANICAL_CHECK_KINDS``, of which manual is
+    ``shared.delivered_check.MECHANICAL_CHECK_KINDS``, of which manual is
     never one, so comparing a manual capability would report a permanent false
     positive on every manual-checked capability in the corpus.
     """
@@ -520,7 +520,7 @@ def test_an_unconvertible_sidecar_descriptor_degrades_to_coverage(
 
     FAULT-INJECTED on purpose: today the conversion cannot fail, because a
     validated sidecar grep/script DeliveredCheck shares
-    _check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
+    check_kind_conditional_fields with DeliveredCheckMeta. The guard exists
     because that coupling is IMPLICIT — if the two models ever diverge, an
     unguarded raise escapes audit_project into _task_db_scan.sweep_project_roots,
     which catches only UNREADABLE_STORE_ERRORS, aborting every remaining

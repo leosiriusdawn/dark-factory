@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,7 +40,16 @@ from shared.cancel_dispositions import (
     CancelDispositionEntry,
     CancelReasonRecord,
 )
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.defects import (
+    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    Retirement,
+)
+from shared.delivered_check import DeliveredCheckMeta, DeliveredChecksStamp
+from shared.deploy_state import DeployState
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_hold_records import (
@@ -50,6 +60,7 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
@@ -66,11 +77,11 @@ __all__ = [
     'KNOWN_ROLE_NAMES',
     'RECHECK_SECS_MIN',
     'RETIRED_ROLE_NAMES',
+    'SLICES',
     'TASK_METADATA_CAPABILITIES',
     'TRIGGER_CHAIN_KEY',
     'BeforeDone',
     'DoneProvenance',
-    'ExternalDep',
     'MemoryHints',
     'Milestone',
     'Recurrence',
@@ -78,7 +89,8 @@ __all__ = [
     'RoutingDecisionMirror',
     'RoutingState',
     'SchemaWarning',
-    'SubmodelCardinality',
+    'SliceCardinality',
+    'SliceSpec',
     'TaskMetadata',
     'TriggerChain',
     'TriggerChainRole',
@@ -87,9 +99,9 @@ __all__ = [
     'is_known_metadata_key',
     'parse_metadata',
     'recheck_secs_milestone_conflict',
-    'register_metadata_submodel',
-    'registered_metadata_submodel',
+    'registered_slices',
     'script_root_kind_conflict',
+    'slice_table',
     'validate_model_overrides',
 ]
 
@@ -569,37 +581,6 @@ class MemoryHints(BaseModel):
 
     entities: list[str] = Field(default_factory=list)
     queries: list[str] = Field(default_factory=list)
-
-
-class ExternalDep(BaseModel):
-    """A single ``metadata.external_deps`` entry — ``"project_id:task_id"``.
-
-    Validate/normalise-only (PRD Open Q #4): ``task_id`` stays ``str`` and
-    neither field is case- or dash-normalised, so ``parse(s).render() == s``
-    always holds. The stricter numeric/positive/dotted-id/lower-and-dash
-    normalisation rules stay at the fused-memory backend's
-    ``add_dependency`` (``_parse_qualified_dep``); this model only mirrors
-    the structural "exactly two non-empty stripped parts" check.
-    """
-
-    project_id: str
-    task_id: str
-
-    @classmethod
-    def parse(cls, wire: str) -> ExternalDep:
-        malformed = (
-            f'ExternalDep.parse: malformed dependency {wire!r}; expected "project_id:task_id"'
-        )
-        parts = wire.strip().split(':')
-        if len(parts) != 2:
-            raise ValueError(malformed)
-        project_id, task_id = parts[0].strip(), parts[1].strip()
-        if not project_id or not task_id:
-            raise ValueError(malformed)
-        return cls(project_id=project_id, task_id=task_id)
-
-    def render(self) -> str:
-        return f'{self.project_id}:{self.task_id}'
 
 
 # Regexes used by RetryLedger.normalize_cause_hint — compiled once at module
@@ -1095,7 +1076,7 @@ class TaskMetadata(BaseModel):
 
     @model_validator(mode='after')
     def _recheck_secs_requires_dated_milestone(self) -> TaskMetadata:
-        # A registered submodel, so 'milestone' sits in model_extra: a
+        # A SLICES row, so 'milestone' sits in model_extra: a
         # Milestone after parse_metadata, a raw dict on direct construction.
         if self.before_done is None or self.before_done.recheck_secs is None:
             return self
@@ -1105,165 +1086,79 @@ class TaskMetadata(BaseModel):
         return self
 
 
-# W10 extension point: lets a later task register its own typed metadata
-# sub-model (e.g. a future "deploy_state" slice) without this module having
-# to know about it in advance. Keyed by the top-level metadata field name.
-_SUBMODEL_REGISTRY: dict[str, type[BaseModel]] = {}
-
-# The declared SHAPE of a registered slice's value: a single mapping
-# (``'dict'``) or a list of mappings (``'list'``).
-SubmodelCardinality = Literal['dict', 'list']
-
-# Cardinality lives in a PARALLEL dict rather than widening
-# _SUBMODEL_REGISTRY's value to a (model, cardinality) pair: six assertions
-# across four packages do `_SUBMODEL_REGISTRY[key] is SomeModel` identity
-# checks, and widening the value type would break all of them for zero
-# functional gain. The two dicts have exactly ONE writer
-# (register_metadata_submodel) so they cannot drift in normal use, and they
-# degrade in the SAFE direction if they ever do — see the read note in
-# register_metadata_submodel's docstring.
-_SUBMODEL_CARDINALITY: dict[str, SubmodelCardinality] = {}
+# The declared SHAPE of a slice's value: a single mapping (``'dict'``) or a
+# list of mappings (``'list'``). parse_metadata enforces it (task 4142).
+SliceCardinality = Literal['dict', 'list']
 
 
-def register_metadata_submodel(
-    key: str,
-    model: type[BaseModel],
-    *,
-    cardinality: SubmodelCardinality = 'dict',
-) -> None:
-    """Register ``model`` as the typed shape for ``metadata[key]``.
+@dataclass(frozen=True)
+class SliceSpec:
+    """One typed slice: ``metadata[key]`` validates against ``model`` and has ``cardinality``'s shape."""
 
-    ``cardinality`` declares the shape of the slice's VALUE: ``'dict'`` means
-    it must be a single mapping, ``'list'`` a list of mappings. It is enforced
-    by :func:`parse_metadata`, which emits a ``wrong_cardinality``
-    :class:`SchemaWarning` (fatal under ``write``+``enforce``) for a value of
-    the other shape.
+    key: str
+    model: type[BaseModel]
+    cardinality: SliceCardinality
 
-    ``'dict'`` is the DEFAULT because it is fail-closed: it restores the
-    behavior that held before parse_metadata grew its list branch, so an
-    existing or future dict-shaped registrant needs no change and only a
-    genuinely list-valued slice (currently just ``delivered_checks``) opts in.
-    An undeclared key therefore gets the STRICT shape, whose failure mode is a
-    spurious warning on a genuinely list-valued slice — loud and immediately
-    fixed — rather than a silently-accepted malformed one (task 4142).
+    def __post_init__(self) -> None:
+        if self.cardinality not in get_args(SliceCardinality):
+            raise ValueError(
+                f'metadata slice {self.key!r}: cardinality {self.cardinality!r} is not one of '
+                f'{get_args(SliceCardinality)}'
+            )
 
-    A key present in ``_SUBMODEL_REGISTRY`` but missing from
-    ``_SUBMODEL_CARDINALITY`` reads as ``'dict'``: the two dicts have one
-    writer, so they only desync if something reaches past this function, and
-    that desync degrades safely (parse_metadata iterates the registry, so a
-    stale cardinality entry for an absent key is never read).
 
-    Idempotent when re-registering under the same key, provided the repeat
-    agrees on BOTH the model object and the cardinality (e.g. a module
-    reloaded/imported twice). Raises ``ValueError`` when a *different* model,
-    or a different cardinality, is registered for a key that already has one
-    — a loud, fail-fast conflict intended to surface at import time. Both
-    checks run BEFORE either dict is written, so a rejected call leaves the
-    registry and the cardinality map untouched (a partial write is the one
-    way the parallel-dict design could genuinely desync). Cardinality is
-    immutable for the same reason the model is: registration is a per-process,
-    import-order-driven side effect, so a silent last-writer-wins would make
-    the enforced shape depend on which module imported first.
+def slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
+    """A read-only key -> spec table; raises ``ValueError`` naming every key two specs share.
 
-    Registry keys are OWNED by the module that registers them. Tests must
-    register test-only keys (``<name>_stub``) — never a key a production
-    module registers — or a cross-package pytest co-run pre-registers the real
-    model and the conflict raise below fires spuriously (task 3352).
-    ``shared/tests/test_task_metadata.py`` enforces that convention in its
-    autouse fixture's teardown, which asserts every key a test added ends in
-    ``_stub``.
+    It builds :data:`SLICES`, and a test builds an injected ``slices=`` table with it.
     """
-
-    # Read both dicts and run every check before either assignment: a raise
-    # partway through would leave the registry and the cardinality map
-    # desynced, which is precisely the failure the parallel-dict design has
-    # to avoid.
-    existing = _SUBMODEL_REGISTRY.get(key)
-    # Same fail-closed default the READ path uses (parse_metadata's
-    # `.get(key, 'dict')`), so this check agrees with the docstring's
-    # "missing from _SUBMODEL_CARDINALITY reads as 'dict'" invariant: were the
-    # two dicts ever to desync, a re-registration that AGREES with the
-    # documented default stays idempotent instead of raising over a `None`.
-    existing_cardinality = _SUBMODEL_CARDINALITY.get(key, 'dict')
-    if existing is not None and existing is not model:
-        raise ValueError(f'metadata sub-model already registered for {key!r}')
-    if existing is not None and existing_cardinality != cardinality:
-        raise ValueError(
-            f'metadata sub-model for {key!r} is already registered with '
-            f'cardinality {existing_cardinality!r}; cannot re-register it as '
-            f'{cardinality!r} (a key\'s declared shape is immutable — '
-            'registration is import-order-driven, so a silent overwrite would '
-            'make the enforced shape depend on which module imported first)'
-        )
-    _SUBMODEL_REGISTRY[key] = model
-    _SUBMODEL_CARDINALITY[key] = cardinality
+    duplicated = sorted(key for key, count in Counter(spec.key for spec in specs).items() if count > 1)
+    if duplicated:
+        raise ValueError(f'metadata slice keys declared more than once: {duplicated}')
+    return MappingProxyType({spec.key: spec for spec in specs})
 
 
-def registered_metadata_submodel(key: str) -> type[BaseModel] | None:
-    """The model :func:`register_metadata_submodel` registered for ``metadata[key]``, if any."""
-    return _SUBMODEL_REGISTRY.get(key)
+# Every typed metadata slice, in one static table, so every process that
+# imports this module validates the same set. Each model is imported
+# downward. Slice PRDs: routing (task 2533); merge_retry_pending (task 2795);
+# merge_rejoin (plans/one-merge-request-per-task-prd.md D18); recurrence
+# (docs/prds/recurring-deterministic-tasks.md R-D4); deferral
+# (plans/deferral-flip-condition-prd.md §5.1); cancel_dispositions and
+# cancel_reason (plans/cancel-with-children-prd.md §4.8, task 8264);
+# declared_scope and the three holds (plans/follow-up-filing-shape-prd.md
+# §4.2-§4.3); trigger_chain (plans/completion-driven-triggers-prd.md C2);
+# early_start (plans/early-start-on-predecessor-branch-prd.md §5.3);
+# deploy_state (plans/harness-supervision-prd.md §5.2); delivered_checks and
+# delivered_checks_stamp (plans/capability-delivered-checks-prd.md).
+SLICES: Mapping[str, SliceSpec] = slice_table(
+    SliceSpec('milestone', Milestone, 'dict'),
+    SliceSpec('routing', RoutingState, 'dict'),
+    SliceSpec(MERGE_RETRY_PENDING_KEY, MergeRetryPending, 'dict'),
+    SliceSpec(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, 'dict'),
+    SliceSpec('recurrence', Recurrence, 'dict'),
+    SliceSpec('deferral', DeferralRecord, 'dict'),
+    SliceSpec('cancel_dispositions', CancelDispositionEntry, 'list'),
+    SliceSpec(CANCEL_REASON_KEY, CancelReasonRecord, 'dict'),
+    SliceSpec(STRAND_CONVERTED_METADATA_KEY, StrandConverted, 'dict'),
+    SliceSpec(DECLARED_SCOPE_METADATA_KEY, DeclaredScope, 'dict'),
+    SliceSpec(FOLLOWUP_HOLDER_METADATA_KEY, FollowupHolder, 'dict'),
+    SliceSpec(FOLLOWUP_HOLD_METADATA_KEY, FollowupHold, 'dict'),
+    SliceSpec(FINDING_SET_HOLD_METADATA_KEY, FindingSetHold, 'dict'),
+    SliceSpec(TRIGGER_CHAIN_KEY, TriggerChain, 'dict'),
+    SliceSpec(EARLY_START_METADATA_KEY, EarlyStartMark, 'dict'),
+    SliceSpec('deploy_state', DeployState, 'dict'),
+    SliceSpec(DELIVERED_CHECKS_METADATA_KEY, DeliveredCheckMeta, 'list'),
+    SliceSpec('delivered_checks_stamp', DeliveredChecksStamp, 'dict'),
+    SliceSpec(DEFECTS_METADATA_KEY, DefectDeclaration, 'list'),
+    SliceSpec(DEFECT_TEST_RETIREMENTS_METADATA_KEY, Retirement, 'list'),
+    SliceSpec(FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, 'list'),
+)
 
 
-# Milestone is the first real W10 registrant: registering at module-import
-# time (rather than lazily) guarantees the 'milestone' slice is validated
-# and typed before any of parse_metadata's many callers across packages run.
-#
-# cardinality='dict' is stated explicitly on every registration below
-# even though it is the default: these are the load-bearing declarations the
-# task-4142 shape gate exists to make legible, and an explicit call site is
-# immune to a future flip of the default.
-register_metadata_submodel('milestone', Milestone, cardinality='dict')
+def registered_slices() -> Mapping[str, SliceSpec]:
+    """The read view of :data:`SLICES`."""
+    return SLICES
 
-# routing (PRD γ, task 2533): registered the same way so 'routing' lands in
-# known_fields (no unknown_key census warning) and every parse_metadata
-# caller gets a validated, typed RoutingState slice.
-register_metadata_submodel('routing', RoutingState, cardinality='dict')
-
-# merge_retry_pending (task 2795): registered like milestone/routing so the
-# orchestrator's durable merge-phase-resume stamp lands in known_fields (no
-# unknown_key census warning) and is typed/validated at the fused-memory
-# write boundary — while, as a registered sub-model rather than an optional
-# `| None = None` field, staying absent from model_dump() when unset (no
-# None-noise on every task).
-register_metadata_submodel(MERGE_RETRY_PENDING_KEY, MergeRetryPending, cardinality='dict')
-
-# merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
-register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
-
-# recurrence (PRD docs/prds/recurring-deterministic-tasks.md R-D4, task
-# 4676): registered at import time like milestone/routing/merge_retry_pending
-# so the slice is typed and validated before any of parse_metadata's
-# cross-package callers run, lands in known_fields (no unknown_key census
-# noise), stays absent from model_dump() when unset, and picks up the
-# task-4142 cardinality gate — so a list-shaped value is REJECTED under
-# write+enforce instead of silently validating element-wise.
-register_metadata_submodel('recurrence', Recurrence, cardinality='dict')
-
-# deferral: plans/deferral-flip-condition-prd.md §5.1.
-register_metadata_submodel('deferral', DeferralRecord, cardinality='dict')
-
-# cancel_dispositions: plans/cancel-with-children-prd.md §4.8.
-register_metadata_submodel('cancel_dispositions', CancelDispositionEntry, cardinality='list')
-
-# cancel_reason: plans/cancel-with-children-prd.md, the task-8264 amendment.
-register_metadata_submodel(CANCEL_REASON_KEY, CancelReasonRecord, cardinality='dict')
-
-# strand_converted: shared/src/shared/strand_conversion.py.
-register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardinality='dict')
-
-# declared_scope: plans/follow-up-filing-shape-prd.md §4.2.
-register_metadata_submodel(DECLARED_SCOPE_METADATA_KEY, DeclaredScope, cardinality='dict')
-
-# followup_holder, followup_hold, finding_set_hold: plans/follow-up-filing-shape-prd.md §4.3.
-register_metadata_submodel(FOLLOWUP_HOLDER_METADATA_KEY, FollowupHolder, cardinality='dict')
-register_metadata_submodel(FOLLOWUP_HOLD_METADATA_KEY, FollowupHold, cardinality='dict')
-register_metadata_submodel(FINDING_SET_HOLD_METADATA_KEY, FindingSetHold, cardinality='dict')
-
-# trigger_chain: plans/completion-driven-triggers-prd.md C2.
-register_metadata_submodel(TRIGGER_CHAIN_KEY, TriggerChain, cardinality='dict')
-
-# early_start: plans/early-start-on-predecessor-branch-prd.md §5.3.
-register_metadata_submodel(EARLY_START_METADATA_KEY, EarlyStartMark, cardinality='dict')
 
 # The metadata capabilities this schema's submit guard enforces; the running
 # fused-memory reports it through get_status (PRD C2 "Capability report").
@@ -1382,14 +1277,14 @@ _WHOLE_METADATA_FIELD = '<metadata>'
 # parse_metadata's unknown-key scan below so a deliberate, documented
 # convention doesn't manufacture unknown_key census noise — extra='allow'
 # still preserves each value byte-for-value (I1). Blessed keys are NORMALLY
-# disjoint from TaskMetadata.model_fields and _SUBMODEL_REGISTRY — a typed
-# field or a registered submodel already suppresses unknown_key via
+# disjoint from TaskMetadata.model_fields and SLICES — a typed
+# field or a slice row already suppresses unknown_key via
 # known_fields, so blessing it too would be redundant. 'recurrence',
 # 'cancel_dispositions', 'cancel_reason' and 'trigger_chain' are the four
 # deliberate overlaps: task 4676 / PRD docs/prds/recurring-deterministic-tasks.md
 # R-D4, plans/cancel-with-children-prd.md §4.8 and its task-8264 amendment, and
 # plans/completion-driven-triggers-prd.md C2 each specify both, so the key
-# stays suppressed if its registration is ever moved or made lazy, and so
+# stays suppressed if its SLICES row is ever removed, and so
 # migrate_task_metadata_to_x_namespace.py refuses to x_-namespace it, which
 # for a submodel-backed key with live readers is the correct refusal.
 #
@@ -1629,7 +1524,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'merge_phase_liveness',
         # recurrence (task 4676, PRD docs/prds/recurring-deterministic-tasks.md
         # R-D4), trigger_chain, cancel_dispositions and cancel_reason (below) are the
-        # blessed keys that are also registered submodels — see the header note
+        # blessed keys that are also SLICES rows — see the header note
         # above on why the overlap is deliberate.
         'recurrence',
         # plans/completion-driven-triggers-prd.md C2: the chain record, and the
@@ -1786,12 +1681,12 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # shared/src/shared/cancel_dispositions.py::parse_superseded_by. Readers:
         # the residue backstop, get_cancel_children and /review phase 3.
         'superseded_by',
-        # Each child's per-parent disposition record; also a registered list
-        # submodel (one of the four deliberate overlaps, header note above). Writer:
+        # Each child's per-parent disposition record; also a list-valued
+        # SLICES row (one of the four deliberate overlaps, header note above). Writer:
         # the cancel gate, task β. Readers: the residue backstop,
         # get_cancel_children (existing_disposition) and /review phase 3.
         'cancel_dispositions',
-        # A cancel's own reason, a registered submodel and a deliberate overlap
+        # A cancel's own reason, a SLICES row and a deliberate overlap
         # (plans/cancel-with-children-prd.md, task-8264 amendment). Writers: the
         # status write and scripts/migrate_cancel_reasons.py, which also skips a row
         # already carrying one.
@@ -1809,15 +1704,15 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
 )
 
 
-def is_known_metadata_key(key: str) -> bool:
-    """A typed field, a registered submodel slice or a Tier-A blessed key; never ``x_``."""
-    return key in TaskMetadata.model_fields or key in _SUBMODEL_REGISTRY or key in _BLESSED_METADATA_KEYS
+def is_known_metadata_key(key: str, *, slices: Mapping[str, SliceSpec] = SLICES) -> bool:
+    """A typed field, a row of *slices* or a Tier-A blessed key; never ``x_``."""
+    return key in TaskMetadata.model_fields or key in slices or key in _BLESSED_METADATA_KEYS
 
 
 def _cardinality_mismatch_message(
-    key: str, cardinality: SubmodelCardinality, raw: object
+    key: str, cardinality: SliceCardinality, raw: object
 ) -> str:
-    """Describe a registered slice whose value is the wrong SHAPE (task 4142).
+    """Describe a slice whose value is the wrong SHAPE (task 4142).
 
     Built once and used for both the ``TypeError`` raised under
     ``write``+``enforce`` and the ``wrong_cardinality`` :class:`SchemaWarning`
@@ -1845,6 +1740,7 @@ def parse_metadata(
     *,
     direction: Literal['read', 'write'],
     enforce: bool = False,
+    slices: Mapping[str, SliceSpec] = SLICES,
 ) -> tuple[TaskMetadata, list[SchemaWarning]]:
     """Parse a task's ``metadata`` JSON blob into a validated :class:`TaskMetadata`.
 
@@ -1855,12 +1751,11 @@ def parse_metadata(
 
     * ``blob is None`` -> an empty, all-defaults ``TaskMetadata`` (benign-absent).
     * ``blob`` is a JSON string -> ``json.loads`` then handled as a dict.
-    * ``blob`` is a dict -> migrated (:func:`apply_migrations`), any
-      registered sub-model slice (:data:`_SUBMODEL_REGISTRY`) present in it
-      is validated and swapped in as a typed instance, then the whole thing
-      is validated as :class:`TaskMetadata`. A slice's value must match the
-      shape its registration declared (``cardinality``, see
-      :func:`register_metadata_submodel`): a list for a ``'dict'`` slice, or
+    * ``blob`` is a dict -> migrated (:func:`apply_migrations`), any slice
+      of *slices* (default :data:`SLICES`) present in it is validated and
+      swapped in as a typed instance, then the whole thing is validated as
+      :class:`TaskMetadata`. A slice's value must match the shape its
+      :class:`SliceSpec` declares (``cardinality``): a list for a ``'dict'`` slice, or
       a non-list for a ``'list'`` slice, is a ``wrong_cardinality`` finding
       rather than a validated value — reported under the same failure policy
       as any other malformed slice, and distinct from ``invalid_submodel``
@@ -1916,20 +1811,19 @@ def parse_metadata(
 
     parsed: dict = apply_migrations(decoded)
 
-    for key, submodel in _SUBMODEL_REGISTRY.items():
+    for key, spec in slices.items():
         if key not in parsed:
             continue
         raw = parsed[key]
-        # The slice's DECLARED shape, fail-closed for a key that never
-        # declared one (register_metadata_submodel's 'dict' default).
-        cardinality = _SUBMODEL_CARDINALITY.get(key, 'dict')
+        submodel = spec.model
+        cardinality = spec.cardinality
         if isinstance(raw, list) != (cardinality == 'list'):
             # Task 4142: the slice's value is the wrong SHAPE for what its
-            # registration declared. Deliberately SYMMETRIC — both directions
+            # SliceSpec declares. Deliberately SYMMETRIC — both directions
             # are the same silent-acceptance defect:
             #
             #  * a LIST for a 'dict' slice: the list arm below used to run for
-            #    EVERY registered key, so it validated element-wise into a
+            #    EVERY slice, so it validated element-wise into a
             #    typed list and emitted NO warning — invisible to both the
             #    `task_metadata.schema_warning` census and the enforce=True
             #    write gate. The resulting non-dict metadata.milestone then
@@ -1960,8 +1854,7 @@ def parse_metadata(
             continue
         try:
             if isinstance(raw, list):
-                # A slice declared cardinality='list' (currently only
-                # capability_manifest's delivered_checks) is a list of
+                # A slice declared cardinality='list' is a list of
                 # mappings rather than a single mapping — validate each
                 # element independently and swap in the typed list. The
                 # comprehension raises on the first bad element (TypeError
@@ -2050,7 +1943,7 @@ def parse_metadata(
             )
 
     for key in parsed:
-        if is_known_metadata_key(key) or key.startswith('x_'):
+        if is_known_metadata_key(key, slices=slices) or key.startswith('x_'):
             continue
         warnings.append(
             SchemaWarning(

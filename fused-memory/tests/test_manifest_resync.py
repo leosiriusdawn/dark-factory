@@ -29,7 +29,8 @@ from _manifest_resync_fixtures import (
     task_metadata,
     write_prd_family,
 )
-from shared.capability_manifest import DeliveredCheckMeta, DeliveredChecksStamp, checks_digest
+from shared.capability_manifest import checks_digest
+from shared.delivered_check import DeliveredCheckMeta, DeliveredChecksStamp
 
 from fused_memory.reconciliation import cli_stage_runner
 from fused_memory.server.manifest_resync import (

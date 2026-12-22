@@ -339,7 +339,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_eval_write_triage_judge.py': 1,
     'fused-memory/tests/test_eval_write_triage_reranker_arms.py': 1,
     'fused-memory/tests/test_followup_hold.py': 1,
-    'fused-memory/tests/test_followup_items_submit.py': 1,
     'fused-memory/tests/test_graphiti_backend_with_driver.py': 1,
     'fused-memory/tests/test_graphiti_degradation_probe.py': 1,
     'fused-memory/tests/test_graphiti_token_probe.py': 1,

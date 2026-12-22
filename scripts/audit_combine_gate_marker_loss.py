@@ -90,10 +90,8 @@ from _task_db_scan import (
     run_audit_cli,
     tasks_db_path,
 )
-from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
-    load_capability_manifest,
-)
+from shared.capability_manifest import load_capability_manifest
+from shared.delivered_check import MECHANICAL_CHECK_KINDS
 from shared.project_id import project_id_for_root
 from shared.tasks_db_readonly import connect_ro
 

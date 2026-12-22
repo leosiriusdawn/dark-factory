@@ -49,7 +49,6 @@ import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
     CapabilityManifestDoc,
-    DeliveredChecksStamp,
     ManifestDiscoveryUnavailable,
     ManifestTask,
     canonical_check_entries,
@@ -61,6 +60,7 @@ from shared.capability_manifest import (
     sidecar_path,
     tracked_sidecar_blobs,
 )
+from shared.delivered_check import DeliveredChecksStamp
 from shared.delivered_check_polarity import GATE_REF
 from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import TERMINAL

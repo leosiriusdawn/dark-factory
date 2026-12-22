@@ -8,7 +8,7 @@ each batch task whose metadata carries both ``prd_path`` and
 the matching label entry (written back to disk — the decompose session
 commits it, this module never does), and copy that label's MECHANICAL
 ``delivered_checks`` (every ``DeliveredCheckMeta`` kind — ``manual`` alone
-is dropped; see :data:`shared.capability_manifest.MECHANICAL_CHECK_KINDS`)
+is dropped; see :data:`shared.delivered_check.MECHANICAL_CHECK_KINDS`)
 into the producer task's ``metadata.delivered_checks`` via the interceptor's
 per-project write lock.
 
@@ -63,7 +63,7 @@ Which worktrees are accepted is :mod:`fused_memory.server.manifest_root`'s
 contract.
 
 Each delivered_checks write also carries ``delivered_checks_stamp``
-(:class:`shared.capability_manifest.DeliveredChecksStamp`), in the same
+(:class:`shared.delivered_check.DeliveredChecksStamp`), in the same
 ``update_task`` call, whenever ``main`` resolves: it is the base the manifest
 re-sync merges from, and that rule's home is
 :mod:`fused_memory.server.manifest_resync`.
@@ -126,13 +126,13 @@ import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
     CapabilityManifestDoc,
-    DeliveredChecksStamp,
     ManifestTask,
     checks_digest,
     mechanical_check_entries,
     parse_capability_manifest,
     sidecar_path,
 )
+from shared.delivered_check import DeliveredChecksStamp
 from shared.delivered_check_polarity import GATE_REF, CheckFinding
 from shared.delivered_check_scope import resolve_commit
 from shared.safe_io import atomic_write_text
