@@ -998,13 +998,9 @@ _COMPACT_ESCALATION_FIELDS = (
     # call, no per-row cost) rather than widening this tuple — and note that no
     # such filter exists today.
     #
-    # original_severity (S2 PRD C4) is DELIBERATELY NOT PROJECTED, though it
-    # replaced a `[downgraded:<severity>]` summary suffix compact rows used to
-    # show. The filing door downgrades an agent's critical or urgent to blocking
-    # so that the request cannot skip the ladder, so no compact drain should act
-    # on it: triage follows `severity` and `level`. It is null on nearly every
-    # row (~25 bytes each, the project_id cost above), and the full record
-    # (get_escalation, or a full-mode drain) carries it for forensics.
+    # original_severity (S2 PRD C4) is not projected: triage follows severity
+    # and level, it is null on nearly every row, and the full record
+    # (get_escalation, or a full-mode drain) carries it.
 )
 
 # get_pending_escalations(compact=True) additionally keeps its computed
