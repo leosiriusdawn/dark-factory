@@ -325,6 +325,38 @@ def _router_l1s(queue: EscalationQueue, task_id: str) -> list[Escalation]:
     return queue.get_by_task(task_id, status='pending', level=1, agent_role=AGGREGATE_ROLE)
 
 
+def _withdrawn_l1s(queue: EscalationQueue, task_id: str) -> list[Escalation]:
+    """The router's L1s under *task_id* that the router itself resolved."""
+    return [
+        esc for esc in queue.get_by_task(task_id, level=1, agent_role=AGGREGATE_ROLE)
+        if esc.status != 'pending' and esc.resolved_by == ROUTER_ID
+    ]
+
+
+class _UnconfirmedL1Queue(EscalationQueue):
+    """A real queue whose re-read cannot see an L1 it just accepted.
+
+    ``get`` answers ``None`` for every id in ``unconfirmed``, so the filing
+    door's post-write re-read reports the write ``Unpersisted``; a test
+    clears ``unconfirmed`` to read the record back.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.unconfirmed: list[str] = []
+
+    def submit(self, escalation, *args, **kwargs):
+        result = super().submit(escalation, *args, **kwargs)
+        if escalation.level == 1:
+            self.unconfirmed.append(escalation.id)
+        return result
+
+    def get(self, escalation_id):
+        if escalation_id in self.unconfirmed:
+            return None
+        return super().get(escalation_id)
+
+
 def _break_resolve(
     queue: EscalationQueue, esc_id: str, monkeypatch, *, times: int | None = None,
 ) -> None:
@@ -574,11 +606,8 @@ class TestApplyPromotes:
         assert applied.outcome is Outcome.ALREADY_TERMINAL
         assert _router_l1s(queue, '42') == []
         assert _current(queue, record.id).resolved_by == 'claude-task-42-steward'
-        (withdrawn,) = [
-            esc for esc in queue.get_by_task('42', level=1, agent_role=AGGREGATE_ROLE)
-        ]
-        assert withdrawn.status != 'pending'
-        assert withdrawn.resolved_by == ROUTER_ID
+        (withdrawn,) = _withdrawn_l1s(queue, '42')
+        assert (withdrawn.status, withdrawn.resolution_class) == ('resolved', 'benign')
 
     @pytest.mark.asyncio
     async def test_a_promotion_is_written_only_by_the_filing_door(
@@ -633,12 +662,51 @@ class TestApplyNeverRaises:
             assert applied.outcome is Outcome.ROUTER_ERROR
 
         assert _router_l1s(queue, '42') == []
-        assert all(
-            esc.resolved_by == ROUTER_ID
-            for esc in queue.get_by_task('42', level=1, agent_role=AGGREGATE_ROLE)
-        )
+        withdrawn = _withdrawn_l1s(queue, '42')
+        assert len(withdrawn) == 2, 'one router_error L1 per pass, each withdrawn'
         assert _current(queue, record.id).status == 'pending'
         assert [row['data']['class'] for row in _dispositions(events)] == ['router-error'] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_failed_promotion_dismissal_is_not_promoted_again_in_the_same_pass(
+        self, queue, events, ports, curator, monkeypatch,
+    ):
+        """``_promote``'s own failed dismissal answers ROUTER_ERROR; ``_recover`` is not entered."""
+        curator.fail_submits()
+        record = _seed(queue)
+        _break_resolve(queue, record.id, monkeypatch)
+
+        for _pass in range(2):
+            applied = await apply(_convert(record), _current(queue, record.id), ports, CONTEXT)
+            assert applied.outcome is Outcome.ROUTER_ERROR
+
+        assert _router_l1s(queue, '42') == []
+        assert len(_withdrawn_l1s(queue, '42')) == 2, 'one fallback L1 per pass, not two'
+        assert _current(queue, record.id).status == 'pending'
+        assert [row['data']['class'] for row in _dispositions(events)] == ['router-error'] * 2
+
+    @pytest.mark.asyncio
+    async def test_an_unconfirmed_l1_is_withdrawn_and_the_note_stays_pending(
+        self, tmp_path, events, curator, caplog,
+    ):
+        queue = _UnconfirmedL1Queue(tmp_path / 'blind-escalations')
+        ports = RouterPorts(queue, events, curator, '/srv/project', FILER_RUN_ID)
+        record = _seed(queue)
+        with caplog.at_level(logging.ERROR, logger='orchestrator.escalation_router'):
+            applied = await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
+
+        assert applied.outcome is Outcome.ROUTER_ERROR
+        assert _current(queue, record.id).status == 'pending'
+        (withdrawn,) = queue.unconfirmed
+        queue.unconfirmed.clear()
+        stored = _current(queue, withdrawn)
+        assert (stored.status, stored.resolution_class, stored.resolved_by) == (
+            'resolved', 'benign', ROUTER_ID,
+        )
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any(record.id in m and 'not confirmed' in m for m in errors)
+        (row,) = _dispositions(events)
+        assert row['data']['class'] == 'router-error'
 
     @pytest.mark.asyncio
     async def test_a_note_whose_l1_cannot_be_filed_stays_pending(

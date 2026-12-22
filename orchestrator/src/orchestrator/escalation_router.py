@@ -541,10 +541,16 @@ async def _promote(
     The L1 is filed first, because the filing door mints its id and the
     dismissal's resolution names it: that is how a reader gets from the
     dismissed note to the L1 carrying it.  An L1 that cannot be filed leaves
-    the note pending (``ROUTER_ERROR``), so its finding stays in the queue.
+    the note pending (``ROUTER_ERROR``), so its finding stays in the queue;
+    so does one whose write was not confirmed (``Unpersisted``), and the
+    record that write may have left is withdrawn, so the next pass does not
+    stack a second L1 on the same finding.
     If the dismissal then raises, or another writer closed the note first, the
     just-filed L1 is withdrawn, so a note no pass can dismiss is never left
-    promoted, and a note someone else closed gains no L1.
+    promoted, and a note someone else closed gains no L1.  A dismissal that
+    raises answers ``ROUTER_ERROR`` rather than re-raising: ``_apply`` would
+    otherwise send the same note through ``_recover`` and file, and withdraw,
+    a second L1 in the same pass.
     """
     filer = EscalationFiler(ports.queue)
     try:
@@ -560,6 +566,7 @@ async def _promote(
             'info-l0-router: the fallback L1 for %s was not confirmed (%r); the note stays pending',
             record.id, outcome,
         )
+        await _withdraw(filer, outcome, record, 'its L1 was not confirmed')
         return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
     dismissal = _resolve_outcome()
     try:
@@ -569,8 +576,14 @@ async def _promote(
             dismiss=True, resolved_by=ROUTER_ID, outcome=dismissal,
         )
     except Exception:
+        logger.exception(
+            'info-l0-router: dismissing %s after filing %s failed (by=%s, exit_kind=%s); '
+            'the note stays pending',
+            record.id, outcome.id, context.by, context.exit_kind,
+            extra={'escalation_id': record.id, 'by': context.by, 'exit_kind': str(context.exit_kind)},
+        )
         await _withdraw(filer, outcome, record, 'its dismissal failed')
-        raise
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
     if not dismissal['applied']:
         await _withdraw(filer, outcome, record, 'another writer closed it first')
         return Applied(record.id, Outcome.ALREADY_TERMINAL, reason=str(reason))
@@ -909,7 +922,7 @@ class InfoL0Sweep:
         self, subject: SentinelSubject, records: list[Escalation], *, summary: str,
         suggested_action: str,
     ) -> None:
-        """Amend the newest open aggregate for *sentinel*, or file a fresh one.
+        """Amend the newest open aggregate for *subject*, or file a fresh one.
 
         A fresh one is filed when none is open, when the newest has no
         amendment left before the queue would shed an earlier pass's listing,

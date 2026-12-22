@@ -9,6 +9,7 @@ finding nowhere.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from escalation.categories import EscalationCategory
@@ -19,6 +20,7 @@ from escalation.filing import (
     Filed,
     FilingFailed,
     FilingPolicy,
+    Unpersisted,
     subject_for,
 )
 
@@ -26,7 +28,11 @@ if TYPE_CHECKING:
     from escalation.models import Escalation
     from escalation.queue import EscalationQueue
 
-#: A promotion always writes its own level-1 record.
+logger = logging.getLogger(__name__)
+
+#: A promotion always writes its own record, at level 1 unless the filing
+#: door's born-at-L2 rule stamps it level 2 (a critical or urgent draft under
+#: a harness sentinel role).
 _PROMOTION_POLICY = FilingPolicy.none(level=1)
 
 
@@ -72,9 +78,16 @@ async def promote_l0_to_l1(
 ) -> Escalation:
     """File *l0*'s finding as a level-1 record, then dismiss *l0* naming it; return the L1.
 
+    The record is level 1 unless the filing door's born-at-L2 rule applies: a
+    critical or urgent *l0* promoted under a harness sentinel *agent_role* is
+    stamped level 2, and the dismissal names the level the record carries.
+
     Raises ``ValueError`` for a record that is not a pending L0, and
     ``FilingFailed`` when the L1 cannot be written or confirmed, in which case
-    the L0 is left pending.
+    the L0 is left pending.  A write the door accepted but could not confirm
+    (``Unpersisted``), or one it cannot read back, is withdrawn first, best
+    effort, so the next promotion of the still-pending L0 does not stack a
+    second record on the same finding.
     """
     if l0.level != 0 or l0.status != 'pending':
         raise ValueError(
@@ -88,20 +101,43 @@ async def promote_l0_to_l1(
     )
     outcome = await EscalationFiler(queue).file(draft, _PROMOTION_POLICY)
     if not isinstance(outcome, Filed | Contained):
+        if isinstance(outcome, Unpersisted):
+            await _withdraw(queue, outcome, l0, resolved_by=resolved_by)
         raise FilingFailed(
             f'promoting {l0.id} to level 1 did not confirm a new record: {outcome!r}',
             subject=draft.subject.task_id, category=str(draft.category),
         )
     l1 = queue.get(outcome.id)
     if l1 is None:
+        await _withdraw(queue, outcome, l0, resolved_by=resolved_by)
         raise FilingFailed(
             f'promoting {l0.id}: level-1 record {outcome.id} was filed but cannot be read back',
             subject=draft.subject.task_id, category=str(draft.category),
         )
     queue.resolve(
         l0.id,
-        f'Auto-promoted to level 1 as {l1.id} — {why}',
+        f'Auto-promoted to level {l1.level} as {l1.id} — {why}',
         dismiss=True,
         resolved_by=resolved_by,
     )
     return l1
+
+
+async def _withdraw(
+    queue: EscalationQueue, outcome: Filed | Contained | Unpersisted, l0: Escalation, *,
+    resolved_by: str,
+) -> None:
+    """Resolve the record a failed promotion of *l0* may have left; never raises.
+
+    The L0 stays pending, so its finding is not lost; only the filing door's
+    own record is touched (``resolve_filed`` leaves a Contained one alone).
+    """
+    try:
+        await EscalationFiler(queue).resolve_filed(
+            outcome,
+            f'Withdrawn: promoting {l0.id} was not confirmed, so this record does not '
+            f'carry it; {l0.id} stays pending',
+            resolution_class='benign', resolved_by=resolved_by,
+        )
+    except Exception:
+        logger.exception('could not withdraw %s, filed while promoting %s', outcome.id, l0.id)

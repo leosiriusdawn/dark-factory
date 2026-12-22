@@ -306,8 +306,9 @@ class TestEveryHarnessEscalationStatesItsLevel:
         # the four born-at-L2 copies to born_at_l2.py, so harness.py's floor
         # dropped 26 -> 21 and born_at_l2.py is scanned too.  Task 9808 moved
         # l0_promotion.py behind escalation.filing: it constructs no
-        # Escalation, and its level is FilingPolicy.none(level=1)'s, so it is
-        # no longer scanned.
+        # Escalation, and the filing door stamps its level (FilingPolicy.none's
+        # level=1, or 2 under the door's born-at-L2 rule), so it is no longer
+        # scanned.
         floors = {_HARNESS_SRC_PATH: 21, _BORN_AT_L2_SRC_PATH: 1}
         for path, floor in floors.items():
             calls = _filing_call_sites(path, frozenset({'Escalation'}))

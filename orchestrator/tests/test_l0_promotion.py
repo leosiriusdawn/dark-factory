@@ -220,3 +220,75 @@ async def test_failed_l1_submit_raises_filing_failed_and_leaves_the_l0_pending(t
     stored = queue.get(l0.id)
     assert stored is not None
     assert stored.status == 'pending'
+
+
+class _L1Unconfirmed(EscalationQueue):
+    """A real queue whose re-read of an accepted L1 answers ``None``.
+
+    With ``readable_once`` the first re-read (the filing door's own) sees the
+    record and every later one does not, so the door reports it Filed but the
+    promotion cannot read it back.  Without it the door reports Unpersisted.
+    Clear ``hidden`` to read the record back.
+    """
+
+    def __init__(self, root: Path, *, readable_once: bool = False) -> None:
+        super().__init__(root)
+        self.readable_once = readable_once
+        self.l1_ids: list[str] = []
+        self.hidden: set[str] = set()
+
+    def submit(self, escalation: Escalation) -> str:
+        result = super().submit(escalation)
+        if escalation.level >= 1:
+            self.l1_ids.append(escalation.id)
+            if not self.readable_once:
+                self.hidden.add(escalation.id)
+        return result
+
+    def get(self, escalation_id: str) -> Escalation | None:
+        if escalation_id in self.hidden:
+            return None
+        found = super().get(escalation_id)
+        if self.readable_once and escalation_id in self.l1_ids:
+            self.hidden.add(escalation_id)
+        return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('readable_once', [False, True], ids=['unpersisted', 'unreadable-back'])
+async def test_an_unconfirmed_l1_is_withdrawn_and_the_l0_stays_pending(
+    tmp_path: Path, readable_once: bool,
+):
+    queue = _L1Unconfirmed(tmp_path / 'escalations', readable_once=readable_once)
+    l0 = _submit_l0(queue)
+
+    with pytest.raises(FilingFailed):
+        await _promote(queue, l0)
+
+    stored = queue.get(l0.id)
+    assert stored is not None
+    assert stored.status == 'pending'
+    (l1_id,) = queue.l1_ids
+    queue.hidden.clear()
+    withdrawn = queue.get(l1_id)
+    assert withdrawn is not None
+    assert (withdrawn.status, withdrawn.resolution_class, withdrawn.resolved_by) == (
+        'resolved', 'benign', 'orchestrator-workflow',
+    )
+    assert l0.id in (withdrawn.resolution or '')
+
+
+@pytest.mark.asyncio
+async def test_a_critical_l0_under_a_sentinel_role_is_promoted_at_level_two_and_says_so(
+    queue: EscalationQueue,
+):
+    """The door's born-at-L2 rule stamps the record level 2; the dismissal names that level."""
+    l0 = _submit_l0(queue, severity='critical')
+
+    promoted = await _promote(queue, l0)
+
+    assert promoted.level == 2
+    stored = queue.get(l0.id)
+    assert stored is not None
+    assert stored.status == 'dismissed'
+    assert f'Auto-promoted to level 2 as {promoted.id}' in (stored.resolution or '')
