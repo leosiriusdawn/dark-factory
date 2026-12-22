@@ -9558,42 +9558,19 @@ class TestProseAdvisoryConsolidationGateAttribution:
 
 
 class TestExtractMetaFiles:
-    """Unit tests for the TaskInterceptor._extract_meta_files static helper."""
+    """The interceptor's kwargs seam over shared.declared_files.
 
-    def test_dict_metadata_files_to_modify(self):
-        """dict metadata with files_to_modify → returns the list verbatim."""
-        kwargs = {'metadata': {'files_to_modify': ['orchestrator/harness.py', 'src/foo.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['orchestrator/harness.py', 'src/foo.py']
-
-    def test_dict_metadata_files_only(self):
-        """dict metadata with only files (canonical key) → returns files."""
-        kwargs = {'metadata': {'files': ['fused-memory/src', 'orchestrator/']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['fused-memory/src', 'orchestrator/']
-
-    def test_dict_metadata_both_keys_prefers_files(self):
-        """dict metadata with BOTH keys → returns files (precedence over files_to_modify)."""
-        kwargs = {
-            'metadata': {
-                'files': ['a.py'],
-                'files_to_modify': ['legacy.py'],
-            }
-        }
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['a.py']
-
-    def test_dict_metadata_scalar_string_coerced_to_list(self):
-        """dict metadata with files_to_modify as a string → coerced to single-element list."""
-        kwargs = {'metadata': {'files_to_modify': 'orchestrator/harness.py'}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['orchestrator/harness.py']
+    The declared-files policy itself (str is one path, non-str and blank
+    entries dropped, the retired key unread) is pinned publicly in
+    shared/tests/test_declared_files.py; these pin only the parse of the
+    kwargs' metadata value in front of it.
+    """
 
     def test_json_string_metadata_parsed(self):
-        """JSON string metadata → parsed and files_to_modify extracted."""
+        """JSON string metadata → parsed and files extracted."""
         import json as _json
 
-        meta_str = _json.dumps({'files_to_modify': ['orchestrator/harness.py']})
+        meta_str = _json.dumps({'files': ['orchestrator/harness.py']})
         kwargs = {'metadata': meta_str}
         result = TaskInterceptor._extract_meta_files(kwargs)
         assert result == ['orchestrator/harness.py']
@@ -9603,83 +9580,6 @@ class TestExtractMetaFiles:
         kwargs = {'metadata': '{not valid json}'}
         result = TaskInterceptor._extract_meta_files(kwargs)
         assert result == []
-
-    def test_none_metadata_returns_empty(self):
-        """metadata=None → returns []."""
-        kwargs = {'metadata': None}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_missing_metadata_key_returns_empty(self):
-        """Missing metadata key → returns []."""
-        kwargs = {}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_non_dict_metadata_list_returns_empty(self):
-        """Non-dict metadata (e.g. list) → returns []."""
-        kwargs = {'metadata': ['some', 'list']}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_falsy_entries_filtered_out(self):
-        """Falsy entries ('', None) inside the list → filtered out."""
-        kwargs = {'metadata': {'files_to_modify': ['', None, 'src/bar.py', '']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['src/bar.py']
-
-    def test_non_string_entries_str_coerced(self):
-        """Non-string truthy entries → str-coerced."""
-        kwargs = {'metadata': {'files_to_modify': [42, 'src/foo.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['42', 'src/foo.py']
-
-    def test_scalar_non_string_value_is_discarded_not_raised(self):
-        """A non-iterable ``files`` value degrades to no signal — it never raises.
-
-        Task 3407 (found while applying task 3106's review amendments):
-        ``metadata`` is unvalidated caller kwargs at this seam and
-        ``raw_metadata_dict`` warns-and-continues rather than raising, so this
-        helper must too — a malformed submission is a graceful degrade (the
-        FILES-certain hard reject and the cross-repo tagger both see ``[]``),
-        not a ``TypeError`` escaping ``submit_task`` as an unstructured crash.
-        Mirrors task 3106's guard in the sibling
-        ``_extract_deliverable_signals_from_meta``.
-        """
-        assert TaskInterceptor._extract_meta_files({'metadata': {'files': 5}}) == []
-
-    def test_dict_value_is_discarded_rather_than_iterated_as_keys(self):
-        """The quiet variant: a dict must not silently drive the hard reject off its KEYS.
-
-        Plain iteration would yield ``'a/b.py'`` here and could silently
-        trigger the FILES-certain hard reject / cross-repo tagging off
-        metadata the author never meant as a path list.
-        """
-        result = TaskInterceptor._extract_meta_files({'metadata': {'files': {'a/b.py': 1}}})
-        assert result == []
-
-    def test_malformed_files_falls_through_to_files_to_modify(self):
-        """A malformed ``files`` value is discarded like an absent one — the
-        precedence cascade still falls through to ``files_to_modify``."""
-        kwargs = {'metadata': {'files': 5, 'files_to_modify': ['legacy.py']}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == ['legacy.py']
-
-    def test_malformed_files_to_modify_alone_returns_empty(self):
-        """A malformed ``files_to_modify`` with no ``files`` key → []."""
-        kwargs = {'metadata': {'files_to_modify': {'a/b.py': 1}}}
-        result = TaskInterceptor._extract_meta_files(kwargs)
-        assert result == []
-
-    def test_tuple_and_set_values_are_accepted(self):
-        """Sequence shapes other than list still carry signal (matches the
-        sibling ``_extract_deliverable_signals_from_meta`` helper)."""
-        assert TaskInterceptor._extract_meta_files(
-            {'metadata': {'files': ('a/x.py', 'b/y.py')}},
-        ) == ['a/x.py', 'b/y.py']
-        assert TaskInterceptor._extract_meta_files(
-            {'metadata': {'files_to_modify': {'c/z'}}},
-        ) == ['c/z']
 
     def test_build_candidate_parses_metadata_once(self, caplog):
         """_build_candidate resolves its metadata once: an unreadable value logs one census line.
@@ -9867,21 +9767,19 @@ class TestExtractDeliverableSignals:
 class TestPathGuardFallbackMetadataFiles:
     """Regression tests: prompt-only path-guard also scans metadata files.
 
-    4 parametrised cases (2 meta_key × 2 endpoint) verify that hiding a
-    dark-factory path inside metadata['files'] or metadata['files_to_modify']
-    cannot bypass the path-scope guard when the free-text fields are clean.
+    Hiding a dark-factory path inside metadata['files'] cannot bypass the
+    path-scope guard when the free-text fields are clean. (The retired
+    metadata['files_to_modify'] is refused outright, before the guard.)
     """
 
-    @pytest.mark.parametrize('meta_key', ['files', 'files_to_modify'])
     @pytest.mark.asyncio
     async def test_submit_task_fallback_rejects_dark_factory_path_in_metadata(
         self,
-        meta_key,
         interceptor_with_store,
         ticket_store,
         taskmaster,
     ):
-        """prompt-only submit_task with dark-factory path ONLY in metadata[meta_key]
+        """prompt-only submit_task with dark-factory path ONLY in metadata['files']
         must be rejected even though all free-text fields are clean.
 
         This is the FILES-CERTAIN check (task 2206/2208): matched_paths carries
@@ -9894,17 +9792,17 @@ class TestPathGuardFallbackMetadataFiles:
                 project_root='/some-other-project',
                 prompt='Generic refactor',  # no dark-factory path here
                 # Deliberately NO title — forces _build_candidate → None → fallback
-                metadata={meta_key: ['orchestrator/harness.py']},
+                metadata={'files': ['orchestrator/harness.py']},
             )
         finally:
             await _cancel_interceptor_workers(interceptor_with_store)
 
         assert isinstance(result, dict)
         assert result.get('error_type') == 'DarkFactoryPathScopeViolation', (
-            f'meta_key={meta_key!r}: expected DarkFactoryPathScopeViolation, got: {result}'
+            f'expected DarkFactoryPathScopeViolation, got: {result}'
         )
         assert 'orchestrator/harness.py' in result.get('matched_paths', []), (
-            f'meta_key={meta_key!r}: expected orchestrator/harness.py in matched_paths: {result}'
+            f'expected orchestrator/harness.py in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
 
@@ -9912,7 +9810,7 @@ class TestPathGuardFallbackMetadataFiles:
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
         row = await cursor.fetchone()
-        assert row[0] == 0, f'meta_key={meta_key!r}: expected 0 tickets in store, found {row[0]}'
+        assert row[0] == 0, f'expected 0 tickets in store, found {row[0]}'
 
         # Taskmaster backend must never have been called
         taskmaster.add_task.assert_not_called()

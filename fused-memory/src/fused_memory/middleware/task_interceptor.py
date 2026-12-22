@@ -23,6 +23,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
+from shared.declared_files import declared_files
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
     derive_declared_scope,
@@ -3325,75 +3326,16 @@ class TaskInterceptor:
             )
 
     @staticmethod
-    def _extract_meta_files_from_meta(meta: dict) -> list[str]:
-        """Extract the file list from an already-parsed metadata dict.
-
-        Priority: ``files`` (canonical orchestrator field) →
-        ``files_to_modify`` (legacy curator-internal name). Coerces the
-        result to a list of non-empty strings, and returns ``[]`` when
-        neither key is present, both values are empty / falsy, or both
-        values are malformed (see below).
-
-        Malformed-value guard (task 3407): mirrors
-        :meth:`_extract_deliverable_signals_from_meta`'s guard (task 3106).
-        ``metadata`` is unvalidated caller kwargs at this seam and
-        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`
-        warns-and-continues rather than raising, so a value that is neither a string nor a list/tuple/set
-        (e.g. ``files: 5``) is discarded the same way instead of raising
-        ``TypeError`` out of :func:`check_files_for_scope` /
-        :func:`all_files_foreign_owner` as an unstructured crash — a
-        discarded ``files`` falls through to ``files_to_modify``, same as
-        an absent/falsy one. A dict value (e.g. ``files: {'a/b.py': 1}``)
-        is the quiet variant: plain iteration would walk its KEYS and could
-        silently drive the FILES-certain hard reject off metadata the
-        author never meant as a path list, so it is discarded too rather
-        than iterated.
-
-        Callers that have not yet parsed metadata should use the kwargs-taking
-        entry point :meth:`_extract_meta_files` instead.
-        """
-        files: list | tuple | set | None = None
-        for key in ('files', 'files_to_modify'):
-            value = meta.get(key)
-            if not value:
-                continue
-            if isinstance(value, str):
-                value = [value]
-            if not isinstance(value, (list, tuple, set)):
-                logger.warning(
-                    'task_metadata.schema_warning source=%s error=%s '
-                    '(type=%s); meta-files key discarded',
-                    'TaskInterceptor._extract_meta_files_from_meta',
-                    f'metadata.{key} is not a list/tuple/set of paths',
-                    type(value).__name__,
-                )
-                continue
-            files = value
-            break
-        if files is None:
-            files = []
-        return [str(f) for f in files if f]
-
-    @staticmethod
     def _extract_meta_files(kwargs: dict[str, Any]) -> list[str]:
-        """Extract metadata-supplied file/module list from add_task kwargs.
+        """The files add_task *kwargs* declare: :func:`shared.declared_files.declared_files` over its metadata.
 
-        Thin wrapper around :meth:`_extract_meta_files_from_meta` that handles
-        the ``kwargs → meta`` parsing step via
-        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`.
-
-        Used in two places to keep the title-bearing and prompt-only
-        FILES-certain branches in lockstep on which metadata keys feed
-        :meth:`_files_scope_check` (:func:`check_files_for_scope`):
-          - ``_build_candidate`` (title-bearing branch, populates
-            ``CandidateTask.files_to_modify``) — calls
-            :meth:`_extract_meta_files_from_meta` directly when a pre-parsed
-            ``meta`` dict is already in scope, avoiding a second parse.
-          - ``_files_scope_check`` prompt-only branch (no ``CandidateTask``
-            to read ``files_to_modify`` from, so it parses kwargs directly)
+        The prompt-only branches of :meth:`_files_scope_check` and
+        :meth:`_all_files_foreign_owner` have no ``CandidateTask`` to read, so
+        they parse kwargs here; :meth:`_build_candidate` reads the same
+        reader over the metadata it already parsed.
         """
         meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._extract_meta_files')
-        return TaskInterceptor._extract_meta_files_from_meta(meta)
+        return list(declared_files(meta))
 
     @staticmethod
     def _extract_deliverable_signals_from_meta(meta: dict) -> list[str]:
@@ -3468,7 +3410,7 @@ class TaskInterceptor:
             return None
 
         meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._build_candidate')
-        files = TaskInterceptor._extract_meta_files_from_meta(meta)
+        files = list(declared_files(meta))
 
         return CandidateTask(
             title=title,

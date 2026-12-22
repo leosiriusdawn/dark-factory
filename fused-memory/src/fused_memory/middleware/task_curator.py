@@ -109,6 +109,7 @@ from fused_memory.middleware.curator_registry import (
     RegistryState,
 )
 from fused_memory.middleware.curator_types import (
+    CURATOR_FILES_FIELD,
     NON_CANCELLED_STATUSES,
     POOL_SOURCES,
     CandidateTask,
@@ -875,7 +876,7 @@ def _corpus_hit(point: ScoredPoint) -> dict[str, Any]:
         'task_id': payload.get('task_id'),
         'title': payload.get('title'),
         'description': payload.get('description'),
-        'files_to_modify': payload.get('files_to_modify', []),
+        CURATOR_FILES_FIELD: payload.get(CURATOR_FILES_FIELD, []),
         'priority': payload.get('priority'),
         'updated_at': payload.get('updated_at'),
         'score': point.score,
@@ -2971,9 +2972,9 @@ class TaskCurator:
             title=str(payload.get('title', '')),
             description=str(payload.get('description', '')),
             details='',
-            files_to_modify=list(payload.get('files_to_modify', []) or []),
+            files_to_modify=list(payload.get(CURATOR_FILES_FIELD, []) or []),
             module_keys=files_to_modules(
-                payload.get('files_to_modify', []) or [], depth=lock_depth,
+                payload.get(CURATOR_FILES_FIELD, []) or [], depth=lock_depth,
             ),
             status='unknown',
             priority=str(payload.get('priority', DEFAULT_TIER)),
@@ -3859,7 +3860,7 @@ def _parse_decision_dict(
                 title=str(rt.get('title', '')),
                 description=str(rt.get('description', '')),
                 details=str(rt.get('details', '')),
-                files_to_modify=[str(f) for f in (rt.get('files_to_modify') or [])],
+                files_to_modify=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
                 priority=str(rt.get('priority', DEFAULT_TIER)),
             )
         except Exception as exc:
