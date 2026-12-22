@@ -21,8 +21,10 @@ whole-tree run would never show.
 from __future__ import annotations
 
 import ast
+import subprocess
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 import pytest
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
@@ -39,6 +41,7 @@ from shared.project_layout import (
     tasks_db,
 )
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared_leaf_spellings_allowlist import DEBT_SITES
 from shared_leaf_spellings_scan import (
     HOMES,
     Family,
@@ -49,6 +52,7 @@ from shared_leaf_spellings_scan import (
     python_findings,
     shell_findings,
 )
+from silent_fallthrough_scan import ParsedFile
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -429,3 +433,114 @@ def test_a_shell_recon_queue_line_is_not_read_as_the_escalation_queue() -> None:
     findings = shell_findings(_SEEDED_SH, f'Q="$ROOT/{_RECON_ESCALATIONS}"\n')
 
     assert [finding.family for finding in findings] == [Family.RECONCILIATION_ESCALATION_QUEUE_PATH]
+
+
+# --------------------------------------------------------------------------- #
+# The whole-tree gate
+# --------------------------------------------------------------------------- #
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REGULAR_FILE_MODES = frozenset({'100644', '100755'})
+
+#: Measured 2108 .py and 113 .sh in scope at task 6726's base; a sweep scanning
+#: fewer than these floors is broken, not the tree.
+_MIN_PY_FILES = 1500
+_MIN_SH_FILES = 60
+
+
+def _tracked_scope() -> list[str]:
+    """Tracked regular .py/.sh files in scope; a symlink (mode 120000) is read through its target's own entry."""
+    result = subprocess.run(
+        ['git', '-C', str(_REPO_ROOT), 'ls-files', '-s', '-z', '--', '*.py', '*.sh'],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(f'git ls-files failed (exit {result.returncode}) in {_REPO_ROOT}: {result.stderr.strip()}')
+    scope = []
+    for entry in result.stdout.split('\0'):
+        meta, _, relpath = entry.partition('\t')
+        if relpath and meta.split(' ', 1)[0] in _REGULAR_FILE_MODES and in_scope(relpath):
+            scope.append(relpath)
+    return scope
+
+
+def _python_tree(relpath: str, records: dict[str, ParsedFile]) -> ast.Module:
+    """The fixture's tree when it has one; otherwise read and parse here. An unparseable file raises, never skips."""
+    record = records.get(relpath)
+    if record is None:
+        return ast.parse((_REPO_ROOT / relpath).read_text(encoding='utf-8'), filename=relpath)
+    if record.syntax_error is not None:
+        raise record.syntax_error
+    assert record.tree is not None, relpath
+    return record.tree
+
+
+class _TreeScan(NamedTuple):
+    scope: frozenset[str]
+    py_files: int
+    sh_files: int
+    findings: list[Finding]
+    keys: list[str]
+
+
+@pytest.fixture(scope='module')
+def tree_scan(first_party_tree: tuple[ParsedFile, ...]) -> _TreeScan:
+    records = {record.relpath: record for record in first_party_tree}
+    scope = _tracked_scope()
+    findings: list[Finding] = []
+    for relpath in scope:
+        if relpath.endswith('.py'):
+            findings.extend(python_findings(relpath, _python_tree(relpath, records)))
+        else:
+            findings.extend(shell_findings(relpath, (_REPO_ROOT / relpath).read_text(encoding='utf-8')))
+    return _TreeScan(
+        scope=frozenset(scope),
+        py_files=sum(relpath.endswith('.py') for relpath in scope),
+        sh_files=sum(relpath.endswith('.sh') for relpath in scope),
+        findings=findings,
+        keys=finding_keys(findings),
+    )
+
+
+def test_no_second_spelling_outside_its_home(tree_scan: _TreeScan) -> None:
+    offenders = [
+        describe(finding)
+        for finding, key in zip(tree_scan.findings, tree_scan.keys, strict=True)
+        if key not in DEBT_SITES
+    ]
+    new_keys = [key for key in tree_scan.keys if key not in DEBT_SITES]
+
+    assert not offenders, (
+        'A shared-leaf fact is spelled outside its home module:\n  '
+        + '\n  '.join(offenders)
+        + '\nDerive the fact from its home instead of spelling it again. If a site cannot move yet, '
+        'add its key to tests/repo_guards/shared_leaf_spellings_allowlist.py::DEBT_SITES and give it a '
+        'Debt(<live task or ticket>) disposition in SHARED_LEAF_SPELLING_DEBT in '
+        'tests/repo_guards/test_repo_guards_governed_lists.py. Keys:\n  '
+        + '\n  '.join(new_keys)
+    )
+
+
+def test_every_debt_site_is_still_spelled(tree_scan: _TreeScan) -> None:
+    stale = sorted(set(DEBT_SITES) - set(tree_scan.keys))
+
+    assert not stale, (
+        'These DEBT_SITES keys no longer match a spelling in the tree, so their debt is paid:\n  '
+        + '\n  '.join(stale)
+        + '\nRemove each from tests/repo_guards/shared_leaf_spellings_allowlist.py::DEBT_SITES and its '
+        'disposition from SHARED_LEAF_SPELLING_DEBT in tests/repo_guards/test_repo_guards_governed_lists.py.'
+    )
+
+
+def test_the_sweep_is_not_vacuous(tree_scan: _TreeScan) -> None:
+    assert tree_scan.py_files >= _MIN_PY_FILES and tree_scan.sh_files >= _MIN_SH_FILES, (
+        f'The sweep scanned {tree_scan.py_files} .py and {tree_scan.sh_files} .sh files, below the floors '
+        f'{_MIN_PY_FILES} and {_MIN_SH_FILES}: the enumeration is broken, not the tree.'
+    )
+
+
+def test_every_home_is_a_tracked_in_scope_file(tree_scan: _TreeScan) -> None:
+    missing = sorted({home for home in HOMES.values() if home not in tree_scan.scope})
+
+    assert not missing, f'These family homes are not tracked in-scope files, so no exemption is real: {missing}'
