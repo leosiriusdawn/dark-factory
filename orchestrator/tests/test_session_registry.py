@@ -2793,36 +2793,21 @@ class TestStdlibOnlySelfContainment:
         assert bound
         assert sorted(name for name in bound if getattr(sr, name, absent) is getattr(module, name)) == []
 
-    @pytest.mark.parametrize(
-        ('filename', 'siblings', 'module_siblings'),
-        [
-            pytest.param(
-                'session_registry.py',
-                ('decision_cli',),
-                ('decision_cli',),
-                id='session_registry',
-            ),
-        ],
-    )
-    def test_loads_by_path_under_a_foreign_dotless_module_name(
-        self, monkeypatch, filename, siblings, module_siblings
-    ):
-        """The third load mode: by path, under a module name outside the package.
+    def test_loads_by_path_under_a_foreign_dotless_module_name(self, monkeypatch):
+        """The third load mode: session_registry.py by path, under a module name outside the package.
 
-        tests/scripts/review_all_program_fixture.py::load_session_records loads
-        a checkout's shared/src/shared/session/records.py with
-        ``spec_from_file_location`` under a dotless name, so that a suite takes
-        the record schema from that checkout; session_registry.py must load the
-        same way. There ``__package__`` is ``''``, so no relative sibling import
-        resolves. Its one bare orchestrator sibling, decision_cli, must come
-        from the file's own directory, that directory must not be left on the
-        importer's ``sys.path``, and the shared.session modules must be the
-        ones the package import binds.
+        Beside the script run and the package import, session_registry.py must
+        load with ``spec_from_file_location`` under a dotless name. There
+        ``__package__`` is ``''``, so no relative sibling import resolves. Its
+        one bare orchestrator sibling, decision_cli, must come from the file's
+        own directory, that directory must not be left on the importer's
+        ``sys.path``, and the shared.session modules must be the ones the
+        package import binds.
         """
         name = 'sr_foreign_dotless_load_probe'
-        path = _SR_PKG_ROOT / 'orchestrator' / filename
+        path = _SR_PKG_ROOT / 'orchestrator' / 'session_registry.py'
         assert str(path.parent) not in sys.path
-        assert not any(sibling in sys.modules for sibling in siblings)
+        assert 'decision_cli' not in sys.modules
         spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
@@ -2834,16 +2819,11 @@ class TestStdlibOnlySelfContainment:
 
             assert module.__package__ == ''
             assert sys.path == path_before
-            assert {sibling: Path(sys.modules[sibling].__file__ or '') for sibling in siblings} == {
-                sibling: path.parent / f'{sibling}.py' for sibling in siblings
-            }
-            assert {sibling: getattr(module, sibling) for sibling in module_siblings} == {
-                sibling: sys.modules[sibling] for sibling in module_siblings
-            }
+            assert Path(sys.modules['decision_cli'].__file__ or '') == path.parent / 'decision_cli.py'
+            assert module.decision_cli is sys.modules['decision_cli']
             assert module.fleet_root is sys.modules['shared.session.fleet_files'].fleet_root
         finally:
-            for sibling in siblings:
-                sys.modules.pop(sibling, None)
+            sys.modules.pop('decision_cli', None)
 
     def test_tier1_is_strictly_stronger_than_tier2(self, tmp_path, bare_shell_probes):
         """The two session_registry rows encode DIFFERENT contracts, not one twice.
