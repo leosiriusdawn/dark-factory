@@ -1851,8 +1851,12 @@ class TestBuildPerProjectMergeQueue:
         async with _opened(db_path) as store:
             project = (await build_per_project_merge_queue([store], hours=24, now=now))[store.label]
 
-        for field in ('depth_timeseries', 'attempts', 'recent_total', 'train_throughput', 'landing_rate', 'chains'):
-            assert_unread(project[field], now, 'no such table: events')
+        for field in ('depth_timeseries', 'attempts', 'recent_total', 'train_throughput', 'chains'):
+            assert_unread(project[field], now, 'OperationalError', 'no such table: events')
+        # The landing read opens the file itself, which refuses the empty stub
+        # with the runs.db remedy, not the tasks.db one.
+        assert_unread(project['landing_rate'], now, 'TaskDbUnreadable', 'runs.db')
+        assert 'tasks.db' not in (project['landing_rate'].reason or '')
         assert (project['recent'], project['train_events']) == ([], [])
         assert project['runs_db_present'] is True
 
