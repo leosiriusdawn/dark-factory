@@ -15,18 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _cache_buster_helpers import (
-    ReduxBaseState,
-    cache_buster_violation,
-    redux_cache_buster_versions,
-    resolve_redux_base_state,
-    sole_cache_buster_version,
-)
 from _jsx_source_helpers import assert_script_loads_before, find_script_position, strip_js_comments
 
 pytestmark = pytest.mark.medium
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Matches well-formed SRI hashes: sha256/384/512 followed by a base64 payload.
 _SRI_HASH_RE = re.compile(r'^sha(256|384|512)-[A-Za-z0-9+/=]{20,}$')
@@ -1088,37 +1079,6 @@ def test_endpoint_staleness_js_loads_before_data_js(index_html_body: str) -> Non
     )
 
 
-def test_endpoint_staleness_js_has_cache_buster(index_html_body: str) -> None:
-    """endpoint_staleness.js is present among the VERSIONED redux assets.
-
-    The presence half of what `test_redux_cache_buster_bumped` asserts for its
-    top-level-destructured siblings: a tag added without a `?v=` misses
-    every already-open browser, and a tag deleted outright takes app.jsx down
-    with it (that destructure has no fallback). The uniformity half is already
-    covered for this asset with no edit at all — `redux_cache_buster_versions`
-    collects EVERY `/static/redux/*?v=N` tag, so a mismatched version here
-    fails over there automatically.
-
-    WHY IT IS HERE AND NOT IN test_redux_cache_buster_bumped, where the plan
-    for task 4884 put it. That function is called with SYNTHETIC bodies by
-    `test_cache_buster_freshness.py::TestHardcodedFloorIsRetired`, built from
-    its own `_REQUIRED_ASSETS` roster — a second mirror of the asset list, in
-    a file outside this task's scope. Adding another presence assertion there
-    would have failed those synthetic-body callers until that roster was
-    edited too. Asserting over the `index_html_body` fixture instead keeps the
-    protection identical (it runs against the REAL index.html, which is the
-    body that ships) while leaving the synthetic-body contract untouched.
-    """
-    assert re.search(r'/static/redux/endpoint_staleness\.js\?v=\d+', index_html_body), (
-        'endpoint_staleness.js is not present among the versioned '
-        '/static/redux/* assets in index.html — app.jsx destructures '
-        'window.DF_ENDPOINT_STALENESS at top level with no fallback, so a '
-        'missing tag throws at app.jsx evaluation and blanks the whole page; '
-        'a tag added without a cache-buster misses already-open browsers. Bump '
-        'all /static/redux/* ?v= uniformly.'
-    )
-
-
 # ---------------------------------------------------------------------------
 # Regression guard: task_vocab.js is served and loads before its JSX consumers
 # (task 5585, PRD leaf alpha)
@@ -1128,9 +1088,9 @@ def test_endpoint_staleness_js_has_cache_buster(index_html_body: str) -> None:
 # shared/src/shared/task_statuses.py and dashboard/src/dashboard/data/census.py,
 # and tests/scripts/test_dashboard_task_vocab.py pins the two byte-for-byte.
 # That parity test compares generated output against generated output, so it is
-# silent about whether the artifact is WIRED IN at all. These four assertions
-# are the other half: the file is reachable over HTTP, it is versioned, and it
-# runs before the JSX that reads it.
+# silent about whether the artifact is WIRED IN at all. These three assertions
+# are the other half: the file is reachable over HTTP, and it runs before the
+# JSX that reads it.
 # ---------------------------------------------------------------------------
 
 _TASK_VOCAB_PREFIX = '/static/redux/task_vocab.js'
@@ -1150,40 +1110,6 @@ def test_task_vocab_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_TASK_VOCAB_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_task_vocab_js_has_cache_buster(index_html_body: str) -> None:
-    """task_vocab.js is present among the VERSIONED redux assets.
-
-    The presence half of what `test_redux_cache_buster_bumped` asserts for its
-    top-level-destructured siblings: a tag added without a `?v=` misses every
-    already-open browser, and a tag deleted outright takes its consumers down
-    with it. The uniformity half needs no edit at all —
-    `redux_cache_buster_versions` collects EVERY `/static/redux/*?v=N` tag, so
-    a mismatched version here fails over there automatically.
-
-    A stale cached copy is the sharper risk for THIS asset than for the
-    hand-written ones. Its whole purpose is to be the single copy of the task
-    vocabulary the SPA reads; a browser holding last week's task_vocab.js while
-    running this week's JSX sees a vocabulary that disagrees with the census the
-    server computed, which is the class of mismatch the generator exists to
-    make impossible.
-
-    Deliberately its OWN test rather than one more assertion inside
-    `test_redux_cache_buster_bumped`, following the endpoint_staleness.js
-    precedent next door: that function is also driven with SYNTHETIC bodies
-    from `test_cache_buster_freshness.py::TestHardcodedFloorIsRetired`, whose
-    `_REQUIRED_ASSETS` roster is a separate mirror in a file outside this
-    task's scope.
-    """
-    assert re.search(r'/static/redux/task_vocab\.js\?v=\d+', index_html_body), (
-        'task_vocab.js is not present among the versioned /static/redux/* '
-        'assets in index.html — the generated task vocabulary never reaches '
-        'the browser, so every consumer destructuring window.DF_TASK_VOCAB at '
-        'top level throws; a tag added without a cache-buster leaves an '
-        'already-open browser reading a stale vocabulary against fresh census '
-        'payloads. Bump all /static/redux/* ?v= uniformly.'
     )
 
 
@@ -1239,7 +1165,7 @@ def test_task_vocab_js_loads_before_app(index_html_body: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: task_snapshot.js is served, versioned, and sits between the
+# Regression guard: task_snapshot.js is served, and sits between the
 # modules it reads and the census surfaces that read it (task 5589, PRD leaf
 # gamma2)
 #
@@ -1266,20 +1192,6 @@ def test_task_snapshot_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_TASK_SNAPSHOT_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_task_snapshot_js_has_cache_buster(index_html_body: str) -> None:
-    """task_snapshot.js is present among the VERSIONED redux assets.
-
-    Its own test for the task_vocab.js reason next door. A browser holding a
-    stale copy would read this week's census payload with last week's readings.
-    """
-    assert re.search(r'/static/redux/task_snapshot\.js\?v=\d+', index_html_body), (
-        'task_snapshot.js is not present among the versioned /static/redux/* '
-        'assets in index.html — every census surface destructures '
-        'window.DF_TASK_SNAPSHOT at top level with no fallback. Bump all '
-        '/static/redux/* ?v= uniformly.'
     )
 
 
@@ -1414,33 +1326,6 @@ def test_datum_js_is_served(client) -> None:
     )
 
 
-def test_datum_js_has_cache_buster(index_html_body: str) -> None:
-    """datum.js is present among the VERSIONED redux assets.
-
-    The presence half of what `test_redux_cache_buster_bumped` asserts for its
-    top-level-destructured siblings: a tag added without a `?v=` misses every
-    already-open browser, and a tag deleted outright takes its consumers down
-    with it. The uniformity half needs no edit — `redux_cache_buster_versions`
-    collects EVERY `/static/redux/*?v=N` tag, so a mismatched version here
-    fails over there automatically.
-
-    Deliberately its OWN test rather than another assertion inside
-    `test_redux_cache_buster_bumped`, following the endpoint_staleness.js and
-    task_vocab.js precedents above: that function is also driven with SYNTHETIC
-    bodies from `test_cache_buster_freshness.py::TestHardcodedFloorIsRetired`,
-    whose `_REQUIRED_ASSETS` roster is a separate mirror in a file outside this
-    task's scope.
-    """
-    assert re.search(r'/static/redux/datum\.js\?v=\d+', index_html_body), (
-        'datum.js is not present among the versioned /static/redux/* assets in '
-        'index.html — data.js, task_row_cells.js, charts.jsx, shell.jsx and '
-        'tabs.jsx all destructure window.DF_DATUM at top level with no '
-        'fallback, so a missing tag blanks the dashboard; a tag added without '
-        'a cache-buster leaves an already-open browser rendering unprovenanced '
-        'numbers. Bump all /static/redux/* ?v= uniformly.'
-    )
-
-
 _DATUM_ORDER_CASES = [
     (_ENDPOINT_STALENESS_PREFIX, 'endpoint_staleness.js', _DATUM_PREFIX, 'datum.js'),
     (_DATUM_PREFIX, 'datum.js', _DATA_JS_PREFIX, 'data.js'),
@@ -1495,7 +1380,7 @@ def test_datum_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: window_chip.js is served, versioned, and sits between the
+# Regression guard: window_chip.js is served, and sits between the
 # module it reads and the two surfaces that read it (task 5593, PRD leaf ε1)
 #
 # window_chip.js destructures window.DF_DATUM at module scope, and tabs.jsx and
@@ -1517,16 +1402,6 @@ def test_window_chip_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_WINDOW_CHIP_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_window_chip_js_has_cache_buster(index_html_body: str) -> None:
-    """window_chip.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/window_chip\.js\?v=\d+', index_html_body), (
-        'window_chip.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tabs.jsx and app.jsx destructure '
-        'window.DF_WINDOW_CHIP at top level with no fallback. Bump all '
-        '/static/redux/* ?v= uniformly.'
     )
 
 
@@ -1561,7 +1436,7 @@ def test_window_chip_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: merge_queue.js is served, versioned, and sits between the
+# Regression guard: merge_queue.js is served, and sits between the
 # module it reads and the two surfaces that read it (task 5595, PRD leaf zeta)
 #
 # merge_queue.js destructures window.DF_DATUM at module scope, and tabs.jsx and
@@ -1583,16 +1458,6 @@ def test_merge_queue_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_MERGE_QUEUE_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_merge_queue_js_has_cache_buster(index_html_body: str) -> None:
-    """merge_queue.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/merge_queue\.js\?v=\d+', index_html_body), (
-        'merge_queue.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tabs.jsx and app.jsx destructure '
-        'window.DF_MERGE_QUEUE at top level with no fallback. Bump all '
-        '/static/redux/* ?v= uniformly.'
     )
 
 
@@ -1631,7 +1496,7 @@ def test_merge_queue_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: performance_cards.js is served, versioned, and sits between
+# Regression guard: performance_cards.js is served, and sits between
 # the module it reads and the tab that reads it (task 6245)
 #
 # performance_cards.js destructures window.DF_DATUM at module scope, and
@@ -1653,15 +1518,6 @@ def test_performance_cards_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_PERFORMANCE_CARDS_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_performance_cards_js_has_cache_buster(index_html_body: str) -> None:
-    """performance_cards.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/performance_cards\.js\?v=\d+', index_html_body), (
-        'performance_cards.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tabs.jsx destructures window.DF_PERFORMANCE_CARDS '
-        'at top level with no fallback. Bump all /static/redux/* ?v= uniformly.'
     )
 
 
@@ -1692,7 +1548,7 @@ def test_performance_cards_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: escalation_views.js is served, versioned, and sits between
+# Regression guard: escalation_views.js is served, and sits between
 # the modules it reads and the two escalation tabs that read it (task 5596,
 # PRD leaf eta)
 #
@@ -1717,16 +1573,6 @@ def test_escalation_views_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_ESCALATION_VIEWS_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_escalation_views_js_has_cache_buster(index_html_body: str) -> None:
-    """escalation_views.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/escalation_views\.js\?v=\d+', index_html_body), (
-        'escalation_views.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tab_escalations.jsx and tab_escalation_analytics.jsx '
-        'destructure window.DF_ESCALATION_VIEWS at top level with no fallback. '
-        'Bump all /static/redux/* ?v= uniformly.'
     )
 
 
@@ -1767,7 +1613,7 @@ def test_escalation_views_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: memory_readings.js is served, versioned, and sits between
+# Regression guard: memory_readings.js is served, and sits between
 # the modules it reads and the three JSX files that read it (task 5597, PRD
 # leaf theta)
 #
@@ -1791,16 +1637,6 @@ def test_memory_readings_js_is_served(client) -> None:
     assert resp.status_code == 200, (
         f'expected 200 for {_MEMORY_READINGS_PREFIX}, got {resp.status_code} — '
         'the module is registered in index.html but not reachable at runtime.'
-    )
-
-
-def test_memory_readings_js_has_cache_buster(index_html_body: str) -> None:
-    """memory_readings.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/memory_readings\.js\?v=\d+', index_html_body), (
-        'memory_readings.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tabs.jsx, tab_overview.jsx and app.jsx '
-        'destructure window.DF_MEMORY_READINGS at top level with no fallback. '
-        'Bump all /static/redux/* ?v= uniformly.'
     )
 
 
@@ -1857,14 +1693,6 @@ def test_system_health_js_is_served(client) -> None:
     assert resp.status_code == 200, f'expected 200 for {_SYSTEM_HEALTH_PREFIX}, got {resp.status_code}'
 
 
-def test_system_health_js_has_cache_buster(index_html_body: str) -> None:
-    """system_health.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/system_health\.js\?v=\d+', index_html_body), (
-        'system_health.js is not among the versioned /static/redux/* assets in index.html. '
-        'Bump all /static/redux/* ?v= uniformly.'
-    )
-
-
 _SYSTEM_HEALTH_ORDER_CASES = [
     (_DATUM_PREFIX, 'datum.js', _SYSTEM_HEALTH_PREFIX, 'system_health.js'),
     ('/static/redux/tasks_offline_banner.js', 'tasks_offline_banner.js', _SYSTEM_HEALTH_PREFIX, 'system_health.js'),
@@ -1907,14 +1735,6 @@ def test_spend_readings_js_is_served(client) -> None:
     assert resp.status_code == 200, f'expected 200 for {_SPEND_READINGS_PREFIX}, got {resp.status_code}'
 
 
-def test_spend_readings_js_has_cache_buster(index_html_body: str) -> None:
-    """spend_readings.js is present among the VERSIONED redux assets."""
-    assert re.search(r'/static/redux/spend_readings\.js\?v=\d+', index_html_body), (
-        'spend_readings.js is not among the versioned /static/redux/* assets in index.html. '
-        'Bump all /static/redux/* ?v= uniformly.'
-    )
-
-
 _SPEND_READINGS_ORDER_CASES = [
     (_DATUM_PREFIX, 'datum.js', _SPEND_READINGS_PREFIX, 'spend_readings.js'),
     (_SPEND_READINGS_PREFIX, 'spend_readings.js', _TAB_OVERVIEW_PREFIX, 'tab_overview.jsx'),
@@ -1942,8 +1762,8 @@ def test_spend_readings_js_load_order(
 
 
 # ---------------------------------------------------------------------------
-# Regression guard: classic modules read at module scope are served, versioned,
-# and load after every module they read and before every consumer that reads
+# Regression guard: classic modules read at module scope are served, and load
+# after every module they read and before every consumer that reads
 # them (tasks 5743, 8461)
 #
 # A reader destructures the read module's global at module scope with no
@@ -1991,10 +1811,6 @@ _LOAD_ORDER_EDGES = [
 ]
 
 
-def _readers_of(module: str) -> list[str]:
-    return [after for before, after in _LOAD_ORDER_EDGES if before == module]
-
-
 def test_module_table_states_each_edge_once() -> None:
     """A consumer with a row of its own carries the edge in its `reads`."""
     restated = [
@@ -2019,16 +1835,6 @@ def test_read_module_is_served(client, module: str) -> None:
     )
 
 
-@pytest.mark.parametrize('module', list(_MODULE_EDGES))
-def test_read_module_has_cache_buster(index_html_body: str, module: str) -> None:
-    """The module is present among the VERSIONED redux assets."""
-    assert re.search(rf'/static/redux/{re.escape(module)}\?v=\d+', index_html_body), (
-        f'{module} is not present among the versioned /static/redux/* assets in '
-        f'index.html — {", ".join(_readers_of(module))} destructure '
-        'its global at top level with no fallback. Bump all /static/redux/* ?v= uniformly.'
-    )
-
-
 @pytest.mark.parametrize(
     'before, after',
     _LOAD_ORDER_EDGES,
@@ -2044,147 +1850,3 @@ def test_read_module_load_order(index_html_body: str, before: str, after: str) -
         after_label=after,
         consumer_note=f'{after} ' + _READS_AT_MODULE_SCOPE.format(before=before),
     )
-
-
-# ---------------------------------------------------------------------------
-# Regression guard: all /static/redux/* cache-busters share one bumped version
-# ---------------------------------------------------------------------------
-
-
-def test_redux_cache_buster_bumped(index_html_body: str) -> None:
-    """All /static/redux/*?v= cache-busters must share ONE version, and the
-    assets destructured at module top level must be among them.
-
-    This is the sole home of the UNIFORMITY check ("all versions are the
-    same").
-
-    THERE IS NO LONGER A FLOOR HERE.  This test used to also assert
-    `v >= 45`, a hardcoded number that had to be hand-raised on every asset
-    task.  It was not being maintained — index.html shipped v=49 while the
-    constant still read 45, four releases stale — and, more damningly, a
-    constant cannot catch the failure that actually bites: a branch whose
-    version is high enough to clear the floor but not newer than what main
-    already released.  That case now has its own assertion in
-    `test_redux_cache_buster_is_newer_than_merge_base` below, which is
-    base-relative and therefore cannot go stale.
-
-    No module pins a floor any more: every asset now revalidates on every
-    load (dashboard/src/dashboard/static_assets.py), so no stamp number is
-    what keeps a browser fresh.  Uniformity, here, and freshness, in the test
-    named above, stay asserted until the stamps go (S22 ξ2, task 9874).
-    """
-    versions = redux_cache_buster_versions(index_html_body)
-    assert len(versions) == 1, (
-        f'index.html has mixed /static/redux/?v= cache-buster versions: {sorted(versions)} — '
-        'bump all of them uniformly to the same value.'
-    )
-    assert re.search(r'/static/redux/graph_layout\.js\?v=\d+', index_html_body), (
-        'graph_layout.js is not present among the versioned /static/redux/* '
-        'assets in index.html.'
-    )
-    assert re.search(r'/static/redux/prd_lanes_view\.js\?v=\d+', index_html_body), (
-        'prd_lanes_view.js is not present among the versioned /static/redux/* '
-        'assets in index.html.'
-    )
-    assert re.search(r'/static/redux/runtime_format\.js\?v=\d+', index_html_body), (
-        'runtime_format.js is not present among the versioned /static/redux/* '
-        'assets in index.html.'
-    )
-    assert re.search(r'/static/redux/orch_filter\.js\?v=\d+', index_html_body), (
-        'orch_filter.js is not present among the versioned /static/redux/* '
-        'assets in index.html — a tag added without a cache-buster misses '
-        'already-open browsers; bump all /static/redux/* ?v= uniformly.'
-    )
-    assert re.search(r'/static/redux/esc_flow_layout\.js\?v=\d+', index_html_body), (
-        'esc_flow_layout.js is not present among the versioned /static/redux/* '
-        'assets in index.html — a tag added without a cache-buster misses '
-        'already-open browsers; bump all /static/redux/* ?v= uniformly.'
-    )
-    assert re.search(r'/static/redux/memory_evals_fmt\.js\?v=\d+', index_html_body), (
-        'memory_evals_fmt.js is not present among the versioned /static/redux/* '
-        'assets in index.html — tab_memory_evals.jsx destructures '
-        'window.DF_MEMORY_EVALS_FMT at top level with no fallback, so a missing '
-        'tag throws at its evaluation, which in turn leaves window.DF_MEMORY_EVALS '
-        'undefined for the tabs.jsx top-level destructure and blanks EVERY tab '
-        'defined in that file. An unversioned tag would both miss an already-open '
-        'browser and break the single-shared-version invariant this test asserts.'
-    )
-    assert re.search(r'/static/redux/spark_path\.js\?v=\d+', index_html_body), (
-        'spark_path.js is not present among the versioned /static/redux/* '
-        'assets in index.html — charts.jsx destructures window.DF_SPARK_PATH at '
-        'top level with no fallback, so a missing tag blanks nearly every tab; '
-        'a tag added without a cache-buster misses already-open browsers. Bump '
-        'all /static/redux/* ?v= uniformly.'
-    )
-    # endpoint_staleness.js's presence check deliberately lives NEXT DOOR, in
-    # test_endpoint_staleness_js_has_cache_buster, rather than here — see that
-    # test's docstring for why (this function is also invoked with SYNTHETIC
-    # bodies from test_cache_buster_freshness.py, whose asset roster is a
-    # separate mirror).
-
-
-# ---------------------------------------------------------------------------
-# Regression guard: the cache-buster is strictly newer than what main released
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope='module')
-def redux_base_state() -> ReduxBaseState | None:
-    """What `merge-base(main, HEAD)` says about the redux assets, or `None`.
-
-    Module-scoped so the three git calls run once for the file, matching the
-    `index_html_body` fixture's scope.
-    """
-    return resolve_redux_base_state(REPO_ROOT)
-
-
-@pytest.mark.reads_git_history
-def test_redux_cache_buster_is_newer_than_merge_base(
-    index_html_body: str,
-    redux_base_state: ReduxBaseState | None,
-) -> None:
-    """The cache-buster must be newer than the version main already released.
-
-    THE RULE, evaluated against `merge-base(main, HEAD)`:
-
-      * MONOTONIC, always — the version may not move backwards.
-      * FRESH, when a file under /static/redux/ that EXISTED at the merge base
-        now holds different bytes — the version must be strictly greater.
-      * EXEMPT otherwise.  A branch that touches no redux asset owes no bump,
-        which is what keeps this guard from taxing every unrelated task in the
-        repo.  An ADDED asset is exempt too: its URL was never in any cache.
-
-    WHY IT EXISTS.  Task/3490 planned a 43 -> 44 bump, sat in flight while
-    main released 44 itself, and its rebase then dropped the now-redundant
-    bump patch — so it merged carrying main's number while still shipping
-    modified JSX.  Every /static/redux/ URL was unchanged while its content
-    changed, which is precisely the pairing a cache-buster exists to prevent,
-    and the hardcoded floor that used to live next door was green throughout:
-    the branch's version cleared it easily.  A version number is only a cache
-    key if it is strictly newer than every version already released, and that
-    is a property of the BASE, not of any constant a human remembers to raise.
-
-    Measured against the merge base rather than main's tip on purpose.  The
-    two coincide at the moment this actually gates a merge, because the merge
-    lane rebases first; before that, comparing against a moving tip would turn
-    an in-flight branch red the instant an unrelated merge landed, with no
-    change of its own to explain it.  This way a branch's result stays a
-    function of the branch.
-
-    The rule itself lives in `_cache_buster_helpers.cache_buster_violation`,
-    where its truth table is pinned against literals and its git resolver
-    against throwaway repos — including a replay of the 3490 shape — because
-    on a healthy branch this assertion is vacuously satisfied and could
-    otherwise rot unnoticed.  See test_cache_buster_freshness.py.
-    """
-    if redux_base_state is None:
-        pytest.skip(
-            'no main or origin/main ref resolves from '
-            f'{REPO_ROOT}, so there is no merge base to compare the '
-            'cache-buster against (an sdist install or a shallow clone). '
-            'Skipping rather than failing: this tree is unmeasurable, not broken.'
-        )
-
-    head_version = sole_cache_buster_version(index_html_body)
-    violation = cache_buster_violation(head_version, redux_base_state)
-    assert violation is None, violation

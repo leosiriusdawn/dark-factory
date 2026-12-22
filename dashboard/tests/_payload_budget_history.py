@@ -3,7 +3,7 @@
 A request's budget IS the last entry of its history, so "history only grows"
 is the whole raise rule: every raise or lowering is a new entry, and the
 loader refuses an entry with no task or reason. This module decides whether a
-branch kept that rule, in two layers, split as ``_cache_buster_helpers.py`` is:
+branch kept that rule, in two layers:
 
 * DECISION, ``history_violations``: pure, over two parsed tables, so every
   red is constructible without a repository that exhibits it.
