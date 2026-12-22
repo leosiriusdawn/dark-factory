@@ -15,10 +15,17 @@ import dataclasses
 import hashlib
 import json
 import logging
+import shutil
+import urllib.parse
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
+from _scan_race_helpers import relocating_read_text
 
+from escalation import queue as queue_module
 from escalation.landing_index import (
     IndexEntry,
     IndexTombstone,
@@ -26,6 +33,7 @@ from escalation.landing_index import (
     encoded_index_name,
 )
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
 
@@ -193,3 +201,194 @@ class TestLandingIndexStore:
 
     def test_indexed_ids_of_a_missing_directory_is_empty(self, index: LandingIndex):
         assert index.indexed_ids() == frozenset()
+
+
+# --------------------------------------------------------------------------
+# The queue's use of the index (boundary rows 12 and 12b)
+# --------------------------------------------------------------------------
+
+_QUEUE_LOGGER = 'escalation.queue'
+
+
+def _index_of(queue: EscalationQueue) -> LandingIndex:
+    """The queue directory's index, through the queue's one statement of its location."""
+    return queue_module.landing_index_for(queue.queue_dir)
+
+
+def _archive_files(queue: EscalationQueue) -> list[Path]:
+    return sorted((queue.queue_dir / 'archive').rglob('esc-*.json'))
+
+
+class TestQueueLandingIndex:
+    """submit/resolve write the index; get_by_task's archive tier reads only through it."""
+
+    def test_submit_appends_the_entry_after_the_record_is_written(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = _esc('esc-9177-1')
+        record_existed: list[bool] = []
+        original = LandingIndex.append_entry
+
+        def checked(self: LandingIndex, entry: IndexEntry) -> None:
+            record_existed.append((queue.queue_dir / f'{entry.id}.json').exists())
+            original(self, entry)
+
+        with patch.object(LandingIndex, 'append_entry', checked):
+            queue.submit(esc)
+
+        assert record_existed == [True], 'the index line must come after the record is on disk'
+        expected_file = queue.queue_dir / 'by-task' / f't-{urllib.parse.quote("9177", safe="")}.jsonl'
+        assert _index_of(queue).path_for('9177') == expected_file
+        assert expected_file.exists()
+        assert _index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
+
+    def test_index_file_name_quotes_the_task_id(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-curator-1', task_id='task curator/x'))
+        assert (queue.queue_dir / 'by-task' / 't-task%20curator%2Fx.jsonl').exists()
+
+    def test_archived_record_is_read_through_the_index_with_no_archive_rglob(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
+        queue.resolve('esc-9177-1', 'handled')
+        assert not (queue.queue_dir / 'esc-9177-1.json').exists()
+
+        with patch.object(
+            queue, '_iter_archive_paths', wraps=queue._iter_archive_paths,
+        ) as archive_walk:
+            results = queue.get_by_task('9177')
+
+        assert [(e.id, e.status) for e in results] == [('esc-9177-1', 'resolved')]
+        assert archive_walk.call_count == 0, archive_walk.call_args_list
+        assert len(_index_of(queue).read('9177').entries) == 1, 'resolve must not duplicate the line'
+
+    def test_default_read_reads_no_other_tasks_archive_file(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        for esc_id, task_id in [
+            ('esc-9177-1', '9177'), ('esc-other-1', 'other'), ('esc-other-2', 'other'),
+            ('esc-third-1', 'third'),
+        ]:
+            queue.submit(_esc(esc_id, task_id=task_id))
+            queue.resolve(esc_id, 'handled')
+        archive_root = (queue.queue_dir / 'archive').resolve()
+        reads: list[Path] = []
+        original = Path.read_text
+
+        def spy(self: Path, *args: Any, **kwargs: Any) -> str:
+            reads.append(self)
+            return original(self, *args, **kwargs)
+
+        fresh = EscalationQueue(queue.queue_dir)  # a cold archive-listing memo
+        with patch.object(Path, 'read_text', spy):
+            results = fresh.get_by_task('9177')
+
+        assert [e.id for e in results] == ['esc-9177-1']
+        archive_reads = [p for p in reads if p.resolve().is_relative_to(archive_root)]
+        assert [p.stem for p in archive_reads] == ['esc-9177-1'], archive_reads
+
+    def test_submit_resolved_indexes_its_born_closed_record(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit_resolved(_esc('esc-9177-1'), 'filed closed')
+        assert not (queue.queue_dir / 'esc-9177-1.json').exists()
+        assert [e.id for e in _index_of(queue).read('9177').entries] == ['esc-9177-1']
+        assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
+
+    def test_resolve_indexes_a_record_its_writer_did_not(self, tmp_path: Path):
+        """Ensure-on-archive: a root record with no index line gets one when resolve archives it."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        write_raw_record(queue.queue_dir, _esc('esc-9177-1'))
+        assert _index_of(queue).read('9177').entries == ()
+
+        queue.resolve('esc-9177-1', 'handled')
+
+        assert _archive_files(queue), 'resolve must have archived the record'
+        assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
+        assert [e.id for e in _index_of(queue).read('9177').entries] == ['esc-9177-1']
+        lines = _index_of(queue).path_for('9177').read_text().splitlines()
+        assert len(lines) == 1, lines
+
+    def test_a_failed_append_does_not_fail_submit(self, tmp_path: Path, caplog):
+        queue = EscalationQueue(tmp_path / 'queue')
+        boom = OSError(28, 'No space left on device')
+        with (
+            caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER),
+            patch.object(LandingIndex, 'append_entry', side_effect=boom),
+        ):
+            assert queue.submit(_esc('esc-9177-1')) == 'esc-9177-1'
+
+        assert (queue.queue_dir / 'esc-9177-1.json').exists()
+        warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
+        assert any('esc-9177-1' in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+        assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
+
+    @pytest.mark.parametrize('writer', ['atomic_write', 'raw_record'])
+    def test_an_index_unaware_writers_pending_record_is_found(self, tmp_path: Path, writer: str):
+        """Row 12b: the root glob stays the ground truth for pending records."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = _esc('esc-9177-1', level=1)
+        if writer == 'atomic_write':
+            queue._atomic_write(esc.id, esc.to_json(), durable=True)
+        else:
+            write_raw_record(queue.queue_dir, esc)
+        assert _index_of(queue).read('9177').entries == ()
+
+        assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
+        assert [e.id for e in queue.get_by_task('9177')] == ['esc-9177-1']
+        assert queue.has_open_l1('9177')
+
+    def test_a_root_record_moved_to_the_archive_mid_scan_is_still_listed(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        queue.submit(_esc('esc-9177-2', status='resolved'))
+        doomed = queue.queue_dir / 'esc-9177-2.json'
+        flaky = relocating_read_text(doomed, queue.queue_dir / 'archive' / '2026-12-22')
+
+        with patch.object(Path, 'read_text', flaky):
+            results = queue.get_by_task('9177')
+
+        assert sorted(e.id for e in results) == ['esc-9177-1', 'esc-9177-2']
+        assert not doomed.exists(), 'the interposition must have moved the record'
+
+    def test_an_unreadable_indexed_archive_record_is_dropped_with_a_warning(
+        self, tmp_path: Path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        queue.submit(_esc('esc-9177-2'))
+        queue.resolve('esc-9177-2', 'handled')
+        (archived,) = _archive_files(queue)
+        original = Path.read_text
+
+        def unreadable(self: Path, *args: Any, **kwargs: Any) -> str:
+            if self == archived:
+                raise PermissionError(13, 'Permission denied', str(self))
+            return original(self, *args, **kwargs)
+
+        with (
+            caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER),
+            patch.object(Path, 'read_text', unreadable),
+        ):
+            results = queue.get_by_task('9177')
+
+        assert [e.id for e in results] == ['esc-9177-1']
+        warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
+        assert any('esc-9177-2' in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
+    def test_a_tombstoned_id_is_not_read_from_the_archive(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        queue.submit(_esc('esc-9177-2'))
+        resolved = queue.resolve('esc-9177-2', 'handled')
+        assert resolved is not None
+        (archived,) = _archive_files(queue)
+        tomb = IndexTombstone.of(resolved, '2026-12-22T00:00:00+00:00')
+        assert tomb is not None
+        _index_of(queue).append_tombstones([tomb])
+        shutil.rmtree(archived.parent)
+
+        with patch.object(EscalationQueue, 'get', autospec=True, side_effect=EscalationQueue.get) as get:
+            results = queue.get_by_task('9177')
+
+        assert [e.id for e in results] == ['esc-9177-1']
+        asked = [call.args[1] for call in get.call_args_list]
+        assert 'esc-9177-2' not in asked, asked
