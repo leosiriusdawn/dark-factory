@@ -183,13 +183,16 @@ class TestEscalationDraft:
             cancel_children=({'id': '7', 'reasons': ['a'], 'meta': {'k': ['v']}},),
         )
         assert draft.train_state is not None and draft.cancel_children is not None
+        # Typed Any on purpose: these statements attempt mutations the frozen
+        # view's static type forbids, to prove the runtime refuses them too.
+        parked: Any = draft.train_state['parked_members']
         with pytest.raises(AttributeError):
-            draft.train_state['parked_members'].append('3')  # type: ignore[attr-defined]
-        row = draft.cancel_children[0]
+            parked.append('3')
+        row: Any = draft.cancel_children[0]
         with pytest.raises(AttributeError):
-            row['reasons'].append('b')  # type: ignore[attr-defined]
+            row['reasons'].append('b')
         with pytest.raises(TypeError):
-            row['meta']['k'] = 'x'  # type: ignore[index]
+            row['meta']['k'] = 'x'
 
     @pytest.mark.asyncio
     async def test_the_written_record_is_rebuilt_mutable(self, tmp_path):
