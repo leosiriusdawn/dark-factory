@@ -46,6 +46,7 @@ _UNKNOWN = '\x00'
 _UNKNOWN_SET = frozenset({_UNKNOWN})
 _UNKNOWN_EXPR = ast.Constant(_UNKNOWN)
 _REDUX_DIR = 'static/redux'
+_DERIVED_SET = frozenset({f'{_REDUX_DIR}/{_UNKNOWN}'})
 _MAX_RENDERINGS = 32
 _MAX_DEPTH = 12
 _PATH_BUILDERS = frozenset(
@@ -63,6 +64,8 @@ _PATH_BUILDERS = frozenset(
 )
 _OPEN_FUNCTIONS = frozenset({'open', 'io.open'})
 _ELEMENT_PRESERVING = frozenset({'sorted', 'list', 'tuple', 'set', 'frozenset', 'reversed'})
+_FIXTURE_DECORATORS = frozenset({'pytest.fixture', 'fixture', 'pytest_asyncio.fixture'})
+_PARAM_CALLS = frozenset({'pytest.param', 'param'})
 
 
 class Clause(Enum):
@@ -80,12 +83,20 @@ class Offence(NamedTuple):
     detail: str
 
 
+class _Bound(Enum):
+    """How a name bound to an expression renders."""
+
+    VALUE = 'the expression'
+    ELEMENTS = 'each element the expression yields'
+    DERIVED = 'a value computed from the expression'
+
+
 class _Binding(NamedTuple):
-    """A name bound to *expr* (or, when *iterated*, to each element of it), read in *env*."""
+    """A name bound to *expr*, read in *env*, rendering as *bound* says."""
 
     expr: ast.expr
     env: _Scope
-    iterated: bool
+    bound: _Bound
 
 
 class _Scope:
@@ -95,8 +106,8 @@ class _Scope:
         self.parent = parent
         self.bindings: dict[str, list[_Binding]] = {}
 
-    def bind(self, name: str, expr: ast.expr, env: _Scope, *, iterated: bool = False) -> None:
-        self.bindings.setdefault(name, []).append(_Binding(expr, env, iterated))
+    def bind(self, name: str, expr: ast.expr, env: _Scope, *, bound: _Bound = _Bound.VALUE) -> None:
+        self.bindings.setdefault(name, []).append(_Binding(expr, env, bound))
 
     def lookup(self, name: str) -> list[_Binding]:
         scope: _Scope | None = self
@@ -133,15 +144,74 @@ def _parameters(arguments: ast.arguments) -> list[ast.arg]:
     return [*named, *(a for a in (arguments.vararg, arguments.kwarg) if a is not None)]
 
 
+def _str_constant(expr: ast.expr | None) -> str | None:
+    return expr.value if isinstance(expr, ast.Constant) and isinstance(expr.value, str) else None
+
+
+def _fixture_name(decorator: ast.expr, default: str) -> str | None:
+    """The fixture name *decorator* registers its def under, or None when it is no fixture."""
+    if _dotted(decorator) in _FIXTURE_DECORATORS:
+        return default
+    if isinstance(decorator, ast.Call) and _dotted(decorator.func) in _FIXTURE_DECORATORS:
+        names = [_str_constant(k.value) for k in decorator.keywords if k.arg == 'name']
+        return next((name for name in names if name is not None), default)
+    return None
+
+
+def _call_argument(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > index:
+        return call.args[index]
+    return next((k.value for k in call.keywords if k.arg == keyword), None)
+
+
+def _parametrize(decorator: ast.expr) -> tuple[list[str], ast.expr] | None:
+    """The argnames and argvalues of a parametrize decorator, or None for any other."""
+    if not isinstance(decorator, ast.Call):
+        return None
+    dotted = _dotted(decorator.func)
+    if dotted is None or dotted.rsplit('.', 1)[-1] != 'parametrize':
+        return None
+    names = _argnames(_call_argument(decorator, 0, 'argnames'))
+    values = _call_argument(decorator, 1, 'argvalues')
+    return None if not names or values is None else (names, values)
+
+
+def _argnames(expr: ast.expr | None) -> list[str] | None:
+    """A parametrize argnames spelling as names: 'a, b', ('a', 'b') or ['a', 'b']."""
+    text = _str_constant(expr)
+    if text is not None:
+        return [name.strip() for name in text.split(',') if name.strip()]
+    if isinstance(expr, ast.Tuple | ast.List):
+        names = [_str_constant(element) for element in expr.elts]
+        return None if None in names else [name for name in names if name is not None]
+    return None
+
+
+def _param_values(expr: ast.expr) -> list[ast.expr] | None:
+    """The positional values of a ``pytest.param(...)`` call, or None for anything else."""
+    if isinstance(expr, ast.Call) and _dotted(expr.func) in _PARAM_CALLS:
+        return None if any(isinstance(a, ast.Starred) for a in expr.args) else list(expr.args)
+    return None
+
+
+def _row_cells(row: ast.expr) -> list[ast.expr] | None:
+    """The per-argname values of one parametrize row, or None when it cannot be split."""
+    if isinstance(row, ast.Tuple | ast.List):
+        return None if any(isinstance(e, ast.Starred) for e in row.elts) else list(row.elts)
+    return _param_values(row)
+
+
 class _Binder(ast.NodeVisitor):
     """Every name binding per scope, and every text-read site with its scope."""
 
     def __init__(self) -> None:
         self._scope = _Scope(None)
         self._function: str | None = None
+        self._fixture: str | None = None
         self._defs: dict[str, list[tuple[_Scope, ast.arguments]]] = {}
         self._calls: list[tuple[ast.Call, str, _Scope]] = []
         self.reads: list[_ReadSite] = []
+        self.fixtures: dict[str, list[_Binding]] = {}
 
     def bind_call_sites(self) -> None:
         """Bind each module-local function's parameters to the arguments its callers pass."""
@@ -157,22 +227,54 @@ class _Binder(ast.NodeVisitor):
                     if keyword.arg in by_keyword:
                         scope.bind(keyword.arg, keyword.value, env)
 
-    def _bind_target(self, target: ast.expr, value: ast.expr, *, iterated: bool) -> None:
+    def bind_fixture_parameters(self) -> None:
+        """Bind each parameter named like a fixture to that fixture's return and yield values."""
+        for definitions in self._defs.values():
+            for scope, arguments in definitions:
+                for param in _parameters(arguments):
+                    for binding in self.fixtures.get(param.arg, ()):
+                        scope.bind(param.arg, binding.expr, binding.env, bound=binding.bound)
+
+    def _bind_target(self, target: ast.expr, value: ast.expr, *, bound: _Bound) -> None:
         match target:
             case ast.Name(id=name):
-                self._scope.bind(name, value, self._scope, iterated=iterated)
+                self._scope.bind(name, value, self._scope, bound=bound)
             case ast.Tuple(elts=elts) | ast.List(elts=elts):
                 for element in elts:
-                    self._bind_target(element, _UNKNOWN_EXPR, iterated=False)
+                    self._bind_target(element, _UNKNOWN_EXPR, bound=_Bound.VALUE)
             case ast.Starred(value=inner):
-                self._bind_target(inner, _UNKNOWN_EXPR, iterated=False)
+                self._bind_target(inner, _UNKNOWN_EXPR, bound=_Bound.VALUE)
+
+    def _bind_parametrize(self, decorator: ast.expr, scope: _Scope, env: _Scope) -> None:
+        """Bind a parametrize decorator's argnames, in the def's *scope*, to its argvalues."""
+        parametrize = _parametrize(decorator)
+        if parametrize is None:
+            return
+        names, values = parametrize
+        if len(names) == 1:
+            scope.bind(names[0], values, env, bound=_Bound.ELEMENTS)
+        elif isinstance(values, ast.Tuple | ast.List):
+            for row in values.elts:
+                cells = _row_cells(row)
+                for index, name in enumerate(names):
+                    if cells is None:
+                        scope.bind(name, row, env, bound=_Bound.DERIVED)
+                    elif index < len(cells):
+                        scope.bind(name, cells[index], env)
+        else:
+            for name in names:
+                scope.bind(name, values, env, bound=_Bound.DERIVED)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
         self.visit(node.args)
-        outer_scope, outer_function = self._scope, self._function
+        outer_scope, outer_function, outer_fixture = self._scope, self._function, self._fixture
         scope = _Scope(outer_scope)
+        for decorator in node.decorator_list:
+            self._bind_parametrize(decorator, scope, outer_scope)
+        fixtures = (_fixture_name(d, node.name) for d in node.decorator_list)
+        self._fixture = next((name for name in fixtures if name is not None), None)
         for param in _parameters(node.args):
             scope.bind(param.arg, _UNKNOWN_EXPR, scope)
         positional = [*node.args.posonlyargs, *node.args.args]
@@ -185,38 +287,56 @@ class _Binder(ast.NodeVisitor):
         self._scope, self._function = scope, outer_function or node.name
         for statement in node.body:
             self.visit(statement)
-        self._scope, self._function = outer_scope, outer_function
+        self._scope, self._function, self._fixture = outer_scope, outer_function, outer_fixture
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        outer_fixture, self._fixture = self._fixture, None
+        self.generic_visit(node)
+        self._fixture = outer_fixture
+
+    def visit_Return(self, node: ast.Return) -> None:
+        self._fixture_value(node.value)
+        self.generic_visit(node)
+
+    def visit_Yield(self, node: ast.Yield) -> None:
+        self._fixture_value(node.value)
+        self.generic_visit(node)
+
+    def _fixture_value(self, value: ast.expr | None) -> None:
+        if self._fixture is not None and value is not None:
+            binding = _Binding(value, self._scope, _Bound.VALUE)
+            self.fixtures.setdefault(self._fixture, []).append(binding)
+
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
-            self._bind_target(target, node.value, iterated=False)
+            self._bind_target(target, node.value, bound=_Bound.VALUE)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
-            self._bind_target(node.target, node.value, iterated=False)
+            self._bind_target(node.target, node.value, bound=_Bound.VALUE)
         self.generic_visit(node)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        self._bind_target(node.target, node.value, iterated=False)
+        self._bind_target(node.target, node.value, bound=_Bound.VALUE)
         self.generic_visit(node)
 
     def visit_withitem(self, node: ast.withitem) -> None:
         if node.optional_vars is not None:
-            self._bind_target(node.optional_vars, node.context_expr, iterated=False)
+            self._bind_target(node.optional_vars, node.context_expr, bound=_Bound.VALUE)
         self.generic_visit(node)
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-        self._bind_target(node.target, node.iter, iterated=True)
+        self._bind_target(node.target, node.iter, bound=_Bound.ELEMENTS)
         self.generic_visit(node)
 
     visit_AsyncFor = visit_For
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
-        self._bind_target(node.target, node.iter, iterated=True)
+        self._bind_target(node.target, node.iter, bound=_Bound.ELEMENTS)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -253,23 +373,37 @@ def _joined(parts: Sequence[frozenset[str]], separator: str) -> frozenset[str]:
 class _Renderer:
     """The literal path or URL strings an expression can denote; unknown parts are '\\x00'."""
 
-    def __init__(self) -> None:
-        self._memo: dict[tuple[int, int, int, bool], frozenset[str]] = {}
+    def __init__(self, fixtures: Mapping[str, Sequence[_Binding]]) -> None:
+        self._fixtures = fixtures
+        self._memo: dict[tuple[int, int, int, _Bound], frozenset[str]] = {}
 
     def renderings(self, expr: ast.expr, env: _Scope, depth: int = 0) -> frozenset[str]:
-        return self._cached(expr, env, depth, elements=False)
+        return self._cached(expr, env, depth, _Bound.VALUE)
 
     def elements(self, expr: ast.expr, env: _Scope, depth: int = 0) -> frozenset[str]:
         """The renderings of each element *expr* yields when iterated."""
-        return self._cached(expr, env, depth, elements=True)
+        return self._cached(expr, env, depth, _Bound.ELEMENTS)
 
-    def _cached(self, expr: ast.expr, env: _Scope, depth: int, *, elements: bool) -> frozenset[str]:
+    def derived(self, expr: ast.expr, env: _Scope, depth: int = 0) -> frozenset[str]:
+        """An unknown file under static/redux when *expr* is computed from one, else unknown."""
+        return self._cached(expr, env, depth, _Bound.DERIVED)
+
+    def _bound(self, binding: _Binding, depth: int) -> frozenset[str]:
+        return self._cached(binding.expr, binding.env, depth, binding.bound)
+
+    def _cached(self, expr: ast.expr, env: _Scope, depth: int, bound: _Bound) -> frozenset[str]:
         if depth > _MAX_DEPTH:
             return _UNKNOWN_SET
-        key = (id(expr), id(env), depth, elements)
+        key = (id(expr), id(env), depth, bound)
         if key not in self._memo:
-            compute = self._elements if elements else self._render
-            self._memo[key] = _capped(compute(expr, env, depth + 1))
+            match bound:
+                case _Bound.VALUE:
+                    computed = self._render(expr, env, depth + 1)
+                case _Bound.ELEMENTS:
+                    computed = self._elements(expr, env, depth + 1)
+                case _Bound.DERIVED:
+                    computed = self._derive(expr, env, depth + 1)
+            self._memo[key] = _capped(computed)
         return self._memo[key]
 
     def _render(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
@@ -283,12 +417,7 @@ class _Renderer:
                 parts = [self.renderings(left, env, depth), self.renderings(right, env, depth)]
                 return _joined(parts, separator)
             case ast.Name(id=name):
-                return frozenset().union(
-                    *(
-                        (self.elements if b.iterated else self.renderings)(b.expr, b.env, depth)
-                        for b in env.lookup(name)
-                    )
-                )
+                return frozenset().union(*(self._bound(b, depth) for b in env.lookup(name)))
             case ast.Attribute(value=receiver, attr='text' | 'content'):
                 return self.renderings(receiver, env, depth)
             case ast.Call():
@@ -315,20 +444,58 @@ class _Renderer:
                 return _joined([self.renderings(p, env, depth) for p in parts], '/')
             if func.attr == 'get' and args:
                 return self.renderings(args[0], env, depth)
+            if func.attr == 'getfixturevalue' and args:
+                requested = self._requested_fixture(args[0], env, depth)
+                if requested:
+                    return requested
         receiver = [func.value] if isinstance(func, ast.Attribute) else []
         operands = [*receiver, *args, *(keyword.value for keyword in call.keywords)]
-        if any(
-            _REDUX_DIR in rendering
-            for operand in operands
-            for rendering in self.renderings(operand, env, depth)
-        ):
-            return frozenset({f'{_REDUX_DIR}/{_UNKNOWN}'})
+        if any(self.derived(operand, env, depth) == _DERIVED_SET for operand in operands):
+            return _DERIVED_SET
         return _UNKNOWN_SET
+
+    def _requested_fixture(self, name: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        """The values of the fixtures a ``request.getfixturevalue(name)`` can fetch."""
+        return frozenset().union(
+            *(
+                self._bound(binding, depth)
+                for rendering in self.renderings(name, env, depth)
+                for binding in self._fixtures.get(rendering, ())
+            )
+        )
+
+    def _derive(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        strings = self.renderings(expr, env, depth) | self.elements(expr, env, depth)
+        if any(_REDUX_DIR in string for string in strings):
+            return _DERIVED_SET
+        match expr:
+            case ast.Tuple(elts=parts) | ast.List(elts=parts) | ast.Set(elts=parts):
+                inner = [(part, env) for part in parts]
+            case ast.Dict(keys=keys, values=values):
+                inner = [(part, env) for part in (*keys, *values) if part is not None]
+            case ast.Starred(value=value):
+                inner = [(value, env)]
+            case ast.Name(id=name):
+                inner = [(b.expr, b.env) for b in env.lookup(name)]
+            case _:
+                inner = []
+        if any(self.derived(part, scope, depth) == _DERIVED_SET for part, scope in inner):
+            return _DERIVED_SET
+        return _UNKNOWN_SET
+
+    def _element(self, element: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        """One literal element's renderings; a ``pytest.param`` stands for its value."""
+        values = _param_values(element)
+        if values is None:
+            return self.renderings(element, env, depth)
+        if len(values) == 1:
+            return self.renderings(values[0], env, depth)
+        return self.derived(element, env, depth)
 
     def _elements(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
         match expr:
             case ast.Tuple(elts=elts) | ast.List(elts=elts) | ast.Set(elts=elts):
-                return frozenset().union(*(self.renderings(e, env, depth) for e in elts))
+                return frozenset().union(*(self._element(e, env, depth) for e in elts))
             case ast.Dict(keys=keys):
                 return frozenset().union(
                     *(_UNKNOWN_SET if k is None else self.renderings(k, env, depth) for k in keys)
@@ -343,8 +510,13 @@ class _Renderer:
             case ast.Call(func=ast.Name(id=name), args=[inner, *_]) if name in _ELEMENT_PRESERVING:
                 return self.elements(inner, env, depth)
             case ast.Name(id=name):
-                return frozenset().union(*(self.elements(b.expr, b.env, depth) for b in env.lookup(name)))
+                return frozenset().union(*(self._binding_elements(b, depth) for b in env.lookup(name)))
         return self.renderings(expr, env, depth)
+
+    def _binding_elements(self, binding: _Binding, depth: int) -> frozenset[str]:
+        if binding.bound is _Bound.DERIVED:
+            return self._bound(binding, depth)
+        return self.elements(binding.expr, binding.env, depth)
 
 
 def _is_frontend_script(rendering: str) -> bool:
@@ -360,12 +532,19 @@ def _shown(rendering: str) -> str:
     return rendering.replace(_UNKNOWN, '<?>')
 
 
-def _read_offences(tree: ast.Module) -> Iterator[tuple[Offence, str | None]]:
-    """Each READ offence, with the outermost function it sits in."""
+def _bind(tree: ast.Module) -> _Binder:
+    """Every binding in *tree*, including the ones made by callers and by pytest."""
     binder = _Binder()
     binder.visit(tree)
     binder.bind_call_sites()
-    renderer = _Renderer()
+    binder.bind_fixture_parameters()
+    return binder
+
+
+def _read_offences(tree: ast.Module) -> Iterator[tuple[Offence, str | None]]:
+    """Each READ offence, with the outermost function it sits in."""
+    binder = _bind(tree)
+    renderer = _Renderer(binder.fixtures)
     for site in binder.reads:
         scripts = sorted(r for r in renderer.renderings(site.target, site.env) if _is_frontend_script(r))
         if scripts:
@@ -787,6 +966,20 @@ _LOCAL_RESPONSE_FIXTURE = textwrap.dedent(
             ),
             'static/redux/',
             id='parametrize-several-argnames-unsplittable',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                CASES = [('tabs', REDUX / 'tabs.jsx')]
+
+
+                @pytest.mark.parametrize(('name', 'path'), CASES)
+                def test_x(name, path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/',
+            id='parametrize-several-argnames-rows-by-name',
         ),
         pytest.param(
             """
