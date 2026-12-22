@@ -16,8 +16,9 @@ pass locks each id it writes through the queue's own writers,
 ``EscalationQueue.mark_held_by_parent`` and
 ``EscalationQueue.mark_closed_by_cascade``, which re-read under the lock.  Pass 3
 (``escalation/src/escalation/archive.py::prune_archive``) removes whole dated
-subdirectories past retention and takes no per-id lock; a subdir a concurrent
-prune removed first counts as already pruned, not as a fault.
+subdirectories past retention, tombstoning each record in the landing index
+first, and takes no per-id lock; a subdir a concurrent prune removed first
+counts as already pruned, not as a fault.
 
 Usage:
   python -m escalation.sweep --queue-dir <path>          # dry-run (default)
@@ -491,6 +492,8 @@ class StartupSweepReport:
     sweep: SweepReport
     loose_reaped: int = 0
     pruned_dirs: int = 0
+    # Records in the pruned dirs that did not parse, each tombstoned by id only.
+    pruned_unparseable: int = 0
     # Sidecar locks unlinked by pass 4.  Under apply=False this is a LOWER
     # BOUND rather than a projection; see run_startup_sweep's ``apply`` arg.
     orphan_locks_reaped: int = 0
@@ -510,7 +513,8 @@ def run_startup_sweep(
     Runs five passes, in this order:
       1. sweep(queue_dir, apply=apply)       — root→archive relocation
       2. reap_loose_archive_files(…)         — archive top-level→dated subdir
-      3. archive.prune_archive(…)            — drop subdirs beyond retention
+      3. archive.prune_archive(…)            — drop subdirs beyond retention,
+                                               tombstoning every record first
       -  backfill_record_facts(…)            — the backfill pass: legacy records
                                                gain their cascade parent
                                                (apply only)
@@ -544,13 +548,15 @@ def run_startup_sweep(
         now: Reference datetime for prune_archive cutoff (defaults to live UTC).
 
     Returns:
-        StartupSweepReport with nested SweepReport plus loose_reaped, pruned_dirs
-        and orphan_locks_reaped.
+        StartupSweepReport with nested SweepReport plus loose_reaped, pruned_dirs,
+        pruned_unparseable and orphan_locks_reaped.
     """
     queue_dir = Path(queue_dir)
     sweep_report = sweep(queue_dir, apply=apply)
     loose_reaped = reap_loose_archive_files(queue_dir, apply=apply)
-    pruned_dirs = archive.prune_archive(queue_dir, retention_days, now=now) if apply else 0
+    prune = (
+        archive.prune_archive(queue_dir, retention_days, now=now) if apply else archive.PruneReport()
+    )
     # BEFORE reap_orphan_locks: the sidecars the backfill's per-id locks leave
     # for archived ids are reaped in this same run.  Only over an existing
     # directory: constructing the queue creates its directory, and a sweep
@@ -566,20 +572,22 @@ def run_startup_sweep(
     report = StartupSweepReport(
         sweep=sweep_report,
         loose_reaped=loose_reaped,
-        pruned_dirs=pruned_dirs,
+        pruned_dirs=prune.dirs_removed,
+        pruned_unparseable=prune.unparseable,
         orphan_locks_reaped=orphan_locks_reaped,
         backfill=backfill,
     )
     logger.info(
         'Startup sweep %s: archived=%d reconciled(root=%d archive=%d) '
-        'loose_reaped=%d pruned_dirs=%d orphan_locks=%d pending=%d skipped=%d '
+        'loose_reaped=%d pruned_dirs=%d pruned_unparseable=%d orphan_locks=%d pending=%d skipped=%d '
         'vanished=%d backfill(attributed=%d held=%d failed=%d); root: %d → %d',
         'APPLIED' if apply else 'DRY-RUN',
         sweep_report.archived,
         sweep_report.reconciled_root_wins,
         sweep_report.reconciled_archive_wins,
         loose_reaped,
-        pruned_dirs,
+        prune.dirs_removed,
+        prune.unparseable,
         orphan_locks_reaped,
         sweep_report.untouched_pending,
         sweep_report.skipped_unparsable,

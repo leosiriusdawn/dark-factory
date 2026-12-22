@@ -525,7 +525,7 @@ class TestPruneTombstones:
         filed, unindexed = self._seed(queue)
         dated = _archive_dated_dir(queue)
         now = datetime.strptime(dated.name, '%Y-%m-%d').replace(tzinfo=UTC) + timedelta(days=40)
-        tombstoned_at_rmtree: list[set[str]] = []
+        tombstoned_at_rmtree: list[frozenset[str]] = []
         original = shutil.rmtree
 
         def watching(path: Any, *args: Any, **kwargs: Any) -> None:
