@@ -267,13 +267,13 @@ export const OUTCOME_FAMILY_DEFAULT = 'terminal_success';
 // deep-chain telemetry as redux_api.py::_shape_chains serves it; when null, a
 // measured window with no deep chains (noDeepChains()). With `unread` or
 // `noRunsDb` it is unknown, as the depth is. `active`, `recent` and `metrics`
-// are served as given. `verifyingNow` is the live probe's verifying_now wire
+// are served as given, and so are `trainEvents` (mergeTrainEvent rows). `verifyingNow` is the live probe's verifying_now wire
 // Datum (verifyingNowValue below); the block carries the key ONLY when it is
 // given, so a test that has no reason to name the live reading leaves it out.
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
   outcomeFamilies = {}, unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
-  verifyingNow = undefined,
+  verifyingNow = undefined, trainEvents = [],
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -311,7 +311,7 @@ export function mergeQueueBlock({
     runs_db_present: !noRunsDb,
     active_spark: { labels: [], values: [] },
     halt: { offline: true },
-    train_events: [],
+    train_events: trainEvents,
     train_throughput: wireDatum({}),
     chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
     metrics,
@@ -352,6 +352,17 @@ export function verifyingNowValue({ verifies = [], held = [] } = {}) {
 // One MERGE_QUEUE[project].active row: data/merge_queue.py::_normalize_entry plus redux_api.py::shape_merge_queue's title Datum.
 export function mergeActiveRow({ taskId = '1', state = 'queued' } = {}) {
   return { task_id: taskId, branch: `task/${taskId}`, state, age_secs: 60, position: 1, waiter_alive: true, title: wireDatum(`task ${taskId}`) };
+}
+
+// One MERGE_QUEUE[project].train_events row, the keys data/merge_queue.py::recent_train_events
+// serves: `badge` a merge_queue.py::TrainEventBadge value, `detail` merge_queue.py::train_event_detail's text.
+export function mergeTrainEvent({
+  eventType = 'train_started', badge = 'info', detail = '—', taskId = '1', trainId = 'train-1',
+} = {}) {
+  return {
+    task_id: taskId, run_id: `run-${taskId}`, event_type: eventType, timestamp: WIRE_AS_OF,
+    data: { train_id: trainId }, badge, detail,
+  };
 }
 
 // One MERGE_QUEUE[project].recent row: data/merge_queue.py::recent_merges plus redux_api.py::shape_merge_queue's title Datum.

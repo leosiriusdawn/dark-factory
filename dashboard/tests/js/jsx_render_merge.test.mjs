@@ -14,6 +14,7 @@ import {
   mergeActiveRow,
   mergeQueueBlock,
   mergeRecentRow,
+  mergeTrainEvent,
   receiptsFor,
   servingEndpoint,
   verifyRow,
@@ -514,3 +515,34 @@ for (const queued of [true, false]) {
     }
   });
 }
+
+// ── The Train events table (data/merge_queue.py::recent_train_events) ──
+// The server decides each row's badge and detail, so the table draws them as
+// served and spells no event type: a type no tabs.jsx branch names still gets
+// its served badge.
+
+function trainEventRows(container) {
+  return [...panelTitled(container, 'Train events').querySelectorAll('tbody tr')];
+}
+
+test('tabs.jsx::MergeTab draws each train event with its served badge, type and detail', t => {
+  const long = `verify failed: ${'x'.repeat(200)}`;
+  const served = [
+    mergeTrainEvent({ eventType: 'train_future', badge: 'warn', detail: 'members: 4, 5', taskId: '5' }),
+    mergeTrainEvent({ eventType: 'train_future', badge: 'bad', detail: long, taskId: '6' }),
+  ];
+  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, trainEvents: served }));
+
+  const rows = trainEventRows(container);
+  assert.equal(rows.length, served.length);
+  rows.forEach((row, i) => {
+    const [eventCell, , , detailCell] = row.querySelectorAll('td');
+    const badge = eventCell.querySelector('span');
+    assert.equal(badge.className, `badge ${served[i].badge}`);
+    assert.equal(badge.textContent, served[i].event_type);
+    assert.equal(detailCell.title, served[i].detail);
+  });
+  const [short, truncated] = rows.map(row => row.querySelectorAll('td')[3].textContent);
+  assert.equal(short, served[0].detail);
+  assert.equal(truncated, `${served[1].detail.slice(0, 120)}…`);
+});
