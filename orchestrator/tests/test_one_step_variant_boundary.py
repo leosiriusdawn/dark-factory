@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _eval_config_lookup import named_eval_config
 from _implementer_action_oracle import ACTION_MARKER, WHOLE_PLAN_ACTION_PIN
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _workflow_helpers import (
     AgentStub,
     FakeMcp,
@@ -157,7 +157,8 @@ def _cell_config(repo: Path, candidate_name: str) -> OrchestratorConfig:
 def _workflow(orch: OrchestratorConfig, plan: dict) -> TaskWorkflow:
     git_ops = GitOps(orch.git, orch.project_root)
     merge_queue: asyncio.Queue = asyncio.Queue()
-    asyncio.create_task(MergeLane(git_ops, merge_queue).run(), name='test-merge-worker')
+    lane = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
+    asyncio.create_task(lane.run(), name='test-merge-worker')
     return build_workflow(
         assignment=TaskAssignment(
             task_id=TASK_ID,

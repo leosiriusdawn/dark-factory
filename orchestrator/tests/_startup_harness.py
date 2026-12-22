@@ -91,8 +91,10 @@ def merge_lane_harness_factory(
     *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real;
     one call may name its own instead. A later Harness sees the journal and
     runs.db an earlier one left. *merge_verifier* is the verifier each
-    Harness's merge lane is built on. Typed as the fake: naming the lane's
-    ``VerifyPort`` would make this file lane-importing.
+    Harness's merge lane is built on; by default each Harness gets a fresh
+    passing ``FakeVerifier``, so no lane here runs the real verify. Typed as
+    the fake: naming the lane's ``VerifyPort`` would make this file
+    lane-importing.
     """
     factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
@@ -102,7 +104,10 @@ def merge_lane_harness_factory(
         with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
              patch('orchestrator.harness.Scheduler'), \
              patch('orchestrator.harness.BriefingAssembler'):
-            h = Harness(lane_scene_config(repo, _SCENE_GIT), merge_verifier=merge_verifier)
+            h = Harness(
+                lane_scene_config(repo, _SCENE_GIT),
+                merge_verifier=FakeVerifier() if merge_verifier is None else merge_verifier,
+            )
         mock_mcp_cls.return_value.start = AsyncMock()
         mock_mcp_cls.return_value.stop = AsyncMock()
 

@@ -41,6 +41,7 @@ from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASO
 from orchestrator.merge_lane.worker import (
     ABANDONED_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
+    PRODUCTION_VERIFIER,
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,
     MergeOutcome,
@@ -775,11 +776,11 @@ class TestScenario5GroupMergeVerify:
         )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = MergeLane(git_ops, queue)
+        lane = MergeLane(git_ops, queue, verifier=PRODUCTION_VERIFIER)
 
-        # The @pytest.mark.exercise_merge_verify marker (above) makes the autouse
-        # fixture skip the passed=True stub; the lane's production verifier then
-        # runs the real run_scoped_verification — no in-body patch needed or added.
+        # Built on the production verifier, so the real run_scoped_verification
+        # (real cargo) runs: the compile break must be caught by the real verify,
+        # never by a stub or an in-body patch.
         outcome = await merge_through_lane(lane, queue, req)
 
         # (i) Outcome is blocked (not done).
