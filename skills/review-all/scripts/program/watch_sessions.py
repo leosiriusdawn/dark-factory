@@ -24,7 +24,7 @@ import state
 from sessions import SpawnedSession, Standing
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness
-from shared.session_liveness import judge
+from shared.session.liveness import judge
 
 from shared import safe_io
 

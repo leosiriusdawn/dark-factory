@@ -53,7 +53,7 @@ from orchestrator.session_self_exit import SelfExit
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness
 from shared.project_layout import CheckoutRootError, main_checkout_of
-from shared.session_liveness import capture_for_record, judge
+from shared.session.liveness import capture_for_record, judge
 
 logger = logging.getLogger(__name__)
 

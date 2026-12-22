@@ -42,7 +42,7 @@ if (
 
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness, ProcessIdentity
-from shared.session_liveness import judge
+from shared.session.liveness import judge
 
 # Siblings are imported relative to orchestrator.session_reaper, or else from this
 # file's own directory: loaded by path, as a tier-1 sibling or under a foreign dotless
@@ -143,7 +143,7 @@ def reap_stale_records(
       reaped, reason='terminal_ttl' (independent of launcher_pid liveness).
     - status is non-terminal, age > NON_TERMINAL_HEARTBEAT_TTL, and the
       launcher is judged DEAD by
-      ``shared/src/shared/session_liveness.py::judge`` -> reaped,
+      ``shared/src/shared/session/liveness.py::judge`` -> reaped,
       reason='stale_pid'. A T3-hosted
       record (``display.kind == 't3'``) is exempt while
       ``_t3_thread_sweep_owns`` holds, since its liveness is its thread.
@@ -325,7 +325,7 @@ def reap_stale_session_pointers(root: Path | str | None = None) -> list[Path]:
     follows (``session_records.is_session_pointer_pid``), its content is not
     a record key, the record it names has no ``record.json``, or its pid is
     judged DEAD by
-    ``shared/src/shared/session_liveness.py::judge`` against that record's
+    ``shared/src/shared/session/liveness.py::judge`` against that record's
     ``claude_owner_identity`` when it names the same pid, so each such entry
     costs one record read.
     A dead pid's pointer goes even while its record still exists: its owner
@@ -432,7 +432,7 @@ def mark_orphaned_sessions_exited(
 
     Mirrors ``reap_stale_records``'s ``stale_pid`` predicate EXACTLY --
     status is non-terminal (not in session_records.TERMINAL_STATUSES), the launcher is judged
-    DEAD (``shared/src/shared/session_liveness.py::judge``), and age
+    DEAD (``shared/src/shared/session/liveness.py::judge``), and age
     (record.json's mtime vs *now*) exceeds
     ``NON_TERMINAL_HEARTBEAT_TTL`` -- the same false-positive guard that
     rule already trusts: a genuinely-live session (including a

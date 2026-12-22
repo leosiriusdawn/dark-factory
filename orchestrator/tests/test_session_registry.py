@@ -2404,14 +2404,14 @@ def _first_bare_importable_sibling(probes: _BareShellProbes) -> str | None:
 #: The line a payload is injected after, per entrypoint; any other entrypoint
 #: uses ``from __future__ import annotations``.  session_registry's,
 #: session_records', session_leases', session_reaper's, decision_registry's and
-#: decision_cli's payloads go after their last shared import, so each is judged
-#: with the module's own shared/src bootstrap already applied: that is the
+#: decision_cli's payloads go after a shared import, so the module's own
+#: shared/src bootstrap has already run when each is judged: that is the
 #: environment a later module-scope import in that file really runs in.
 _INJECTION_ANCHORS: dict[str, str] = {
-    'session_registry.py': 'from shared.session_liveness import ',
+    'session_registry.py': 'from shared.project_layout import ',
     'session_records.py': 'from shared.process_identity import ',
     'session_leases.py': 'from shared.proc_liveness import ',
-    'session_reaper.py': 'from shared.session_liveness import ',
+    'session_reaper.py': 'from shared.session.liveness import ',
     'decision_registry.py': 'from shared.project_id import ',
     'decision_cli.py': 'from shared.project_id import ',
 }

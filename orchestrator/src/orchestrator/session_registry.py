@@ -56,7 +56,7 @@ if (
     sys.path.append(_CHECKOUT_SHARED_SRC)
 
 from shared.project_layout import CheckoutRootError, main_checkout_of
-from shared.session_liveness import capture_for_record
+from shared.session.liveness import capture_for_record
 
 # Siblings are imported relative to orchestrator.session_registry, or else from this
 # file's own directory: loaded by path, as tier-1 __main__ or under a foreign dotless
