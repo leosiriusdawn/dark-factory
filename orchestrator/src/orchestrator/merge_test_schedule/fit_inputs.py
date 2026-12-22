@@ -37,7 +37,7 @@ from orchestrator.merge_test_schedule.model import (
 )
 from orchestrator.merge_test_schedule.state import flake_observed_at, recent_red_rows
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
-from orchestrator.verify_evidence import RAN_OUTCOMES, Leg, VerifyUnit, module_leg_of
+from orchestrator.verify_evidence import RAN_OUTCOMES, Leg, UnitOutcome, VerifyUnit, module_leg_of
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, FileRunTotals, Stage, file_run_totals
 
 #: How long after a red the merge lane's main probe of the task still decides whether the red was main's.
@@ -127,9 +127,11 @@ class VerifyRowCounts:
 
 @dataclass(frozen=True)
 class ExposureCounts:
-    """The verifies whose planned blocks counted as exposure."""
+    """The verifies whose planned blocks counted as exposure, and the first runs left out of it because a module
+    test leg replayed from the verify cache."""
 
     exposure_verifies: int
+    exposure_rows_with_replays: int
 
 
 @dataclass(frozen=True)
@@ -321,7 +323,8 @@ class _ScheduledVerify:
     passed: bool
     mode: Mode
     new_members: int
-    reached_test_verdict: bool
+    test_leg_ran: bool
+    test_leg_replayed: bool
     retry: bool
     by_class: Mapping[FileClass, tuple[int | None, int]]
     failing: tuple[tuple[str, FileClass], ...]
@@ -356,13 +359,15 @@ def _parse_verify(row: Mapping[str, Any]) -> _ScheduledVerify | None:
         return None
     task_id = row.get('task_id')
     task_id = None if task_id is None else str(task_id)
+    test_legs = _test_leg_outcomes(data.get('units'))
     return _ScheduledVerify(
         observed_at=_as_utc(datetime.fromisoformat(row['timestamp'])),
         task_id=task_id,
         passed=bool(data['passed']),
         mode=Mode(block['mode']),
         new_members=int(block['new_members']),
-        reached_test_verdict=_reached_test_verdict(data.get('units')),
+        test_leg_ran=bool(test_legs & RAN_OUTCOMES),
+        test_leg_replayed=UnitOutcome.CACHE_HIT in test_legs,
         retry=data.get('retry_scope') is not None,
         by_class={
             FileClass(cls): (_optional_int(_mapping(entry, 'by_class entry').get('files')), int(entry['files_run']))
@@ -393,33 +398,39 @@ def _optional_int(value: object) -> int | None:
     raise TypeError(f'{value!r} is no count')
 
 
-def _reached_test_verdict(units: object) -> bool:
-    """Whether a module test leg ran: a replay examined no file, and a verify with no units examined none."""
+def _test_leg_outcomes(units: object) -> frozenset[UnitOutcome]:
+    """The outcomes of the verify's module test legs; a verify with no units lists none."""
     if units is None:
-        return False
+        return frozenset()
     if not isinstance(units, list):
         raise TypeError(f'units is {type(units).__name__}, not a list')
+    outcomes: set[UnitOutcome] = set()
     for unit in (VerifyUnit.from_dict(_mapping(raw, 'unit')) for raw in units):
         leg = module_leg_of(unit.unit)
-        if leg is not None and leg[1] is Leg.TEST and unit.outcome in RAN_OUTCOMES:
-            return True
-    return False
+        if leg is not None and leg[1] is Leg.TEST:
+            outcomes.add(unit.outcome)
+    return frozenset(outcomes)
 
 
 def _exposure(verifies: Sequence[_ScheduledVerify]) -> tuple[tuple[ClassExposure, ...], ExposureCounts]:
     """§6.1's exposure: each priced class's files the verify ran, times its new members.
 
     Under log every file runs, so a class exposes all its files; a row written without ``files`` falls back to
-    the files the schedule would run, which errs toward a higher hazard.
+    the files the schedule would run, which errs toward a higher hazard. A failed-only retry examined no new file.
+    A verify that replayed any module's test leg exposes nothing, even if another module's leg ran: its block
+    does not say which classes' files the replayed modules hold, and leaving it out errs toward a higher hazard
+    (S1). Such verifies are counted, so the readout shows what the merge cache withholds.
     """
     rows: list[ClassExposure] = []
-    examined = [verify for verify in verifies if verify.reached_test_verdict and not verify.retry]
+    first_runs = [verify for verify in verifies if not verify.retry]
+    replayed = [verify for verify in first_runs if verify.test_leg_replayed]
+    examined = [verify for verify in first_runs if verify.test_leg_ran and not verify.test_leg_replayed]
     for verify in examined:
         for cls, (files, files_run) in verify.by_class.items():
             if cls in PRICED_CLASSES:
                 exposed = files if verify.mode is Mode.LOG and files is not None else files_run
                 rows.append(ClassExposure(cls, exposed * verify.new_members))
-    return tuple(rows), ExposureCounts(exposure_verifies=len(examined))
+    return tuple(rows), ExposureCounts(exposure_verifies=len(examined), exposure_rows_with_replays=len(replayed))
 
 
 def _merge_probes(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[datetime, str]]]:

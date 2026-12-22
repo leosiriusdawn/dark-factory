@@ -339,6 +339,28 @@ class TestExposure:
         assert _exposure(inputs) == {}
         assert inputs.source_counts['exposure_verifies'] == 0
 
+    def test_a_verify_that_replayed_any_test_leg_exposes_nothing_and_is_counted(self):
+        units = [leg_unit(UnitOutcome.RAN_GREEN), leg_unit(UnitOutcome.CACHE_HIT, prefix='escalation')]
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=2), units=units, schedule=_REST_BLOCK)
+        events.merge_verify(NOW - timedelta(hours=1), schedule=_REST_BLOCK)
+
+        inputs = _hazard_inputs(events)
+
+        assert _exposure(inputs) == {FileClass.REST: 30}
+        assert inputs.source_counts['exposure_verifies'] == 1
+        assert inputs.source_counts['exposure_rows_with_replays'] == 1
+
+    def test_a_replayed_lint_leg_leaves_the_exposure(self):
+        units = [leg_unit(UnitOutcome.RAN_GREEN), leg_unit(UnitOutcome.CACHE_HIT, leg=Leg.LINT)]
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=1), units=units, schedule=_REST_BLOCK)
+
+        inputs = _hazard_inputs(events)
+
+        assert _exposure(inputs) == {FileClass.REST: 30}
+        assert inputs.source_counts['exposure_rows_with_replays'] == 0
+
     def test_unpriced_classes_expose_nothing(self):
         by_class = {'changed': class_entry(3, 3), 'gate_only': class_entry(2, 2), 'rest': class_entry(5, 1)}
         events = FakeEventRows()

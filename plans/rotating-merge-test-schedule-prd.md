@@ -440,7 +440,9 @@ def fit_model(file_runs, flaky_reds, class_exposure, catches, start, prior_catch
 - A class hazard is `(prior + catches) / (prior / start + exposure)` over 90 days: with no rows it equals the
   start value. `exposure` is file-members examined: for each merge verify that reached a test verdict, each
   request in its tree that had not landed, times each file of the class it ran. A request verified twice counts
-  twice.
+  twice. 2026-12-22, leaf A3: a verify that replayed any module's test leg from the verify cache counts no
+  exposure at all, because its block's classes do not say which module a file is in; the fit's source counts
+  record how many were left out (`exposure_rows_with_replays`).
 - A *catch* is a merge verify red on a test of the file that the flake gate did not suppress and that neither
   the control nor the main probe classed as main's. A later such red joins an earlier catch, and is not
   counted, when it is within 7 days, on the same file, and shares a request or a task with it. A leak row of
