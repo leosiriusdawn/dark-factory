@@ -10,6 +10,7 @@ request's result future needs the running loop.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,7 +83,6 @@ class LineageScene:
     def request(
         self, task_id: str, *, lane: Lane = 'normal', request_id: str | None = None,
     ) -> MergeRequest:
-        ids = {} if request_id is None else {'request_id': request_id}
         return MergeRequest(
             task_id=task_id,
             branch=QueuedBranch.parse(f'task/{task_id}', self.config.git.branch_prefix),
@@ -93,7 +93,7 @@ class LineageScene:
             config=self.config,
             result=asyncio.get_running_loop().create_future(),
             lane=lane,
-            **ids,
+            request_id=request_id if request_id is not None else f'mr-{uuid.uuid4().hex[:8]}',
         )
 
     def train_request(self, task_id: str) -> GroupMergeRequest:
@@ -192,7 +192,7 @@ class LineageScene:
             link_request_ids=tuple(r.request_id for r in link_requests),
         )
         if tree is None and publish_tree:
-            tree = self.own_tree(base, item.request, commit, list(zip(link_requests, links)))
+            tree = self.own_tree(base, item.request, commit, list(zip(link_requests, links, strict=True)))
         return InflightEntry(
             item=item, lease=None, verify_task=self.verifies.pending(),
             merge_wt=item.merge_wt, was_speculative=item.speculative,
