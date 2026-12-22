@@ -185,7 +185,8 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # `-p no:xdist -o addopts=` (serial_pytest), `-n <count>`
 # (apply_pytest_numprocesses), `-n 0` (serial_confirm_pytest),
 # `--timeout <secs>` (with_pytest_timeout),
-# `--junitxml <path>` (with_junitxml), `-m <expr>` (with_marker_expression). A subset rather than a second
+# `--junitxml <path>` (with_junitxml), `-m <expr>` (with_marker_expression),
+# `--ignore <path>` (with_ignored). A subset rather than a second
 # declaration folded into the set above, because the two answer orthogonal
 # questions: the parse side answers "does pytest take a separate value token
 # for this flag", a fact about pytest; this answers "do WE write it", a fact
@@ -212,7 +213,7 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # Measured cost: every merge_gate observation in the flake ledger — 350
 # `fails_in_isolation`, ZERO `passes_in_isolation`, 2026-08-30 to 2026-09-17 —
 # recorded a rejected command as a real red (task 5580).
-_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '-m', '--timeout', '--junitxml'})
+_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '-m', '--timeout', '--junitxml', '--ignore'})
 
 assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'{sorted(_EMITTED_VALUE_FLAGS - _PYTEST_VALUE_FLAGS)} are emitted as '
@@ -2466,6 +2467,23 @@ def with_pytest_timeout(cmd: VerifyCmd, secs: int) -> VerifyCmd:
         return cmd
     return _append_value_flag(cmd, '--timeout', str(secs))
 
+
+def with_ignored(cmd: VerifyCmd, paths: Sequence[str]) -> VerifyCmd:
+    """Return *cmd* leaving each of *paths* out with an ``--ignore <path>`` pair, in the order given.
+
+    *paths* are repo-relative and are rendered relative to the directory the
+    command runs in, because pytest resolves ``--ignore`` against its
+    invocation directory. Shaped as ``with_pytest_timeout``: a no-op (returns
+    *cmd* itself) unless ``cmd.tool is ToolKind.PYTEST and cmd.raw is None``
+    and *paths* is non-empty. See plans/rotating-merge-test-schedule-prd.md
+    section 6.4.
+    """
+    if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None or not paths:
+        return cmd
+    base = cmd.cwd_rel or '.'
+    for path in paths:
+        cmd = _append_value_flag(cmd, '--ignore', posixpath.relpath(path, base))
+    return cmd
 
 
 def with_collect_only(cmd: VerifyCmd) -> VerifyCmd:
