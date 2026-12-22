@@ -63,13 +63,14 @@ from escalation.models import (
     Escalation,
     EscalationStatus,
     LateResolution,
+    ResolutionEvent,
     ResolveAction,
     UnknownEscalationValue,
-    cascade_resolved_by,
     max_severity,
     parse_action,
     recut_action_conflict,
 )
+from escalation.resolution_events import resolution_event
 from escalation.scan import read_escalation_for_scan
 
 if TYPE_CHECKING:
@@ -362,6 +363,7 @@ def _parse_record(escalation_id: str, text: str) -> Escalation | None:
 
 
 R = TypeVar('R')
+_Payload = TypeVar('_Payload')
 
 
 @dataclass(frozen=True)
@@ -480,8 +482,8 @@ class EscalationQueue:
     def __init__(self, queue_dir: Path):
         self.queue_dir = Path(queue_dir)
         self.queue_dir.mkdir(parents=True, exist_ok=True)
-        self._notify_subscription: Subscription | None = None
-        self._resolve_subscription: Subscription | None = None
+        self._notify_subscription: Subscription[Escalation] | None = None
+        self._resolve_subscription: Subscription[ResolutionEvent] | None = None
         # Deliveries a closed loop refused; see dropped_callback_deliveries.
         self._dropped_callback_deliveries = 0
         self._dropped_lock = threading.Lock()
@@ -511,10 +513,15 @@ class EscalationQueue:
         self._notify_subscription = Subscription(callback, deliver_on)
 
     def set_resolve_callback(
-        self, callback: Callable[[Escalation], None], *,
+        self, callback: Callable[[ResolutionEvent], None], *,
         deliver_on: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         """Register the callback fired when a record is resolved, dismissed or parked.
+
+        The callback receives one ``models.ResolutionEvent`` per record, built
+        by ``escalation/src/escalation/resolution_events.py::resolution_event``:
+        a copy of the record, plus the action its ruling record (itself, or the
+        cascade parent that closed or holds it) issued.
 
         Delivery follows ``escalation/src/escalation/callback_delivery.py``:
         without *deliver_on* the callback runs inline on the firing thread;
@@ -530,11 +537,13 @@ class EscalationQueue:
         """How many callback deliveries a closed ``deliver_on`` loop refused."""
         return self._dropped_callback_deliveries
 
-    def _deliver(self, subscription: Subscription | None, escalation: Escalation) -> None:
-        """Deliver *escalation* to *subscription*, if registered; count a dropped delivery."""
+    def _deliver(
+        self, subscription: Subscription[_Payload] | None, payload: _Payload, *, record_id: str,
+    ) -> None:
+        """Deliver *payload*, about *record_id*, to *subscription*, if registered; count a dropped delivery."""
         if subscription is None:
             return
-        if not deliver(subscription, escalation):
+        if not deliver(subscription, payload, record_id=record_id):
             with self._dropped_lock:
                 self._dropped_callback_deliveries += 1
 
@@ -627,7 +636,7 @@ class EscalationQueue:
                 escalation.id, escalation.task_id,
             )
 
-        self._deliver(self._notify_subscription, escalation)
+        self._deliver(self._notify_subscription, escalation, record_id=escalation.id)
         return escalation.id
 
     def _locate_path(self, escalation_id: str) -> Path | None:
@@ -1114,7 +1123,7 @@ class EscalationQueue:
         ruled_by_human: bool | None = None,
         children: dict[str, dict] | None = None,
         superseded_by: list[int] | None = None,
-        cascade_parent_id: str | None = None,
+        cascade_parent: Escalation | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1128,8 +1137,9 @@ class EscalationQueue:
         ``resolution_action`` (task 6617): stamped onto the record when not
         ``None``, inside the locked critical section, so it lands atomically
         with the status flip — in the archived JSON and on the
-        resolve callback's argument.  Never written on the already-terminal
-        path, and not propagated through the member cascade.  It is parsed
+        resolve callback's event.  Never written on the already-terminal
+        path, and not propagated through the member cascade: a member's event
+        carries its parent's action instead.  It is parsed
         through ``models.parse_action`` before the lock (task 9687), so a value
         outside ``ResolveAction`` raises ``UnknownEscalationValue`` and nothing
         is written; the write boundary never persists an unparseable record.
@@ -1150,7 +1160,7 @@ class EscalationQueue:
         lock, so nothing is persisted (INV-1).  Stamped beside
         ``resolution_action`` on the applied path only; never on the
         already-terminal path and not propagated through the member cascade —
-        a cascade member inherits it from its parent, as it does the action.
+        a cascade member's event carries its parent's, as it does the action.
 
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
@@ -1204,17 +1214,17 @@ class EscalationQueue:
 
         Cascade: if the escalation is an L2 with a non-empty ``members`` list,
         after archiving the L2 each member id is resolved recursively with the
-        same *resolution* text.  The cascade persists
-        ``cascade_parent_id=escalation_id`` on each member and, beside it, stamps
-        ``resolved_by=models.cascade_resolved_by(escalation_id)`` (read back by
-        ``models.cascade_parent_id``) so the audit trail distinguishes direct
-        resolves from cascades.  *dismiss* is propagated
-        so a dismissed L2 dismisses its members too.
+        same *resolution* text and the L2's own resolver.  The record field
+        ``cascade_parent_id``, never ``resolved_by``, is what distinguishes a
+        cascade close from a direct one.  *dismiss* is propagated so a
+        dismissed L2 dismisses its members too.
 
-        ``cascade_parent_id`` (S2 β1): the L2 whose cascade makes this close,
-        passed only by the member cascade below.  The applied path writes it
+        ``cascade_parent`` (S2 β2): the L2 record, as its own close wrote it,
+        whose cascade makes this close; passed only by the member cascade
+        below.  The applied path writes its id to ``cascade_parent_id``
         unconditionally, so a direct close (``None``) clears a parent a park
         left on a pending member: only a cascade-closed record names a parent.
+        The member's callback event is ruled by it (``resolution_event``).
 
         Cascade contract:
         - Recursion terminates because L1 members carry empty ``members`` lists.
@@ -1274,7 +1284,7 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
-            esc.cascade_parent_id = cascade_parent_id
+            esc.cascade_parent_id = cascade_parent.id if cascade_parent is not None else None
             stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
                 outcome['applied'] = True
@@ -1313,7 +1323,7 @@ class EscalationQueue:
                 dismiss=dismiss,
                 resolution_class=resolution_class,
                 ruled_by_human=ruled_by_human,
-                via_cascade=cascade_parent_id is not None,
+                cascade_parent_id=cascade_parent.id if cascade_parent is not None else None,
                 outcome=outcome,
             )
         esc = result.record
@@ -1334,22 +1344,24 @@ class EscalationQueue:
                 escalation_id, esc.status, ', '.join(esc.pin_declared_by), esc.pin_declared_reason,
             )
 
-        self._deliver(self._resolve_subscription, esc)
+        self._deliver(
+            self._resolve_subscription, resolution_event(esc, parent=cascade_parent),
+            record_id=esc.id,
+        )
 
         # Cascade to member L1s (L2 clusters only — L0/L1 have empty members).
         # Recursion is bounded: L1 members carry empty members[], so no deeper nesting.
         if esc.members:
-            member_resolved_by = cascade_resolved_by(escalation_id)
             for member_id in esc.members:
                 try:
                     self.resolve(
                         member_id,
                         resolution,
                         dismiss=dismiss,
-                        resolved_by=member_resolved_by,
+                        resolved_by=esc.resolved_by,
                         resolution_class=esc.resolution_class,
                         ruled_by_human=esc.ruled_by_human,
-                        cascade_parent_id=escalation_id,
+                        cascade_parent=esc,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1363,12 +1375,12 @@ class EscalationQueue:
         self, escalation_id: str, *, seen_terminal: bool,
         resolution: str, resolved_by: str | None, dismiss: bool,
         resolution_class: str | None, ruled_by_human: bool | None,
-        via_cascade: bool, outcome: ResolveOutcome | None,
+        cascade_parent_id: str | None, outcome: ResolveOutcome | None,
     ) -> Escalation | None:
         """Preserve one late resolution on an already-terminal record; return the record.
 
-        *via_cascade* is whether the incoming close is an L2 member cascade, as
-        :meth:`resolve`'s ``cascade_parent_id`` states it.
+        *cascade_parent_id* names the L2 whose member cascade makes the
+        incoming close, as :meth:`resolve`'s ``cascade_parent`` states it, else None.
 
         THE one caller is :meth:`resolve`, after its pending mutation found the
         record not pending, or found no file in the queue root.  Terminal is absorbing, so that stays true; the
@@ -1394,6 +1406,7 @@ class EscalationQueue:
         the entry reached disk.
         """
         captured: _LateCapture | None = None
+        via_cascade = cascade_parent_id is not None
 
         def capture(esc: Escalation) -> bool:
             nonlocal captured
@@ -1488,7 +1501,7 @@ class EscalationQueue:
 
         # An L2 member cascade is an ORDINARY close path, not a race: resolving
         # an L2 re-resolves every member, stating the cascade explicitly
-        # (`cascade_parent_id`, hence *via_cascade*), and a member a sweep had
+        # (`cascade_parent`, hence *cascade_parent_id*), and a member a sweep had
         # already auto-dismissed captures that forwarded text.  The
         # capture itself is still wanted (the L2's resolution can be a human's
         # substantive finding — see is_late_resolution_worth_capturing), but
@@ -1504,7 +1517,7 @@ class EscalationQueue:
             '%s): %s',
             escalation_id, esc.resolved_by,
             (
-                'an L2 CASCADE forward'
+                f'an L2 CASCADE forward from {cascade_parent_id}'
                 if via_cascade else
                 'a LATE resolution arriving after that automated dismissal'
             ),
@@ -1557,9 +1570,10 @@ class EscalationQueue:
 
         For cluster L2s: persists ``cascade_parent_id=<L2-id>`` on each pending
         member (:meth:`mark_held_by_parent`, which keeps a parent already named),
-        then fires the resolve callback per member with an in-memory
-        resolved_by='l2-cascade:<L2-id>' stamp.  Members are never resolved or
-        archived — they stay pending L1s covering their tasks.
+        then fires the resolve callback per member with a ``'parked'`` event
+        ruled by the L2.  A held member's ``resolved_by`` stays unset.  Members
+        are never resolved or archived — they stay pending L1s covering their
+        tasks.
 
         Idempotent: returns existing record unchanged if either (a) status != 'pending'
         (already resolved/dismissed) or (b) resolution_action == 'park' AND resolution
@@ -1601,20 +1615,22 @@ class EscalationQueue:
         logger.info('Escalation %s parked (kept open at L2): %s', escalation_id, resolution[:100])
 
         # Fire resolve callback for the L2 itself to trigger harness teardown.
-        self._deliver(self._resolve_subscription, esc)
+        self._deliver(self._resolve_subscription, resolution_event(esc), record_id=esc.id)
 
         # Cluster L2: persist the parent on each pending member, then fire the
-        # per-member callback with the in-memory l2-cascade stamp. Members are
-        # never resolved — they stay pending L1s.
+        # per-member callback with an event the L2 rules. Members are never
+        # resolved — they stay pending L1s.
         if esc.members:
             for member_id in esc.members:
                 try:
                     held = self.mark_held_by_parent(member_id, escalation_id)
                     match held:
                         case MutationResult(outcome='mutated' | 'unchanged', record=Escalation() as member):
-                            # The attribution stays in memory only (until S2 β2).
-                            member.resolved_by = cascade_resolved_by(escalation_id)
-                            self._deliver(self._resolve_subscription, member)
+                            self._deliver(
+                                self._resolve_subscription,
+                                resolution_event(member, parent=esc),
+                                record_id=member.id,
+                            )
                         case MutationResult(outcome='not_pending', record=Escalation() as member):
                             # Mirror resolve()'s idempotent-member contract: a member
                             # already resolved/dismissed must not have its task
@@ -1731,7 +1747,9 @@ class EscalationQueue:
         )
 
         # Step 5: fire resolve callback only — never notify callback
-        self._deliver(self._resolve_subscription, escalation)
+        self._deliver(
+            self._resolve_subscription, resolution_event(escalation), record_id=escalation.id,
+        )
 
         return escalation
 
@@ -2084,7 +2102,7 @@ class EscalationQueue:
         logger.info(
             'refresh_pending: refreshed %s (dedupe_count=%d)', escalation_id, esc.dedupe_count,
         )
-        self._deliver(self._notify_subscription, esc)
+        self._deliver(self._notify_subscription, esc, record_id=esc.id)
         return esc
 
     def claim_policy_class(
