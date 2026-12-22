@@ -3320,20 +3320,6 @@ class TaskInterceptor:
             )
 
     @staticmethod
-    def _parse_metadata(kwargs: dict[str, Any]) -> dict:
-        """Parse and normalise ``kwargs['metadata']`` to a plain dict.
-
-        Always returns a dict (empty for absent or unreadable input) so
-        callers such as :meth:`_extract_meta_files` and
-        :meth:`_build_candidate` can read keys without additional guarding.
-
-        Resolved by ``fused_memory/middleware/metadata_dict.py::raw_metadata_dict``,
-        so unreadable metadata emits a ``task_metadata.schema_warning`` WARNING
-        before collapsing to ``{}`` — I4: this replaces a silent ``{}`` coercion.
-        """
-        return raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._parse_metadata')
-
-    @staticmethod
     def _extract_meta_files_from_meta(meta: dict) -> list[str]:
         """Extract the file list from an already-parsed metadata dict.
 
@@ -3346,8 +3332,8 @@ class TaskInterceptor:
         Malformed-value guard (task 3407): mirrors
         :meth:`_extract_deliverable_signals_from_meta`'s guard (task 3106).
         ``metadata`` is unvalidated caller kwargs at this seam and
-        :meth:`_parse_metadata` deliberately warns-and-continues rather than
-        raising, so a value that is neither a string nor a list/tuple/set
+        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`
+        warns-and-continues rather than raising, so a value that is neither a string nor a list/tuple/set
         (e.g. ``files: 5``) is discarded the same way instead of raising
         ``TypeError`` out of :func:`check_files_for_scope` /
         :func:`all_files_foreign_owner` as an unstructured crash — a
@@ -3388,7 +3374,8 @@ class TaskInterceptor:
         """Extract metadata-supplied file/module list from add_task kwargs.
 
         Thin wrapper around :meth:`_extract_meta_files_from_meta` that handles
-        the ``kwargs → meta`` parsing step via :meth:`_parse_metadata`.
+        the ``kwargs → meta`` parsing step via
+        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`.
 
         Used in two places to keep the title-bearing and prompt-only
         FILES-certain branches in lockstep on which metadata keys feed
@@ -3400,7 +3387,7 @@ class TaskInterceptor:
           - ``_files_scope_check`` prompt-only branch (no ``CandidateTask``
             to read ``files_to_modify`` from, so it parses kwargs directly)
         """
-        meta = TaskInterceptor._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._extract_meta_files')
         return TaskInterceptor._extract_meta_files_from_meta(meta)
 
     @staticmethod
@@ -3436,8 +3423,8 @@ class TaskInterceptor:
             if not isinstance(values, (list, tuple, set)):
                 # Malformed caller metadata (``files_to_modify: 5``,
                 # ``files_to_modify: {...}``).  ``metadata`` is still
-                # unvalidated kwargs at this seam and :func:`_parse_metadata`
-                # deliberately warns-and-continues rather than raising, so
+                # unvalidated kwargs at this seam and raw_metadata_dict
+                # warns-and-continues rather than raising, so
                 # degrade the same way: an unusable value contributes NO
                 # signal (falling back to the unchanged advisory) instead of
                 # raising ``TypeError`` out of ``submit_task`` as an
@@ -3475,7 +3462,7 @@ class TaskInterceptor:
         if not title:
             return None
 
-        meta = TaskInterceptor._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._build_candidate')
         files = TaskInterceptor._extract_meta_files_from_meta(meta)
 
         return CandidateTask(
@@ -4247,7 +4234,7 @@ class TaskInterceptor:
         # triage. But it is never SILENT — the guard's most consequential
         # branch has to stay auditable by anyone asking why a task was not
         # flagged, so the record carries every fact the decision turned on.
-        meta = self._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._path_guard_or_skip')
         attesting_signals = self._local_attesting_signals(meta, project_id)
         if attesting_signals:
             self._log_prose_advisory_suppressed(
@@ -5090,30 +5077,16 @@ class TaskInterceptor:
         parent read, the hold or the insert returns ``{'error', 'error_type'}``,
         and the submitted task is not created.
         """
-        normalized_metadata: dict[str, Any]
-        if metadata is None:
-            normalized_metadata = {}
-        elif isinstance(metadata, str):
-            try:
-                parsed = json.loads(metadata)
-            except (TypeError, ValueError) as exc:
-                return {
-                    'error': f'submit_task[planning_mode]: metadata JSON-decode failed: {exc}',
-                    'error_type': 'ValidationError',
-                }
-            if not isinstance(parsed, dict):
-                return {
-                    'error': 'submit_task[planning_mode]: metadata must decode to an object',
-                    'error_type': 'ValidationError',
-                }
-            normalized_metadata = parsed
-        elif isinstance(metadata, Mapping):
-            normalized_metadata = dict(metadata)
-        else:
+        resolved = extract_metadata_dict(metadata, source='submit_task[planning_mode]')
+        if resolved is None:
             return {
-                'error': 'submit_task[planning_mode]: metadata must be a dict or JSON string',
+                'error': (
+                    'submit_task[planning_mode]: metadata must be a JSON object '
+                    '(a dict, or a JSON string that encodes one)'
+                ),
                 'error_type': 'ValidationError',
             }
+        normalized_metadata = dict(resolved)
         normalized_metadata['human_decomposed'] = True
         normalized_metadata['deferral'] = deferral_gate.planning_birth_record(
             stamped_by=attribution.agent_id, now=datetime.now(UTC),

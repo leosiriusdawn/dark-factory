@@ -50,6 +50,7 @@ from fused_memory.middleware.curator_types import (
 )
 from fused_memory.middleware.curator_zot_duplicate_sweep import DuplicateFinding
 from fused_memory.middleware.done_provenance_authz import DETERMINISTIC_PROVENANCE_KINDS
+from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import (
     TaskInterceptor,
@@ -9638,7 +9639,7 @@ class TestExtractMetaFiles:
 
         Task 3407 (found while applying task 3106's review amendments):
         ``metadata`` is unvalidated caller kwargs at this seam and
-        ``_parse_metadata`` warns-and-continues rather than raising, so this
+        ``raw_metadata_dict`` warns-and-continues rather than raising, so this
         helper must too — a malformed submission is a graceful degrade (the
         FILES-certain hard reject and the cross-repo tagger both see ``[]``),
         not a ``TypeError`` escaping ``submit_task`` as an unstructured crash.
@@ -9680,37 +9681,21 @@ class TestExtractMetaFiles:
             {'metadata': {'files_to_modify': {'c/z'}}},
         ) == ['c/z']
 
-    def test_build_candidate_parses_metadata_once(self, monkeypatch):
-        """_build_candidate must call _parse_metadata at most once per invocation.
+    def test_build_candidate_parses_metadata_once(self, caplog):
+        """_build_candidate resolves its metadata once: an unreadable value logs one census line.
 
         Regression guard for the hot-path dedupe: before the fix, _build_candidate
-        called _parse_metadata directly (line 909) AND indirectly via
-        _extract_meta_files (line 910) — two parses per title-bearing submission.
-        After the fix (_build_candidate delegates to _extract_meta_files_from_meta
-        using the meta already in scope), the count drops to ≤1.
-
-        The guard uses <=1 rather than ==1 so a future short-circuit that skips
-        _parse_metadata entirely (count==0) is not penalised; only the regression
-        of calling it more than once (count>=2) fails.
+        parsed the metadata directly AND again via _extract_meta_files, two parses
+        per title-bearing submission. Each parse of an unreadable value logs its own
+        task_metadata.schema_warning line, so the line count is the parse count.
         """
-        original_parse = TaskInterceptor._parse_metadata
-        call_count: list[int] = [0]
-
-        def counting_parse(kwargs):
-            call_count[0] += 1
-            return original_parse(kwargs)
-
-        monkeypatch.setattr(TaskInterceptor, '_parse_metadata', staticmethod(counting_parse))
-
-        kwargs = {'title': 'Foo', 'metadata': {'files_to_modify': ['a.py']}}
-        candidate = TaskInterceptor._build_candidate(kwargs)
+        with caplog.at_level(logging.WARNING):
+            candidate = TaskInterceptor._build_candidate({'title': 'Foo', 'metadata': 'not json'})
 
         assert candidate is not None
-        assert candidate.files_to_modify == ['a.py']
-        assert call_count[0] <= 1, (
-            f'_parse_metadata should be called at most once by _build_candidate, '
-            f'but was called {call_count[0]} time(s)'
-        )
+        assert candidate.files_to_modify == []
+        census = [r.getMessage() for r in caplog.records if 'task_metadata.schema_warning' in r.getMessage()]
+        assert len(census) == 1, census
 
     def test_build_candidate_threads_execution_class_from_dict_metadata(self):
         """(task 2687) _build_candidate extracts metadata.execution_class onto
@@ -9760,7 +9745,7 @@ class TestExtractDeliverableSignals:
     @staticmethod
     def _signals(kwargs):
         """Parse then extract, as _path_guard_or_skip composes the two."""
-        meta = TaskInterceptor._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='test')
         return TaskInterceptor._extract_deliverable_signals_from_meta(meta)
 
     def test_files_key_only(self):
@@ -9822,7 +9807,7 @@ class TestExtractDeliverableSignals:
         """A non-iterable value degrades to no signal — it never raises.
 
         ``metadata`` is unvalidated caller kwargs at this seam and
-        ``_parse_metadata`` warns-and-continues rather than raising, so this
+        ``raw_metadata_dict`` warns-and-continues rather than raising, so this
         helper must too: a malformed submission is a graceful degrade (the
         prose advisory then fires unchanged), not a ``TypeError`` escaping
         ``submit_task`` as an unstructured crash.
@@ -9859,7 +9844,7 @@ class TestExtractDeliverableSignals:
         ) == ['c/z']
 
     def test_json_string_metadata_parsed_via_same_path(self):
-        """JSON-string metadata goes through _parse_metadata, as _extract_meta_files does."""
+        """JSON-string metadata goes through raw_metadata_dict, as _extract_meta_files does."""
         kwargs = {'metadata': '{"files": ["a/x.py"], "files_to_modify": ["b/y.py"]}'}
         assert self._signals(kwargs) == ['a/x.py', 'b/y.py']
 
@@ -11783,7 +11768,7 @@ async def test_planning_mode_rejects_invalid_metadata_string(
         metadata='{not json',
     )
     assert result.get('error_type') == 'ValidationError'
-    assert 'JSON-decode' in result['error']
+    assert 'must be a JSON object' in result['error']
 
 
 @pytest.mark.asyncio
@@ -14121,9 +14106,10 @@ class TestExtractMetadataFilesWarns:
         assert not warns, f"valid files list must not emit WARNINGs; got {warns!r}"
 
 
-# ── task 2166 step-5: _parse_metadata discard WARN ──
+# ── task 2166 step-5: metadata discard WARN ──
 #
-# _parse_metadata resolves through metadata_dict.py::raw_metadata_dict, so its
+# The interceptor's readers resolve through metadata_dict.py::raw_metadata_dict
+# (task 9195 removed the _parse_metadata wrapper), so the
 # task_metadata.schema_warning census line is emitted on the metadata_dict
 # logger. It must fire on a genuine whole-metadata discard (unparseable JSON /
 # non-object) and stay silent for legitimate curator-internal extras
@@ -14133,9 +14119,9 @@ class TestExtractMetadataFilesWarns:
 
 class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
     def test_parse_metadata_unparseable_string_warns_and_returns_empty_dict(self, caplog):
-        """RED: _parse_metadata currently coerces 'garbage{{{' to {} silently."""
+        """Unparseable metadata collapses to {} with a census line, never silently."""
         with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': 'garbage{{{'})
+            result = raw_metadata_dict('garbage{{{', source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
@@ -14153,7 +14139,7 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
             'spawned_from': '42', 'spawn_context': 'auto',
         }
         with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': meta})
+            result = raw_metadata_dict(meta, source='test')
         assert result == meta
         warns = [
             r for r in caplog.records
@@ -14167,7 +14153,7 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
         """A well-formed JSON-string metadata parses to the equal raw dict, no warning."""
         meta = {'files': ['a.py'], 'spawned_from': '42'}
         with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': json.dumps(meta)})
+            result = raw_metadata_dict(json.dumps(meta), source='test')
         assert result == meta
         warns = [
             r for r in caplog.records
@@ -14185,7 +14171,7 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
         '' must not emit a task_metadata.schema_warning census line.
         """
         with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': ''})
+            result = raw_metadata_dict('', source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
@@ -14198,7 +14184,7 @@ class TestParseMetadataAndExtractMetadataDictWarnOnDiscard:
     def test_parse_metadata_non_dict_value_warns(self, caplog):
         """A list-valued metadata collapses to {} loudly, not silently."""
         with caplog.at_level(logging.WARNING, logger=_MD_LOGGER):
-            result = TaskInterceptor._parse_metadata({'metadata': ['some', 'list']})
+            result = raw_metadata_dict(['some', 'list'], source='test')
         assert result == {}
         warns = [
             r for r in caplog.records
