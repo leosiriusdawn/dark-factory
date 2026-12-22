@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, TypeVar
 
+import _checkout as _checkout
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
 from orchestrator.decision_registry import (
     UNKNOWN_QUEUE,

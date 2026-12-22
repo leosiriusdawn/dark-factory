@@ -34,6 +34,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Generic, Literal, TypeVar
 
+import _checkout as _checkout
 import orchestrator_projects
 from _task_db_scan import (
     runs_db_path,

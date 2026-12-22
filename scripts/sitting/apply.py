@@ -52,11 +52,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
-# Bind scripts/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-# Bare sys.path calls, the one statement ruff's E402 lets an import follow.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'orchestrator' / 'src'))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from escalation.authority import (
     COORDINATOR_IDENTITY,

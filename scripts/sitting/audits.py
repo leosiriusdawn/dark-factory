@@ -27,6 +27,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
+import _checkout as _checkout
 from escalation.authority import EXECUTOR_IDENTITY, policy_row
 from orchestrator.decision_registry import (
     UNKNOWN_QUEUE,

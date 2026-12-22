@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 
+import _checkout as _checkout
 from _task_db_scan import discover_project_roots, tasks_db_path
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan

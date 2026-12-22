@@ -29,29 +29,24 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-from shared.project_id import fold_project_token
-from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
-
-# Bind scripts/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-for _path in (_REPO_ROOT / 'orchestrator' / 'src', _REPO_ROOT / 'scripts'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-from _task_db_scan import discover_project_roots  # noqa: E402
-from escalation.models import SEVERITY_RANK, Escalation  # noqa: E402
-from orchestrator.decision_registry import (  # noqa: E402  # debt: task 6760
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from _task_db_scan import discover_project_roots
+from escalation.models import SEVERITY_RANK, Escalation
+from orchestrator.decision_registry import (
     DecisionState,
     decisions_dir,
     list_decisions,
 )
-from orchestrator.fleet_files import fleet_root  # noqa: E402  # debt: task 6760
-from orchestrator.session_records import sessions_dir  # noqa: E402  # debt: task 6760
-from sitting import brief, gates, inventory, ownership, payloads  # noqa: E402
-from sitting import ledger as ledgers  # noqa: E402
-from sitting import preparation as preparations  # noqa: E402
-from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict  # noqa: E402
-from sitting.inventory import (  # noqa: E402
+from orchestrator.fleet_files import fleet_root
+from orchestrator.session_records import sessions_dir
+from shared.project_id import fold_project_token
+from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
+from sitting import brief, gates, inventory, ownership, payloads
+from sitting import ledger as ledgers
+from sitting import preparation as preparations
+from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict
+from sitting.inventory import (
     Glossary,
     Inventory,
     OpenItem,
@@ -61,9 +56,9 @@ from sitting.inventory import (  # noqa: E402
     key_str,
     parse_key,
 )
-from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows  # noqa: E402
-from sitting.payloads import ApplyPayload  # noqa: E402
-from sitting.preparation import (  # noqa: E402
+from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows
+from sitting.payloads import ApplyPayload
+from sitting.preparation import (
     EscalationClosed,
     GateFacts,
     Manual,
@@ -74,6 +69,8 @@ from sitting.preparation import (  # noqa: E402
     Standing,
     TaskStatusIs,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 Bucket = Literal['live', 'standing', 'closeable', 'report_only']
 BUCKETS: tuple[Bucket, ...] = ('live', 'standing', 'closeable', 'report_only')
