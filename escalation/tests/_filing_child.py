@@ -23,17 +23,14 @@ for _src in (_ROOT / 'escalation' / 'src', _ROOT / 'shared' / 'src'):
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from escalation.categories import EscalationCategory  # noqa: E402  (import after path fix)
-from escalation.filing import (  # noqa: E402  (import after path fix)
-    EscalationDraft,
-    EscalationFiler,
-    FilingPolicy,
-    SentinelSubject,
-)
-from escalation.models import Sentinel  # noqa: E402  (import after path fix)
-
 
 def main() -> None:
+    # Imported here, after the module-level sys.path fix, so the in-tree
+    # packages resolve without an E402 suppression.
+    from escalation.categories import EscalationCategory
+    from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, SentinelSubject
+    from escalation.models import Sentinel
+
     if len(sys.argv) != 4:
         print(f'Usage: {sys.argv[0]} <queue_dir> <sentinel_value> <count>', file=sys.stderr)
         sys.exit(1)
