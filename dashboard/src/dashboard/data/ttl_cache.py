@@ -3,6 +3,13 @@
 A warm entry is served with no lock. A cold or expired one is refreshed by
 one caller while the rest wait on that key's lock and re-check freshness.
 Every wait is bounded by :attr:`CachePolicy.lock_acquire_timeout_seconds`.
+
+The dashboard's caches are app-scoped, not module singletons.
+:class:`CacheRegistry` builds every one of them together, each from its
+production policy (the ``*_POLICY`` constants here) unless a test overrides
+it. The app lifespan installs one with :func:`install_caches`, and every
+reader reaches its cache through :func:`caches` at call time. Each policy's
+rationale stays in its reader module.
 """
 
 from __future__ import annotations
@@ -12,15 +19,17 @@ import functools
 import logging
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 
 # PEP 696 TypeVar defaults, via typing_extensions: pyright rejects
 # `typing.TypeVar(default=...)` under this package's `pythonVersion = "3.11"`.
 from typing_extensions import TypeVar as TypeVarD
 
+from dashboard.data.served_read import PassThroughCache, ServedRead
 from dashboard.data.shutdown_reap import cancel_and_await
 
 logger = logging.getLogger(__name__)
@@ -180,6 +189,11 @@ class TTLCache(Generic[V, K]):
         self._policy = policy
         self._slots: dict[K, _Slot[V]] = {}
         _live_caches.add(self)
+
+    @property
+    def policy(self) -> CachePolicy:
+        """The policy this cache was built with."""
+        return self._policy
 
     def get_fresh(self, key: K) -> V | None:
         """The cached value for *key* iff still within its TTL, else None."""
@@ -476,3 +490,163 @@ async def reap_detached_refreshes() -> int:
     if total:
         logger.warning('reaped %d detached cache refresh(es) still in flight at shutdown', total)
     return total
+
+
+# ── the production policies ─────────────────────────────────────────────
+# Each reader module keeps its TTL's rationale and points here.
+
+SCHEDULER_POLICY = CachePolicy(ttl_seconds=5.0)
+"""The scheduler snapshot cache's (``scheduler.py::get_scheduler_snapshot``)."""
+
+SCHEDULER_STATE_POLICY = CachePolicy(ttl_seconds=5.0)
+"""The scheduler-state served read's (``scheduler.py::acquire_scheduler_state``)."""
+
+TASK_SNAPSHOT_POLICY = CachePolicy(ttl_seconds=15.0)
+"""The task snapshot unit cache's; its lock bound enters ``burndown.py``'s worst case and ``test_tasks_budget.py``'s reachability pin."""
+
+TASK_LOOKUP_POLICY = CachePolicy(ttl_seconds=600.0)
+"""The per-id task lookup cache's; ``test_tasks_budget.py`` pins its lock bound above ``task_lookup.py::LOOKUP_BUDGET_SECONDS``."""
+
+ESCALATION_CORPUS_POLICY = CachePolicy(ttl_seconds=60.0)
+"""The escalation corpus walk cache's (``escalation_corpus.py::acquire_corpus``)."""
+
+ANALYTICS_POLICY = CachePolicy(ttl_seconds=60.0)
+"""The escalation analytics memo's, one corpus TTL long (``api/escalations.py``)."""
+
+MEMORY_EVALS_POLICY = CachePolicy(ttl_seconds=60.0)
+"""The memory-evals response cache's (``api/memory_evals.py``)."""
+
+PRD_DOCUMENTS_POLICY = CachePolicy(ttl_seconds=30.0)
+"""The PRD documents served read's (``prd_signal.py::read_prd_documents``)."""
+
+TASK_ACTIVITY_POLICY = CachePolicy(ttl_seconds=60.0)
+"""The task activity served read's (``task_activity.py::acquire_activity``)."""
+
+LINEAGE_POLICY = CachePolicy(ttl_seconds=300.0, lock_acquire_timeout_seconds=100.0)
+"""The lineage served read's; its lock bound is 2 x ``task_lineage.py::LINEAGE_READ_TIMEOUT``, so a slow read is joined, not re-run."""
+
+LINEAGE_FAILED_READS_POLICY = CachePolicy(ttl_seconds=30.0, lock_acquire_timeout_seconds=100.0)
+"""The lineage failed-read cache's: a failure is held for the retry interval, joined within 2 x ``LINEAGE_READ_TIMEOUT``."""
+
+
+# ── the registry ────────────────────────────────────────────────────────
+
+_NO_OVERRIDES: Mapping[str, CachePolicy] = MappingProxyType({})
+
+
+@dataclass(frozen=True, eq=False)
+class CacheRegistry:
+    """Every dashboard cache, built together by :meth:`build` for one app.
+
+    A field is a ``TTLCache`` or a ``ServedRead``; each reader binds its own
+    typed local to the one it reads. ``served_corpus`` serves through a
+    pass-through, because the corpus is cached in ``escalation_corpus``
+    below it, so it has no policy of its own.
+    """
+
+    scheduler: TTLCache[Any, Any]
+    scheduler_state: ServedRead[Any, Any]
+    task_snapshot: TTLCache[Any, Any]
+    task_lookup: TTLCache[Any, Any]
+    escalation_corpus: TTLCache[Any, Any]
+    served_corpus: ServedRead[Any, Any]
+    analytics: TTLCache[Any, Any]
+    memory_evals: TTLCache[Any, Any]
+    prd_documents: ServedRead[Any, Any]
+    task_activity: ServedRead[Any, Any]
+    lineage: ServedRead[Any, Any]
+    lineage_failed_reads: TTLCache[Any, Any]
+    served_read_caches: tuple[TTLCache[Any, Any], ...] = field(kw_only=True, repr=False)
+    """The TTLCache each policy-bearing ServedRead field serves through, as :meth:`build` made them."""
+
+    def __post_init__(self) -> None:
+        held = self.all()
+        if len({id(cache) for cache in held}) != len(held):
+            raise ValueError(
+                'a CacheRegistry holds each cache once: one cache in two places would '
+                'share its keys between two readers'
+            )
+
+    @classmethod
+    def build(cls, overrides: Mapping[str, CachePolicy] = _NO_OVERRIDES) -> CacheRegistry:
+        """A registry of new caches, each on its production policy unless *overrides* names it.
+
+        An override for a name that takes no policy is refused, so a typo
+        cannot leave a test's cache silently on production.
+        """
+        production: dict[str, CachePolicy] = {
+            'scheduler': SCHEDULER_POLICY,
+            'scheduler_state': SCHEDULER_STATE_POLICY,
+            'task_snapshot': TASK_SNAPSHOT_POLICY,
+            'task_lookup': TASK_LOOKUP_POLICY,
+            'escalation_corpus': ESCALATION_CORPUS_POLICY,
+            'analytics': ANALYTICS_POLICY,
+            'memory_evals': MEMORY_EVALS_POLICY,
+            'prd_documents': PRD_DOCUMENTS_POLICY,
+            'task_activity': TASK_ACTIVITY_POLICY,
+            'lineage': LINEAGE_POLICY,
+            'lineage_failed_reads': LINEAGE_FAILED_READS_POLICY,
+        }
+        unknown = sorted(set(overrides) - set(production))
+        if unknown:
+            raise ValueError(
+                f'CacheRegistry.build: no cache that takes a policy is named '
+                f'{", ".join(map(repr, unknown))}; the names that do are '
+                f'{", ".join(sorted(production))}'
+            )
+        policies = {**production, **overrides}
+
+        def cache(name: str) -> TTLCache[Any, Any]:
+            return TTLCache(policies[name])
+
+        scheduler_state, prd_documents, task_activity, lineage = served = (
+            cache('scheduler_state'), cache('prd_documents'), cache('task_activity'),
+            cache('lineage'),
+        )
+        return cls(
+            scheduler=cache('scheduler'),
+            scheduler_state=ServedRead(scheduler_state),
+            task_snapshot=cache('task_snapshot'),
+            task_lookup=cache('task_lookup'),
+            escalation_corpus=cache('escalation_corpus'),
+            served_corpus=ServedRead(PassThroughCache()),
+            analytics=cache('analytics'),
+            memory_evals=cache('memory_evals'),
+            prd_documents=ServedRead(prd_documents),
+            task_activity=ServedRead(task_activity),
+            lineage=ServedRead(lineage),
+            lineage_failed_reads=cache('lineage_failed_reads'),
+            served_read_caches=served,
+        )
+
+    def all(self) -> tuple[TTLCache[Any, Any], ...]:
+        """Every TTLCache this registry holds, each once, the ServedReads' own among them."""
+        return (
+            self.scheduler,
+            self.task_snapshot,
+            self.task_lookup,
+            self.escalation_corpus,
+            self.analytics,
+            self.memory_evals,
+            self.lineage_failed_reads,
+            *self.served_read_caches,
+        )
+
+
+_installed: CacheRegistry | None = None
+
+
+def install_caches(registry: CacheRegistry) -> None:
+    """Make *registry* the one :func:`caches` answers, replacing any installed before it."""
+    global _installed
+    _installed = registry
+
+
+def caches() -> CacheRegistry:
+    """The installed registry; ``LookupError`` before any :func:`install_caches`."""
+    if _installed is None:
+        raise LookupError(
+            'no CacheRegistry is installed: the app lifespan (or a test) must call '
+            'install_caches(CacheRegistry.build()) before a reader runs'
+        )
+    return _installed
