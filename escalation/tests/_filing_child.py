@@ -5,12 +5,17 @@ Self-contained like ``_concurrent_queue_child.py``: it injects the worktree's
 
 Usage::
 
-    python _filing_child.py <queue_dir> <sentinel_value> <count>
+    python _filing_child.py <queue_dir> <prefix_sentinel_value> <count>
 
-Files *count* identical drafts about the Sentinel member with value
-*sentinel_value* through ``EscalationFiler.for_queue_dir(queue_dir).file_blocking``
-with ``FilingPolicy.open_l1()``, printing one outcome class name per line.
-Exit 0 on success, non-zero on any exception.
+Prints ``ready`` and blocks on one line of stdin: the parent's start gate,
+released once every child is ready, so the children's filings overlap.  Then,
+for each ``i`` in ``range(count)``, files one draft about
+``SentinelSubject(<prefix member>, str(i))`` through
+``EscalationFiler.for_queue_dir(queue_dir).file_blocking`` with
+``FilingPolicy.open_l1()``, printing ``<i> <outcome class name>`` per line.
+Each ``i`` is a fresh subject, so every iteration is a new race between the
+children rather than only the first.  Exit 0 on success, non-zero on any
+exception.
 """
 
 from __future__ import annotations
@@ -32,16 +37,21 @@ def main() -> None:
     from escalation.models import Sentinel
 
     if len(sys.argv) != 4:
-        print(f'Usage: {sys.argv[0]} <queue_dir> <sentinel_value> <count>', file=sys.stderr)
+        print(f'Usage: {sys.argv[0]} <queue_dir> <prefix_sentinel_value> <count>', file=sys.stderr)
         sys.exit(1)
     queue_dir, value, count = Path(sys.argv[1]), Sentinel(sys.argv[2]), int(sys.argv[3])
     filer = EscalationFiler.for_queue_dir(queue_dir)
-    draft = EscalationDraft(
-        subject=SentinelSubject(value), agent_role='orchestrator-x', severity='blocking',
-        category=EscalationCategory.TASK_FAILURE, summary='two-process filing',
-    )
-    for _ in range(count):
-        print(type(filer.file_blocking(draft, FilingPolicy.open_l1())).__name__, flush=True)
+    drafts = [
+        EscalationDraft(
+            subject=SentinelSubject(value, str(i)), agent_role='orchestrator-x', severity='blocking',
+            category=EscalationCategory.TASK_FAILURE, summary='two-process filing',
+        )
+        for i in range(count)
+    ]
+    print('ready', flush=True)
+    sys.stdin.readline()
+    for i, draft in enumerate(drafts):
+        print(i, type(filer.file_blocking(draft, FilingPolicy.open_l1())).__name__, flush=True)
 
 
 if __name__ == '__main__':

@@ -174,8 +174,38 @@ class TestEscalationDraft:
         entry['ref'] = 'changed'
         assert draft.train_state is not None
         assert draft.train_state['id'] == 't-1'
-        assert draft.train_state['parked_members'] == ['1', '2']
+        assert draft.train_state['parked_members'] == ('1', '2')
         assert draft.evidence[0]['ref'] == 'r'
+
+    def test_nested_values_are_read_only_through_the_draft(self):
+        draft = _draft(
+            train_state=_train_state(),
+            cancel_children=({'id': '7', 'reasons': ['a'], 'meta': {'k': ['v']}},),
+        )
+        assert draft.train_state is not None and draft.cancel_children is not None
+        with pytest.raises(AttributeError):
+            draft.train_state['parked_members'].append('3')  # type: ignore[attr-defined]
+        row = draft.cancel_children[0]
+        with pytest.raises(AttributeError):
+            row['reasons'].append('b')  # type: ignore[attr-defined]
+        with pytest.raises(TypeError):
+            row['meta']['k'] = 'x'  # type: ignore[index]
+
+    @pytest.mark.asyncio
+    async def test_the_written_record_is_rebuilt_mutable(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = await _filer(queue).file(
+            _draft(
+                train_state=_train_state(),
+                cancel_children=({'id': '7', 'reasons': ['a'], 'meta': {'k': ['v']}},),
+            ),
+            FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None and record.train_state is not None
+        assert record.train_state['parked_members'] == ['1', '2']
+        assert record.cancel_children == [{'id': '7', 'reasons': ['a'], 'meta': {'k': ['v']}}]
 
     def test_draft_mappings_refuse_item_assignment(self):
         draft = _draft(
@@ -216,6 +246,18 @@ class TestFilingPolicy:
     def test_any_level_with_a_level_is_refused(self):
         with pytest.raises(ValueError, match='any_level'):
             OpenAtLevel(level=1, any_level=True)
+
+    def test_refresh_open_refreshing_a_level_other_than_the_stamped_one_is_refused(self, tmp_path):
+        async def scenario() -> None:
+            with pytest.raises(ValueError) as info:
+                await _filer(EscalationQueue(tmp_path)).file(
+                    _draft(subject=_STORM, agent_role='orchestrator-x'),
+                    FilingPolicy.refresh_open(level=2),
+                )
+            assert 'level=2' in str(info.value) and 'stamped level 1' in str(info.value)
+
+        asyncio.run(scenario())
+        assert list(tmp_path.glob('esc-*')) == []
 
     def test_refresh_open_at_level_zero_is_refused(self):
         with pytest.raises(ValueError, match='level'):
@@ -589,17 +631,20 @@ class TestLadder:
     @pytest.mark.parametrize(('role', 'severity', 'policy'), [
         ('implementer', 'blocking', FilingPolicy.none(1)),
         ('orchestrator-x', 'critical', FilingPolicy.none(1)),
+        ('implementer', 'critical', FilingPolicy.none(1)),
         ('implementer', 'blocking', FilingPolicy(dedup=NoDedup(), level=0, eval_lane=EvalLaneScope.ALL_LEVELS)),
-    ], ids=['level-1', 'level-2', 'level-0-all-levels'])
+    ], ids=['level-1', 'level-2', 'non-sentinel-critical', 'level-0-all-levels'])
     @pytest.mark.asyncio
-    async def test_row4_an_eval_fixture_filing_is_contained(self, tmp_path, role, severity, policy):
+    async def test_row4_an_eval_fixture_filing_is_contained(self, tmp_path, caplog, role, severity, policy):
         queue = EscalationQueue(tmp_path)
         notified: list[str] = []
         queue.set_notify_callback(lambda esc: notified.append(esc.id))
         lookups = _Lookups(status='done', claimant='run-1')
-        outcome = await _filer(queue, lookups).file(
-            _draft(subject=TaskSubject('df_task_7'), agent_role=role, severity=severity), policy,
-        )
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            outcome = await _filer(queue, lookups).file(
+                _draft(subject=TaskSubject('df_task_7'), agent_role=role, severity=severity), policy,
+            )
+        assert not [r for r in caplog.records if 'Downgraded severity' in r.getMessage()]
         assert isinstance(outcome, Contained)
         assert outcome.reason == 'fixture-task-id:df_task_7'
         record = queue.get(outcome.id)
@@ -815,13 +860,26 @@ class TestOpenAtLevel:
         EscalationQueue(queue_dir)
         env = os.environ.copy()
         count = 20
-        args = [sys.executable, str(_FILING_CHILD), str(queue_dir), _STORM.task_id, str(count)]
+        prefix = Sentinel.PROGRESS_STALL
+        args = [sys.executable, str(_FILING_CHILD), str(queue_dir), prefix.value, str(count)]
         procs = [
-            subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            subprocess.Popen(
+                args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
             for _ in range(2)
         ]
         lines: list[str] = []
         try:
+            # The start gate: release both children only once both are ready,
+            # so start-up skew cannot serialise their filings.
+            for proc in procs:
+                assert proc.stdout is not None
+                assert proc.stdout.readline().strip() == 'ready'
+            for proc in procs:
+                assert proc.stdin is not None
+                proc.stdin.write('go\n')
+                proc.stdin.flush()  # left open: communicate() below closes it
             for proc in procs:
                 wait_on_own_time(
                     proc.pid, lambda proc=proc: exited_unreaped(proc.pid),
@@ -830,16 +888,23 @@ class TestOpenAtLevel:
             for proc in procs:
                 out, err = proc.communicate()
                 assert proc.returncode == 0, err
-                lines.extend(out.split())
+                lines.extend(out.splitlines())
         finally:
             for proc in procs:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
         assert len(lines) == 2 * count
-        assert lines.count('Filed') == 1
-        assert lines.count('Suppressed') == 2 * count - 1
-        assert len(_pending(EscalationQueue(queue_dir), _STORM.task_id)) == 1
+        outcomes: dict[str, list[str]] = {}
+        for line in lines:
+            qualifier, outcome = line.split()
+            outcomes.setdefault(qualifier, []).append(outcome)
+        assert set(outcomes) == {str(i) for i in range(count)}
+        queue = EscalationQueue(queue_dir)
+        for qualifier, seen in outcomes.items():
+            assert sorted(seen) == ['Filed', 'Suppressed'], (qualifier, seen)
+            subject = SentinelSubject(prefix, qualifier)
+            assert len(_pending(queue, subject.task_id)) == 1, qualifier
 
     @pytest.mark.asyncio
     async def test_the_stamped_level_is_matched_by_default(self, tmp_path):
@@ -1133,6 +1198,33 @@ class TestLoopContext:
         assert len(errors) == 1
         message = errors[0].getMessage()
         assert "'42'" in message and 'task_failure' in message and "'implementer-z'" in message
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_file_soon_is_logged_not_dropped_silently(self, tmp_path, caplog):
+        entered = asyncio.Event()
+        never = asyncio.Event()
+
+        async def gated_status(task_id: str) -> str | None:
+            entered.set()
+            await never.wait()
+            return None
+
+        filer = EscalationFiler(EscalationQueue(tmp_path), lookups=FilingLookups(task_status=gated_status))
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            filer.file_soon(_draft(agent_role='implementer-z'), FilingPolicy.none(0))
+            await entered.wait()
+            (task,) = filer._scheduled
+            task.cancel()
+            assert await filer.drain(_DRAIN_BOUND_S) == 0
+        warnings = [
+            r for r in caplog.records
+            if r.name == 'escalation.filing' and r.levelname == 'WARNING' and 'cancelled' in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert "'42'" in message and 'task_failure' in message and "'implementer-z'" in message
+        assert 'may or may not have been written' in message
+        assert list(tmp_path.glob('esc-*.json')) == []
 
     def test_file_soon_without_a_running_loop_is_misuse(self, tmp_path):
         with pytest.raises(FilingMisuse):

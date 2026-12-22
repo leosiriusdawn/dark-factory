@@ -135,6 +135,7 @@ from escalation.models import (
     is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
+    parse_filable_level,
     read_caller_headers,
     recut_action_conflict,
 )
@@ -2299,7 +2300,8 @@ def create_server(
         # so a misconfigured caller gets immediate feedback instead of a
         # silently-misrouted escalation.  bool is an int subclass — reject it
         # explicitly so escalate_blocker(level=True) is not read as level=1.
-        if isinstance(level, bool) or not isinstance(level, int) or level not in AGENT_FILABLE_LEVELS:
+        entry_level = parse_filable_level(level)
+        if entry_level is None:
             return {
                 'error': (
                     f'invalid level {level!r}; expected one of '
@@ -2325,7 +2327,7 @@ def create_server(
             return {'error': str(exc)}
         outcome = await filer.file(draft, _mcp_policy(
             cfg,
-            level=cast(Literal[0, 1], level), category=category,
+            level=entry_level, category=category,
             terminal_state_is_the_bug=terminal_state_is_the_bug,
         ))
         # The instruction must follow the observed state, not the intent to

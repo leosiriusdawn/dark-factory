@@ -3155,15 +3155,34 @@ def observed_submit_response(
     """
     observed = observe_persisted(queue, esc_id)
     if isinstance(observed, UnconfirmedPersist):
-        return _unpersisted_response(esc_id, fallback_level, observed.persist_check)
+        return unpersisted_response(esc_id, fallback_level, observed.persist_check)
     if observed.status == 'pending':
-        return {'id': esc_id, 'status': 'queued', 'level': observed.level}
+        return queued_response(esc_id, observed.level)
+    return closed_at_filing_response(
+        esc_id, observed.status, observed.resolution, observed.resolved_by, observed.level,
+    )
+
+
+# The post-write response shapes.  Each has this one home: the dict paths here
+# and ``escalation/filing.py``'s outcome ``tool_response()`` methods both call
+# them, so the MCP door and the residual dict-returning filers cannot drift.
+
+
+def queued_response(esc_id: str, level: int) -> dict[str, Any]:
+    """The response for a record the re-read found pending."""
+    return {'id': esc_id, 'status': 'queued', 'level': level}
+
+
+def closed_at_filing_response(
+    esc_id: str, status: str, resolution: str | None, resolved_by: str | None, level: int,
+) -> dict[str, Any]:
+    """The response for a record already closed when the filing returned (auto-resolved, contained, raced)."""
     return {
         'id': esc_id,
-        'status': observed.status,
-        'resolution': observed.resolution,
-        'resolved_by': observed.resolved_by,
-        'level': observed.level,
+        'status': status,
+        'resolution': resolution,
+        'resolved_by': resolved_by,
+        'level': level,
     }
 
 
@@ -3254,7 +3273,7 @@ def _classify_failed_reread(queue: EscalationQueue, esc_id: str) -> str:
     return PERSIST_CHECK_ABSENT if located is None else PERSIST_CHECK_UNREADABLE
 
 
-def _unpersisted_response(
+def unpersisted_response(
     esc_id: str,
     fallback_level: int | None,
     persist_check: str,

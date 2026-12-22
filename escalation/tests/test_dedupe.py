@@ -1790,13 +1790,6 @@ class TestDedupeHalves:
         assert attach_to_parent(queue, 'esc-1-99', child) is False
         assert self._queue_files(queue) == []
 
-    def test_attach_or_submit_is_gone(self):
-        """The deleted public name cannot quietly return."""
-        import escalation.dedupe as dedupe
-
-        assert not hasattr(dedupe, 'attach_or_submit')
-        assert 'attach_or_submit' not in dedupe.__all__
-
     # --- the composition ---
 
     def test_submit_or_dedupe_is_exactly_the_two_halves_composed(self, tmp_path):

@@ -797,7 +797,20 @@ def max_severity(a: str, b: str) -> str:
 # BORN_AT_L2_SEVERITIES and the agent-role downgrade in server.py) or the
 # promote_to_l2 handler tool.  This mirrors the existing policy that
 # downgrades an agent-filed critical/urgent to 'blocking'.
-AGENT_FILABLE_LEVELS: frozenset[int] = frozenset({0, 1})
+_AGENT_FILABLE: dict[int, Literal[0, 1]] = {0: 0, 1: 1}
+AGENT_FILABLE_LEVELS: frozenset[int] = frozenset(_AGENT_FILABLE)
+
+
+def parse_filable_level(level: object) -> Literal[0, 1] | None:
+    """*level* narrowed to an agent-filable entry level, else None.
+
+    The check and the narrowing have this one home, so a caller needs no cast.
+    A bool is refused although it is an int subclass, so ``level=True`` is not
+    read as level 1.
+    """
+    if isinstance(level, bool) or not isinstance(level, int):
+        return None
+    return _AGENT_FILABLE.get(level)
 
 # Legal values for Escalation.resolution_class (escalation-lifecycle-dashboard-prd.md
 # Seam 1).  Used to validate the resolve/dismiss chokepoint's optional
@@ -860,7 +873,15 @@ def is_sentinel_subject(task_id: str) -> bool:
 
 
 class Sentinel(StrEnum):
-    """Every system escalation task id: a record about no store task.
+    """The registry of system escalation task ids: records about no store task.
+
+    It holds the ids measured at base 8a5dc2dd3a, from ``*_TASK_ID``-style
+    constants and ``Escalation(...)`` constructions.  Every dunder id must be
+    registered here.  It is NOT complete for non-dunder ids: ids that a filer
+    passes through the MCP door as a plain argument (for example
+    ``transcript-retention-sweep``, ``quality-snapshot-<project>`` and
+    ``legibility-<source>-<project>`` from ``scripts/``) still file as a
+    ``TaskSubject``, and are added here as their filers migrate.
 
     Values are byte-identical to the literals the filers wrote before this
     registry existed, so open records keep matching on ``task_id``.  A member's

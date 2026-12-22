@@ -57,6 +57,7 @@ __all__ = [
     'content_fingerprint_key',
     'file_or_fold_l1',
     'find_dedupe_parent',
+    'folded_response',
     'gate_backlog_fingerprint_key',
     'resolve_dedupe_parent',
     'submit_or_dedupe',
@@ -607,8 +608,8 @@ def attach_to_parent(queue: EscalationQueue, parent_id: str, esc: Escalation) ->
     return queue.attach_dedupe_child(parent_id, esc.id, child_severity=esc.severity) is not None
 
 
-def _folded_response(parent_id: str, esc: Escalation) -> dict[str, Any]:
-    """The ``dedup_skipped`` response.
+def folded_response(parent_id: str, child_id: str, level: int) -> dict[str, Any]:
+    """The ``dedup_skipped`` response; ``escalation/filing.py::Folded`` returns it too.
 
     The id/parent/child keys are deliberately unchanged — they already say the
     filing folded into another record.  ``level`` is the CHILD's, which since
@@ -620,15 +621,15 @@ def _folded_response(parent_id: str, esc: Escalation) -> dict[str, Any]:
         'id': parent_id,
         'status': 'dedup_skipped',
         'parent_id': parent_id,
-        'child_id': esc.id,
-        'level': esc.level,
+        'child_id': child_id,
+        'level': level,
     }
 
 
 def _fold_or_submit(queue: EscalationQueue, esc: Escalation, parent_id: str | None) -> dict[str, Any]:
     """Fold *esc* into *parent_id* when it is still pending, else submit it; see :func:`submit_or_dedupe`."""
     if parent_id is not None and attach_to_parent(queue, parent_id, esc):
-        return _folded_response(parent_id, esc)
+        return folded_response(parent_id, esc.id, esc.level)
     return observed_submit_response(queue, queue.submit(esc), fallback_level=esc.level)
 
 
@@ -762,8 +763,11 @@ def file_or_fold_l1(
 # THE MCP DOOR NO LONGER COMES THROUGH HERE.  `escalate_info` and
 # `escalate_blocker` file through `escalation/filing.py::EscalationFiler`, which
 # runs the dedup read, the fold and the write together in ONE worker thread
-# under the subject lock, so neither half touches the loop and no sibling can
-# slip into a yield point between them.  This function remains for the
+# under the subject lock, so neither half touches the loop and no same-subject
+# sibling can slip into a yield point between them.  The lock is per subject
+# while the Fingerprint fold is cross-task (``get_pending`` scans every task),
+# so a same-key filing about a DIFFERENT task can still race it; that costs at
+# most the one missed fold described below.  This function remains for the
 # server's residual in-server filers until S1 omega converts and deletes it.
 #
 # THE READ.  This server has no process of its own:
