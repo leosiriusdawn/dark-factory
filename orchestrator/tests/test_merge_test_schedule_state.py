@@ -962,3 +962,67 @@ class TestRecentRedRows:
     def test_no_runs_db_is_no_rows_and_is_never_created(self, tmp_path):
         assert recent_red_rows(tmp_path, NOW - timedelta(days=28)) == []
         assert not ledger_db_path(tmp_path).exists()
+
+
+@pytest.mark.asyncio
+class TestReadNewestMoves:
+    """The public reader of main_move rows (task 12428), seeded only through record_move."""
+
+    async def test_rows_come_newest_first_with_every_field(self, repo, git, store):
+        from orchestrator.merge_test_schedule.plan import excluded_bits
+        from orchestrator.merge_test_schedule.state import MainMove, read_newest_moves
+
+        seed = repo.head()
+        tip1 = repo.commit({'README.md': '1\n'})
+        await _move(store, git, tip1, 'k1', moved_from=seed)
+        tip2 = repo.commit({'README.md': '2\n'})
+        selection = _selection(tip2, {F: None, G: RunReason.VALUE})
+        later = NOW + timedelta(hours=1)
+        await record_move(
+            store, git, tip2, members=3, run_key='k2', mode=Mode.OFF, selection=selection, now=later, config=CONFIG,
+        )
+
+        moves = await read_newest_moves(store, 10)
+
+        assert isinstance(moves, tuple)
+        assert [move.tip_commit for move in moves] == [tip2, tip1, seed]
+        assert moves[0] == MainMove(
+            seq=3, tip_commit=tip2, moved_at=later, members=3, run_key='k2', mode=Mode.OFF,
+            enumeration_digest='d', excluded_bits=excluded_bits(selection),
+        )
+        assert moves[1] == MainMove(
+            seq=2, tip_commit=tip1, moved_at=NOW, members=1, run_key='k1', mode=Mode.LOG,
+            enumeration_digest=None, excluded_bits=None,
+        )
+        assert moves[2].run_key is None
+        assert moves[2].members == 1
+        assert all(move.moved_at.tzinfo is not None for move in moves)
+
+    async def test_limit_bounds_the_count(self, repo, git, store):
+        from orchestrator.merge_test_schedule.state import read_newest_moves
+
+        tips = [repo.commit({'README.md': f'{n}\n'}) for n in range(3)]
+        for n, tip in enumerate(tips):
+            await _move(store, git, tip, f'k{n}')
+
+        moves = await read_newest_moves(store, 2)
+
+        assert isinstance(moves, tuple)
+        assert [move.tip_commit for move in moves] == [tips[2], tips[1]]
+
+    async def test_a_store_that_does_not_exist_reads_as_no_moves(self, store):
+        from orchestrator.merge_test_schedule.state import read_newest_moves
+
+        assert await read_newest_moves(store, 5) == ()
+        assert not store.path.exists()
+
+    async def test_an_unreadable_store_is_state_unreadable(self, store):
+        from orchestrator.merge_test_schedule.state import read_newest_moves
+
+        store.path.write_bytes(b'this is not a database ' * 64)
+
+        result = await read_newest_moves(store, 5)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert result.detail
