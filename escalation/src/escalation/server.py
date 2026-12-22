@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
@@ -131,7 +131,6 @@ from escalation.models import (
     KNOWN_SEVERITIES,
     RESOLUTION_CLASSES,
     Escalation,
-    EvidenceEntry,
     MainFixTaskRefusal,
     ResolutionClassRequired,
     ResolveAction,
@@ -139,6 +138,7 @@ from escalation.models import (
     is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
+    parse_evidence,
     parse_filable_level,
     read_caller_headers,
     recut_action_conflict,
@@ -1461,7 +1461,8 @@ def _render_cancel_states(fn: _Fn) -> _Fn:
 def _mcp_draft(
     *, task_id: str, agent_role: str, severity: str, category: str, summary: str,
     detail: str, suggested_action: str, worktree: str | None, workflow_state: str | None,
-    evidence: list[dict[str, Any]] | None, note_to_file: bool = False,
+    evidence: list[dict[str, Any]] | None, hypothesis: str | None,
+    failure_signature: str | None, note_to_file: bool = False,
 ) -> EscalationDraft:
     """The draft an ``escalate_*`` call files; raises ValueError for an input the draft refuses."""
     return EscalationDraft(
@@ -1474,7 +1475,9 @@ def _mcp_draft(
         suggested_action=suggested_action,
         worktree=worktree,
         workflow_state=workflow_state,
-        evidence=tuple(cast(list[EvidenceEntry], evidence or [])),
+        evidence=tuple(parse_evidence(evidence or [], record_id=task_id)),
+        hypothesis=hypothesis,
+        failure_signature=failure_signature,
         note_to_file=note_to_file,
     )
 
@@ -2045,6 +2048,8 @@ def create_server(
         terminal_state_is_the_bug: bool = False,
         project_root: str | None = None,
         note_to_file: bool = False,
+        hypothesis: str | None = None,
+        failure_signature: str | None = None,
     ) -> dict[str, Any]:
         """Report a non-blocking observation. The agent continues working after this call.
 
@@ -2059,9 +2064,9 @@ def create_server(
         or ``orchestrator-``): only their filings are born at L2
         (``models.BORN_AT_L2_SEVERITIES``), bypass the auto-watcher and route
         directly to a human.  From any other ``agent_role`` the server files a
-        ``'critical'`` or ``'urgent'`` request as ``'blocking'`` and appends
-        ``[downgraded:<severity>]`` to the summary; the record then follows the
-        normal path for its level.
+        ``'critical'`` or ``'urgent'`` request as ``'blocking'``, keeps the
+        request in the record's ``original_severity`` and the summary as
+        written; the record then follows the normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity, and never reach L1/L2.
@@ -2077,13 +2082,22 @@ def create_server(
 
         *evidence* — optional list of structured raw-OBSERVATION entries, each a
         ``{observation, measured_at, ref}`` dict (e.g. the HEAD SHA at measurement,
-        a ref listing, a rerun result, a raw exit code).  Stored and returned
-        verbatim (no shape validation).  State OBSERVATIONS as fact — in
-        ``summary``, ``detail`` and each ``evidence.observation`` record only what
-        was measured, never an unverified cause.  Put any causal diagnosis on a
-        clearly-marked hypothesis line (prefix ``Hypothesis:``), never asserted as
-        fact.  A single observation is not sufficient to recommend a destructive
-        intervention (a ref move / rewind) — re-run or re-measure first.
+        a ref listing, a rerun result, a raw exit code).  Each entry needs str
+        ``observation``, ``measured_at`` and ``ref`` (a malformed entry is refused
+        with an ``{'error': ...}`` response naming it); entries are stored as
+        given, extra keys kept.  State OBSERVATIONS as fact — in ``summary``,
+        ``detail`` and each ``evidence.observation`` record only what was
+        measured, never an unverified cause.  Put any causal diagnosis in
+        *hypothesis*, never asserted as fact.  A single observation is not
+        sufficient to recommend a destructive intervention (a ref move /
+        rewind) — re-run or re-measure first.
+
+        *hypothesis* — optional causal diagnosis, stored in the record's
+        ``hypothesis`` field apart from the observations.
+
+        *failure_signature* — optional stable id for this failure; filings that
+        declare the same signature fold where their category folds, whatever
+        their summaries.
 
         *note_to_file* — set True for a record that requests nothing: a note
         kept for the archive.  Info severity only; any other severity is
@@ -2133,6 +2147,7 @@ def create_server(
                 task_id=task_id, agent_role=agent_role, severity=severity, category=category,
                 summary=summary, detail=detail, suggested_action=suggested_action,
                 worktree=worktree, workflow_state=workflow_state, evidence=evidence,
+                hypothesis=hypothesis, failure_signature=failure_signature,
                 note_to_file=note_to_file,
             )
         except ValueError as exc:
@@ -2159,6 +2174,8 @@ def create_server(
         terminal_state_is_the_bug: bool = False,
         level: int = 0,
         project_root: str | None = None,
+        hypothesis: str | None = None,
+        failure_signature: str | None = None,
     ) -> dict[str, Any]:
         """Report a blocking problem. After calling this, follow the response's
         ``action``: on ``'terminate_cleanly'`` commit any in-progress work, log your
@@ -2180,8 +2197,9 @@ def create_server(
         filings are born at L2 (``models.BORN_AT_L2_SEVERITIES``), bypass the
         auto-watcher and route directly to a human.  From any other
         ``agent_role`` the server files a ``'critical'`` or ``'urgent'`` request
-        as ``'blocking'`` and appends ``[downgraded:<severity>]`` to the summary;
-        the record then follows the normal path for its level.
+        as ``'blocking'``, keeps the request in the record's
+        ``original_severity`` and the summary as written; the record then
+        follows the normal path for its level.
         Eval-lane filings (an eval fixture task id or an eval-worktree path, see
         ``shared/src/shared/eval_lane.py``) are filed already-resolved whatever
         the severity or *level*, and never reach L1/L2.
@@ -2224,13 +2242,22 @@ def create_server(
 
         *evidence* — optional list of structured raw-OBSERVATION entries, each a
         ``{observation, measured_at, ref}`` dict (e.g. the HEAD SHA at measurement,
-        a ref listing, a rerun result, a raw exit code).  Stored and returned
-        verbatim (no shape validation).  State OBSERVATIONS as fact — in
-        ``summary``, ``detail`` and each ``evidence.observation`` record only what
-        was measured, never an unverified cause.  Put any causal diagnosis on a
-        clearly-marked hypothesis line (prefix ``Hypothesis:``), never asserted as
-        fact.  A single observation is not sufficient to recommend a destructive
-        intervention (a ref move / rewind) — re-run or re-measure first.
+        a ref listing, a rerun result, a raw exit code).  Each entry needs str
+        ``observation``, ``measured_at`` and ``ref`` (a malformed entry is refused
+        with an ``{'error': ...}`` response naming it); entries are stored as
+        given, extra keys kept.  State OBSERVATIONS as fact — in ``summary``,
+        ``detail`` and each ``evidence.observation`` record only what was
+        measured, never an unverified cause.  Put any causal diagnosis in
+        *hypothesis*, never asserted as fact.  A single observation is not
+        sufficient to recommend a destructive intervention (a ref move /
+        rewind) — re-run or re-measure first.
+
+        *hypothesis* — optional causal diagnosis, stored in the record's
+        ``hypothesis`` field apart from the observations.
+
+        *failure_signature* — optional stable id for this failure; filings that
+        declare the same signature fold where their category folds, whatever
+        their summaries.
 
         Response shape always includes ``action`` and ``level`` (on EVERY
         branch, including the degraded one) plus:
@@ -2309,6 +2336,7 @@ def create_server(
                 task_id=task_id, agent_role=agent_role, severity=severity, category=category,
                 summary=summary, detail=detail, suggested_action=suggested_action,
                 worktree=worktree, workflow_state=workflow_state, evidence=evidence,
+                hypothesis=hypothesis, failure_signature=failure_signature,
             )
         except ValueError as exc:
             return {'error': str(exc)}
