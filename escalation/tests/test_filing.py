@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from escalation.archive import archive_dir_for_date
 from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
 from escalation.dedupe import DedupeConfig
 from escalation.filing import (
@@ -41,7 +42,14 @@ from escalation.filing import (
     Unpersisted,
     subject_for,
 )
-from escalation.models import Escalation, Sentinel, TrainState, UnknownEscalationValue
+from escalation.models import (
+    EVAL_LANE_CONTAINMENT_RESOLVER,
+    PRE_SUBMIT_CHECK_RESOLVER,
+    Escalation,
+    Sentinel,
+    TrainState,
+    UnknownEscalationValue,
+)
 from escalation.queue import REFRESH_FIELDS, EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -488,3 +496,263 @@ class TestFilerWriteCore:
         )
         assert isinstance(outcome, Filed)
         assert (queue_dir / f'{outcome.id}.json').exists()
+
+
+# ---------------------------------------------------------------------------
+# Ladder steps 2-7 through file()
+# ---------------------------------------------------------------------------
+
+
+class _Lookups:
+    """Async lookup fakes that record every call."""
+
+    def __init__(
+        self, *, status: str | None = None, claimant: str | None = None,
+        status_raises: bool = False, claimant_raises: bool = False,
+    ) -> None:
+        self.status = status
+        self.claimant = claimant
+        self.status_raises = status_raises
+        self.claimant_raises = claimant_raises
+        self.calls: list[tuple[str, str]] = []
+
+    async def task_status(self, task_id: str) -> str | None:
+        self.calls.append(('status', task_id))
+        if self.status_raises:
+            raise RuntimeError('status store down')
+        return self.status
+
+    async def task_claimant(self, task_id: str) -> str | None:
+        self.calls.append(('claimant', task_id))
+        if self.claimant_raises:
+            raise RuntimeError('claimant store down')
+        return self.claimant
+
+    def filing_lookups(self) -> FilingLookups:
+        return FilingLookups(task_status=self.task_status, task_claimant=self.task_claimant)
+
+
+def _filer(queue: EscalationQueue, lookups: _Lookups | None = None) -> EscalationFiler:
+    return EscalationFiler(queue, lookups=None if lookups is None else lookups.filing_lookups())
+
+
+class TestLadder:
+
+    @pytest.mark.asyncio
+    async def test_row2_a_non_sentinel_critical_is_downgraded(self, tmp_path, caplog):
+        queue = EscalationQueue(tmp_path)
+        draft = _draft(subject=TaskSubject('5'), agent_role='implementer', severity='critical')
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            outcome = await _filer(queue).file(draft, FilingPolicy.none(0))
+        assert isinstance(outcome, Filed)
+        assert outcome.level == 0
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.severity == 'blocking'
+        assert record.level == 0
+        assert record.summary.endswith(' [downgraded:critical]')
+        warnings = [r for r in caplog.records if r.name == 'escalation.filing' and r.levelname == 'WARNING']
+        assert any("'implementer'" in r.getMessage() and "'5'" in r.getMessage() for r in warnings)
+
+    @pytest.mark.asyncio
+    async def test_row3_a_sentinel_urgent_is_born_at_l2_and_never_folded(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        cat = 'infra_issue'
+        parent = await _filer(queue).file(
+            _draft(subject=TaskSubject('5'), category=cat, summary='watcher is down now'),
+            FilingPolicy.none(1),
+        )
+        assert isinstance(parent, Filed)
+        outcome = await _filer(queue).file(
+            _draft(
+                subject=TaskSubject('5'), agent_role='orchestrator-x', severity='urgent',
+                category=cat, summary='watcher is down now',
+            ),
+            FilingPolicy.folded(DedupeConfig(infra_dedupe_categories=(cat,))),
+        )
+        assert isinstance(outcome, Filed)
+        assert outcome.id != parent.id
+        assert outcome.level == 2
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert (record.level, record.severity, record.status) == (2, 'urgent', 'pending')
+        root = queue.get(parent.id)
+        assert root is not None and root.dedupe_count == 0
+
+    @pytest.mark.parametrize(('role', 'severity', 'policy'), [
+        ('implementer', 'blocking', FilingPolicy.none(1)),
+        ('orchestrator-x', 'critical', FilingPolicy.none(1)),
+        ('implementer', 'blocking', FilingPolicy(dedup=NoDedup(), level=0, eval_lane=EvalLaneScope.ALL_LEVELS)),
+    ], ids=['level-1', 'level-2', 'level-0-all-levels'])
+    @pytest.mark.asyncio
+    async def test_row4_an_eval_fixture_filing_is_contained(self, tmp_path, role, severity, policy):
+        queue = EscalationQueue(tmp_path)
+        notified: list[str] = []
+        queue.set_notify_callback(lambda esc: notified.append(esc.id))
+        lookups = _Lookups(status='done', claimant='run-1')
+        outcome = await _filer(queue, lookups).file(
+            _draft(subject=TaskSubject('df_task_7'), agent_role=role, severity=severity), policy,
+        )
+        assert isinstance(outcome, Contained)
+        assert outcome.reason == 'fixture-task-id:df_task_7'
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.status == 'resolved'
+        assert record.resolution_action == 'close_only'
+        assert record.resolved_by == EVAL_LANE_CONTAINMENT_RESOLVER
+        assert record.resolution_class == 'benign'
+        assert record.severity == severity
+        assert record.level == policy.level == outcome.level
+        assert '[downgraded:' not in record.summary
+        assert record.filing_claimant_run_id is None
+        assert outcome.tool_response() == {
+            'id': record.id, 'status': 'resolved', 'resolution': record.resolution,
+            'resolved_by': EVAL_LANE_CONTAINMENT_RESOLVER, 'level': policy.level,
+        }
+        assert notified == []
+        assert lookups.calls == []
+
+    @pytest.mark.asyncio
+    async def test_row4b_an_eval_fixture_at_level_0_is_filed_under_the_default_scope(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = await _filer(queue).file(
+            _draft(subject=TaskSubject('df_task_7')), FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, Filed)
+        assert (outcome.level, outcome.status) == (0, 'pending')
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    @pytest.mark.asyncio
+    async def test_row8_a_terminal_task_is_auto_resolved(self, tmp_path, status):
+        queue = EscalationQueue(tmp_path)
+        lookups = _Lookups(status=status)
+        outcome = await _filer(queue, lookups).file(_draft(), FilingPolicy.none(0))
+        assert isinstance(outcome, AutoResolved)
+        assert outcome.task_status == status
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.status == 'resolved'
+        assert record.resolved_by == PRE_SUBMIT_CHECK_RESOLVER
+        assert record.resolution_class == 'benign'
+        assert record.resolution == f'auto-resolved: task already terminal (status={status})'
+        assert ('status', '42') in lookups.calls
+
+    @pytest.mark.asyncio
+    async def test_row8_a_raising_status_lookup_fails_open(self, tmp_path, caplog):
+        queue = EscalationQueue(tmp_path)
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            outcome = await _filer(queue, _Lookups(status_raises=True)).file(
+                _draft(), FilingPolicy.none(0),
+            )
+        assert isinstance(outcome, Filed)
+        assert outcome.status == 'pending'
+        assert any(
+            r.name == 'escalation.filing' and r.levelname == 'WARNING' and '42' in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_row8_terminal_file_runs_no_status_lookup(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        lookups = _Lookups(status='done')
+        policy = FilingPolicy(dedup=NoDedup(), level=0, terminal_task=TerminalTask.FILE)
+        outcome = await _filer(queue, lookups).file(_draft(), policy)
+        assert isinstance(outcome, Filed)
+        assert outcome.status == 'pending'
+        assert [kind for kind, _ in lookups.calls] == ['claimant']
+
+    @pytest.mark.parametrize(('claimant', 'stamped'), [('run-9', 'run-9'), ('  ', None), (None, None)])
+    @pytest.mark.asyncio
+    async def test_the_claimant_is_stamped_from_the_lookup(self, tmp_path, claimant, stamped):
+        queue = EscalationQueue(tmp_path)
+        outcome = await _filer(queue, _Lookups(claimant=claimant)).file(_draft(), FilingPolicy.none(0))
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.filing_claimant_run_id == stamped
+
+    @pytest.mark.asyncio
+    async def test_a_raising_claimant_lookup_leaves_it_unknown(self, tmp_path, caplog):
+        queue = EscalationQueue(tmp_path)
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            outcome = await _filer(queue, _Lookups(claimant_raises=True)).file(
+                _draft(), FilingPolicy.none(0),
+            )
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.filing_claimant_run_id is None
+        assert any(
+            r.name == 'escalation.filing' and r.levelname == 'WARNING' and '42' in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_draft_claimant_is_neither_looked_up_nor_overwritten(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        lookups = _Lookups(claimant='run-other')
+        outcome = await _filer(queue, lookups).file(
+            _draft(filing_claimant_run_id='run-mine'), FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.filing_claimant_run_id == 'run-mine'
+        assert ('claimant', '42') not in lookups.calls
+
+    @pytest.mark.asyncio
+    async def test_a_sentinel_subject_runs_no_lookup(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        lookups = _Lookups(status='done', claimant='run-1')
+        outcome = await _filer(queue, lookups).file(
+            _draft(subject=SentinelSubject(Sentinel.FM_READ_STORM)), FilingPolicy.none(1),
+        )
+        assert isinstance(outcome, Filed)
+        assert outcome.status == 'pending'
+        assert lookups.calls == []
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.task_id == '__fm_read_storm__'
+        assert record.filing_claimant_run_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_note_to_file_is_noted_archived_and_claimed(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = await _filer(queue, _Lookups(claimant='run-3')).file(
+            _draft(severity='info', note_to_file=True), FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, NotedToFile)
+        assert outcome.resolution_class == 'note-to-file'
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.status == 'resolved'
+        assert record.resolution_class == 'note-to-file'
+        assert record.filing_claimant_run_id == 'run-3'
+        assert not (tmp_path / f'{record.id}.json').exists()
+        assert record.resolved_at is not None
+        assert (archive_dir_for_date(tmp_path, record.resolved_at) / f'{record.id}.json').is_file()
+
+    @pytest.mark.asyncio
+    async def test_a_promotion_files_at_l2_with_no_marker_lookup_or_auto_resolve(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        lookups = _Lookups(status='done', claimant='run-1')
+        outcome = await _filer(queue, lookups).file(
+            _draft(agent_role='escalation-watcher-auto', severity='blocking', root_cause='watcher down'),
+            FilingPolicy.promoted_l2(),
+        )
+        assert isinstance(outcome, Filed)
+        assert outcome.level == 2
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert (record.level, record.severity, record.status) == (2, 'blocking', 'pending')
+        assert '[downgraded:' not in record.summary
+        assert record.filing_claimant_run_id is None
+        assert lookups.calls == []
+
+    @pytest.mark.asyncio
+    async def test_refresh_open_resolving_to_level_0_is_refused_before_any_write(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        policy = FilingPolicy(dedup=RefreshOpen(), level=0)
+        with pytest.raises(ValueError, match='RefreshOpen'):
+            await _filer(queue).file(_draft(), policy)
+        assert list(tmp_path.glob('esc-*')) == []
