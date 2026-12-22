@@ -948,6 +948,7 @@ class Sentinel(StrEnum):
     MERGE_REQUEST_STUCK = '__merge_request_stuck__'
     OFFLINE_LANE = '__offline_lane__'
     PROGRESS_STALL = '__progress_stall__'
+    QUEUED_WORK_REQUEUE_STORM = '__queued_work_requeue_storm__:'
     RECOVERY_VETO_STREAK = '__recovery_veto_streak__'
     VERIFY_HOST_LOW_DISK = '__verify_host_low_disk__'
     VERIFY_HOST_SKEW = '__verify_host_skew__'
@@ -1038,6 +1039,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.MERGE_REQUEST_STUCK,
     Sentinel.OFFLINE_LANE,
     Sentinel.PROGRESS_STALL,
+    Sentinel.QUEUED_WORK_REQUEUE_STORM,
     Sentinel.RECOVERY_VETO_STREAK,
     Sentinel.VERIFY_HOST_LOW_DISK,
     Sentinel.VERIFY_HOST_SKEW,
