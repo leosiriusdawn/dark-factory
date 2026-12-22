@@ -12,11 +12,20 @@ to import.  This guard has two halves.
 The AST half scans every top-level ``*/src`` tree for a write to a module-level
 binding of ``shared.task_metadata``: a subscript store or delete, a mapping
 mutator call, an augmented assignment, or a rebind or delete of the attribute
-through a module alias.  It also flags a function of ``shared.task_metadata``
-itself that writes to one of its own module-level names, a registrar; the
-module's own module-scope statements build its tables and are not findings.
+through a module alias, spelled as a statement or as ``setattr`` / ``delattr``
+with any attribute name.  It also flags a function of ``shared.task_metadata``
+itself that writes to one of its own module-level names, a registrar, including
+a name bound inside a module-level ``if`` or ``try``; the module's own
+module-scope statements build its tables and are not findings.  An import
+inside a function binds only in that function.
 The seeded fixture ``shared/tests/fixtures/metadata_slice_side_effect_registration.py``
 pins both directions: each seeded write is found at its line and no control is.
+
+The scan's floor, writes it does not see: an attribute rebound as a ``for`` or
+``with ... as`` target; a mapping written through a function that takes it as
+an argument, such as ``operator.setitem(_MIGRATIONS, ...)`` or
+``dict.update(_MIGRATIONS, ...)``; and a write reaching the module through
+``globals()`` or ``sys.modules`` rather than a name bound to it.
 
 The parity half starts a fresh ``python -I`` per entry module, binds this
 checkout through ``scripts/_checkout.py``, imports the entry module first and
@@ -33,10 +42,18 @@ import json
 import re
 import sys
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from _whole_tree_guard import (
+    REPO_ROOT,
+    Finding,
+    marked_lines,
+    missing_required_trees,
+    src_files,
+    src_trees,
+)
 
 from shared.task_metadata import SliceSpec, registered_slices
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -44,7 +61,6 @@ from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_MODULE = 'shared.task_metadata'
 TARGET_FILE = REPO_ROOT / 'shared' / 'src' / 'shared' / 'task_metadata.py'
 SEEDED_FIXTURE = REPO_ROOT / 'shared' / 'tests' / 'fixtures' / 'metadata_slice_side_effect_registration.py'
@@ -57,9 +73,8 @@ _SEEDED_IN_TARGET_MARKER = re.compile(r'# seeded-in-target: (\w+)$')
 _MUTATOR_METHODS = ('update', 'setdefault', 'pop', 'popitem', 'clear', '__setitem__', '__delitem__')
 #: Every write shape the guard reports; the fixture seeds each at least once.
 _SHAPES: tuple[str, ...] = ('setitem', 'delitem', *_MUTATOR_METHODS, 'augassign', 'rebind', 'unbind')
-
-#: The packages the PRD names; the glob must reach every one, or the scan proves nothing.
-_REQUIRED_SRC_TREES = frozenset({'dashboard/src', 'fused-memory/src', 'orchestrator/src', 'shared/src'})
+#: The builtins that rebind or unbind an attribute named at run time, and the shape each reports.
+_ATTRIBUTE_BUILTINS = {'setattr': 'rebind', 'delattr': 'unbind'}
 
 #: The entry modules a process starts through; each must see the same table.
 ENTRY_MODULES = (
@@ -72,27 +87,21 @@ ENTRY_MODULES = (
 )
 
 
-@dataclass(frozen=True, order=True)
-class Finding:
-    """One write to a module-level binding of shared.task_metadata: where, and which shape."""
-
-    path: str
-    line: int
-    shape: str
-
-    def __str__(self) -> str:
-        return f'{self.path}:{self.line} [{self.shape}]'
-
-
 @dataclass(frozen=True)
 class ScanResult:
-    """A file's findings, and how many local names it binds to shared.task_metadata or its members."""
+    """A file's findings, and how many local names it binds to shared.task_metadata or its members.
+
+    ``imported`` counts the names an import binds to the target, at any scope; ``own`` counts the
+    target's own module-level names, nonzero only when the file is scanned as the target itself.
+    """
 
     findings: tuple[Finding, ...]
-    resolved: int
+    imported: int
+    own: int
 
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_ScopeOwner = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 
 
 def _is_target_path(dotted: str) -> bool:
@@ -109,28 +118,46 @@ def _from_base(node: ast.ImportFrom, package: str) -> str | None:
         return None
 
 
-def _import_bindings(tree: ast.Module, package: str) -> tuple[dict[str, str], int]:
-    """Each name an import binds -> the dotted path it names, and how many reach the target."""
+def _scope_nodes(roots: Iterable[ast.AST], *, stop: tuple[type[ast.AST], ...] = _FUNCTION_NODES) -> Iterator[ast.AST]:
+    """Every node under *roots*, *roots* included, not descending into a node of a *stop* type."""
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, stop):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _function_body(function: _ScopeOwner) -> list[ast.AST]:
+    return list(function.body) if isinstance(function.body, list) else [function.body]
+
+
+def _import_bindings(nodes: Iterable[ast.AST], package: str) -> tuple[dict[str, str], int]:
+    """Each name the imports among *nodes* bind -> the dotted path it names, and how many reach the target."""
     bindings: dict[str, str] = {}
-    resolved = 0
-    for node in ast.walk(tree):
+    imported = 0
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 head = alias.name.partition('.')[0]
                 bindings[alias.asname or head] = alias.name if alias.asname else head
-                resolved += _is_target_path(alias.name)
+                imported += _is_target_path(alias.name)
         elif isinstance(node, ast.ImportFrom) and (base := _from_base(node, package)) is not None:
             for alias in node.names:
                 if alias.name != '*':
                     bindings[alias.asname or alias.name] = f'{base}.{alias.name}'
-                    resolved += _is_target_path(f'{base}.{alias.name}')
-    return bindings, resolved
+                    imported += _is_target_path(f'{base}.{alias.name}')
+    return bindings, imported
 
 
 def _module_scope_names(tree: ast.Module) -> frozenset[str]:
-    """The names the module's own top-level assignments bind: its tables, among others."""
+    """The names the module's own assignments bind at module scope: its tables, among others.
+
+    An assignment nested in a module-level ``if``, ``try``, ``with`` or loop still binds a
+    module-level name; one inside a function or class body does not.
+    """
     names: set[str] = set()
-    for statement in tree.body:
+    for statement in _scope_nodes(tree.body, stop=(*_FUNCTION_NODES, ast.ClassDef)):
         if isinstance(statement, ast.Assign):
             targets: list[ast.expr] = list(statement.targets)
         elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
@@ -141,27 +168,18 @@ def _module_scope_names(tree: ast.Module) -> frozenset[str]:
     return frozenset(names)
 
 
-def _own_scope_nodes(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> Iterator[ast.AST]:
-    """Every node of *function*'s body, not descending into a nested function."""
-    stack: list[ast.AST] = list(function.body) if isinstance(function.body, list) else [function.body]
-    while stack:
-        node = stack.pop()
-        yield node
-        if not isinstance(node, _FUNCTION_NODES):
-            stack.extend(ast.iter_child_nodes(node))
-
-
-def _function_locals(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> frozenset[str]:
+def _function_locals(function: _ScopeOwner) -> frozenset[str]:
     """The names local to *function*: its parameters and stored names, less any it declares global.
 
     Comprehension variables count as locals too, an over-approximation that can only hide a write
-    through a name no comprehension would shadow in practice.
+    through a name no comprehension would shadow in practice.  Names the function imports are not
+    here: they are the scope's own bindings, resolved before its locals.
     """
     arguments = function.args
     parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
     names = {parameter.arg for parameter in parameters if parameter is not None}
     declared: set[str] = set()
-    for node in _own_scope_nodes(function):
+    for node in _scope_nodes(_function_body(function)):
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             declared.update(node.names)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -169,29 +187,49 @@ def _function_locals(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lamb
     return frozenset(names - declared)
 
 
-class _WriteScan(ast.NodeVisitor):
-    """Collects each ``(line, shape)`` at which a module writes to a binding of the target."""
+@dataclass(frozen=True)
+class _Scope:
+    """A function scope: the names it imports, and the other names local to it."""
 
-    def __init__(self, bindings: dict[str, str], own_names: frozenset[str]) -> None:
-        self._bindings = bindings
+    bindings: dict[str, str] = field(default_factory=dict)
+    locals: frozenset[str] = frozenset()
+
+
+class _WriteScan(ast.NodeVisitor):
+    """Collects each ``(line, shape)`` at which a module writes to a binding of the target.
+
+    Module-level imports bind for the whole file; an import inside a function binds only in that
+    function and the functions nested in it, shadowing a module-level binding of the same name.
+    """
+
+    def __init__(self, tree: ast.Module, package: str, own_names: frozenset[str]) -> None:
+        self._package = package
+        self._bindings, self.imported = _import_bindings(_scope_nodes(tree.body), package)
         self._own_names = own_names
-        self._scopes: list[frozenset[str]] = []
+        self._scopes: list[_Scope] = []
         self.writes: list[tuple[int, str]] = []
 
-    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
-        self._scopes.append(_function_locals(node))
+    def _visit_function(self, node: _ScopeOwner) -> None:
+        bindings, imported = _import_bindings(_scope_nodes(_function_body(node)), self._package)
+        self.imported += imported
+        self._scopes.append(_Scope(bindings, _function_locals(node)))
         self.generic_visit(node)
         self._scopes.pop()
 
     visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_function
 
     def _path(self, node: ast.expr) -> str | None:
-        """The dotted path *node* names, if it is reached through a module-level import or own name."""
+        """The dotted path *node* names, if it is reached through an import or an own name."""
         if isinstance(node, ast.Attribute):
             base = self._path(node.value)
             return None if base is None else f'{base}.{node.attr}'
-        if not isinstance(node, ast.Name) or any(node.id in scope for scope in self._scopes):
+        if not isinstance(node, ast.Name):
             return None
+        for scope in reversed(self._scopes):
+            if node.id in scope.bindings:
+                return scope.bindings[node.id]
+            if node.id in scope.locals:
+                return None
         if node.id in self._bindings:
             return self._bindings[node.id]
         # The target's own names resolve only inside its functions: module scope builds the tables.
@@ -249,6 +287,13 @@ class _WriteScan(ast.NodeVisitor):
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in _MUTATOR_METHODS and self._is_member(func.value):
             self.writes.append((node.lineno, func.attr))
+        elif (
+            isinstance(func, ast.Name)
+            and func.id in _ATTRIBUTE_BUILTINS
+            and node.args
+            and self._is_module(node.args[0])
+        ):
+            self.writes.append((node.lineno, _ATTRIBUTE_BUILTINS[func.id]))
         self.generic_visit(node)
 
 
@@ -256,13 +301,12 @@ def scan_source(source: str, *, path: Path, module: str) -> ScanResult:
     """Every write in *source*, the file at *path* imported as *module*, to a binding of the target."""
     tree = ast.parse(source, filename=str(path))
     package = module if path.name == '__init__.py' else module.rpartition('.')[0]
-    bindings, resolved = _import_bindings(tree, package)
     own_names = _module_scope_names(tree) if module == TARGET_MODULE else frozenset()
-    scan = _WriteScan(bindings, own_names)
+    scan = _WriteScan(tree, package, own_names)
     scan.visit(tree)
     relative = path.relative_to(REPO_ROOT).as_posix()
     findings = tuple(sorted(Finding(relative, line, shape) for line, shape in scan.writes))
-    return ScanResult(findings, resolved + len(own_names))
+    return ScanResult(findings, scan.imported, len(own_names))
 
 
 @dataclass(frozen=True)
@@ -324,41 +368,13 @@ def probe_slice_table(entry: str, *, extra_sys_path: Iterable[Path] = ()) -> Pro
     return ProbeResult(report['entry_file'], report['table_file'], report['slices'])
 
 
-def src_trees() -> list[Path]:
-    """Every top-level ``*/src`` directory of the checkout."""
-    return sorted(path for path in REPO_ROOT.glob('*/src') if path.is_dir())
-
-
-def module_name(path: Path, tree: Path) -> str:
-    """The dotted name the file at *path* imports as, under its member's ``src`` *tree*."""
-    parts = list(path.relative_to(tree).with_suffix('').parts)
-    if parts[-1] == '__init__':
-        parts.pop()
-    return '.'.join(parts)
-
-
-def _marked_lines(marker: re.Pattern[str]) -> list[Finding]:
-    relative = SEEDED_FIXTURE.relative_to(REPO_ROOT).as_posix()
-    return [
-        Finding(relative, number, found.group(1))
-        for number, line in enumerate(SEEDED_FIXTURE.read_text(encoding='utf-8').splitlines(), start=1)
-        if (found := marker.search(line)) is not None
-    ]
-
-
 def _scan_fixture(module: str) -> list[Finding]:
     source = SEEDED_FIXTURE.read_text(encoding='utf-8')
     return list(scan_source(source, path=SEEDED_FIXTURE, module=module).findings)
 
 
-def _src_files() -> Iterator[tuple[Path, str]]:
-    for tree in src_trees():
-        for path in sorted(tree.rglob('*.py')):
-            yield path, module_name(path, tree)
-
-
 def test_the_scan_flags_each_seeded_mutation_and_no_control():
-    expected = _marked_lines(_SEEDED_MARKER)
+    expected = marked_lines(SEEDED_FIXTURE, _SEEDED_MARKER)
     unseeded = sorted(set(_SHAPES) - {finding.shape for finding in expected})
     assert not unseeded, f'the fixture must seed every shape the guard reports; it seeds none of {unseeded}'
 
@@ -372,9 +388,9 @@ def test_the_scan_flags_each_seeded_mutation_and_no_control():
 
 
 def test_a_function_of_shared_task_metadata_mutating_its_own_mapping_is_flagged():
-    in_target = _marked_lines(_SEEDED_IN_TARGET_MARKER)
+    in_target = marked_lines(SEEDED_FIXTURE, _SEEDED_IN_TARGET_MARKER)
     assert in_target, 'the fixture must seed a registrar line marked "# seeded-in-target:"'
-    expected = sorted(_marked_lines(_SEEDED_MARKER) + in_target)
+    expected = sorted(marked_lines(SEEDED_FIXTURE, _SEEDED_MARKER) + in_target)
 
     found = _scan_fixture(TARGET_MODULE)
 
@@ -386,21 +402,22 @@ def test_a_function_of_shared_task_metadata_mutating_its_own_mapping_is_flagged(
 
 
 def test_no_module_under_any_src_tree_mutates_a_shared_task_metadata_binding():
-    reached = {tree.relative_to(REPO_ROOT).as_posix() for tree in src_trees()}
-    assert reached >= _REQUIRED_SRC_TREES, (
-        f'the */src glob under {REPO_ROOT} missed {sorted(_REQUIRED_SRC_TREES - reached)}; '
-        'a scan that never reads them proves nothing'
+    missing = missing_required_trees(src_trees())
+    assert not missing, (
+        f'the */src glob under {REPO_ROOT} missed {missing}; a scan that never reads them proves nothing'
     )
 
     findings: list[Finding] = []
-    resolved = 0
+    imported_by_others = 0
+    target_result: ScanResult | None = None
     target_module_seen: str | None = None
-    for path, module in _src_files():
+    for path, module in src_files():
         result = scan_source(path.read_text(encoding='utf-8'), path=path, module=module)
         findings.extend(result.findings)
-        resolved += result.resolved
         if path == TARGET_FILE:
-            target_module_seen = module
+            target_result, target_module_seen = result, module
+        else:
+            imported_by_others += result.imported
 
     assert not findings, (
         f'{len(findings)} write(s) to a module-level binding of {TARGET_MODULE} under */src. '
@@ -408,10 +425,16 @@ def test_no_module_under_any_src_tree_mutates_a_shared_task_metadata_binding():
         'table, with its model imported downward; never register one at import:\n'
         + '\n'.join(f'  {finding}' for finding in findings)
     )
-    assert resolved > 0, f'no name under */src resolved to {TARGET_MODULE}: the scan is blind'
+    assert imported_by_others > 0, (
+        f'no import outside {TARGET_FILE} resolved to {TARGET_MODULE} or a member of it: '
+        'the importer half of the scan is blind'
+    )
     assert target_module_seen == TARGET_MODULE, (
         f'{TARGET_FILE} was scanned as {target_module_seen!r}, not {TARGET_MODULE!r}, '
         'so its registrar branch never ran'
+    )
+    assert target_result is not None and target_result.own > 0, (
+        f'{TARGET_FILE} declared no module-level names to the scan: its registrar branch is blind'
     )
 
 
