@@ -1232,15 +1232,17 @@ class Escalation:
 
     @classmethod
     def from_json(cls, text: str) -> Escalation:
-        """Parse one record document; a valid JSON non-object is a ValueError.
+        """Parse one record document; a valid JSON non-object is a TypeError.
 
         Without the check, ``'[]'`` or ``'null'`` would reach :meth:`from_dict`
-        and raise AttributeError, which no reader's parse-error tuple covers
-        (every one covers ValueError), so one such file aborted a whole scan.
+        and raise AttributeError, which aborted any scan that met one such file.
+        TypeError is the one class every record reader's parse-error tuple
+        catches, the narrow ones included: ``queue.py::_parse_record`` and
+        ``scan.py::_SCAN_PARSE_ERRORS`` leave bare ValueError out on purpose.
         """
         data = json.loads(text)
         if not isinstance(data, dict):
-            raise ValueError(
+            raise TypeError(
                 f'escalation record must be a JSON object, got {type(data).__name__}'
             )
         return cls.from_dict(data)

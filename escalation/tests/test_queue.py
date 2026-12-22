@@ -1748,6 +1748,59 @@ class TestUnknownStatusRecordIsSkippedByEveryListing:
         assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
 
 
+_JSON_NON_OBJECTS = ['[]', 'null', '"x"', '7']
+
+
+class TestJsonNonObjectRecordIsSkippedByEveryListing:
+    """A record file holding valid JSON that is not an object is one unparseable record.
+
+    Each reader, including the scheduler's fail-closed has_open_l1, skips it
+    with a WARNING naming the file instead of raising; get() answers None.
+    """
+
+    @pytest.fixture(params=_JSON_NON_OBJECTS)
+    def seeded(self, request, tmp_path: Path) -> EscalationQueue:
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_escalation(queue, _make_escalation('esc-1-1', level=1))
+        (queue.queue_dir / 'esc-1-2.json').write_text(request.param)
+        return queue
+
+    def test_get_pending_skips_it(self, seeded: EscalationQueue, caplog):
+        with caplog.at_level(logging.WARNING):
+            results = seeded.get_pending()
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert any('esc-1-2.json' in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize('status', [None, 'pending'])
+    def test_get_by_task_skips_it(self, seeded: EscalationQueue, caplog, status):
+        with caplog.at_level(logging.WARNING):
+            results = seeded.get_by_task('1', status=status)
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert any('esc-1-2.json' in r.getMessage() for r in caplog.records)
+
+    def test_has_open_l1_reads_past_it(self, seeded: EscalationQueue):
+        assert seeded.has_open_l1('1') is True
+
+    def test_get_answers_none(self, seeded: EscalationQueue):
+        assert seeded.get('esc-1-2') is None
+        assert seeded.get('esc-1-1') is not None
+
+    @pytest.mark.parametrize('document', _JSON_NON_OBJECTS)
+    def test_an_indexed_archive_record_is_skipped(self, tmp_path: Path, document: str):
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_escalation(queue, _make_escalation('esc-1-1'))
+        _submit_escalation(queue, _make_escalation('esc-1-2'))
+        queue.resolve('esc-1-2', 'handled')
+        (archived,) = (queue.queue_dir / 'archive').rglob('esc-1-2.json')
+        archived.write_text(document)
+
+        fresh = EscalationQueue(queue.queue_dir)
+        assert [esc.id for esc in fresh.get_by_task('1')] == ['esc-1-1']
+        history = fresh.get_task_history('1')
+        assert [esc.id for esc in history.records] == ['esc-1-1']
+        assert history.pruned == ()
+
+
 class TestSubmitRefusesARehydratedRetiredCategory:
     """A record read back with an unregistered category keeps it verbatim
     (escalation/tests/test_models.py pins that), but submit still refuses it
