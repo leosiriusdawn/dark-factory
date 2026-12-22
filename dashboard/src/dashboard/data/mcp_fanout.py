@@ -1,37 +1,22 @@
-"""Shared MCP fan-out idioms: first-success failover and a short-TTL cache.
+"""The dashboard's MCP transport: first-success failover over the configured
+fused-memory URLs, the classification of a failed attempt, and the log policy
+for failures.
 
-Two patterns recur across the dashboard's MCP data-fetchers
-(``dashboard.data.memory``, ``dashboard.data.tasks``, and — imminently —
-``dashboard.data.scheduler``/``metrics``/``app``/``merge_queue``):
+:func:`first_success` calls an MCP tool on each configured fused-memory URL in
+order and returns the first success. A transport error, a whole-operation
+expiry (:func:`call_with_deadline`) or a soft failure (a malformed or errored
+MCP result, which the caller signals by raising ``ValueError``) invalidates
+that URL's cached session (``mcp_client.py::invalidate_session``) and falls
+through to the next URL; :data:`FANOUT_FAILURE_EXCEPTIONS` is the one
+definition of such a failure. If every URL fails, the caller's offline
+sentinel is built from the collected per-URL error strings.
+:func:`classify_fanout_failure` names the kind of a failed attempt, and
+:func:`log_fanout_failure` reports each (log label, URL) streak on its
+transitions.
 
-1. **Fan-out-with-failover** (:func:`first_success`) — call an MCP tool on
-   each configured fused-memory URL in order, returning the first success;
-   on a transport error or a "soft failure" (a malformed/errored MCP result,
-   signalled by the caller raising ``ValueError``) invalidate that URL's
-   cached session (``mcp_client.py::invalidate_session``) and fall through
-   to the next URL. If every URL fails,
-   return a caller-defined offline sentinel built from the collected
-   per-URL error strings.
-
-2. **Single-flight short-TTL cache** (:class:`TTLCache`) — memoize an
-   expensive async refresh for a few seconds so concurrent/rapid callers
-   collapse onto one in-flight refresh instead of hammering MCP.
-
-Both are extracted here from their original call sites so new consumers
-do not have to re-derive the failover/caching discipline from scratch.
-
-The extraction is behavior-preserving for ``dashboard.data.memory``, whose
-``_first_success`` already invalidated the failing session on both
-transport errors and ``ValueError``. For ``dashboard.data.tasks`` it is
-behavior-preserving *except* for one intentional normalization: a "soft
-failure" (a malformed/errored MCP result) previously fell through to the
-next URL with a bare ``continue`` and no session teardown, whereas now it
-is signalled by raising ``ValueError`` from within ``call``, which
-``first_success`` treats the same as a transport error — including
-invalidating that URL's cached session. This is a deliberate unification
-with memory.py's pre-existing behavior, not a regression: re-initializing
-a session after a soft failure is cheap and strictly more conservative,
-and no caller depends on the session surviving one.
+A soft failure invalidates the session just as a transport error does:
+re-initializing a session after one is cheap and strictly more conservative,
+and no caller depends on the session surviving it.
 """
 
 from __future__ import annotations
@@ -59,9 +44,10 @@ V = TypeVar('V')
 # A fan-out failure must leave a journal trace (the dashboard runs at the
 # default WARNING root level, so DEBUG means a total outage is invisible —
 # task 1814's class of bug), but it must NOT become a log flood. first_success
-# sits on ~8 hot paths and the UI polls every 2s, so a *sustained* outage at
-# one-WARNING-per-failure would emit hundreds of identical lines per minute,
-# indefinitely — burying the very signal it is trying to preserve.
+# sits under the dashboard's polled reads (`git grep -n first_success --
+# dashboard/src` lists them), so a *sustained* outage at one-WARNING-per-failure
+# would emit hundreds of identical lines per minute, indefinitely — burying the
+# very signal it is trying to preserve.
 #
 # Policy: WARNING on TRANSITION (the first failure of a streak, and again on
 # recovery), DEBUG for the repeats in between, plus a bounded heartbeat every
@@ -240,12 +226,10 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 #
 # ── why the deadline is default-on ──────────────────────────────────
 #
-# Most live :func:`first_success` call sites carry no enclosing deadline of
-# their own — measured under task 4958: ``app::_mcp_write_proxy`` (the
-# ``cancel_ticket`` and scheduler write proxy), the three ``tasks`` sites, and
-# ``scheduler``'s. Those unwrapped sites are precisely the ones that could park forever, and they are
-# outside this module — so an opt-in parameter would have left the hole open
-# for exactly the population it exists to protect.
+# A :func:`first_success` call site with no enclosing deadline of its own
+# could park forever, and every call site is outside this module, so an opt-in
+# parameter would leave the hole open for exactly the population it exists to
+# protect.
 
 
 class PreformattedFanoutError(ValueError):
@@ -393,10 +377,9 @@ async def call_with_deadline(
 
     ``deadline=None`` means :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS`, resolved
     HERE at *call* time rather than captured as a def-time default argument, so
-    a monkeypatched module constant takes effect immediately — the same idiom
-    :class:`TTLCache` documents for ``ttl_seconds``. Resolving it in this one
-    place keeps the constant private to this module rather than reached into
-    across a module boundary.
+    a monkeypatched module constant takes effect immediately. Resolving it in
+    this one place keeps the constant private to this module rather than
+    reached into across a module boundary.
 
     On expiry the ``TimeoutError`` ``asyncio.timeout`` raises carries an EMPTY
     message, which :func:`describe_exc` degrades to the content-free string
@@ -475,15 +458,14 @@ async def first_success(
     leave *no* journal trace at all at the dashboard's default WARNING root
     level, and the operator would see an "offline" pill with no recorded cause
     (task 1814's class of bug, which this path had regressed into). Logging
-    every repeat at WARNING is the opposite failure — this helper is on ~8 hot
-    paths behind a 2s UI poll — so a streak reports once at its start, once at
+    every repeat at WARNING is the opposite failure — this helper sits under
+    the UI's polled reads — so a streak reports once at its start, once at
     its end, and DEBUG in between. The message names the exception *type*, so
     an ``httpx.PoolTimeout`` (this client's own pool is saturated) is
     distinguishable from a genuinely unreachable endpoint.
 
-    ``log_failures=False`` suppresses that reporting for ``app.py``'s
-    MCP-write proxy, which already emits its own fully-detailed WARNING at the
-    call site: the failure is then reported exactly once, by the caller,
+    ``log_failures=False`` suppresses that reporting for a caller that
+    already emits its own fully-detailed WARNING at the call site: the failure is then reported exactly once, by the caller,
     rather than twice at the same level.
 
     **A builtin ``TimeoutError`` is exempt from that suppression** and is
@@ -500,12 +482,10 @@ async def first_success(
     :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS` at *call* time; there is
     deliberately no way to disable it. A backstop with an off switch is a
     footgun — the only caller who would reach for it is one that has not
-    thought about hangs, which is exactly the population it protects. Most live
-    call sites (``app.py``'s MCP-write proxy, the three ``tasks.py`` sites,
-    ``scheduler.py``'s) have no enclosing deadline of their own and are the
-    ones that can park forever; a default-on bound closes that for them without
-    editing any of them. A caller wanting a different bound passes its own
-    float, as ``metrics.py`` does. Expiry is an ordinary per-URL failure: it is logged,
+    thought about hangs, which is exactly the population it protects. A call
+    site with no enclosing deadline of its own can park forever; a default-on
+    bound closes that without editing it. A caller wanting a different bound
+    passes its own float, as ``metrics.py`` does. Expiry is an ordinary per-URL failure: it is logged,
     collected, invalidated and fallen through like any other, except under
     ``ambiguous_result``, where it counts as ambiguous and ends the fan-out.
 
@@ -520,8 +500,8 @@ async def first_success(
     after a failure is cheap and strictly more conservative), and is harmless
     during process shutdown, when the sessions are being torn down anyway.
     Re-raising is mandatory: swallowing a ``CancelledError`` would break
-    shutdown and ``asyncio.gather`` sibling cancellation, which ``app.py``'s
-    ``safe_gather_result`` deliberately lets propagate.
+    shutdown and ``asyncio.gather`` sibling cancellation, which
+    ``utils.py::safe_gather_result`` deliberately lets propagate.
     """
     errors: list[str] = []
     for url in urls:
