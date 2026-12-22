@@ -66,6 +66,9 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
@@ -85,7 +88,8 @@ pytestmark = pytest.mark.medium
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, follows (task 3171), and
 # idle-workflow-reaper, registered unconditionally with its kill switch also
-# read per pass, follows it (task 5153).
+# read per pass, follows it (task 5153). merge-test-schedule-fit, always
+# registered with its mode read per pass, follows it (task 12429).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216).
@@ -119,6 +123,7 @@ _CANONICAL_ORDER = [
     'flake-ledger-health',
     'progress-age',
     'idle-workflow-reaper',
+    'merge-test-schedule-fit',
     'shadow-settle',
 ]
 
@@ -645,6 +650,36 @@ class TestDeferredSuggestionRecoveryPass:
 
             assert server.tool_call_arguments('submit_task') == ()
         assert len(artifacts.read_deferred_suggestions()) == 1
+
+class TestMergeTestScheduleFitPass:
+    """The registered ``merge-test-schedule-fit`` pass writes the daily fit in a scheduling mode (task 12429)."""
+
+    @staticmethod
+    def _service(config: OrchestratorConfig, tmp_path: Path) -> BackgroundService:
+        h = Harness(config)
+        h.event_store = EventStore(tmp_path / 'runs.db', run_id='t')
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'merge-test-schedule-fit'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_a_log_mode_pass_writes_one_model_fit(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert isinstance(await read_model_fit(ScheduleStore(schedule_db_path(tmp_path))), ModelFit)
+
+    @pytest.mark.asyncio
+    async def test_a_mode_off_pass_creates_no_schedule_store(self, tmp_path: Path) -> None:
+        await self._service(OrchestratorConfig(project_root=tmp_path), tmp_path).pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
 
 class TestTaskMetaGcPass:
     """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.

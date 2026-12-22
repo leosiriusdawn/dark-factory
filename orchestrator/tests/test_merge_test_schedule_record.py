@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import sqlite3
@@ -298,8 +299,21 @@ class TestScheduleBlock:
             'bound': {'files': 1, 'seconds': 3.0},
             'changed': {'files': 1, 'seconds': 3.0},
         }
-        assert block['by_class'] == {'rest': {'files_run': 3, 'file_members': 9}}
+        assert block['by_class'] == {'rest': {'files': 4, 'files_run': 3, 'file_members': 9}}
         assert block['bound_deficit_seconds'] == pytest.approx(2.0)
+
+    def test_by_class_files_counts_every_enumerated_file_of_its_class(self):
+        selection = _selection({A1: None, A2: RunReason.VALUE, B3: None, B4: RunReason.CHANGED})
+        classes = {A1: FileClass.GUARD, A2: FileClass.GUARD, B3: FileClass.REST, B4: FileClass.REST}
+        selection = dataclasses.replace(
+            selection,
+            decisions=tuple(dataclasses.replace(d, cls=classes[d.path]) for d in selection.decisions),
+        )
+        block = schedule_block(_dispatch(selection), _verify(*_green('a', 'b')), runner_is_local=True)
+        assert block['by_class'] == {
+            'guard': {'files': 2, 'files_run': 1, 'file_members': 3},
+            'rest': {'files': 2, 'files_run': 1, 'file_members': 3},
+        }
 
     def test_run_reasons_decode_to_each_decision(self):
         run = {A1: RunReason.VALUE, A2: RunReason.VALUE, B3: RunReason.VALUE, B4: None}

@@ -434,11 +434,15 @@ def fit_model(file_runs, flaky_reds, class_exposure, catches, start, prior_catch
 
 - Run time is the mean of a file's summed seconds over its local runs in the last 14 days. Flake rate is
   flake-ledger rows with verdict `passes_in_isolation` over executions; while task 12332's store has no
-  executions it is `None` and shown as absent, never as zero.
+  executions it is `None` and shown as absent, never as zero. 2026-12-22, leaf A3: the ledger writes one row
+  per flaky test, so a file counts at most one flaky red per run (one merge commit, or without one one task
+  and moment), over its distinct local merge runs; both windows start at 00:00 UTC on the same first day.
 - A class hazard is `(prior + catches) / (prior / start + exposure)` over 90 days: with no rows it equals the
   start value. `exposure` is file-members examined: for each merge verify that reached a test verdict, each
   request in its tree that had not landed, times each file of the class it ran. A request verified twice counts
-  twice.
+  twice. 2026-12-22, leaf A3: a verify that replayed any module's test leg from the verify cache counts no
+  exposure at all, because its block's classes do not say which module a file is in; the fit's source counts
+  record how many were left out (`exposure_rows_with_replays`).
 - A *catch* is a merge verify red on a test of the file that the flake gate did not suppress and that neither
   the control nor the main probe classed as main's. A later such red joins an earlier catch, and is not
   counted, when it is within 7 days, on the same file, and shares a request or a task with it. A leak row of
@@ -614,9 +618,12 @@ The `merge_verify` row gains one bounded block, in `log` and `on` alike:
 ```
 schedule: {mode, status, fit_id, prices, bound, cursor, new_members, root_input_changed, helper_changed,
   enumeration_digest, excluded_bits, by_reason: {reason: {files, seconds}},
-  by_class: {cls: {files_run, file_members}}, bound_deficit_seconds, remote_report,
+  by_class: {cls: {files, files_run, file_members}}, bound_deficit_seconds, remote_report,
   failing: [{path, cls, uncovered_members, value, would_exclude}], failing_overflow}
 ```
+
+2026-12-22, leaf A3: `files` counts the enumerated files of the class; it is the log-mode exposure the daily
+fit reads, because every file runs under `log`.
 
 **Would-leaks.** In `log` mode a merge verify that ends red and that the flake gate did not suppress writes one
 `would_leak` row for each failing file, when the schedule would have left all of them out. `settled` is false
