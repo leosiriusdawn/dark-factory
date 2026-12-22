@@ -133,7 +133,7 @@ depend on (fused-memory must not import orchestrator), so this is the sole
 placement that lets the authoring-time and runtime call sites share code at
 all. Beyond the stdlib and ``shared``'s own stdlib modules, pydantic and yaml
 arrive only through ``shared.capability_manifest``, imported for the one
-sidecar suffix ``SIDECAR_SUFFIX``.
+sidecar → PRD key inverse ``prd_key_for_sidecar``.
 """
 
 from __future__ import annotations
@@ -149,7 +149,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from shared.capability_manifest import SIDECAR_SUFFIX
+from shared.capability_manifest import prd_key_for_sidecar
 from shared.declared_checks import declared_checks
 from shared.delivered_check_scope import (
     GIT_PROBE_FAILURES,
@@ -1041,9 +1041,9 @@ def _descriptor_family(manifest_path: str) -> frozenset[str]:
     specimen matched on the sidecar's own ``pattern:`` line, and a PRD
     naming the token it is specifying is the same non-evidence.
     """
-    if manifest_path.endswith(SIDECAR_SUFFIX):
-        stem = manifest_path[: -len(SIDECAR_SUFFIX)]
-        return frozenset({manifest_path, f'{stem}.md'})
+    prd = prd_key_for_sidecar(manifest_path)
+    if prd is not None:
+        return frozenset({manifest_path, prd})
     return frozenset({manifest_path})
 
 
