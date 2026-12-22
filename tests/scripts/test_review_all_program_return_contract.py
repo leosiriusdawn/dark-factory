@@ -19,7 +19,9 @@ pytestmark = pytest.mark.medium
 return_contract = load_program_module('return_contract')
 state = load_program_module('state')
 
-_PRD_PATHS = ['plans/x-prd.md', 'docs/prds/review-all-s1.md', 'plans/x.prd.md', 'plans/x-prd', 'docs/prds/v1.2']
+_PRD_PATHS = [
+    'plans/x-prd.md', 'docs/prds/review-all-s1.md', 'plans/x.prd.md', 'plans/x-prd', 'docs/prds/v1.2', 'plans/x-prd.md\n',
+]
 
 
 def test_the_suffixes_are_the_homes():

@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -69,10 +68,11 @@ __all__ = [
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
 MD_TWIN_SUFFIX: Final = '.capability-manifest.md'
+_PRD_SUFFIX: Final = '.md'
 
 
 def _prd_family_stem(prd_key: str) -> str:
-    return re.sub(r'\.md$', '', prd_key)
+    return prd_key.removesuffix(_PRD_SUFFIX)
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -98,7 +98,7 @@ def prd_key_for_sidecar(sidecar: str) -> str | None:
     """
     if not sidecar.endswith(SIDECAR_SUFFIX):
         return None
-    return sidecar.removesuffix(SIDECAR_SUFFIX) + '.md'
+    return sidecar.removesuffix(SIDECAR_SUFFIX) + _PRD_SUFFIX
 
 
 def sidecar_for(prd_path: object, project_root: str | os.PathLike[str]) -> str | None:

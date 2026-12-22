@@ -110,6 +110,12 @@ class TestPrdFamilyPathRule:
     def test_the_inverse_is_none_for_a_non_sidecar(self, path):
         assert prd_key_for_sidecar(path) is None
 
+    def test_the_stem_rule_strips_only_a_final_md(self):
+        # A regex '\.md$' also matches before a trailing newline.
+        prd_key = 'plans/x-prd.md\n'
+        assert sidecar_path(prd_key) == prd_key + SIDECAR_SUFFIX
+        assert md_twin_path(prd_key) == prd_key + MD_TWIN_SUFFIX
+
     def test_the_twin_suffix_is_public_and_is_the_one_md_twin_path_appends(self):
         assert MD_TWIN_SUFFIX == '.capability-manifest.md'
         assert md_twin_path('plans/x-prd.md') == 'plans/x-prd.capability-manifest.md'

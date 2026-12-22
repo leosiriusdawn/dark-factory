@@ -8,7 +8,6 @@ refuses to import while any key of ``state.RETURN_KEYS`` lacks one.
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import types
 from collections.abc import Callable, Iterable, Mapping
@@ -52,7 +51,7 @@ SIDECAR_SUFFIX = '.capability-manifest.yaml'
 def family_path(prd_path: str, suffix: str) -> str:
     """*prd_path* less one trailing ``.md``, plus *suffix*: mirrors ``shared.capability_manifest``'s
     ``sidecar_path`` / ``md_twin_path``, restated and pinned like MANIFEST_SUFFIX."""
-    return re.sub(r'\.md$', '', prd_path) + suffix
+    return prd_path.removesuffix('.md') + suffix
 
 
 _Builder = Callable[[ExampleIdentity], Any]
