@@ -3364,21 +3364,23 @@ def create_server(
         compact: bool = False,
         project_root: str | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any]:
-        """List EVERY escalation ever filed for a task — ARCHIVE-INCLUSIVE by default.
+        """List a task's live escalations — ARCHIVE-INCLUSIVE by default.
 
-        This is the archive-inclusive counterpart to
-        ``get_pending_escalations(task_id=...)``.  When an escalation is
-        resolved or dismissed its file is MOVED out of the queue root into
+        The archive-inclusive counterpart to
+        ``get_pending_escalations(task_id=...)``.  A resolved or dismissed
+        record is MOVED out of the queue root into
         ``data/escalations/archive/<date>/``, where the pending-only lookup
-        cannot see it — by design.  This tool scans the queue root PLUS that
-        archive, so a human-resolved record still shows up here.
+        cannot see it — by design.  This tool reads the queue root plus the
+        task's archived records, so a human-resolved record still shows up
+        here.  Records pruned past archive retention are not listed;
+        ``get_task_escalation_history`` reports them as ``pruned_count``/``pruned``.
 
         **Evidence-of-absence contract (read this before asserting a gap).**
         An empty ``get_pending_escalations(task_id=...)`` result is NOT
-        evidence that an escalation record never existed — it is the EXPECTED
-        result once a human has resolved the record.  An empty
-        ``get_task_escalations(task_id=...)`` result is evidence of absence
-        **for the queue THIS server is backed by, and for nothing else.**
+        evidence that a record never existed — it is the EXPECTED result
+        once a human has resolved the record.  An empty
+        ``get_task_escalations(task_id=...)`` result means no record of this
+        task is live **for the queue THIS server is backed by, and for nothing else.**
         ``create_server`` backs more than one queue (the orchestrator queue and
         the reconciliation queue are separate stores), so a caller connected to
         one of them learns nothing about records in the other: confirm which
@@ -3392,10 +3394,9 @@ def create_server(
         reconciliation/cli_stage_runner.py — precisely because their connection
         is to the other store.)
 
-        *status* — ``None`` (default) returns records in every state,
-        scanning root + archive.  ``'pending'`` short-circuits to the
-        root-only fast path.  Any other value (``'resolved'``,
-        ``'dismissed'``, …) filters across both tiers.
+        *status* — ``None`` (default) returns records in every state, root
+        and archive.  ``'pending'`` reads the root only.  Any other value
+        (``'resolved'``, ``'dismissed'``, …) filters across both tiers.
 
         *level* — 0 = L0 (agent→steward), 1 = L1 (steward/workflow→
         auto-watcher), 2 = L2 (auto-watcher→human).  ``None`` = no filter.
@@ -3406,16 +3407,15 @@ def create_server(
 
         *compact* — when True, each dict is projected to the same
         triage-relevant field subset ``get_pending_escalations(compact=True)``
-        returns, so the two task-scoped lookups are shape-compatible.
+        returns, so the two task-scoped lookups share one shape.
 
         *project_root* — optional. When given, it must name the project root
         this store serves; otherwise the call returns ``{'error': ...}``
-        naming both stores (or naming the reconciliation store) instead of a
-        list. Omitted, the call is unchanged. The rule is
-        ``escalation.project_root_guard::ProjectRootGuard``'s.
+        naming both stores (or the reconciliation store) instead of a list.
+        The rule is ``escalation.project_root_guard::ProjectRootGuard``'s.
 
-        No connection-capability gate applies: this is a read-only lookup,
-        mirroring ``get_escalation``.
+        No connection-capability gate applies: a read-only lookup, like
+        ``get_escalation``.
         """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
@@ -3429,30 +3429,28 @@ def create_server(
         level: int | None = None,
         project_root: str | None = None,
     ) -> dict[str, Any]:
-        """Every escalation ever filed for a task, as a self-describing envelope.
+        """Every escalation filed for a task, live or pruned, as a self-describing envelope.
 
         **ARCHIVE-INCLUSIVE BY CONSTRUCTION.** Returns pending AND resolved/
         dismissed records that have been moved into ``data/escalations/
-        archive/<date>/``. This is the tool that answers "was an escalation
-        EVER filed for this task?".
+        archive/<date>/``, and reports those since pruned past retention.
+        This is the tool that answers "was an escalation EVER filed for this task?".
 
         Contrast with ``get_pending_escalations(task_id=...)``: that lookup
         is pending-only by design and returns ``[]`` for a task whose only
         escalation was resolved. That ``[]`` means "none currently OPEN",
         never "none ever filed" — do not read it as evidence of absence.
 
-        Contrast with the sibling ``get_task_escalations``: both read
-        through the same scan of the same underlying store, but
-        that tool is the general FILTERABLE form — it accepts ``status``,
+        Contrast with the sibling ``get_task_escalations``: both read the
+        same store, but that tool is the general FILTERABLE form — it accepts ``status``,
         ``agent_role`` and ``compact``, and returns a bare list. Reach for
         THIS tool when the question is the unfiltered ever-filed one and
         you want a self-describing answer: it cannot be narrowed to
-        pending (no ``status`` parameter exists — that is deliberate, not
-        an oversight, so a caller can never silently recreate the
-        false-absence trap this tool exists to remove), and the envelope
+        pending (no ``status`` parameter, deliberately: that would recreate
+        the false-absence trap this tool exists to remove), and the envelope
         echoes what was asked so a ``count: 0`` is attributable to the query
-        that produced it rather than an anonymous ``[]`` — attributable, but
-        only within one store: see the evidence-of-absence contract below.
+        that produced it — but only within one store: see the
+        evidence-of-absence contract below.
 
         **Evidence-of-absence contract (read this before asserting a gap).**
         That attribution holds **for the queue THIS server is backed by, and
@@ -3472,30 +3470,36 @@ def create_server(
 
         *level* — 0 = L0 (agent→steward), 1 = L1 (steward/workflow→
         auto-watcher), 2 = L2 (auto-watcher→human). ``None`` = no filter.
-        Mirrors ``get_pending_escalations``'s ``level`` argument.
 
         *level_filter* (in the response) echoes the ``level`` argument back
         so a caller can never misread a filtered ``count == 0`` as "no
         escalation was ever filed for this task" — that confusion is the
         exact failure mode this tool exists to remove.
 
-        Inherits the documented dedup and cross-tier pre-scan WARNING
-        behaviour of ``escalation/queue.py::EscalationQueue.get_by_task``
-        through the scan it shares with the sibling.
+        *pruned_count* / *pruned* (in the response): the task's records
+        pruned past archive retention, each a tombstone dict (id, task_id,
+        pruned_at, filed_at, level, category, severity), filtered by
+        ``level`` on its own level. ``count: 0`` with ``pruned_count > 0``
+        means records WERE filed, then pruned. ``count: 0`` with
+        ``pruned_count: 0`` means none filed in this store since the landing
+        index began; records pruned before it began left no trace.
 
         A task with no matching records yields an empty envelope
-        (``count == 0``), not an ``{'error': ...}`` dict — deliberately
-        unlike the adjacent ``get_escalation``: this is a scan, not an id
-        lookup, so zero matches is a valid answer rather than a failure.
+        (``count == 0``), not an ``{'error': ...}`` dict — unlike
+        ``get_escalation``: zero matches is a valid answer, not a failure.
         """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
-        escalations = _task_escalation_records(task_id, level=level)
+        history = queue.get_task_history(task_id, level=level)
+        escalations = [e.to_dict() for e in history.records]
+        pruned = [asdict(t) for t in history.pruned]
         return {
             'task_id': task_id,
             'count': len(escalations),
             'level_filter': level,
             'escalations': escalations,
+            'pruned_count': len(pruned),
+            'pruned': pruned,
         }
 
     @mcp.tool()
