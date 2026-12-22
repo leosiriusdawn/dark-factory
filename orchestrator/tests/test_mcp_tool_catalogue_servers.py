@@ -14,16 +14,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-
+from _escalation_server_factory import dark_factory_server
 from escalation.queue import EscalationQueue
 from fastmcp import FastMCP
 from fused_memory.server.tools import create_mcp_server
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer
 
-from _escalation_server_factory import dark_factory_server
-
 # In-process servers over an sqlite escalation queue on tmp_path.
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 
 def _fused_memory_server() -> FastMCP:
@@ -69,7 +67,7 @@ async def test_a_new_fused_memory_tool_is_reported_unlisted() -> None:
 
 async def test_a_removed_escalation_tool_is_reported_stale(tmp_path: Path) -> None:
     server = _escalation_server(tmp_path)
-    server.remove_tool('stamp_triage')
+    server.local_provider.remove_tool('stamp_triage')
     drift = MCP_TOOL_CATALOGUE.drift(McpServer.ESCALATION, await _served(server))
     assert drift is not None
     assert drift.stale == ('stamp_triage',)
