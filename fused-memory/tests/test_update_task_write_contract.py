@@ -16,10 +16,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _submit_stack import Stack
+from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
+from _submit_stack import stack as stack
 from pydantic import ValidationError
 from shared.mcp_envelope import error_envelope
 from shared.task_metadata import TaskMetadata
 from shared.task_metadata_wire import WriteModeError, write_modes
+from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
+from shared.uuid_prefix import UUID_PREFIX_OVERRIDE_KEY
 
 from fused_memory.backends.task_backend_errors import (
     AppendUnsupportedFieldError,
@@ -174,3 +179,36 @@ async def test_a_json_string_payload_reaches_the_backend_decoded(interceptor, ba
 
     assert result == {'success': True}
     assert backend.update_task.await_args.kwargs['metadata'] == {'x_note': 1}
+
+
+@pytest.mark.asyncio
+async def test_the_tool_refuses_unreadable_metadata_with_one_census_line(stack: Stack, caplog):
+    """Row 9, live-server half: one parse for the whole tool call, and the row is untouched."""
+    task_id = await stack.seed('T', {'x_keep': 1})
+    before = await stack.row(task_id)
+
+    with caplog.at_level(logging.WARNING):
+        reply = await stack.call('update_task', id=task_id, metadata='not json', metadata_mode='merge')
+
+    assert reply == MetadataNotAnObjectError(task_id, 'invalid_json').to_error_dict()
+    [line] = _census_lines(caplog)
+    assert 'source=update_task' in line
+    after = await stack.row(task_id)
+    assert (after['metadata'], after['updatedAt']) == (before['metadata'], before['updatedAt'])
+
+
+@pytest.mark.asyncio
+async def test_a_dict_payload_through_the_tool_lands_with_its_override_flags_stripped(stack: Stack):
+    """Row 9: the tool's override strips still run on the one resolved dict."""
+    task_id = await stack.seed('T', {'x_keep': 1})
+
+    reply = await stack.call(
+        'update_task', id=task_id, metadata_mode='merge',
+        metadata={'x_note': 1, MARKUP_OVERRIDE_KEY: True, UUID_PREFIX_OVERRIDE_KEY: True},
+    )
+
+    assert 'error' not in reply, reply
+    stored = await stack.metadata(task_id)
+    assert (stored['x_keep'], stored['x_note']) == (1, 1)
+    assert MARKUP_OVERRIDE_KEY not in stored
+    assert UUID_PREFIX_OVERRIDE_KEY not in stored
