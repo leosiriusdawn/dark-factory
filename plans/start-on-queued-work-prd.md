@@ -387,7 +387,7 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    - The branch and main have exactly one merge base, M, and M is not below the base.
    - The main the base was built on is on M. Every edge tip the base borrowed is on M, or its task landed rebased
      (task 14988). For a rebased edge, its task's recorded landing commit (the merge_finalized row's merge_sha,
-     read by `orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle._edge_landings`) is on M, and
+     carried by the edge's answer from `orchestrator/src/orchestrator/queued_work_settle.py::answer_edges`) is on M, and
      `git cherry M <tip>` lists at least one commit and no '+'. An empty list refuses, because git cherry skips
      merges.
    - Apart from the commits of such rebased edge tips, the base's own build commits are its only commits not on M.

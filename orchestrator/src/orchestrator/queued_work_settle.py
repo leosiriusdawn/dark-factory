@@ -249,13 +249,19 @@ class EdgeState(StrEnum):
 
 @dataclass(frozen=True)
 class EdgeAnswer:
-    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED."""
+    """*edge*'s answer; *attempt* is the built-on attempt when the lock table names one, *tip* the branch's current tip for LIVE_RESUBMITTED.
+
+    *landing* is the commit the edge task's recorded landing names, for a
+    landed answer whose row names one: the carry needs it for an edge whose
+    task landed rebased (task 14988).
+    """
 
     edge: BaseEdge
     state: EdgeState
     attempt: AttemptId | None = None
     tip: str | None = None
     detail: str = ''
+    landing: str | None = None
 
     def __post_init__(self) -> None:
         if (self.state is EdgeState.LIVE_RESUBMITTED) != (self.tip is not None):
@@ -311,10 +317,11 @@ async def _answer_one(
     except Exception as exc:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'the landings of task {edge.task} are unreadable: {exc}')
     verdict = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=recorded)
+    landing = next((landed.commit for landed in recorded if landed.commit is not None), None)
     if verdict.answer is LandedAnswer.LANDED_AS_BUILT_ON:
-        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON)
+        return EdgeAnswer(edge, EdgeState.LANDED_AS_BUILT_ON, landing=landing)
     if verdict.answer is LandedAnswer.LANDED_CHANGED:
-        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail)
+        return EdgeAnswer(edge, EdgeState.LANDED_CHANGED, detail=verdict.detail, landing=landing)
     if verdict.answer is LandedAnswer.UNKNOWN:
         return EdgeAnswer(edge, EdgeState.UNKNOWN, detail=verdict.detail)
     attempt = attempts.get(edge.task)
@@ -1046,7 +1053,8 @@ class QueuedWorkSettle:
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
         evidence = await read_carry_evidence(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
-            main_ref=self._git_ops.config.main_branch, edge_landings=self._edge_landings(answers),
+            main_ref=self._git_ops.config.main_branch,
+            edge_landings={answer.edge.task: answer.landing for answer in answers if answer.landing is not None},
         )
         match evidence.kind:
             case CarryEvidenceKind.NO_MAIN_MERGE:
@@ -1064,28 +1072,6 @@ class QueuedWorkSettle:
                 )
             case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
                 return await self._carry_onto_main(evidence, answers)
-
-    def _edge_landings(self, answers: tuple[EdgeAnswer, ...]) -> dict[str, str]:
-        """The commit each answered edge task's recorded landing names, by task id.
-
-        The carry evidence needs it only for an edge whose task landed rebased
-        (task 14988).  A task whose landing rows cannot be read is logged and
-        left out, so the evidence refuses such an edge naming its task.
-        """
-        landings: dict[str, str] = {}
-        for task in sorted({answer.edge.task for answer in answers}):
-            try:
-                recorded = recorded_landings(self._events, task)
-            except Exception as exc:
-                logger.warning(
-                    'Task %s: the landings of edge task %s are unreadable, so the carry cannot use them: %s',
-                    self._task_id, task, exc,
-                )
-                continue
-            commit = next((landing.commit for landing in recorded if landing.commit is not None), None)
-            if commit is not None:
-                landings[task] = commit
-        return landings
 
     async def _replay_onto_main(self, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
         """Replay the own commits onto main, handing each pause to the merger."""
