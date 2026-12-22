@@ -41,7 +41,13 @@ from orchestrator.merge_test_schedule.fit_service import (
     ModelFitService,
     model_fit_background_service,
 )
-from orchestrator.merge_test_schedule.model import PRICED_CLASSES, FileClass, ModelFit, fit_model
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    FileClass,
+    Mode,
+    ModelFit,
+    fit_model,
+)
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable
 from orchestrator.merge_test_schedule.state import (
     ScheduleStore,
@@ -55,7 +61,7 @@ pytestmark = pytest.mark.asyncio
 
 NOW = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 A = 'orchestrator/tests/test_a.py'
-LOG = MergeTestScheduleConfig(mode='log')
+LOG = MergeTestScheduleConfig(mode=Mode.LOG)
 _LOGGER = 'orchestrator.merge_test_schedule.fit_service'
 
 
@@ -163,6 +169,7 @@ async def test_the_written_fit_is_the_fit_of_its_inputs(store):
     fit = await _stored(store)
     assert outcome.fit == fit
     assert dict(fit.seconds) == {A: pytest.approx(2.5)}
+    assert fit.flake_rate is not None
     assert dict(fit.flake_rate) == {A: pytest.approx(0.25)}
     assert fit.catches[FileClass.REST] == 1
     assert dict(fit.hazard) == pytest.approx(dict(expected.hazard))
@@ -222,7 +229,7 @@ async def test_a_failed_write_is_failed_and_raises_nothing(tmp_path):
 async def test_fit_hazards_off_writes_the_start_hazards_whatever_the_events_hold(store):
     events = FakeEventRows()
     events.merge_verify(NOW - timedelta(days=2), passed=False, schedule=schedule_block(failing=[failing_entry(A, 'rest')]))
-    settings = MergeTestScheduleConfig(mode='log', fit_hazards=False)
+    settings = MergeTestScheduleConfig(mode=Mode.LOG, fit_hazards=False)
 
     outcome = await _service(store, fit_sources(FakeOutcomeTotals([]), events=events), settings=settings).run_pass()
 

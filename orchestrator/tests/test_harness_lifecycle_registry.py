@@ -66,7 +66,7 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
-from orchestrator.merge_test_schedule.model import ModelFit
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
 from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
@@ -668,7 +668,7 @@ class TestMergeTestScheduleFitPass:
 
     @pytest.mark.asyncio
     async def test_a_log_mode_pass_writes_one_model_fit(self, tmp_path: Path) -> None:
-        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode='log'))
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG))
 
         await self._service(config, tmp_path).pass_fn()
 

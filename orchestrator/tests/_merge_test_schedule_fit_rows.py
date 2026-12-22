@@ -14,7 +14,7 @@ from typing import Any
 from shared.run_events import EventType
 
 from orchestrator.flake_ledger import FlakeCallSite, FlakeOccurrenceRow, FlakeVerdict
-from orchestrator.merge_test_schedule.fit_inputs import FitSources
+from orchestrator.merge_test_schedule.fit_inputs import EventRows, FitSources, OutcomeTotals
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, FileRunTotals, Stage
 
@@ -80,9 +80,9 @@ def flake_row(
 
 
 def fit_sources(
-    outcomes: object,
+    outcomes: OutcomeTotals,
     *,
-    events: object | None = None,
+    events: EventRows | None = None,
     flake_rows: Sequence[FlakeOccurrenceRow] = (),
 ) -> FitSources:
     """Sources over fakes: the flake reader answers every row whatever window it is asked for."""

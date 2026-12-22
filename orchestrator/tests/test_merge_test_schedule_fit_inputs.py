@@ -134,6 +134,7 @@ class TestFlakeRate:
 
         fit = _fit(_inputs(fit_sources(FakeOutcomeTotals(_TIMED), flake_rows=rows)))
 
+        assert fit.flake_rate is not None
         assert dict(fit.flake_rate) == {A: pytest.approx(0.5), B: 0.0}
 
     def test_an_id_naming_several_timed_files_or_none_counts_for_no_file(self):
@@ -146,7 +147,9 @@ class TestFlakeRate:
 
         inputs = _inputs(fit_sources(FakeOutcomeTotals(timed), flake_rows=rows))
 
-        assert dict(_fit(inputs).flake_rate) == {A: pytest.approx(0.5), OTHER_A: 0.0}
+        flake_rate = _fit(inputs).flake_rate
+        assert flake_rate is not None
+        assert dict(flake_rate) == {A: pytest.approx(0.5), OTHER_A: 0.0}
         assert inputs.source_counts['flake_rows'] == 3
         assert inputs.source_counts['flake_rows_unmapped'] == 2
 
