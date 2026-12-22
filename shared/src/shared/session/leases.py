@@ -82,7 +82,8 @@ def resolve_own_record_slug(
     the session hooks stamp ``sessions-by-pid/<claude pid>`` with the record
     key, and ``session_records.resolve_session_slug_for_pid`` reads it back only while that
     record still names the pid as its owner. Its consumers are
-    ``LeaseHolder.record_slug`` and ``decisions.py::DecisionRecord.record_slug``.
+    ``LeaseHolder.record_slug`` and
+    ``shared/src/shared/session/decisions.py::DecisionRecord.record_slug``.
 
     None when ``CLAUDE_PID`` is unusable or no vouched-for pointer exists.
     A shared ``claude agents`` host has no session-scoped pid, so the result

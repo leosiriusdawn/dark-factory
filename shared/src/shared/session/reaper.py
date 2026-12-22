@@ -704,7 +704,7 @@ def mark_windowless_wm_sessions_exited(
 
     HARD fail-soft: if the first ``live_window_ids()`` probe is ``None``
     (wmctrl missing or failing, or the probe raising -- see
-    ``windows.py::live_window_ids``), this returns ``[]`` immediately and
+    ``shared/src/shared/session/windows.py::live_window_ids``), this returns ``[]`` immediately and
     marks NOTHING. "No window evidence" (a headless host, an X11 hiccup)
     must never be treated as "every window is gone" -- that would mass-mark
     every wm session on the fleet EXITED.
@@ -757,7 +757,7 @@ def mark_windowless_wm_sessions_exited(
     ``mark_orphaned_sessions_exited``'s own fault handling.
 
     *windows* is the window probe both probes read; ``None`` reads wmctrl
-    (``windows.py::wmctrl_window_probe``).
+    (``shared/src/shared/session/windows.py::wmctrl_window_probe``).
     """
     probe = windows or session_windows.wmctrl_window_probe()
     live_ids = probe.live_window_ids()
@@ -847,7 +847,7 @@ def reap_lock(root: Path | str | None = None) -> Iterator[None]:
     """Blocking exclusive flock on ``<fleet_root>/reap.lock``, serialising reaps.
 
     The sidecar is a stable lock target, created once and never renamed or
-    deleted, for the same reason as ``decisions.py::decision_id_lock``'s.
+    deleted, for the same reason as ``shared/src/shared/session/decisions.py::decision_id_lock``'s.
     """
     with exclusive_sidecar_lock(reap_lock_path(root)):
         yield
