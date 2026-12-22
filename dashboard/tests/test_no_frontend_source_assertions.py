@@ -14,11 +14,402 @@ owned by the conversion task that renders it, and a list that only shrinks.
 
 from __future__ import annotations
 
+import ast
+import math
 import textwrap
+from collections.abc import Iterator, Sequence
+from enum import Enum
+from itertools import product
+from typing import NamedTuple
 
 import pytest
 
-_REDUX = "REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
+SOURCE_TEXT_HELPER_MODULES = frozenset({'_jsx_source_helpers', '_app_jsx_source', '_lock_chip_matrix'})
+# index.html script-tag helpers that OQ-3 keeps, so importing them is not an offence.
+HTML_STRUCTURE_HELPERS = frozenset(
+    {'ScriptTagCollector', 'find_script_position', 'assert_script_loads_before'}
+)
+
+_UNKNOWN = '\x00'
+_UNKNOWN_SET = frozenset({_UNKNOWN})
+_UNKNOWN_EXPR = ast.Constant(_UNKNOWN)
+_REDUX_DIR = 'static/redux'
+_MAX_RENDERINGS = 32
+_MAX_DEPTH = 12
+_PATH_BUILDERS = frozenset(
+    {
+        'Path',
+        'PurePath',
+        'PurePosixPath',
+        'pathlib.Path',
+        'pathlib.PurePath',
+        'pathlib.PurePosixPath',
+        'str',
+        'os.fspath',
+        'os.path.join',
+    }
+)
+_OPEN_FUNCTIONS = frozenset({'open', 'io.open'})
+_ELEMENT_PRESERVING = frozenset({'sorted', 'list', 'tuple', 'set', 'frozenset', 'reversed'})
+
+
+class Clause(Enum):
+    """Which half of the C6 rule a site breaks."""
+
+    HELPER = 'names a source-text helper'
+    READ = 'reads a static/redux .js/.jsx file'
+
+
+class Offence(NamedTuple):
+    """One site in a module that reads frontend source text."""
+
+    line: int
+    clause: Clause
+    detail: str
+
+
+class _Binding(NamedTuple):
+    """A name bound to *expr* (or, when *iterated*, to each element of it), read in *env*."""
+
+    expr: ast.expr
+    env: _Scope
+    iterated: bool
+
+
+class _Scope:
+    """The names one module or function body binds, with the enclosing scope as fallback."""
+
+    def __init__(self, parent: _Scope | None) -> None:
+        self.parent = parent
+        self.bindings: dict[str, list[_Binding]] = {}
+
+    def bind(self, name: str, expr: ast.expr, env: _Scope, *, iterated: bool = False) -> None:
+        self.bindings.setdefault(name, []).append(_Binding(expr, env, iterated))
+
+    def lookup(self, name: str) -> list[_Binding]:
+        scope: _Scope | None = self
+        while scope is not None:
+            if name in scope.bindings:
+                return scope.bindings[name]
+            scope = scope.parent
+        return []
+
+
+class _ReadSite(NamedTuple):
+    """A call or attribute that reads text, and the expression naming what it reads."""
+
+    line: int
+    kind: str
+    target: ast.expr
+    env: _Scope
+    function: str | None
+
+
+def _dotted(expr: ast.expr) -> str | None:
+    """The dotted spelling of a Name/Attribute chain such as ``os.path.join``, else None."""
+    match expr:
+        case ast.Name(id=name):
+            return name
+        case ast.Attribute(value=value, attr=attr):
+            head = _dotted(value)
+            return None if head is None else f'{head}.{attr}'
+    return None
+
+
+def _parameters(arguments: ast.arguments) -> list[ast.arg]:
+    named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+    return [*named, *(a for a in (arguments.vararg, arguments.kwarg) if a is not None)]
+
+
+class _Binder(ast.NodeVisitor):
+    """Every name binding per scope, and every text-read site with its scope."""
+
+    def __init__(self) -> None:
+        self._scope = _Scope(None)
+        self._function: str | None = None
+        self._defs: dict[str, list[tuple[_Scope, ast.arguments]]] = {}
+        self._calls: list[tuple[ast.Call, str, _Scope]] = []
+        self.reads: list[_ReadSite] = []
+
+    def bind_call_sites(self) -> None:
+        """Bind each module-local function's parameters to the arguments its callers pass."""
+        for call, name, env in self._calls:
+            for scope, arguments in self._defs.get(name, ()):
+                positional = [*arguments.posonlyargs, *arguments.args]
+                for param, value in zip(positional, call.args, strict=False):
+                    if isinstance(value, ast.Starred):
+                        break
+                    scope.bind(param.arg, value, env)
+                by_keyword = {a.arg for a in (*arguments.args, *arguments.kwonlyargs)}
+                for keyword in call.keywords:
+                    if keyword.arg in by_keyword:
+                        scope.bind(keyword.arg, keyword.value, env)
+
+    def _bind_target(self, target: ast.expr, value: ast.expr, *, iterated: bool) -> None:
+        match target:
+            case ast.Name(id=name):
+                self._scope.bind(name, value, self._scope, iterated=iterated)
+            case ast.Tuple(elts=elts) | ast.List(elts=elts):
+                for element in elts:
+                    self._bind_target(element, _UNKNOWN_EXPR, iterated=False)
+            case ast.Starred(value=inner):
+                self._bind_target(inner, _UNKNOWN_EXPR, iterated=False)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.visit(node.args)
+        outer_scope, outer_function = self._scope, self._function
+        scope = _Scope(outer_scope)
+        for param in _parameters(node.args):
+            scope.bind(param.arg, _UNKNOWN_EXPR, scope)
+        positional = [*node.args.posonlyargs, *node.args.args]
+        for param, default in zip(positional[::-1], node.args.defaults[::-1], strict=False):
+            scope.bind(param.arg, default, outer_scope)
+        for param, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
+            if default is not None:
+                scope.bind(param.arg, default, outer_scope)
+        self._defs.setdefault(node.name, []).append((scope, node.args))
+        self._scope, self._function = scope, outer_function or node.name
+        for statement in node.body:
+            self.visit(statement)
+        self._scope, self._function = outer_scope, outer_function
+
+    visit_FunctionDef = _visit_function
+    visit_AsyncFunctionDef = _visit_function
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self._bind_target(target, node.value, iterated=False)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._bind_target(node.target, node.value, iterated=False)
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self._bind_target(node.target, node.value, iterated=False)
+        self.generic_visit(node)
+
+    def visit_withitem(self, node: ast.withitem) -> None:
+        if node.optional_vars is not None:
+            self._bind_target(node.optional_vars, node.context_expr, iterated=False)
+        self.generic_visit(node)
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self._bind_target(node.target, node.iter, iterated=True)
+        self.generic_visit(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        self._bind_target(node.target, node.iter, iterated=True)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Name):
+            self._calls.append((node, func.id, self._scope))
+        if isinstance(func, ast.Attribute) and func.attr == 'read_text':
+            self._read(node, 'read_text()', func.value)
+        elif _dotted(func) in _OPEN_FUNCTIONS and node.args:
+            self._read(node, 'open()', node.args[0])
+        elif isinstance(func, ast.Attribute) and func.attr == 'open':
+            self._read(node, '.open()', func.value)
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr == 'text' and isinstance(node.ctx, ast.Load):
+            self._read(node, '.text', node.value)
+        self.generic_visit(node)
+
+    def _read(self, node: ast.expr, kind: str, target: ast.expr) -> None:
+        self.reads.append(_ReadSite(node.lineno, kind, target, self._scope, self._function))
+
+
+def _capped(strings: frozenset[str]) -> frozenset[str]:
+    return strings if 0 < len(strings) <= _MAX_RENDERINGS else _UNKNOWN_SET
+
+
+def _joined(parts: Sequence[frozenset[str]], separator: str) -> frozenset[str]:
+    if math.prod(len(part) for part in parts) > _MAX_RENDERINGS:
+        return _UNKNOWN_SET
+    return _capped(frozenset(separator.join(combo) for combo in product(*parts)))
+
+
+class _Renderer:
+    """The literal path or URL strings an expression can denote; unknown parts are '\\x00'."""
+
+    def __init__(self) -> None:
+        self._memo: dict[tuple[int, int, int, bool], frozenset[str]] = {}
+
+    def renderings(self, expr: ast.expr, env: _Scope, depth: int = 0) -> frozenset[str]:
+        return self._cached(expr, env, depth, elements=False)
+
+    def elements(self, expr: ast.expr, env: _Scope, depth: int = 0) -> frozenset[str]:
+        """The renderings of each element *expr* yields when iterated."""
+        return self._cached(expr, env, depth, elements=True)
+
+    def _cached(self, expr: ast.expr, env: _Scope, depth: int, *, elements: bool) -> frozenset[str]:
+        if depth > _MAX_DEPTH:
+            return _UNKNOWN_SET
+        key = (id(expr), id(env), depth, elements)
+        if key not in self._memo:
+            compute = self._elements if elements else self._render
+            self._memo[key] = _capped(compute(expr, env, depth + 1))
+        return self._memo[key]
+
+    def _render(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        match expr:
+            case ast.Constant(value=str() as value):
+                return frozenset({value})
+            case ast.JoinedStr(values=values):
+                return _joined([self._fstring_part(v, env, depth) for v in values], '')
+            case ast.BinOp(left=left, op=ast.Div() | ast.Add() as op, right=right):
+                separator = '/' if isinstance(op, ast.Div) else ''
+                parts = [self.renderings(left, env, depth), self.renderings(right, env, depth)]
+                return _joined(parts, separator)
+            case ast.Name(id=name):
+                return frozenset().union(
+                    *(
+                        (self.elements if b.iterated else self.renderings)(b.expr, b.env, depth)
+                        for b in env.lookup(name)
+                    )
+                )
+            case ast.Attribute(value=receiver, attr='text' | 'content'):
+                return self.renderings(receiver, env, depth)
+            case ast.Call():
+                return self._render_call(expr, env, depth)
+        return _UNKNOWN_SET
+
+    def _fstring_part(self, part: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        match part:
+            case ast.Constant(value=value):
+                return frozenset({str(value)})
+            case ast.FormattedValue(value=value):
+                return self.renderings(value, env, depth)
+        return _UNKNOWN_SET
+
+    def _render_call(self, call: ast.Call, env: _Scope, depth: int) -> frozenset[str]:
+        func, args = call.func, call.args
+        if _dotted(func) in _PATH_BUILDERS and args:
+            return _joined([self.renderings(a, env, depth) for a in args], '/')
+        if isinstance(func, ast.Attribute):
+            if func.attr in ('resolve', 'absolute'):
+                return self.renderings(func.value, env, depth)
+            if func.attr == 'joinpath':
+                parts = [func.value, *args]
+                return _joined([self.renderings(p, env, depth) for p in parts], '/')
+            if func.attr == 'get' and args:
+                return self.renderings(args[0], env, depth)
+        receiver = [func.value] if isinstance(func, ast.Attribute) else []
+        operands = [*receiver, *args, *(keyword.value for keyword in call.keywords)]
+        if any(
+            _REDUX_DIR in rendering
+            for operand in operands
+            for rendering in self.renderings(operand, env, depth)
+        ):
+            return frozenset({f'{_REDUX_DIR}/{_UNKNOWN}'})
+        return _UNKNOWN_SET
+
+    def _elements(self, expr: ast.expr, env: _Scope, depth: int) -> frozenset[str]:
+        match expr:
+            case ast.Tuple(elts=elts) | ast.List(elts=elts) | ast.Set(elts=elts):
+                return frozenset().union(*(self.renderings(e, env, depth) for e in elts))
+            case ast.Dict(keys=keys):
+                return frozenset().union(
+                    *(_UNKNOWN_SET if k is None else self.renderings(k, env, depth) for k in keys)
+                )
+            case ast.ListComp(elt=elt) | ast.SetComp(elt=elt) | ast.GeneratorExp(elt=elt):
+                return self.renderings(elt, env, depth)
+            case ast.Call(func=ast.Attribute(value=receiver, attr='glob' | 'rglob'), args=[pattern, *_]):
+                parts = [self.renderings(receiver, env, depth), self.renderings(pattern, env, depth)]
+                return _joined(parts, '/')
+            case ast.Call(func=ast.Attribute(value=receiver, attr='iterdir')):
+                return _joined([self.renderings(receiver, env, depth), _UNKNOWN_SET], '/')
+            case ast.Call(func=ast.Name(id=name), args=[inner, *_]) if name in _ELEMENT_PRESERVING:
+                return self.elements(inner, env, depth)
+            case ast.Name(id=name):
+                return frozenset().union(*(self.elements(b.expr, b.env, depth) for b in env.lookup(name)))
+        return self.renderings(expr, env, depth)
+
+
+def _is_frontend_script(rendering: str) -> bool:
+    """Whether *rendering* names a file under static/redux/ that is .js/.jsx or of unknown name."""
+    path = rendering.split('?', 1)[0]
+    if f'{_REDUX_DIR}/' not in path:
+        return False
+    name = path.rsplit('/', 1)[-1]
+    return name.endswith(('.js', '.jsx', '*')) or _UNKNOWN in name
+
+
+def _shown(rendering: str) -> str:
+    return rendering.replace(_UNKNOWN, '<?>')
+
+
+def _read_offences(tree: ast.Module) -> Iterator[tuple[Offence, str | None]]:
+    """Each READ offence, with the outermost function it sits in."""
+    binder = _Binder()
+    binder.visit(tree)
+    binder.bind_call_sites()
+    renderer = _Renderer()
+    for site in binder.reads:
+        scripts = sorted(r for r in renderer.renderings(site.target, site.env) if _is_frontend_script(r))
+        if scripts:
+            detail = f'{site.kind} of {_shown(scripts[0])}'
+            yield Offence(site.line, Clause.READ, detail), site.function
+
+
+def _is_helper_module(dotted: str) -> bool:
+    return not SOURCE_TEXT_HELPER_MODULES.isdisjoint(dotted.split('.'))
+
+
+def _helper_offences(tree: ast.Module, fixtures: frozenset[str]) -> Iterator[Offence]:
+    """Each import of a source-text helper and each request for a served-script fixture."""
+    for node in ast.walk(tree):
+        match node:
+            case ast.ImportFrom(module=module, names=aliases, level=level):
+                source = '.' * level + (module or '')
+                if module is not None and _is_helper_module(module):
+                    names = [a.name for a in aliases if a.name not in HTML_STRUCTURE_HELPERS]
+                else:
+                    names = [a.name for a in aliases if a.name in SOURCE_TEXT_HELPER_MODULES]
+                if names:
+                    yield Offence(node.lineno, Clause.HELPER, f'imports {", ".join(names)} from {source}')
+            case ast.Import(names=aliases):
+                for alias in aliases:
+                    if _is_helper_module(alias.name):
+                        yield Offence(node.lineno, Clause.HELPER, f'imports {alias.name}')
+            case ast.arg(arg=name) if name in fixtures:
+                yield Offence(node.lineno, Clause.HELPER, f'requests the served-script fixture {name}')
+            case ast.Constant(value=str() as value) if value in fixtures:
+                yield Offence(node.lineno, Clause.HELPER, f'names the served-script fixture {value}')
+
+
+def offences(source: str, *, fixtures: frozenset[str]) -> tuple[Offence, ...]:
+    """Every site in *source* that names a source-text helper or reads a frontend script.
+
+    *fixtures* are the served-script fixture names (:func:`served_script_fixtures`).
+
+    Raises:
+        SyntaxError: *source* does not parse.
+    """
+    tree = ast.parse(source)
+    found = [*_helper_offences(tree, fixtures), *(offence for offence, _ in _read_offences(tree))]
+    return tuple(sorted(found, key=lambda o: (o.line, o.clause.name, o.detail)))
+
+
+def served_script_fixtures(conftest_source: str) -> frozenset[str]:
+    """The top-level functions of a conftest whose body reads a frontend script's text."""
+    return frozenset(
+        function
+        for _, function in _read_offences(ast.parse(conftest_source))
+        if function is not None
+    )
+
+
+_REDUX ="REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
 _FIXTURES = frozenset({'app_jsx_body'})
 
 
