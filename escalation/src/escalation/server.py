@@ -89,6 +89,7 @@ from escalation.filing import (
     FilingPolicy,
     Fingerprint,
     SentinelSubject,
+    Suppressed,
     TerminalTask,
     Unpersisted,
     subject_for,
@@ -3574,33 +3575,72 @@ def create_server(
         }
 
     async def _create_l2(ctx: PromoteGateInput, framing: _L2Framing) -> dict[str, Any]:
-        """Mint a fresh L2 over the joining members.
+        """Mint a fresh L2 over the joining members, through the filing door's promotion policy.
 
         A create must land on some severity, so an underivable set fails safe UP to
         ``'blocking'`` (task 3976). Task 3550: unstamped by design, since level 2 pins
-        through QUEUE_HANDOFF whoever filed it.
+        through QUEUE_HANDOFF whoever filed it; ``FilingPolicy.promoted_l2()`` looks up
+        no claimant and auto-resolves no terminal subject.
+
+        The door's root-cause lock makes the find -> write atomic across processes:
+        when another process minted a pending L2 for the same canonical root cause
+        after this tool's read, the filing is ``Suppressed`` and the members fold
+        into that L2 (an ``'updated'`` response).  Should that L2 also leave the
+        queue before the fold lands, the create runs once more.
         """
-        esc_id = await asyncio.to_thread(queue.make_id, ctx.task_id)
-        esc = Escalation(
-            id=esc_id,
-            task_id=ctx.task_id,
-            agent_role=framing.agent_role,
-            severity=_explicit_or_derived(ctx) or 'blocking',
-            category=framing.category,
-            summary=framing.summary,
-            detail=framing.evidence,
-            level=2,
-            members=list(ctx.joining),
-            root_cause=framing.root_cause.strip(),
-            options=list(framing.options),
-        )
-        queue.submit(esc)
+        try:
+            draft = EscalationDraft(
+                subject=subject_for(ctx.task_id),
+                agent_role=framing.agent_role,
+                severity=_explicit_or_derived(ctx) or 'blocking',
+                category=framing.category,
+                summary=framing.summary,
+                detail=framing.evidence,
+                members=tuple(ctx.joining),
+                root_cause=framing.root_cause.strip(),
+                options=framing.options,
+            )
+        except ValueError as exc:
+            return {'error': str(exc)}
+        lost: list[str] = []
+        while len(lost) < 2:
+            outcome = await system_filer.file(draft, FilingPolicy.promoted_l2())
+            if isinstance(outcome, Filed | Unpersisted):
+                return {
+                    'id': outcome.id,
+                    'status': 'created',
+                    'members': list(draft.members),
+                    'severity': str(draft.severity),
+                    **_already_clustered_fact(ctx),
+                }
+            if isinstance(outcome, Contained):
+                return {
+                    'error': (
+                        f'promote_to_l2 for task_id={ctx.task_id!r} was contained as an '
+                        f'eval-lane artifact ({outcome.reason}): {outcome.id} was written '
+                        'resolved close_only, so no production L2 exists for it'
+                    ),
+                    'code': 'eval_lane_contained',
+                }
+            if not isinstance(outcome, Suppressed):
+                raise RuntimeError(
+                    f'promote_to_l2 create for task_id={ctx.task_id!r} returned {outcome!r}, '
+                    'which FilingPolicy.promoted_l2() never produces'
+                )
+            if (folded := await _fold_into_l2(outcome.open_id, ctx, framing)) is not None:
+                return folded
+            logger.warning(
+                'promote_to_l2: pending L2 %s for root_cause=%r left the queue before '
+                'the fold landed (race); creating once more',
+                outcome.open_id, framing.root_cause,
+            )
+            lost.append(outcome.open_id)
         return {
-            'id': esc.id,
-            'status': 'created',
-            'members': esc.members,
-            'severity': esc.severity,
-            **_already_clustered_fact(ctx),
+            'error': (
+                f'promote_to_l2 for root_cause={framing.root_cause!r}: the pending L2s '
+                f'{lost[0]} and {lost[1]} each left the queue before this promote could '
+                'fold into them; nothing was written. Re-issue the promote.'
+            ),
         }
 
     @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
@@ -3663,15 +3703,18 @@ def create_server(
         **Members stay at L1**: the member L1 escalations are referenced but
         NOT promoted; they remain pending at L1 until the L2 is resolved.
 
-        **Bypasses chokepoint**: this tool calls ``queue.submit()`` directly
-        (create path) or ``queue.add_members_to_l2()`` (update path).  The
-        terminal-task auto-resolve gate and severity→level=2 gate in
-        ``escalation/filing.py::EscalationFiler`` are intentionally bypassed — L2 is set
-        explicitly by this tool.  Because that severity→level gate is bypassed
-        by design, nothing else reconciles an L2's severity with the records it
-        clusters; the inherited default below is what does it.  The one
-        filing-provenance gate this tool does honour is the eval-lane refusal
-        below.
+        **Promotion policy**: the create files through the filing door
+        (``escalation/filing.py::EscalationFiler``) under
+        ``FilingPolicy.promoted_l2()``: level 2 by promotion whatever the
+        severity, no agent-role severity downgrade, no claimant lookup, no
+        terminal-task auto-resolve, and dedup on the canonical root cause under
+        the door's root-cause lock, so two processes promoting one new root
+        cause leave one L2 (the second folds into it).  The update path calls
+        ``queue.add_members_to_l2()``.  Because the level comes from promotion
+        rather than from the severity, nothing else reconciles an L2's severity
+        with the records it clusters; the inherited default below is what does
+        it.  The caller gates, the eval-lane refusal among them, still run
+        before any of this.
 
         **Identity gate** (PRD task-status-authority C8/D7): the create side
         is gated by ``escalation.authority.PROMOTE_ALLOWED`` — a connection
@@ -3713,8 +3756,11 @@ def create_server(
         Parameters
         ----------
         task_id:
-            Passed to ``queue.make_id()`` for id generation.  Typically the
-            first member L1's task id.
+            The new L2's subject, parsed by ``escalation.filing.subject_for``
+            (a registered Sentinel value, else a store task id); the filer
+            mints the record id from it.  Typically the first member L1's task
+            id.  An unregistered dunder-shaped id returns ``{'error': ...}``
+            and mints nothing.
         agent_role:
             Caller identity, e.g. ``'escalation-watcher-auto'``.
         member_ids:
@@ -3851,7 +3897,7 @@ def create_server(
              'next_action': <close the members at L1, or re-issue with an
                              explicit severity>}
 
-        Error::
+        Error (including a draft refusal, e.g. an empty *summary*)::
 
             {'error': '<reason>'}
 

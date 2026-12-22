@@ -326,3 +326,21 @@ class TestPromoteToL2Create:
         assert named in response['error']
         assert _pending_l2(queue) == []
         assert sorted(p.name for p in queue.queue_dir.rglob('esc-*.json')) == before
+
+
+async def test_a_create_that_loses_two_folds_is_an_error_naming_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """The door keeps finding a pending L2 that leaves the queue before the fold lands, twice."""
+    queue = EscalationQueue(tmp_path / 'esc')
+    server = _server(queue)
+    stale = iter(['esc-lost-1', 'esc-lost-2', 'esc-lost-3'])
+    monkeypatch.setattr(queue, 'find_pending_l2_by_root_cause', lambda rc: next(stale))
+    monkeypatch.setattr(queue, 'add_members_to_l2', lambda esc_id, ids, **kwargs: None)
+
+    response = await call_promote(server, **{**_PROMOTE, 'member_ids': ['esc-l1-1']})
+
+    assert 'error' in response, response
+    # The tool's own read saw esc-lost-1; the door's two locked re-checks saw the next two.
+    assert 'esc-lost-2' in response['error'] and 'esc-lost-3' in response['error']
+    assert queue.get_pending() == []

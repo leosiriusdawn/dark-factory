@@ -2537,9 +2537,15 @@ class TestPromoteToL2Dedup:
         server = create_server(queue)
 
         # Simulate the race via monkeypatching:
-        # find_pending_l2_by_root_cause returns a stale id,
-        # but add_members_to_l2 returns None (archived between calls).
-        monkeypatch.setattr(queue, 'find_pending_l2_by_root_cause', lambda rc: 'esc-stale-id')
+        # find_pending_l2_by_root_cause returns a stale id to the tool's read,
+        # but add_members_to_l2 returns None (archived between calls).  Only the
+        # FIRST lookup is stale: the filing door re-runs the lookup under its
+        # root-cause lock, and by then the archived L2 is really gone.
+        real_find = queue.find_pending_l2_by_root_cause
+        stale = iter(['esc-stale-id'])
+        monkeypatch.setattr(
+            queue, 'find_pending_l2_by_root_cause', lambda rc: next(stale, None) or real_find(rc),
+        )
         # **kwargs so the stub tolerates the keyword-only severity_floor the real
         # method now takes (task 3976) — this test is about the None return.
         monkeypatch.setattr(
