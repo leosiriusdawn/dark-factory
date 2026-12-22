@@ -44,6 +44,7 @@ from shared.followup_items import (
     task_items,
     with_derived_bundle_keys,
 )
+from shared.gate_declaration import gate_declaration
 from shared.git_async import run_git
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
@@ -326,12 +327,9 @@ _T = TypeVar('_T')
 # and ``shared/src/shared/pure_gate_provenance.py::pure_gate_stamped`` (via the
 # curator's route_deterministic fallback), which between them set every key below.
 #
-# NOT a reader-coupling: ``TaskInterceptor._is_gate_metadata`` (task 3446)
-# does NOT consult this constant — its gate predicate is deliberately
-# narrower than this tuple and hardcodes its three keys inline, and
-# 'task_kind' is intentionally excluded from that predicate. The sole
-# consumer of this constant is the combine-guard refusal WARNING below,
-# which uses it to build the `declared` dict named in the log line.
+# These are the keys the combine-guard refusal WARNING quotes (its `declared`
+# dict). The gate decision itself is
+# ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``.
 _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always_escalates')
 
 class JournalledRefusal(Protocol):
@@ -1158,14 +1156,15 @@ class TaskInterceptor:
             before.get('metadata') if isinstance(before, dict) else None,
             source='TaskInterceptor._consolidation_closure_error',
         )
-        if not meta or meta.get('operational_mode') != 'gate':
+        if meta is None or not gate_declaration(meta).is_curator_gate:
             return None
         block = meta.get(GATE_METADATA_KEY)
         if not isinstance(block, dict):
-            # Task 4808, the SECOND gap. `operational_mode == 'gate'` is a
-            # GENERIC human-gate marker, so a block-less gate cannot be
-            # refused — that would brick the 123 measured gates that
-            # legitimately carry no block. But a gate that hand-rolled its own
+            # Task 4808, the SECOND gap. A curator gate
+            # (`GateDeclaration.is_curator_gate`) is not necessarily a
+            # consolidation gate, so a block-less one cannot be refused — that
+            # would brick the measured gates that legitimately carry no block.
+            # But a gate that hand-rolled its own
             # member list under `memory_ids`/`related_memory_ids` is very
             # likely a consolidation gate the seam simply cannot see, so it is
             # FLAGGED rather than silently skipped. See
@@ -2339,9 +2338,10 @@ class TaskInterceptor:
             # `before` snapshot already fetched rather than re-reading.
             #
             # Unconditional when wired AND marked, but dormant by construction
-            # otherwise: it only fires for a task carrying operational_mode ==
-            # 'gate' AND the x_recon_consolidation_gate block, which only gates
-            # filed by build_consolidation_gate_task carry. No task on the
+            # otherwise: it only fires for a curator gate
+            # (GateDeclaration.is_curator_gate) carrying the
+            # x_recon_consolidation_gate block, which only gates filed by
+            # build_consolidation_gate_task carry. No task on the
             # current corpus can regress, so there is nothing a warn-mode soak
             # could learn — and a default-off flag would ship the machinery and
             # none of the protection (PRD delta point 2).
@@ -4191,7 +4191,8 @@ class TaskInterceptor:
         token so the refusal rate is countable.
 
         A third abort condition joins those two: *candidate_metadata*
-        declaring an escalation gate while the live target does not. Apart
+        declaring a human gate (``GateDeclaration.is_human_gate``) while the
+        live target does not. Apart
         from its follow-up items, the candidate's own metadata is never
         written anywhere by this path, so
         such a combine would silently strip a human decision gate — the
@@ -4380,16 +4381,14 @@ class TaskInterceptor:
         # help diagnose. Guard ORDER is what keeps those populations apart:
         # fingerprint runs before eligibility, so a mis-targeted decision
         # exits above and never lands in the audited count.
-        if self._is_gate_metadata(candidate_metadata) and not self._is_gate_metadata(
-            target_metadata
+        if (
+            gate_declaration(candidate_meta).is_human_gate
+            and not gate_declaration(target_meta).is_human_gate
         ):
             declared = {k: candidate_meta[k] for k in _GATE_MARKER_KEYS if k in candidate_meta}
-            # _is_gate_metadata answers False both when the target genuinely
-            # has no gate AND when its metadata blob is unparseable/corrupt
-            # (permissive-on-parse-failure by design). Distinguish the two in
-            # the log text: `target_meta`, parsed above from the SAME
-            # `target_metadata` this condition consulted, is None exactly for
-            # the unreadable blob. The refuse-and-degrade decision itself is
+            # The rule reads an unreadable target (`target_meta is None`) as not
+            # a gate, the same answer as a genuinely ungated one. Distinguish the
+            # two in the log text only; the refuse-and-degrade decision is
             # unchanged either way.
             if target_meta is None:
                 target_reason = 'the target metadata could not be read (corrupt/unparseable)'
@@ -4609,34 +4608,6 @@ class TaskInterceptor:
             lock = asyncio.Lock()
             self._curator_locks[project_id] = lock
         return lock
-
-    @staticmethod
-    def _is_gate_metadata(metadata: Any) -> bool:
-        """True when *metadata* declares an escalation gate (task 3446).
-
-        Normalises through ``metadata_dict.py::extract_metadata_dict`` so a JSON-string
-        blob, a dict, and ``None`` are all handled by the one shared shape
-        policy — never a hand-rolled ``json.loads``. Unparseable or non-dict
-        metadata answers False (ungated): the shape WARNING is already emitted
-        by the helper, and the permissive answer keeps a malformed blob from
-        turning into a hard failure of the combine path.
-
-        The test is VALUE-sensitive, mirroring
-        :mod:`deterministic_task_guard`'s own strictness — it uses
-        ``always_escalates is True`` precisely so non-bool truthy values
-        (``'false'``, ``1``) do NOT satisfy the gate, since ``bool('false')``
-        is True and would silently accept the opposite of the caller's
-        intent. Reading the same keys loosely here would let a task the guard
-        considers ungated be treated as gated (and vice versa).
-        """
-        meta = extract_metadata_dict(metadata, source='TaskInterceptor._is_gate_metadata')
-        if not meta:
-            return False
-        return (
-            meta.get('always_escalates') is True
-            or meta.get('operational_mode') == 'gate'
-            or meta.get('execution_class') == 'operational'
-        )
 
     @staticmethod
     def _inject_routing_override(metadata: Any, reason: str) -> dict:

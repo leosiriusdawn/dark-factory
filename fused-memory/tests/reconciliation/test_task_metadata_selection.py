@@ -34,10 +34,18 @@ _ROWS_WITHOUT_DICT_METADATA: tuple[object, ...] = (
     {'id': 4},
 )
 
+#: A stored curator gate: GateDeclaration.is_human_gate and
+#: carries_curator_resolution_mode both hold, so BOTH selectors match it.
+_CURATOR_GATE: dict[str, Any] = {
+    'task_kind': 'deterministic',
+    'always_escalates': True,
+    'operational_mode': 'gate',
+}
+
 #: Skipped after the predicate matches: the id is ``None`` or absent.
 _GATE_ROWS_WITHOUT_ID: tuple[object, ...] = (
-    {'id': None, 'metadata': {'operational_mode': 'gate'}},
-    {'metadata': {'operational_mode': 'gate'}},
+    {'id': None, 'metadata': dict(_CURATOR_GATE)},
+    {'metadata': dict(_CURATOR_GATE)},
 )
 
 
@@ -134,15 +142,15 @@ class TestGateSelectorsShareTheTraversal:
     ):
         """Malformed shapes contribute nothing; int and str ids collapse; the result is sorted.
 
-        Every well-formed row carries ``operational_mode == 'gate'``, which
-        BOTH predicates match, so the two selectors must return the same ids.
+        Every well-formed row is a stored curator gate, which BOTH predicates
+        match, so the two selectors must return the same ids.
         """
         result = selector([
             *_ROWS_WITHOUT_DICT_METADATA,
             *_GATE_ROWS_WITHOUT_ID,
-            {'id': 5563, 'metadata': {'operational_mode': 'gate'}},
-            {'id': '5561', 'metadata': {'operational_mode': 'gate'}},
-            {'id': 5561, 'metadata': {'operational_mode': 'gate'}},
+            {'id': 5563, 'metadata': dict(_CURATOR_GATE)},
+            {'id': '5561', 'metadata': dict(_CURATOR_GATE)},
+            {'id': 5561, 'metadata': dict(_CURATOR_GATE)},
         ])
 
         assert result == ['5561', '5563'], (

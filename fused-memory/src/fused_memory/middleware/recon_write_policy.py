@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
+from shared.gate_declaration import gate_declaration
 from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
@@ -81,7 +82,6 @@ from fused_memory.services.live_workflow_detector import (
     corroboration_verdict,
     external_dependency_ids,
     is_corroboration_gated,
-    is_pure_gate_metadata,
     is_unclaimed_awaiting_dependency,
     is_workflow_live_for_task,
     read_corroboration_inputs,
@@ -475,15 +475,15 @@ async def check(
       tests/test_recon_write_policy.py, including the differential
       worktree case, so the argument fails loudly if a detector rule
       changes underneath it.
-    * ``pure_gate`` — :func:`is_pure_gate_metadata`, carrying task 3751's
-      rule 5 (pending + deterministic + pure gate). This is the ONLY
-      behavior change task 3751 makes at this gate. A pure gate
-      (``always_escalates`` truthy, no ``before_done``) never acquires a
-      worktree or branch, so the bare lock is never evidence for it; a
-      pending deterministic task WITH ``before_done`` keeps the signal
-      because it may be mid-deploy inside ``DeterministicRunner``. See
-      :func:`is_pure_gate_metadata` for the residual escalate-then-block
-      write window this accepts.
+    * ``pure_gate`` — ``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``,
+      carrying task 3751's rule 5 (pending + deterministic + pure gate).
+      This is the ONLY behavior change task 3751 makes at this gate. A pure
+      gate never acquires a worktree or branch, so the bare lock is never
+      evidence for it; a pending deterministic task WITH ``before_done``
+      keeps the signal because it may be mid-deploy inside
+      ``DeterministicRunner``. See the
+      ``services/live_workflow_detector.py`` module docstring for the
+      residual escalate-then-block write window this accepts.
 
     ``task_snapshot`` (task 2964) is the caller's FULL task dict, from which
     :func:`_corroboration_verdict` derives the detector's ``corroborated``
@@ -602,7 +602,7 @@ async def check(
             project_root,
             status=live_status,
             task_kind=parsed_metadata.get('task_kind'),
-            pure_gate=is_pure_gate_metadata(parsed_metadata),
+            pure_gate=gate_declaration(parsed_metadata).is_pure_human_gate,
             unclaimed_awaiting_dependency=(
                 _rule_6_applies_to_target(target_status)
                 and is_unclaimed_awaiting_dependency(task_snapshot, dependency_statuses)

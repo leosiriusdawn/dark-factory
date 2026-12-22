@@ -95,9 +95,13 @@ def _gate_blob(observed=None, members_override=None):
         }
     if members_override:
         block.update(members_override)
+    # The stored curator-gate shape build_consolidation_gate_task writes: the
+    # interceptor seam is armed by GateDeclaration.is_curator_gate.
     return {
         'execution_class': 'operational',
         'operational_mode': 'gate',
+        'task_kind': 'deterministic',
+        'always_escalates': True,
         GATE_METADATA_KEY: block,
     }
 

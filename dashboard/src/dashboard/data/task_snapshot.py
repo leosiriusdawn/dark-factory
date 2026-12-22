@@ -56,6 +56,7 @@ from typing import Any, Generic, TypeVar
 
 import httpx
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+from shared.gate_declaration import GATE_DECLARATION_METADATA_KEYS
 from shared.process_identity import Liveness
 from shared.streak import KeyedStreaks
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
@@ -226,9 +227,10 @@ ROW_READ_FIELDS: tuple[str, ...] = (
     *SHAPED_ROW_FIELDS,
     *(f'metadata.{key}' for key in (
         'files', 'train', 'external_deps', 'deferral', 'infra_hold',
-        'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
+        'milestone', 'milestone_deps_satisfied_at',
         'pending_since', 'pending_since_backfilled', 'source', FOLLOWUP_HOLDER_METADATA_KEY,
         *LINEAGE_METADATA_KEYS,
+        *GATE_DECLARATION_METADATA_KEYS,
     )),
 )
 """The wire fields every dashboard row read asks ``get_tasks`` for:

@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import StrEnum
 
+from shared.gate_declaration import gate_declaration
+
 __all__ = ['PURE_GATE_FROM_KEY', 'PureGateTrigger', 'is_pure_gate_shape', 'pure_gate_stamped']
 
 PURE_GATE_FROM_KEY = 'pure_gate_from'
@@ -29,12 +31,8 @@ class PureGateTrigger(StrEnum):
 
 
 def is_pure_gate_shape(metadata: Mapping[str, object]) -> bool:
-    """True iff metadata is deterministic, always escalates, and carries no before_done."""
-    return (
-        metadata.get('task_kind') == 'deterministic'
-        and metadata.get('always_escalates') is True
-        and not metadata.get('before_done')
-    )
+    """:attr:`shared.gate_declaration.GateDeclaration.is_pure_human_gate` of *metadata*."""
+    return gate_declaration(metadata).is_pure_human_gate
 
 
 def pure_gate_stamped(metadata: Mapping[str, object], trigger: PureGateTrigger) -> dict[str, object]:

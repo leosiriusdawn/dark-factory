@@ -266,6 +266,25 @@ class TestSeamDormancy:
         assert scroll.calls == []
 
     @pytest.mark.asyncio
+    async def test_dormant_for_a_block_carrying_task_that_is_not_a_curator_gate(
+        self, interceptor, taskmaster,
+    ):
+        """The mode and the block alone do not arm the seam: GateDeclaration.is_curator_gate does."""
+        metadata = _gate_metadata(task_kind='normal')
+        del metadata['always_escalates']
+        taskmaster.get_task.return_value = {
+            'id': '9001',
+            'status': 'pending',
+            'metadata': metadata,
+        }
+        scroll = _scroll(_MALFORMED)
+        interceptor.set_consolidation_scroll(scroll)
+        result = await _set_done(interceptor)
+        assert result.get('error') is None
+        assert taskmaster.set_task_status.await_count == 1
+        assert scroll.calls == []
+
+    @pytest.mark.asyncio
     async def test_dormant_for_a_non_done_transition(self, interceptor, taskmaster):
         scroll = _scroll(_MALFORMED)
         interceptor.set_consolidation_scroll(scroll)
@@ -824,20 +843,19 @@ class TestClosureCollaboratorWiring:
 
 
 class TestSeamFlagsABlockLessGate:
-    """The seam FLAGS a block-less gate carrying a hand-rolled member
+    """The seam FLAGS a block-less curator gate carrying a hand-rolled member
     enumeration; it does NOT refuse.
 
-    `operational_mode == 'gate'` is a generic human-gate marker
-    (`curator_gate_resolution_sweep.py::extract_open_gate_task_ids` selects on
-    exactly that value across all 127 gates), so refusing would brick the 123
-    that legitimately carry no block. One WARNING converts a silent dormancy
-    into a visible one at zero brick risk.
+    A curator gate (`GateDeclaration.is_curator_gate`) is not necessarily a
+    consolidation gate, so refusing would brick the measured gates that
+    legitimately carry no block. One WARNING converts a silent dormancy into a
+    visible one at zero brick risk.
     """
 
     @staticmethod
     def _blockless(**extra):
-        meta = {'execution_class': 'operational', 'operational_mode': 'gate'}
-        meta.update(extra)
+        meta = _gate_metadata(**extra)
+        del meta[GATE_METADATA_KEY]
         return {'id': '9001', 'status': 'pending', 'metadata': meta}
 
     @pytest.mark.asyncio

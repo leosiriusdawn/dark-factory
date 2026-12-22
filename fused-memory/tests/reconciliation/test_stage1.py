@@ -4255,12 +4255,21 @@ class TestMemoryConsolidatorGateBacklogWiring:
 
 
 def _open_gate_task(tid, *, title: str | None = None) -> dict:
-    """A blocked human-curator gate task (operational_mode == 'gate')."""
+    """A blocked human-curator gate task in its stored shape.
+
+    ``operational_mode == 'gate'`` puts it in the curator sweep's population;
+    the deterministic markers make it a human gate for the phrasing wiring
+    (``shared/src/shared/gate_declaration.py::GateDeclaration``).
+    """
     return {
         'id': tid,
         'status': 'blocked',
         'title': title or f'Gate task {tid}',
-        'metadata': {'operational_mode': 'gate'},
+        'metadata': {
+            'operational_mode': 'gate',
+            'task_kind': 'deterministic',
+            'always_escalates': True,
+        },
     }
 
 
@@ -5287,18 +5296,22 @@ class TestAccountedClusterGrowthWiring:
 
 
 def _always_escalates_task(tid) -> dict:
-    """A blocked human gate carrying ONLY metadata.always_escalates.
+    """A blocked human gate whose ``operational_mode`` is not ``'gate'``.
 
     The population ``curator_gate_resolution_sweep.extract_open_gate_task_ids``
-    provably misses (it filters on ``operational_mode`` alone) — produced when
-    the operational-routing coercion turns a task into a pure human gate while
-    leaving ``operational_mode='llm'`` in place.
+    provably misses (it reads ``carries_curator_resolution_mode`` alone) —
+    produced when the operational-routing coercion turns a task into a pure
+    human gate while leaving ``operational_mode='llm'`` in place.
     """
     return {
         'id': tid,
         'status': 'blocked',
         'title': f'Gate task {tid}',
-        'metadata': {'always_escalates': True},
+        'metadata': {
+            'task_kind': 'deterministic',
+            'always_escalates': True,
+            'operational_mode': 'llm',
+        },
     }
 
 
