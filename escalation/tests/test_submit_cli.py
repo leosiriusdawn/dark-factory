@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 from _external_submit_producers import EXTERNAL_SUBMIT_PRODUCERS, ExternalSubmitProducer
+from _submit_callers import record_submit_callers
 
 from escalation import submit
+from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES
 from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -58,7 +60,48 @@ class TestSubmitCli:
             f'Expected sentinel role starting with orchestrator-, got {esc.agent_role!r}'
         )
 
-    def test_submit_rejects_non_sentinel_agent_role(self, tmp_path: Path):
+    def test_submit_main_files_through_the_filing_door(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Row 11: the CLI's one write is the filer's, not a direct queue.submit."""
+        callers = record_submit_callers(monkeypatch)
+
+        rc = submit.main([
+            'submit',
+            '--queue-dir', str(tmp_path),
+            '--task', '4242',
+            '--severity', 'urgent',
+            '--category', 'infra_issue',
+            '--summary', 'self-restart OnFailure',
+        ])
+
+        assert rc == 0
+        assert callers == ['escalation.filing']
+        [esc] = EscalationQueue(tmp_path).get_pending()
+        assert (esc.level, esc.severity, esc.summary) == (2, 'urgent', 'self-restart OnFailure')
+        assert esc.filing_claimant_run_id is None
+
+    @pytest.mark.parametrize(
+        ('flag', 'value'),
+        [('--category', 'no_such_category'), ('--task', '__no_such_sentinel__')],
+    )
+    def test_a_draft_refusal_exits_2_before_any_write(
+        self, tmp_path: Path, capsys, flag: str, value: str,
+    ):
+        """An unregistered category or dunder task id is refused at the argument boundary."""
+        args = {
+            '--queue-dir': str(tmp_path), '--task': '5', '--severity': 'critical',
+            '--category': 'infra_issue', '--summary': 's',
+        } | {flag: value}
+        with pytest.raises(SystemExit) as exc:
+            submit.main(['submit', *(token for pair in args.items() for token in pair)])
+
+        assert exc.value.code == 2
+        assert repr(value) in capsys.readouterr().err
+        assert EscalationQueue(tmp_path).get_pending() == []
+        assert list(tmp_path.glob('*.json')) == []
+
+    def test_submit_rejects_non_sentinel_agent_role(self, tmp_path: Path, capsys):
         """Non-sentinel --agent-role is rejected before any disk write.
 
         The CLI stamps level=2 directly, bypassing server.py's _chokepoint_or_submit
@@ -79,6 +122,9 @@ class TestSubmitCli:
         assert exc.value.code == 2, (
             f'Expected SystemExit(2) for non-sentinel agent_role, got {exc.value.code}'
         )
+        err = capsys.readouterr().err
+        assert "'some-agent'" in err
+        assert str(HARNESS_SENTINEL_ROLE_PREFIXES) in err
         # Nothing should have been written to the queue
         assert EscalationQueue(tmp_path).get_pending() == [], (
             'No escalation should be written when agent_role is rejected'
