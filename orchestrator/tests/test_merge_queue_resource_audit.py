@@ -1182,7 +1182,7 @@ class TestCheckResourceAudit:
             worker._check_resource_audit(1000.0)
 
         assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 0
-        assert worker._resource_audit_violation_streak == 0
+        assert worker._resource_audit_violations.value(None) == 0
         assert len(fake_eq.submitted) == 0
 
     def test_single_violating_call_warns_and_bumps_streak_without_escalating(
@@ -1202,7 +1202,7 @@ class TestCheckResourceAudit:
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1, f'expected exactly one WARNING, got: {caplog.text}'
         assert 'speculation' in warnings[0].message.lower()
-        assert worker._resource_audit_violation_streak == 1
+        assert worker._resource_audit_violations.value(None) == 1
         assert len(fake_eq.submitted) == 0, 'must not escalate before the streak threshold'
 
     def test_n_consecutive_violations_escalates_exactly_once(
@@ -1220,7 +1220,7 @@ class TestCheckResourceAudit:
         for i in range(1, n + 1):
             worker._check_resource_audit(1000.0 + i)
 
-        assert worker._resource_audit_violation_streak == n
+        assert worker._resource_audit_violations.value(None) == n
         assert len(fake_eq.submitted) == 1, (
             f'expected exactly one escalation after {n} consecutive violating '
             f'heartbeats, got {len(fake_eq.submitted)}'
@@ -1248,13 +1248,56 @@ class TestCheckResourceAudit:
 
         worker._check_resource_audit(1000.0)
         worker._check_resource_audit(1001.0)
-        assert worker._resource_audit_violation_streak == 2
+        assert worker._resource_audit_violations.value(None) == 2
 
         worker._speculation_slot._value += 1  # clear the leak
 
         worker._check_resource_audit(1002.0)
-        assert worker._resource_audit_violation_streak == 0
+        assert worker._resource_audit_violations.value(None) == 0
         assert len(fake_eq.submitted) == 0
+
+    def test_one_l1_per_violation_run_and_a_clean_poll_rearms(
+        self, git_ops: GitOps,
+    ) -> None:
+        """A persisting violation files exactly one L1 over threshold+3
+        polls; one clean poll ends the run, so after the L1 is resolved a new
+        run reaches the escalation predicate again only at the threshold."""
+        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+
+        class _OpensOnSubmit(_FakeEscalationQueue):
+            def submit(self, esc) -> None:
+                super().submit(esc)
+                self.open_it()
+
+            def resolve_all(self) -> None:
+                self._open_l1 = False
+
+        fake_eq = _OpensOnSubmit(open_l1=False)
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(), escalation_queue=fake_eq, speculation_depth=2,
+        )
+        worker.RESOURCE_AUDIT_ESCALATION_STREAK = 3
+        worker._speculation_slot._value -= 1  # forced, PERSISTING permit leak
+
+        t = 1000.0
+        for _ in range(3 + 3):
+            t += 1
+            worker._check_resource_audit(t)
+        assert len(fake_eq.submitted) == 1
+
+        worker._speculation_slot._value += 1  # one clean poll
+        t += 1
+        worker._check_resource_audit(t)
+        fake_eq.resolve_all()
+        worker._speculation_slot._value -= 1  # a new run
+
+        for _ in range(2):
+            t += 1
+            worker._check_resource_audit(t)
+        assert len(fake_eq.submitted) == 1, 'the clean poll must have ended the run'
+        t += 1
+        worker._check_resource_audit(t)
+        assert len(fake_eq.submitted) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1325,7 +1368,7 @@ class TestHeartbeatWiringRunsResourceAuditUnconditionally:
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1, f'expected exactly one resource-audit WARNING, got: {caplog.text}'
         assert 'speculation' in warnings[0].message.lower()
-        assert worker._resource_audit_violation_streak == 1
+        assert worker._resource_audit_violations.value(None) == 1
 
     def test_idle_depth_zero_worker_escalates_after_streak_threshold(
         self, git_ops: GitOps,
@@ -1343,7 +1386,7 @@ class TestHeartbeatWiringRunsResourceAuditUnconditionally:
             result = worker._maybe_log_queue_heartbeat(1000.0 + i)
             assert result is False, 'pipeline stays idle throughout — depth never becomes > 0'
 
-        assert worker._resource_audit_violation_streak == n
+        assert worker._resource_audit_violations.value(None) == n
         assert len(fake_eq.submitted) == 1, (
             f'expected exactly one escalation after {n} consecutive violating heartbeats '
             f'on a depth-0 idle pipeline, got {len(fake_eq.submitted)}'
@@ -1661,7 +1704,7 @@ class TestCheckResourceAuditReclaimBandSuppression:
         )
 
         # The streak is untouched: it keeps counting through the band.
-        assert worker._resource_audit_violation_streak == calls
+        assert worker._resource_audit_violations.value(None) == calls
 
         # ...but nothing pages, even well past the streak threshold.
         assert fake_eq.submitted == [], (
@@ -1718,7 +1761,7 @@ class TestCheckResourceAuditReclaimBandSuppression:
         # Exhaust the streak entirely inside the band — no escalation.
         for i in range(1, n + 1):
             worker._check_resource_audit(self._NOW + i)
-        assert worker._resource_audit_violation_streak == n
+        assert worker._resource_audit_violations.value(None) == n
         assert fake_eq.submitted == []
 
         # One further poll, late enough that the tree has now outlived the
@@ -2354,7 +2397,7 @@ class TestResourceAuditLogCoalescence:
         _mkdir_worktree(git_ops, '_merge-leak', mtime=self._NOW - self._IN_BAND_AGE)
         self._drive(worker, 512)
 
-        assert worker._resource_audit_violation_streak == 512
+        assert worker._resource_audit_violations.value(None) == 512
 
 
 # ---------------------------------------------------------------------------
