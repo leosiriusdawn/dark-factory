@@ -12,15 +12,17 @@ module: it reads harness privates, which the merge-lane ratchet
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
-from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import FakeVerifier, fails
-from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
-from _startup_harness import drain_until_settled, journal_merge_request, rejoin_scene
+from _startup_harness import (
+    journal_merge_request,
+    merged_outcome,
+    recovered_from_journal,
+    rejoin_scene,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -37,18 +39,11 @@ async def test_the_harness_lane_verifies_through_the_injected_verifier(tmp_path:
     h = scene.harness
     main_before = await h.git_ops.get_main_sha()
     await journal_merge_request(h, _TID)
-    [request] = (await h._recover_pending_merges())['requests']
-    worker = h._merge_worker
-    assert worker is not None
+    [request] = await recovered_from_journal(h)
 
-    async with running_merge_worker(worker):
-        outcome = await wait_responsive(
-            asyncio.shield(request.result), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
-            label=f'task {_TID} merge outcome',
-        )
-        await drain_until_settled(h)
-    await drain_until_settled(h)
+    outcome = await merged_outcome(h, request.result, label=f'task {_TID} merge outcome')
 
-    assert outcome.status != 'done'
+    assert (outcome.status, outcome.failure_category) == ('blocked', 'test_failure'), outcome
+    assert 'injected red' in outcome.reason
     assert await h.git_ops.get_main_sha() == main_before
     assert verifier.verified == [_TID]

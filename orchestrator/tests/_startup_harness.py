@@ -17,7 +17,9 @@ from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
+from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
+from _orch_helpers import wait_responsive
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -92,9 +94,7 @@ def merge_lane_harness_factory(
     one call may name its own instead. A later Harness sees the journal and
     runs.db an earlier one left. *merge_verifier* is the verifier each
     Harness's merge lane is built on; by default each Harness gets a fresh
-    passing ``FakeVerifier``, so no lane here runs the real verify. Typed as
-    the fake: naming the lane's ``VerifyPort`` would make this file
-    lane-importing.
+    passing ``FakeVerifier``, so no lane here runs the real verify.
     """
     factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
@@ -265,6 +265,11 @@ async def recover_requests(h: Harness, *requests: SimpleNamespace) -> dict:
         return await h._recover_pending_merges()
 
 
+async def recovered_from_journal(h: Harness) -> list[QueuedRequest]:
+    """Run step 1c0a for real over *h*'s merge journal; the requests it queued."""
+    return (await h._recover_pending_merges())['requests']
+
+
 async def run_startup_steps(h: Harness, *steps: str) -> None:
     """Await *h*'s startup-table steps named *steps* (``STUBBED_STEPS`` names), in that order."""
     attrs = dict(STUBBED_STEPS)
@@ -296,6 +301,24 @@ async def drain_until_settled(h: Harness, *, rounds: int = 10) -> None:
             return
     pending = [task for task in h._background_tasks if not task.done()]
     raise AssertionError(f'background work still pending after {rounds} drains: {pending}')
+
+
+async def merged_outcome(h: Harness, future: asyncio.Future[Any], *, label: str) -> Any:
+    """Run *h*'s real merge worker until *future* resolves, then settle; the outcome.
+
+    *future* is a queued request's outcome future, and *label* names the wait
+    in the message a give-up fails the test with. The background work the
+    outcome scheduled is settled both while the worker runs and after it stops.
+    """
+    worker = h._merge_worker
+    assert worker is not None
+    async with running_merge_worker(worker):
+        outcome = await wait_responsive(
+            asyncio.shield(future), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=label,
+        )
+        await drain_until_settled(h)
+    await drain_until_settled(h)
+    return outcome
 
 
 @dataclasses.dataclass(frozen=True)
