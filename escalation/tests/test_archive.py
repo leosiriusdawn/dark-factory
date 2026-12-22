@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import json
 import logging
@@ -14,10 +15,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from _scan_race_helpers import concurrently_pruned_rmtree
+from _scan_race_helpers import concurrently_pruned_rmtree, pruning_read_text
 from df_pytest_child_env import workspace_child_env
 
 from escalation import archive
+from escalation.landing_index import LandingIndex
+from escalation.models import Escalation
 
 pytestmark = pytest.mark.medium
 
@@ -118,9 +121,9 @@ class TestPruneArchive:
             tmp_path, ['2026-03-01', '2026-03-15', '2026-04-20']
         )
 
-        count = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+        report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
 
-        assert count == 2  # 2026-03-01 and 2026-03-15 removed
+        assert report.dirs_removed == 2  # 2026-03-01 and 2026-03-15 removed
 
     def test_subdir_pruned_concurrently_before_rmtree_is_skipped_not_counted(
         self, tmp_path: Path, caplog
@@ -135,9 +138,9 @@ class TestPruneArchive:
             caplog.at_level(logging.DEBUG, logger='escalation.archive'),
             patch.object(shutil, 'rmtree', concurrently_pruned_rmtree(doomed)),
         ):
-            count = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
 
-        assert count == 1, 'only 2026-03-15 was removed by this call'
+        assert report.dirs_removed == 1, 'only 2026-03-15 was removed by this call'
         assert not doomed.exists()
         assert not (tmp_path / 'archive' / '2026-03-15').exists()
         assert (tmp_path / 'archive' / '2026-04-20').exists()
@@ -171,6 +174,100 @@ class TestPruneArchive:
             archive.prune_archive(tmp_path, retention_days=30, now=self._now())
 
         assert doomed.exists()
+
+
+def _write_record(directory: Path, esc_id: str, task_id: str = '1') -> Escalation:
+    """Write a real, parseable resolved record into *directory* and return it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    esc = Escalation(
+        id=esc_id, task_id=task_id, agent_role='orchestrator', severity='blocking',
+        category='task_failure', summary='Something failed', status='resolved',
+    )
+    (directory / f'{esc_id}.json').write_text(esc.to_json())
+    return esc
+
+
+class TestPruneArchiveTombstones:
+    """prune_archive tombstones what it deletes and reports a frozen PruneReport (task 9177)."""
+
+    def _now(self) -> datetime:
+        return datetime(2026, 4, 23, tzinfo=UTC)
+
+    def test_returns_a_frozen_prune_report(self, tmp_path: Path):
+        old = tmp_path / 'archive' / '2026-03-01'
+        _write_record(old, 'esc-1-1')
+        _write_record(old, 'esc-1-2')
+        _make_dummy_esc_file(old, 'esc-1-3.json')
+
+        report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert report == archive.PruneReport(dirs_removed=1, tombstoned=2, unparseable=1)
+        attr = 'dirs_removed'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(report, attr, 0)
+
+    def test_unparseable_record_gets_an_id_only_tombstone(self, tmp_path: Path, caplog):
+        old = tmp_path / 'archive' / '2026-03-01'
+        placeholder = _make_dummy_esc_file(old)
+
+        with caplog.at_level(logging.WARNING, logger='escalation.archive'):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert (report.dirs_removed, report.tombstoned, report.unparseable) == (1, 0, 1)
+        warnings = [r for r in caplog.records if r.name == 'escalation.archive' and r.levelno == logging.WARNING]
+        assert any(str(placeholder) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+        lines = (tmp_path / 'by-task' / 'u-esc-1-1.jsonl').read_text().splitlines()
+        assert len(lines) == 1
+        payload = json.loads(lines[0])
+        payload.pop('kind')
+        assert payload == {'id': 'esc-1-1', 'pruned_at': self._now().isoformat()}
+
+    def test_a_failed_tombstone_append_keeps_the_dir(self, tmp_path: Path, caplog):
+        old = tmp_path / 'archive' / '2026-03-01'
+        _write_record(old, 'esc-1-1')
+        older = tmp_path / 'archive' / '2026-02-01'
+        _write_record(older, 'esc-2-1', task_id='2')
+        original = LandingIndex.append_tombstones
+
+        def failing(self: LandingIndex, tombstones: Any) -> None:
+            tombstones = list(tombstones)
+            if any(t.id == 'esc-1-1' for t in tombstones):
+                raise OSError(28, 'No space left on device')
+            original(self, tombstones)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.archive'),
+            patch.object(LandingIndex, 'append_tombstones', failing),
+        ):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert old.exists() and (old / 'esc-1-1.json').exists()
+        assert not older.exists()
+        assert (report.dirs_removed, report.tombstoned) == (1, 1)
+        warnings = [r for r in caplog.records if r.name == 'escalation.archive' and r.levelno == logging.WARNING]
+        assert any(str(old) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
+    def test_a_record_pruned_concurrently_before_its_parse_is_skipped(self, tmp_path: Path):
+        old = tmp_path / 'archive' / '2026-03-01'
+        doomed = _write_record(old, 'esc-1-1')
+        _write_record(old, 'esc-1-2')
+
+        with patch.object(Path, 'read_text', pruning_read_text(old / f'{doomed.id}.json')):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert report.dirs_removed == 0, 'the concurrent prune removed the dir, not this call'
+
+    def test_a_dir_pruned_concurrently_before_rmtree_is_not_counted(self, tmp_path: Path):
+        old = tmp_path / 'archive' / '2026-03-01'
+        _write_record(old, 'esc-1-1')
+
+        with patch.object(shutil, 'rmtree', concurrently_pruned_rmtree(old)):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert report == archive.PruneReport(dirs_removed=0, tombstoned=0, unparseable=0)
 
 
 class TestArchiveCli:
