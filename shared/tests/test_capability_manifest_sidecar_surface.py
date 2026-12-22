@@ -91,7 +91,9 @@ class TestPrdFamilyPathRule:
         ],
     )
     def test_the_rule_recovers_the_sidecar(self, sidecar):
-        assert sidecar_path(prd_key_for_sidecar(sidecar)) == sidecar
+        prd_key = prd_key_for_sidecar(sidecar)
+        assert prd_key is not None
+        assert sidecar_path(prd_key) == sidecar
 
     def test_the_inverse_names_the_md_prd_key(self):
         assert prd_key_for_sidecar('plans/x-prd.capability-manifest.yaml') == 'plans/x-prd.md'
