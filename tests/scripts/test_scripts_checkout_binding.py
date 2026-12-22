@@ -933,6 +933,10 @@ _SUBDIR_CLIS = (
     'legibility/sampling',
     'legibility/session_ledger',
     'legibility/similarity',
+    'sitting/apply',
+    'sitting/nightly_prepare',
+    'sitting/prepare_sitting',
+    'sitting/return_brief',
 )
 
 
