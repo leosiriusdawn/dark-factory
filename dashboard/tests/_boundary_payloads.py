@@ -66,7 +66,7 @@ from shared.testing_fake_clock import FakeClock
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus, task_lineage
+from dashboard.data import task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -76,7 +76,13 @@ from dashboard.data.quality_snapshots import BASELINE_HOME
 from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
-from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
 from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
@@ -175,7 +181,7 @@ CHECK_OWNER: DeliveredCheckOwner = {
 }
 """The delivered_check_owner of the one dependency_capability record the check-owner scenario files."""
 
-CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': escalation_corpus.CORPUS_TTL_SECONDS, 'b': 3600.0}
+CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': ESCALATION_CORPUS_POLICY.resolve_ttl(), 'b': 3600.0}
 """Each corpus generation's TTL; the counts must not depend on it."""
 
 MEMORY_OPS: tuple[tuple[str, str], ...] = (
@@ -623,11 +629,14 @@ def _corpus_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         _file_escalations(app.state.config)
         for hours, (generation, ttl) in enumerate(CORPUS_TTL_GENERATIONS.items()):
             at = T0 + timedelta(hours=hours)
+            policy = CachePolicy(ttl_seconds=ttl)
+            install_caches(CacheRegistry.build({
+                'task_snapshot': caches().task_snapshot.policy,
+                'escalation_corpus': policy,
+                'analytics': policy,
+            }))
             forget_escalation_corpus()
-            with (
-                patch.object(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl),
-                installed_clock(app, fixed_clock(at)),
-            ):
+            with installed_clock(app, fixed_clock(at)):
                 bodies[f'escalations_{generation}'] = _get(client, ESCALATIONS)
                 bodies[f'analytics_{generation}'] = _get(client, ESCALATION_ANALYTICS)
         forget_escalation_corpus()

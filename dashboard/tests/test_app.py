@@ -18,11 +18,18 @@ import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
 from _task_units import measured_unit
+from shared.testing_fake_clock import FakeClock
 
 from dashboard.api.burndown import _BURNDOWN_WINDOWS
 from dashboard.api.window import ServedWindow, parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
 
 # ---------------------------------------------------------------------------
 # parse_window: the served-window record, for both vocabularies
@@ -1459,7 +1466,6 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     "Pending in the live queue" and "open in history" are two views over the
     same walk, so they share its instant, and no TTL can change either number.
     """
-    import dashboard.data.escalation_corpus as escalation_corpus
 
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
@@ -1470,10 +1476,19 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     _write_esc(config.escalations_dir, _esc_record('esc-1-6', status='resolved'))
     client.app.state.config = config
 
+    every_walk_new = FakeClock()
+
+    def a_ttl_later() -> float:
+        every_walk_new.advance(60.0)
+        return every_walk_new()
+
     readings = []
-    for ttl in (escalation_corpus.CORPUS_TTL_SECONDS, 600.0, 0.0):
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl)
-        escalation_corpus._corpus_cache_clear()
+    for ttl, policy in (
+        ('production', ESCALATION_CORPUS_POLICY),
+        ('600 s', CachePolicy(ttl_seconds=600.0)),
+        ('every walk new', CachePolicy(ttl_seconds=60.0, clock=a_ttl_later)),
+    ):
+        install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
         escalations, analytics = _get_both(client, _canned_tasks((11, 'in-progress')))
         queue_pending = escalations['ESCALATIONS']['views']['queue_pending']
         (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
@@ -1590,10 +1605,11 @@ def test_each_root_reads_its_own_cards(client, tmp_path, escalation_caches):
 
 
 def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, monkeypatch,
-                                                              escalation_caches):
+                                                              escalation_caches, fake_clock):
     """A file landing inside the TTL is unseen by BOTH routes until the next walk."""
-    import dashboard.data.escalation_corpus as escalation_corpus
-
+    corpus_ttl = 60.0
+    policy = CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock)
+    install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
     _write_esc(config.escalations_dir, _esc_record('esc-1-1'))
@@ -1615,7 +1631,7 @@ def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, 
         == datetime.fromisoformat(walked['as_of'])
     )
 
-    monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+    fake_clock.advance(corpus_ttl)
     escalations, analytics = _get_both(client, canned)
     assert escalations['ESCALATIONS']['views']['queue_pending']['value'] == 2
     (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
