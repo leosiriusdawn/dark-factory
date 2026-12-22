@@ -323,7 +323,11 @@ class TestScheduledPlanKind:
             assert 'trimmed_exclusions' not in run.to_dict()
 
     def test_an_overflowing_selection_is_trimmed_to_fit(self):
-        from orchestrator.verify_exclusion import COMMAND_HEADROOM_BYTES, MAX_COMMAND_BYTES, LeftOutFiles
+        from orchestrator.verify_exclusion import (
+            COMMAND_HEADROOM_BYTES,
+            MAX_COMMAND_BYTES,
+            LeftOutFiles,
+        )
 
         stem = 'test_' + 'a_very_long_scheduled_test_file_name_' * 2
         seconds = {f'orchestrator/tests/area_{i % 40:02d}/{stem}{i:05d}.py': float(i) for i in range(4000)}
