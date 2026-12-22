@@ -1,0 +1,101 @@
+"""Boundary row 23, consumer side: each fused-memory gate reader answers with the C6 property it names.
+
+The classification table with hard-coded answers is shared/tests/test_gate_declaration.py. Here
+the oracle is the property itself (``shared/src/shared/gate_declaration.py::GateDeclaration``),
+so a consumer that drifts from the rule fails whatever its own copy of a shape says. The shapes
+are defined locally: a test file never imports another test file's fixtures.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from shared.gate_declaration import gate_declaration
+
+from fused_memory.middleware.operational_routing_guard import inject_operational_routing
+from fused_memory.middleware.recurring_gate_guard import find_open_gate, is_gate_submission
+
+_DEPLOY_BEFORE_DONE = {'kind': 'deploy', 'services': ['fused-memory']}
+_SCRIPT_BEFORE_DONE = {'kind': 'script', 'script': 'scripts/check.sh'}
+
+# Row-23 shapes, plus the stored curator-gate shape the consolidation builder writes.
+ROW_23_SHAPES: dict[str, dict[str, Any]] = {
+    'row1-reify-5376-operational-normal-task': {'execution_class': 'operational'},
+    'row2-dark-factory-2963-stray-gate-mode': {'task_kind': 'normal', 'operational_mode': 'gate'},
+    'row3-deterministic-always-escalates': {'task_kind': 'deterministic', 'always_escalates': True},
+    'row4-act-then-ask-before-done': {
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        'before_done': _DEPLOY_BEFORE_DONE,
+    },
+    'row5-decision-submission': {'execution_class': 'decision'},
+    'row6-deterministic-before-done-no-escalation': {
+        'task_kind': 'deterministic',
+        'before_done': _SCRIPT_BEFORE_DONE,
+    },
+    'row7-always-escalates-string-false': {'task_kind': 'deterministic', 'always_escalates': 'false'},
+    'row8-operational-mode-explicit-none': {'task_kind': 'deterministic', 'operational_mode': None},
+    'stored-curator-gate': {
+        'execution_class': 'operational',
+        'operational_mode': 'gate',
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+    },
+}
+
+_SHAPE_PARAMS = pytest.mark.parametrize(
+    'shape', list(ROW_23_SHAPES.values()), ids=list(ROW_23_SHAPES)
+)
+
+
+def _row(metadata: dict[str, Any], *, task_id: str = '5902', status: str = 'pending') -> dict[str, Any]:
+    """A stored task row in the `_row_to_task` wire shape (`id` is a string)."""
+    return {'id': task_id, 'title': 'GATE: task 5879 needs a ruling', 'status': status, 'metadata': metadata}
+
+
+class TestSubmissionClassifier:
+    """recurring_gate_guard.is_gate_submission is the rule read after the submit-time coercion."""
+
+    @_SHAPE_PARAMS
+    def test_a_submission_is_classified_after_inject_operational_routing(self, shape):
+        expected = gate_declaration(inject_operational_routing(dict(shape))).is_human_gate
+
+        assert is_gate_submission(dict(shape)) is expected
+
+    @pytest.mark.parametrize(
+        ('shape_id', 'expected'),
+        [
+            ('row5-decision-submission', True),
+            ('row1-reify-5376-operational-normal-task', True),
+            ('row2-dark-factory-2963-stray-gate-mode', False),
+            ('row3-deterministic-always-escalates', True),
+            ('row6-deterministic-before-done-no-escalation', False),
+        ],
+    )
+    def test_named_submission_answers(self, shape_id, expected):
+        assert is_gate_submission(dict(ROW_23_SHAPES[shape_id])) is expected
+
+
+class TestStoredCarrier:
+    """find_open_gate reads a stored row on its stored shape, never re-coerced."""
+
+    @_SHAPE_PARAMS
+    def test_a_stored_row_is_a_carrier_exactly_when_it_is_a_human_gate(self, shape):
+        hit = find_open_gate([_row({**shape, 'gate_subject': '5879'})], '5879')
+
+        assert (hit is not None) is gate_declaration(shape).is_human_gate
+
+    @pytest.mark.parametrize(
+        ('shape_id', 'expected'),
+        [
+            ('row1-reify-5376-operational-normal-task', False),
+            ('row2-dark-factory-2963-stray-gate-mode', False),
+            ('row3-deterministic-always-escalates', True),
+            ('row4-act-then-ask-before-done', True),
+        ],
+    )
+    def test_named_stored_answers(self, shape_id, expected):
+        hit = find_open_gate([_row({**ROW_23_SHAPES[shape_id], 'gate_subject': '5879'})], '5879')
+
+        assert (hit is not None) is expected
