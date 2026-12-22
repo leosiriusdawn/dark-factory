@@ -374,11 +374,16 @@ def built_items_of(live: Iterable[object]) -> list[RealMergeItem]:
     return [obj for obj in live if isinstance(obj, RealMergeItem)]
 
 
-def event_store_emit(store: EventStore | None) -> EmitPort:
-    """An emit port writing ``merge_lineage_shadow`` rows to *store*; one that drops them when None."""
+def event_store_emit(store: Callable[[], EventStore | None]) -> EmitPort:
+    """An emit port writing ``merge_lineage_shadow`` rows to the event store *store* returns.
+
+    *store* is read at each row, so a store set after the port was made is the
+    one written; a row is dropped while it returns None.
+    """
     def emit(task_id: str | None, data: dict[str, Any]) -> None:
-        if store is not None:
-            store.emit(EventType.merge_lineage_shadow, task_id=task_id, phase='merge', data=data)
+        events = store()
+        if events is not None:
+            events.emit(EventType.merge_lineage_shadow, task_id=task_id, phase='merge', data=data)
     return emit
 
 
@@ -461,6 +466,15 @@ class LineageShadow:
 
     def watch_links(self, entry: InflightEntry) -> None:
         """Run the death check when one of *entry*'s undecided reserved links is decided."""
+        self._guard(ShadowSite.DEATH, None, lambda: self._watch(entry))
+
+    def on_cascade(self, head: InflightEntry, downstream: Sequence[InflightEntry]) -> None:
+        """When the cascade tears down *downstream* behind the failed *head*."""
+        self._guard(ShadowSite.CASCADE, None, lambda: self._cascade(head, downstream))
+
+    # -- comparisons -------------------------------------------------------
+
+    def _watch(self, entry: InflightEntry) -> None:
         plan = entry.chain_plan
         links = () if plan is None else plan.links
         for link in links:
@@ -468,12 +482,6 @@ class LineageShadow:
                 link.result.add_done_callback(
                     lambda _f: self._guard(ShadowSite.DEATH, None, lambda: self._deaths(())),
                 )
-
-    def on_cascade(self, head: InflightEntry, downstream: Sequence[InflightEntry]) -> None:
-        """When the cascade tears down *downstream* behind the failed *head*."""
-        self._guard(ShadowSite.CASCADE, None, lambda: self._cascade(head, downstream))
-
-    # -- comparisons -------------------------------------------------------
 
     def _lineage(
         self, frontier: Sequence[InflightEntry], main_sha: str, pending_dead: Collection[str] = (),
