@@ -401,6 +401,7 @@ from orchestrator.stranded_verified_green import (
     merge_request_marker_is_fresh,
     submit_verified_green_merge_request,
 )
+from orchestrator.streaks import StreakCounter
 from orchestrator.systemd_inspect import (
     _INSPECT_TIMEOUT_SECS,
     _deterministic_deploy_health_verdict,
@@ -2130,8 +2131,9 @@ class Harness:
         # MONOTONIC clock — 'stale' is itself produced by clock skew, so a
         # wall-clock decay would be corrupted by the very failure it detects.
         # None means "no run in progress" (boot, or after a surviving resume
-        # retired one).
-        self._session_resume_fallback_streak: int = 0
+        # retired one). Keyed None; the threshold is caller-owned, read live
+        # from session_resume.fallback_storm_threshold (green tier).
+        self._session_resume_failures = StreakCounter()
         self._last_session_resume_fallback_at: float | None = None
         # The EVIDENCE behind that streak (task ε/3733): the genuine
         # eligible-but-FAILED resumes of the run currently in progress, in
@@ -8635,7 +8637,7 @@ class Harness:
         run being ended, and clearing it would leave the L1 able to report
         only zero.
         """
-        self._session_resume_fallback_streak = 0
+        self._session_resume_failures.clear(None)
         self._last_session_resume_fallback_at = None
         self._eligible_but_failed_resumes.clear()
 
@@ -8665,7 +8667,7 @@ class Harness:
         """
         try:
             self._session_resume_survivals += 1
-            interrupted = self._session_resume_fallback_streak
+            interrupted = self._session_resume_failures.value(None)
             self._retire_session_resume_run()
             if interrupted:
                 # Only when a run was actually in progress: a survival on an
@@ -8728,11 +8730,8 @@ class Harness:
             # The stamp is refreshed ONLY here, by a genuine feeder.
             self._eligible_but_failed_resumes.append(report)
             self._last_session_resume_fallback_at = now
-            self._session_resume_fallback_streak += 1
-            if (
-                self._session_resume_fallback_streak
-                >= self.config.session_resume.fallback_storm_threshold
-            ):
+            count = self._session_resume_failures.bump(None)
+            if count >= self.config.session_resume.fallback_storm_threshold:
                 self._file_session_resume_storm_escalation()
         except Exception:
             logger.warning(
@@ -8761,7 +8760,7 @@ class Harness:
     def _file_session_resume_storm_escalation(self) -> None:
         """File an L1 when eligible-but-FAILED resumes storm (task γ/ε, INV-4).
 
-        Called once ``_session_resume_fallback_streak`` reaches
+        Called on each genuine failure once ``_session_resume_failures`` reaches
         ``session_resume.fallback_storm_threshold``. A single isolated failure
         never trips this — only a RUN does, which is the signature of
         SYSTEMATIC breakage. Only UNEXPLAINED failures feed the streak: every

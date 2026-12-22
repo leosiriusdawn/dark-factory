@@ -367,6 +367,7 @@ from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.provenance_conflict import evidence_proven_stale
 from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
+from orchestrator.streaks import StreakCounter
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.task_status import TERMINAL_STATUSES, WORKFLOW_PRESERVE_STATUSES
 from orchestrator.teardown import complete_despite_cancellation
@@ -5779,11 +5780,12 @@ class SpeculativeMergeWorker:
         self._request_ledger = RequestLedger()
         # MQ-invariants iota (task 1994): count of CONSECUTIVE
         # _check_resource_audit heartbeats that found a resource-
-        # conservation violation. Reset to 0 the moment a heartbeat is
-        # clean; once it reaches RESOURCE_AUDIT_ESCALATION_STREAK the
-        # dedup'd L1 escalation (_alarm_resource_audit) fires. See
-        # _check_resource_audit for the full contract.
-        self._resource_audit_violation_streak: int = 0
+        # conservation violation, keyed None. Cleared the moment a heartbeat
+        # is clean; once it reaches RESOURCE_AUDIT_ESCALATION_STREAK (read per
+        # call, so a per-instance override applies) the dedup'd L1 escalation
+        # (_alarm_resource_audit) fires. See _check_resource_audit for the
+        # full contract.
+        self._resource_audit_violations = StreakCounter()
         # task 3203: exponential coalescer for _check_resource_audit's report
         # line, keyed on _resource_audit_fingerprint(violations). Gates ONLY
         # the logging arm — never detection, the streak above, or the
@@ -9949,7 +9951,7 @@ class SpeculativeMergeWorker:
 
         A clean call (no violations) resets the log gate, emits the single
         INFO clear line if a violating run was in progress, resets
-        :attr:`_resource_audit_violation_streak` to 0, and returns. A
+        :attr:`_resource_audit_violations`, and returns. A
         violating call increments the streak and reports.
 
         THE REPORT LINE IS COALESCED (task 3203). Re-logging an UNCHANGING
@@ -9977,7 +9979,7 @@ class SpeculativeMergeWorker:
             inferred from an absence of lines.
 
         THE STREAK AND THE ESCALATION ARE UNCHANGED BY THAT GATE: the
-        violations are recomputed, :attr:`_resource_audit_violation_streak`
+        violations are recomputed, :attr:`_resource_audit_violations`
         is bumped, the escalation-floor rescan runs, and
         :func:`_alarm_resource_audit` fires on EVERY violating poll exactly
         as before — including on polls whose log line was coalesced away.
@@ -10039,7 +10041,7 @@ class SpeculativeMergeWorker:
                 # BOTH numbers come from the gate's EPISODE counters, so they
                 # share one measurement basis and the line cannot contradict
                 # itself (reviewer_comprehensive amendment). Reading the poll
-                # count off _resource_audit_violation_streak while taking the
+                # count off _resource_audit_violations while taking the
                 # duration off the gate mixed a whole-episode count with a
                 # final-fingerprint-only span: an episode of 50 polls whose
                 # set changed at poll 41 read "50 polls / 300s", when 50 polls
@@ -10050,7 +10052,7 @@ class SpeculativeMergeWorker:
                     '/ %.0fs — the violation set is now empty',
                     cleared.polls, cleared.duration_secs,
                 )
-            self._resource_audit_violation_streak = 0
+            self._resource_audit_violations.clear(None)
             return
 
         # ── LOGGING ARM (task 3203) ──────────────────────────────────────
@@ -10084,7 +10086,7 @@ class SpeculativeMergeWorker:
             logger.warning(
                 'merge queue resource-conservation audit: %d violation(s) found '
                 '(consecutive streak=%d): %s',
-                len(violations), self._resource_audit_violation_streak + 1,
+                len(violations), self._resource_audit_violations.value(None) + 1,
                 '; '.join(violations),
             )
         else:
@@ -10097,14 +10099,14 @@ class SpeculativeMergeWorker:
                 'merge queue resource-conservation audit: %d violation(s) found '
                 '(consecutive streak=%d) (unchanged for %d polls / %.0fs; '
                 'next report in %d polls)',
-                len(violations), self._resource_audit_violation_streak + 1,
+                len(violations), self._resource_audit_violations.value(None) + 1,
                 decision.unchanged_polls, decision.unchanged_secs,
                 decision.next_report_in_polls,
             )
 
-        self._resource_audit_violation_streak += 1
+        count = self._resource_audit_violations.bump(None)
 
-        if self._resource_audit_violation_streak >= self.RESOURCE_AUDIT_ESCALATION_STREAK:
+        if count >= self.RESOURCE_AUDIT_ESCALATION_STREAK:
             # Re-ask the worktree arm at the ESCALATION floor. Anything it
             # still returns has outlived its scheduled reclaim; anything it
             # drops is self-healing and stays logged-only. The permit arm is
