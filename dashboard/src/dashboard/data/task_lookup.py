@@ -98,9 +98,10 @@ class _Fetched:
         return isinstance(self.outcome, dict) and self.outcome.get('status') in TERMINAL
 
 
-_lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(
-    CachePolicy(ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS)
-)
+LOOKUP_CACHE_POLICY = CachePolicy(ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS)
+"""The per-id cache's policy; ``test_tasks_budget.py`` pins its lock bound above :data:`LOOKUP_BUDGET_SECONDS`."""
+
+_lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(LOOKUP_CACHE_POLICY)
 
 
 def _lookup_cache_clear() -> None:

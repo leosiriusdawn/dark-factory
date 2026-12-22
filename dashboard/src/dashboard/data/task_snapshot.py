@@ -158,8 +158,8 @@ unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
 designed outcome for a stall. No value the shipped budgets admit reaches a
 stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
 ``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
-that per-root budget must stay under
-``ttl_cache.py::DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS``. Reopen the decision when the
+that per-root budget must stay under the lock bound of
+:data:`SNAPSHOT_CACHE_POLICY`. Reopen the decision when the
 rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
 
 THE BINDING READ is the active rows read. The count read that replaced the
@@ -360,9 +360,10 @@ class TaskSnapshot:
 # carries the per-key single-flight that keeps two concurrent endpoint polls
 # from each issuing their own unit reads, and the bounded lock bypass.
 # The key space — project-root strings — is small and bounded.
-_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(
-    CachePolicy(ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS)
-)
+SNAPSHOT_CACHE_POLICY = CachePolicy(ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS)
+"""The snapshot unit cache's policy; its lock bound enters ``burndown.py``'s worst case and ``test_tasks_budget.py``'s reachability pin."""
+
+_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(SNAPSHOT_CACHE_POLICY)
 
 
 @dataclass(frozen=True, slots=True)

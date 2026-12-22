@@ -48,12 +48,12 @@ from dashboard.data.orchestrator import (
 from dashboard.data.retention import SqlPredicate, apply_retention
 from dashboard.data.task_snapshot import (
     PER_CALL_TIMEOUT,
+    SNAPSHOT_CACHE_POLICY,
     UNIT_MCP_STAGES,
     TaskSnapshot,
     acquire_snapshot,
     as_served,
 )
-from dashboard.data.ttl_cache import DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
 from dashboard.data.utils import resolve_now
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,8 @@ logger = logging.getLogger(__name__)
 # terminal-window stage of task_snapshot.PER_PROJECT_MCP_STAGES is not counted,
 # because acquire_snapshot never spends it.
 _SNAPSHOT_UNIT_WORST_CASE_SECONDS = (
-    DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
+    SNAPSHOT_CACHE_POLICY.lock_acquire_timeout_seconds
+    + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
 )
 
 # Wall-clock-aligned sampling tick for the burndown (and metrics) collectors.
