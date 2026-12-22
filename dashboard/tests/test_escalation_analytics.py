@@ -27,6 +27,7 @@ from dashboard.data.escalation_corpus import (
     measure_corpus,
 )
 
+
 def _make_runs_db(tmp_path: Path, rows: list[tuple[str, str, str | None]]) -> Path:
     """Create a runs.db with task_results rows: (task_id, outcome, completed_at)."""
     return write_runs_db_fixture(tmp_path / 'runs.db', task_results=[
