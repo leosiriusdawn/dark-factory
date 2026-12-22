@@ -42,3 +42,19 @@ def test_no_agent_facing_surface_spells_append_true() -> None:
 
 def test_scan_covers_the_dispatched_review_prompt() -> None:
     assert _PROMPT_MODULES[0] in _surfaces()
+
+
+# Built in two halves so this file does not itself hold the retired key's name.
+_RETIRED_SCOPE_KEY = 'files' + '_to_modify'
+
+
+@pytest.mark.defect('review:9199:de03d1352ed8')
+def test_reference_doc_does_not_name_files_to_modify() -> None:
+    """The task-authoring reference names only ``metadata.files`` for a task's scope.
+
+    The retired scope key is gone from the write contract (S10/OQ-9), so the
+    reference states the instruction without naming it, even as "retired".
+    """
+    lines = (REPO / _DOC).read_text(encoding='utf-8').splitlines()
+    offenders = [f'{_DOC}:{n}' for n, line in enumerate(lines, 1) if _RETIRED_SCOPE_KEY in line]
+    assert not offenders, f'retired scope key named in the reference doc: {offenders}'
