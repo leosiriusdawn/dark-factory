@@ -92,6 +92,35 @@ test('tabs.jsx::MergeTab counts a measured window\'s attempts with attemptCount'
   }
 });
 
+// ── A retired outcome in the Outcomes legend (redux_api.py::_shape_outcomes families) ──
+// A recorded code no OutcomeKind member names is served the family 'retired',
+// and its legend row says so; a member's row carries no such mark.
+
+function outcomeLegendRow(container, label) {
+  const panel = panelTitled(container, 'Outcomes');
+  const cell = [...panel.querySelectorAll('span')].find(span => span.firstChild?.nodeValue === label);
+  assert.ok(cell, `no Outcomes legend entry reads ${label}`);
+  return cell.parentElement;
+}
+
+test('tabs.jsx::MergeTab marks a retired outcome\'s legend row retired, and a member\'s not at all', t => {
+  const block = mergeQueueBlock({
+    bucketMinutes: 60,
+    outcomes: { done: 3, superseded: 1 },
+    outcomeFamilies: { done: 'terminal_success', superseded: 'retired' },
+  });
+  const { container } = mountMergeTab(t, block);
+  const { labels, families } = block.attempts.value.outcomes;
+
+  const retired = labels[families.indexOf('retired')];
+  const retiredMark = outcomeLegendRow(container, retired).querySelector('.outcome-family-mark');
+  assert.ok(retiredMark, `the legend row of ${retired} carries no retired mark`);
+  assert.equal(retiredMark.textContent, families[labels.indexOf(retired)]);
+
+  const member = labels[families.indexOf('terminal_success')];
+  assert.equal(outcomeLegendRow(container, member).querySelector('.outcome-family-mark'), null);
+});
+
 // ── The headline totals over several projects (merge_queue.js::totalHint) ──
 // A present-but-unread project makes a total a '≥' over the readable ones,
 // and the tile's hint names it; a project with no runs.db file is outside the

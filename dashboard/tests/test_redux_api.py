@@ -26,6 +26,7 @@ from dashboard.data.memory import (
 )
 from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
+from dashboard.data.outcome_colors import family_of
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.project_labels import ProjectLabels
@@ -1013,6 +1014,31 @@ def test_shape_merge_queue_attaches_outcome_colors():
         "outcomes['colors'] does not match assign_outcome_colors(labels)"
     )
 
+    assert outcomes.get('families') == [str(family_of(label) or 'retired') for label in _REIFY_LABELS], (
+        f"outcomes['families'] is not each label's family_of, parallel to labels: {outcomes.get('families')!r}"
+    )
+
+
+def _served_outcomes(outcomes: dict[str, int]) -> dict:
+    raw = {
+        '/home/leo/src/dark-factory': {
+            'recent': [],
+            'active': [],
+            **_MQ_MEASURED_QUEUE,
+            'attempts': _mq_read(MergeAttempts(outcomes=outcomes)),
+        },
+    }
+    body = redux_api.shape_merge_queue(raw, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS)
+    return body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
+
+
+def test_shape_merge_queue_serves_a_retired_outcome_family_for_a_non_member():
+    """A recorded code no OutcomeKind member names is served the family 'retired'."""
+    # Equal counts, so the chart's alphabetical tie-break orders the labels.
+    outcomes = _served_outcomes({'done': 1, 'superseded': 1})
+    assert outcomes['labels'] == ['done', 'superseded']
+    assert outcomes['families'] == ['terminal_success', 'retired']
+
 
 def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     """shape_merge_queue with empty outcomes attaches colors == []."""
@@ -1027,6 +1053,9 @@ def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     outcomes = body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
     assert outcomes.get('colors') == [], (
         f"Expected colors == [] for empty outcomes, got {outcomes.get('colors')!r}"
+    )
+    assert outcomes.get('families') == [], (
+        f"Expected families == [] for empty outcomes, got {outcomes.get('families')!r}"
     )
 
 
