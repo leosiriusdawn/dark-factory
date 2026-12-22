@@ -133,7 +133,7 @@ class TestTheSummaryCarriesTheRole:
     def test_the_payload_names_its_role(self, role):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload([_run('test')], 'clean', '', role=role)
+        payload = _build_summary_payload([_run('test')], 'clean', '', role=role, tested_commit=None)
 
         assert payload['role'] == role
 
@@ -141,7 +141,7 @@ class TestTheSummaryCarriesTheRole:
         from orchestrator.verify import _build_summary_payload
 
         payload = _build_summary_payload(
-            [_run('test', cmd=None), _run('lint', cmd=None)], 'clean', '', role='task',
+            [_run('test', cmd=None), _run('lint', cmd=None)], 'clean', '', role='task', tested_commit=None,
         )
 
         assert payload['role'] == 'task'
@@ -163,7 +163,7 @@ class TestTheSummaryCarriesTheRole:
         archive_root = tmp_path / 'archive'
         archive_verify_logs(
             [_run('test', rc=1)], archive_root, '5671', 1, 'test_failure', '',
-            role=role,
+            role=role, tested_commit=None,
         )
 
         assert _read_archived_summary(archive_root)['role'] == role
@@ -254,7 +254,7 @@ class TestTheWhitelistCarriesTheResourcesRecord:
         hand_built = _run('lint')
 
         payload = _build_summary_payload(
-            [_run('test', resources=record), hand_built], 'clean', '', role='merge',
+            [_run('test', resources=record), hand_built], 'clean', '', role='merge', tested_commit=None,
         )
 
         assert 'resources' not in hand_built
@@ -277,7 +277,7 @@ class TestTheTopLevelNamesItsCommand:
     def _payload(runs):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload(runs, 'lint_failure', '', role='task')
+        payload = _build_summary_payload(runs, 'lint_failure', '', role='task', tested_commit=None)
         named = [c for c in payload['commands'] if c['label'] == payload['label']]
         if payload['label'] is not None:
             assert [c['cmd'] for c in named] == [payload['cmd']], (

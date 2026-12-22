@@ -737,7 +737,7 @@ class TestLoadReachesTheSummaryPayload:
             [self._run('test'), self._run('lint', load=self._load(cpu=7.5))],
             'clean',
             '',
-            role='task',
+            role='task', tested_commit=None,
         )
 
         assert [e['load'] for e in payload['commands']] == [
@@ -757,7 +757,7 @@ class TestLoadReachesTheSummaryPayload:
         legacy = self._run()
         del legacy['load']
 
-        payload = _build_summary_payload([legacy], 'clean', '', role='task')
+        payload = _build_summary_payload([legacy], 'clean', '', role='task', tested_commit=None)
 
         assert payload['commands'][0]['load'] is None
 
@@ -769,7 +769,7 @@ class TestLoadReachesTheSummaryPayload:
         del legacy['load']
 
         payload = _build_summary_payload(
-            [legacy, self._run('lint')], 'clean', '', role='task',
+            [legacy, self._run('lint')], 'clean', '', role='task', tested_commit=None,
         )
 
         assert all('load' in entry for entry in payload['commands'])
@@ -782,7 +782,7 @@ class TestLoadReachesTheSummaryPayload:
             [self._run('test'), self._run('type', cmd=None, load=None)],
             'clean',
             '',
-            role='task',
+            role='task', tested_commit=None,
         )
 
         assert [e['label'] for e in payload['commands']] == ['test']
@@ -790,7 +790,7 @@ class TestLoadReachesTheSummaryPayload:
     def test_the_payload_is_json_native(self):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload([self._run()], 'clean', '', role='task')
+        payload = _build_summary_payload([self._run()], 'clean', '', role='task', tested_commit=None)
 
         assert json.loads(json.dumps(payload)) == payload
 
