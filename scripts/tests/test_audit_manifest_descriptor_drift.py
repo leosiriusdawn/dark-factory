@@ -245,7 +245,7 @@ def test_manual_kind_capability_is_skipped_entirely(tmp_path, make_tasks_db):
     """A manual check is never copied to metadata, so it can never drift.
 
     manifest_stamping.py step 5 copies only
-    ``shared.capability_manifest.MECHANICAL_CHECK_KINDS``, of which manual is
+    ``shared.delivered_check.MECHANICAL_CHECK_KINDS``, of which manual is
     never one, so comparing a manual capability would report a permanent false
     positive on every manual-checked capability in the corpus.
     """

@@ -21,11 +21,11 @@ import pytest
 import yaml
 from _manifest_stamping_envelope import sole_sidecar_report
 from shared.capability_manifest import (
-    DeliveredCheckMeta,
     checks_digest,
     load_capability_manifest,
     mechanical_check_entries,
 )
+from shared.delivered_check import DeliveredCheckMeta
 
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,

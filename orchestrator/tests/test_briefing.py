@@ -26,8 +26,8 @@ from _briefing_helpers import (
 )
 from _prompt_action_items import action_items
 from _roles_helpers import tool_is_granted
-from shared.capability_manifest import DeliveredCheckMeta
 from shared.declared_checks import declared_checks
+from shared.delivered_check import DeliveredCheckMeta
 from shared.task_text_fingerprint import TaskTextDrift
 
 from orchestrator.agents.briefing import (
@@ -232,7 +232,7 @@ class TestFormatDeliveredChecks:
     """Unit tests for the module-level ``_format_delivered_checks`` renderer.
 
     Covers the happy path: the two descriptor kinds
-    (``shared.capability_manifest.DeliveredCheckMeta``), bullet ordering, the
+    (``shared.delivered_check.DeliveredCheckMeta``), bullet ordering, the
     empty-input contract the caller relies on to omit the section entirely,
     and the anti-gaming reading directive.
 
@@ -328,7 +328,7 @@ class TestFormatDeliveredChecks:
     def test_render_mentions_every_live_descriptor_field(self):
         """INV-5 drift pin against the live schema.
 
-        A field added to ``_CheckFieldsBase`` would otherwise vanish silently
+        A field added to ``CheckFieldsBase`` would otherwise vanish silently
         from every briefing. The grep and script field sets are mutually
         exclusive by ``kind``, so the union of the two renders is what must
         cover ``DeliveredCheckMeta.model_fields``.
@@ -413,7 +413,7 @@ class TestFormatDeliveredChecksDegradesSafely:
         """The failure this section exists to cure, one level down.
 
         ``parse_metadata`` preserves a wrong-shaped ``delivered_checks`` slice
-        with only a ``SchemaWarning`` (shared/tests/test_capability_manifest.py),
+        with only a ``SchemaWarning`` (shared/tests/test_delivered_check.py),
         and ``run_delivered_check`` maps such an entry to ERRORED — which
         ``gate_mark_done_on_delivered_checks`` turns into a withheld mark-done.
         Rendering '' would block the task from ever stamping done while showing
