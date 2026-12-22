@@ -1117,6 +1117,7 @@ class Sentinel(StrEnum):
     WRITE_TRIAGE_FAIL_OPEN = 'write-triage-fail-open'
     # Hyphenated / colon prefixes: the id is the value followed by a qualifier.
     CURATION_BACKLOG = 'curation-backlog-'
+    FLAKE_REGRESSED_AFTER_RESOLUTION = 'flake-regressed-after-resolution:'
     GRAPH = 'graph:'
     INV12_FINDING = 'inv12-finding:'
     LANE_LIFECYCLE = 'lane-lifecycle-'
@@ -1152,6 +1153,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.VERIFY_WORKTREE_CONTENTION,
     Sentinel.ZERO_PROGRESS_REQUEUE,
     Sentinel.CURATION_BACKLOG,
+    Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION,
     Sentinel.GRAPH,
     Sentinel.INV12_FINDING,
     Sentinel.LANE_LIFECYCLE,

@@ -174,6 +174,23 @@ def escalation_id_lock(queue_dir: Path, escalation_id: str) -> Iterator[None]:
 #: not ``SEQ_COUNTER_SUFFIX`` and no ``esc-*.json`` record shares the stem, so
 #: ``escalation/sweep.py::reap_orphan_locks`` reaps a released sidecar at startup.
 _FILING_LOCK_SUFFIX = '.subject'
+#: The longest task_id (in UTF-8 bytes) a subject sidecar spells out: with the
+#: ``esc-`` prefix and the ``.subject.json.lock`` tail it stays under NAME_MAX (255).
+_READABLE_SUBJECT_MAX_BYTES = 200
+
+
+def _subject_lock_stem(task_id: str) -> str:
+    """The subject sidecar's stem: the task_id itself when it is a safe filename, else its hash.
+
+    A task_id may hold ``/`` (a pytest node id) or outgrow a filename; those
+    hash, as :func:`root_cause_lock` does, so every subject gets a lock.
+    """
+    if '/' not in task_id and '\0' not in task_id and (
+        len(task_id.encode()) <= _READABLE_SUBJECT_MAX_BYTES
+    ):
+        return f'esc-{task_id}{_FILING_LOCK_SUFFIX}'
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:16]
+    return f'esc-subject-sha256-{digest}{_FILING_LOCK_SUFFIX}'
 
 
 @contextlib.contextmanager
@@ -181,11 +198,12 @@ def subject_lock(queue_dir: Path, task_id: str) -> Iterator[None]:
     """Exclusive lock over filings about *task_id*: the filer's dedup check through its write.
 
     Built on :func:`escalation_id_lock`, so it inherits its cross-process,
-    stable-inode, deletion-safe sidecar.  Lock order: this (or
-    :func:`root_cause_lock`) -> ``make_id``'s counter lock -> the per-record
-    lock; only ``escalation/filing.py::EscalationFiler`` takes it.
+    stable-inode, deletion-safe sidecar (named by :func:`_subject_lock_stem`).
+    Lock order: this (or :func:`root_cause_lock`) -> ``make_id``'s counter
+    lock -> the per-record lock; only ``escalation/filing.py::EscalationFiler``
+    takes it.
     """
-    with escalation_id_lock(queue_dir, f'esc-{task_id}{_FILING_LOCK_SUFFIX}'):
+    with escalation_id_lock(queue_dir, _subject_lock_stem(task_id)):
         yield
 
 
