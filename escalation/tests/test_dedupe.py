@@ -1646,8 +1646,8 @@ class TestDedupeHalves:
     """``submit_or_dedupe``'s two halves, named and independently callable.
 
     ``resolve_dedupe_parent`` is the pure READ — the two gates plus the
-    ``find_dedupe_parent`` scan — and ``attach_or_submit`` is the WRITE — the
-    TOCTOU guard, the fold, and the submit fall-through.  They are separately
+    ``find_dedupe_parent`` scan — and ``attach_to_parent`` is the fold, whose
+    False answer is the TOCTOU fall-through to a submit of the filer's own.  They are separately
     named because only the READ half moves to a worker thread (task 5648), so
     each has to be reachable on its own, and the read half has to be provably
     free of writes.  That second property is not asserted once in a test of its
@@ -1745,11 +1745,11 @@ class TestDedupeHalves:
 
         assert self._resolve(queue, candidate, DedupeConfig()) is None
 
-    # --- attach_or_submit: the three branches of the WRITE half ---
+    # --- attach_to_parent: the fold, and the two ways it can fail ---
 
-    def test_attach_or_submit_folds_into_a_real_pending_parent(self, tmp_path):
-        """A live parent id yields the dedup_skipped shape and no second file."""
-        from escalation.dedupe import attach_or_submit
+    def test_attach_to_parent_folds_into_a_live_pending_parent(self, tmp_path):
+        """A live parent: True, the parent counts the child, and no file is written for it."""
+        from escalation.dedupe import attach_to_parent
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'esc')
@@ -1757,74 +1757,75 @@ class TestDedupeHalves:
         queue.submit(parent)
         child = self._make_infra_esc('esc-1-2', summary='Fused-memory  CONNECTION timeout!')
 
-        result = attach_or_submit(queue, child, parent.id)
+        assert attach_to_parent(queue, parent.id, child) is True
 
-        assert result == {
-            'id': parent.id,
-            'status': 'dedup_skipped',
-            'parent_id': parent.id,
-            'child_id': child.id,
-            'level': child.level,
-        }
-        assert len(self._queue_files(queue)) == 1
+        folded = queue.get(parent.id)
+        assert folded is not None
+        assert folded.dedupe_count == parent.dedupe_count + 1
+        assert folded.dedupe_children[-1] == child.id
+        assert [p.stem for p in self._queue_files(queue)] == [parent.id]
 
-    def test_attach_or_submit_with_no_parent_submits(self, tmp_path):
-        """parent_id=None is the submit fall-through, reported from observed state."""
-        from escalation.dedupe import attach_or_submit
-        from escalation.queue import EscalationQueue
-
-        queue = EscalationQueue(tmp_path / 'esc')
-        esc = self._make_infra_esc('esc-1-1')
-
-        result = attach_or_submit(queue, esc, None)
-
-        assert result['id'] == esc.id
-        assert result['status'] == 'queued'
-        # 'level' is on every branch — the documented "the echo confirms the
-        # level landed" contract, which the halves must not drop.
-        assert result['level'] == esc.level
-        assert [p.stem for p in self._queue_files(queue)] == [esc.id]
-
-    def test_attach_or_submit_falls_through_when_the_parent_was_resolved(self, tmp_path):
-        """The TOCTOU guard, now exercised through the named half.
-
-        A parent resolved between the resolve and the attach must produce a
-        real submit, never a dropped record — which is why step 4 can put an
-        ``await`` between the two halves without adding race handling.
-        """
-        from escalation.dedupe import attach_or_submit
+    def test_attach_to_parent_refuses_a_resolved_parent(self, tmp_path):
+        """A parent resolved before the call: False, and the root is unchanged."""
+        from escalation.dedupe import attach_to_parent
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'esc')
         parent = self._make_infra_esc('esc-1-1')
         queue.submit(parent)
         queue.resolve(parent.id, resolution='raced')
+        before = [(p.name, p.read_bytes()) for p in self._queue_files(queue)]
         child = self._make_infra_esc('esc-1-2', summary='Fused-memory  CONNECTION timeout!')
 
-        result = attach_or_submit(queue, child, parent.id)
+        assert attach_to_parent(queue, parent.id, child) is False
+        assert [(p.name, p.read_bytes()) for p in self._queue_files(queue)] == before
 
-        assert result['status'] == 'queued', (
-            f'a stale parent id must fall through to submit; got: {result}'
-        )
-        assert [p.stem for p in self._queue_files(queue)] == [child.id]
+    def test_attach_to_parent_refuses_an_id_that_never_existed(self, tmp_path):
+        from escalation.dedupe import attach_to_parent
+        from escalation.queue import EscalationQueue
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        child = self._make_infra_esc('esc-1-2')
+
+        assert attach_to_parent(queue, 'esc-1-99', child) is False
+        assert self._queue_files(queue) == []
+
+    def test_attach_or_submit_is_gone(self):
+        """The deleted public name cannot quietly return."""
+        import escalation.dedupe as dedupe
+
+        assert not hasattr(dedupe, 'attach_or_submit')
+        assert 'attach_or_submit' not in dedupe.__all__
 
     # --- the composition ---
 
     def test_submit_or_dedupe_is_exactly_the_two_halves_composed(self, tmp_path):
         """Same inputs, same response — on the fold branch and the queued one.
 
-        Stated as an equality against the composition rather than by re-pinning
-        response shapes: ``TestSubmitOrDedupe`` above already owns those four
-        branches, and 15+ sync callers outside this package depend on them, so
-        a second copy of the expectations here would be the thing that drifts.
+        The composition is resolve_dedupe_parent, then attach_to_parent, and
+        otherwise queue.submit read back through observed_submit_response.
+        Stated as an equality against that composition rather than by
+        re-pinning response shapes: ``TestSubmitOrDedupe`` above already owns
+        those four branches, and 15+ sync callers outside this package depend
+        on them, so a second copy of the expectations here would be the thing
+        that drifts.
         """
-        from escalation.dedupe import DedupeConfig, attach_or_submit, submit_or_dedupe
-        from escalation.queue import EscalationQueue
+        from escalation.dedupe import DedupeConfig, attach_to_parent, submit_or_dedupe
+        from escalation.queue import EscalationQueue, observed_submit_response
 
         def _seeded(root):
             queue = EscalationQueue(root)
             queue.submit(self._make_infra_esc('esc-1-1'))
             return queue
+
+        def _halves(queue, esc, cfg):
+            parent_id = self._resolve(queue, esc, cfg)
+            if parent_id is not None and attach_to_parent(queue, parent_id, esc):
+                return {
+                    'id': parent_id, 'status': 'dedup_skipped', 'parent_id': parent_id,
+                    'child_id': esc.id, 'level': esc.level,
+                }
+            return observed_submit_response(queue, queue.submit(esc), fallback_level=esc.level)
 
         cfg = DedupeConfig()
         for child_id, summary in (
@@ -1835,8 +1836,7 @@ class TestDedupeHalves:
             halves = _seeded(tmp_path / f'halves-{child_id}')
 
             via_whole = submit_or_dedupe(whole, self._make_infra_esc(child_id, summary=summary), cfg)
-            esc = self._make_infra_esc(child_id, summary=summary)
-            via_halves = attach_or_submit(halves, esc, self._resolve(halves, esc, cfg))
+            via_halves = _halves(halves, self._make_infra_esc(child_id, summary=summary), cfg)
 
             assert via_whole == via_halves, (
                 f'submit_or_dedupe diverged from its halves on {summary!r}: '
