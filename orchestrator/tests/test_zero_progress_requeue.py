@@ -185,6 +185,27 @@ class TestZeroProgressRequeueTrackerSpan:
         tracker.record('3068', outcome=WorkflowOutcome.REQUEUED, agent_invocations=0)
         assert tracker.span('3068') == 1.0
 
+    def test_span_anchors_on_the_runs_first_requeue_and_re_anchors_after_a_reset(self):
+        """On a clock that advances between calls, however often it is read."""
+        from orchestrator.zero_progress_requeue import ZeroProgressRequeueTracker
+
+        now = [0.0]
+        tracker = ZeroProgressRequeueTracker(clock=lambda: now[0])
+        zero = {'outcome': WorkflowOutcome.REQUEUED, 'agent_invocations': 0}
+
+        now[0] = 100.0
+        tracker.record('3068', **zero)
+        now[0] = 250.0
+        tracker.record('3068', **zero)
+        now[0] = 400.0
+        assert tracker.span('3068') == 300.0
+
+        tracker.record('3068', outcome=WorkflowOutcome.DONE, agent_invocations=0)
+        now[0] = 900.0
+        tracker.record('3068', **zero)
+        now[0] = 960.0
+        assert tracker.span('3068') == 60.0
+
     def test_default_clock_is_monotonic(self):
         """Spans must survive an NTP step or DST jump mid-loop."""
         import time
@@ -1292,26 +1313,30 @@ class TestHarnessZeroProgressWiring:
         """
         from orchestrator.event_store import EventType
 
-        for _ in range(3):
+        def events(etype) -> list:
+            return [
+                entry for (et, entry) in wired_harness.event_store.events
+                if et == etype
+            ]
+
+        # threshold + 3 zero-agent requeues: one run, one alarm, one event.
+        for _ in range(3 + 3):
             await wired_harness._apply_retry_cap('3068', _report(), True)
         assert len(_alerts(wired_harness)) == 1
+        assert len(events(EventType.zero_progress_requeue)) == 1
 
         await wired_harness._apply_retry_cap(
             '3068', _report(WorkflowOutcome.DONE), False,
         )
         assert _alerts(wired_harness) == [], 'the cleared condition still alarms'
         assert wired_harness._zero_progress_filed_at == {}
+        assert len(events(EventType.zero_progress_requeue_recovered)) == 1
 
-        recovered = [
-            entry for (etype, entry) in wired_harness.event_store.events
-            if etype == EventType.zero_progress_requeue_recovered
-        ]
-        assert len(recovered) == 1
-
-        # Re-armed: a genuine recurrence must file again.
+        # Re-armed: a genuine recurrence must file again, exactly once.
         for _ in range(3):
             await wired_harness._apply_retry_cap('3068', _report(), True)
         assert len(_alerts(wired_harness)) == 1
+        assert len(events(EventType.zero_progress_requeue)) == 2
 
     async def test_recovery_runs_even_while_disabled(self, wired_harness):
         """Silencing the detector must not strand an already-filed alarm."""
