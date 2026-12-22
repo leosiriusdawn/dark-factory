@@ -604,6 +604,207 @@ def test_reading_a_frontend_script_offends(source: str) -> None:
     assert Clause.READ in {offence.clause for offence in _offences(source)}
 
 
+def _with_redux(source: str) -> str:
+    return _REDUX + textwrap.dedent(source)
+
+
+_LOCAL_RESPONSE_FIXTURE = textwrap.dedent(
+    """
+    @pytest.fixture(scope='module')
+    def resp(client):
+        return client.get('/static/redux/tabs.jsx')
+    """
+)
+
+
+@pytest.mark.defect('review:9892:3f8def3c81e8')
+@pytest.mark.parametrize(
+    ('source', 'script'),
+    [
+        pytest.param(
+            """
+            import re
+
+            import pytest
+
+
+            @pytest.fixture(scope='module')
+            def esc_flow_diagram_jsx_response(_client):
+                return _client.get('/static/redux/esc_flow_diagram.jsx')
+
+
+            @pytest.fixture(scope='module')
+            def esc_flow_diagram_jsx_body(esc_flow_diagram_jsx_response) -> str:
+                return esc_flow_diagram_jsx_response.text
+
+
+            def test_x(esc_flow_diagram_jsx_body: str) -> None:
+                assert re.findall('DF_ESC_FLOW', esc_flow_diagram_jsx_body)
+            """,
+            'static/redux/esc_flow_diagram.jsx',
+            id='esc-flow-diagram-fixture-chain',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                @pytest.fixture
+                def tabs_path():
+                    return REDUX / 'tabs.jsx'
+
+
+                def test_x(tabs_path):
+                    tabs_path.read_text()
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='fixture-returns-a-path',
+        ),
+        pytest.param(
+            """
+            @pytest.fixture(scope='module')
+            def resp(client):
+                yield client.get('/static/redux/tabs.jsx')
+
+
+            def test_x(resp):
+                resp.text
+            """,
+            'static/redux/tabs.jsx',
+            id='fixture-yields-a-response',
+        ),
+        pytest.param(
+            """
+            @pytest.fixture(name='tabs_response')
+            def _tabs_response(client):
+                return client.get('/static/redux/tabs.jsx')
+
+
+            def test_x(tabs_response):
+                tabs_response.text
+            """,
+            'static/redux/tabs.jsx',
+            id='fixture-named-by-keyword',
+        ),
+        pytest.param(
+            textwrap.dedent(
+                """
+                def test_x(resp):
+                    resp.text
+                """
+            )
+            + _LOCAL_RESPONSE_FIXTURE,
+            'static/redux/tabs.jsx',
+            id='fixture-defined-after-its-consumer',
+        ),
+        pytest.param(
+            _LOCAL_RESPONSE_FIXTURE
+            + textwrap.dedent(
+                """
+
+                def test_x(request):
+                    request.getfixturevalue('resp').text
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='getfixturevalue-of-a-local-fixture',
+        ),
+        pytest.param(
+            """
+            @pytest.mark.parametrize('url', ['/static/redux/tabs.jsx'])
+            def test_x(client, url):
+                client.get(url).text
+            """,
+            'static/redux/tabs.jsx',
+            id='parametrize-url',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                @pytest.mark.parametrize('path', [REDUX / 'tabs.jsx'])
+                def test_x(path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='parametrize-path',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                @pytest.mark.parametrize('path', [pytest.param(REDUX / 'tabs.jsx', id='tabs')])
+                def test_x(path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='parametrize-pytest-param',
+        ),
+        pytest.param(
+            """
+            CASES = ['/static/redux/tabs.jsx']
+
+
+            @pytest.mark.parametrize('url', CASES)
+            def test_x(client, url):
+                client.get(url).text
+            """,
+            'static/redux/tabs.jsx',
+            id='parametrize-argvalues-by-name',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                @pytest.mark.parametrize(('name', 'path'), [('tabs', REDUX / 'tabs.jsx')])
+                def test_x(name, path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='parametrize-several-argnames',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                @pytest.mark.parametrize('name, path', [('tabs', REDUX / 'tabs.jsx')])
+                def test_x(name, path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/tabs.jsx',
+            id='parametrize-several-argnames-as-a-string',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                NAMES = ['tabs.jsx', 'app.jsx']
+                CASES = list(zip(NAMES, [REDUX / n for n in NAMES]))
+
+
+                @pytest.mark.parametrize('name,path', CASES)
+                def test_x(name, path):
+                    path.read_text()
+                """
+            ),
+            'static/redux/',
+            id='parametrize-several-argnames-unsplittable',
+        ),
+        pytest.param(
+            """
+            class TestX:
+                @pytest.mark.parametrize('url', ['/static/redux/tabs.jsx'])
+                def test_x(self, client, url):
+                    client.get(url).text
+            """,
+            'static/redux/tabs.jsx',
+            id='parametrize-on-a-method',
+        ),
+    ],
+)
+def test_a_read_through_a_pytest_injected_value_offends(source: str, script: str) -> None:
+    reads = [o for o in _offences(source) if o.clause is Clause.READ]
+    assert any(script in offence.detail for offence in reads), reads
+
+
 @pytest.mark.parametrize(
     'source',
     [
@@ -630,6 +831,35 @@ def test_reading_a_frontend_script_offends(source: str) -> None:
         pytest.param(
             _REDUX + "subprocess.run([node, str(REDUX / 'tabs.jsx')])\n",
             id='executes-the-script-by-path',
+        ),
+        pytest.param(
+            _LOCAL_RESPONSE_FIXTURE
+            + textwrap.dedent(
+                """
+
+                def test_x(resp):
+                    assert resp.status_code == 200
+                """
+            ),
+            id='local-response-fixture-status-only',
+        ),
+        pytest.param(
+            """
+            @pytest.mark.parametrize('url', ['/static/redux/tabs.jsx'])
+            def test_x(client, url):
+                assert client.get(url).status_code == 200
+            """,
+            id='parametrize-url-status-only',
+        ),
+        pytest.param(
+            """
+            @pytest.mark.parametrize(
+                ('script', 'sheet'), [('/static/redux/tabs.jsx', '/static/redux/styles.css')]
+            )
+            def test_x(client, script, sheet):
+                client.get(sheet).text
+            """,
+            id='parametrize-positions-kept-apart',
         ),
     ],
 )
