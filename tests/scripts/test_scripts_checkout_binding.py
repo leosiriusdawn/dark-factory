@@ -30,6 +30,7 @@ from typing import Final
 import _checkout as _checkout
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from source_measures import ImportStatement, import_statements_in_tree
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -432,6 +433,10 @@ class BindingRule(StrEnum):
     SCRIPTS_DIR_FORM = (
         'scripts/ is bound other than by the module-level D3 one-liner of a subdirectory script'
     )
+    UNREACHABLE_CHECKOUT = (
+        'a subdirectory script with a __main__ block imports _checkout with no D3 one-liner'
+        ' ahead of it'
+    )
 
 
 @dataclass(frozen=True)
@@ -469,25 +474,30 @@ def _scanned(root: Path) -> Iterator[Path]:
 
 
 _SCOPES: Final = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-_Context = tuple[ast.AST, ast.AST | None, bool]
+_Scope = ast.AST | None
 
 
-def _is_type_checking(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name):
-        return test.id == 'TYPE_CHECKING'
-    return _dotted(test) == 'typing.TYPE_CHECKING'
+def _is_main_block(node: ast.AST) -> bool:
+    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+        return False
+    test = node.test
+    if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+        return False
+    return {ast.unparse(side) for side in (test.left, *test.comparators)} == {
+        '__name__',
+        "'__main__'",
+    }
 
 
-def _walk(node: ast.AST, scope: ast.AST | None = None, guarded: bool = False) -> Iterator[_Context]:
-    """Each node under *node* with its innermost def/class and whether TYPE_CHECKING hides it."""
-    inner = node if isinstance(node, _SCOPES) else scope
-    if isinstance(node, ast.If) and _is_type_checking(node.test):
-        children = [*((child, True) for child in node.body), *((c, guarded) for c in node.orelse)]
-    else:
-        children = [(child, guarded) for child in ast.iter_child_nodes(node)]
-    for child, child_guarded in children:
-        yield child, inner, child_guarded
-        yield from _walk(child, inner, child_guarded)
+def _scoped_nodes(tree: ast.Module) -> Iterator[tuple[ast.AST, _Scope]]:
+    """Each node under *tree* with its innermost def, class or ``__main__`` block; None: module."""
+    stack: list[tuple[ast.AST, _Scope]] = [(tree, None)]
+    while stack:
+        node, scope = stack.pop()
+        inner = node if isinstance(node, _SCOPES) or _is_main_block(node) else scope
+        for child in ast.iter_child_nodes(node):
+            yield child, inner
+            stack.append((child, inner))
 
 
 def _dotted(node: ast.AST) -> str | None:
@@ -508,23 +518,32 @@ def _imported_tops(node: ast.AST) -> frozenset[str]:
 
 
 def _first_unbound_member_import(
-    contexts: list[_Context], members: frozenset[str]
+    imports: Iterable[ImportStatement], scopes: Mapping[int, _Scope], members: frozenset[str]
 ) -> ast.stmt | None:
-    imports = sorted(
-        (
-            (node, scope, tops)
-            for node, scope, guarded in contexts
-            if not guarded and isinstance(node, ast.stmt) and (tops := _imported_tops(node))
-        ),
-        key=lambda found: (found[0].lineno, found[0].col_offset),
-    )
-    binds: list[ast.AST | None] = []
-    for node, scope, tops in imports:
+    binds: list[_Scope] = []
+    for statement in imports:
+        tops = _imported_tops(statement.node)
+        scope = scopes[id(statement.node)]
         if tops & members and not any(bind is None or bind is scope for bind in binds):
-            return node
+            return statement.node
         if '_checkout' in tops:
             binds.append(scope)
     return None
+
+
+def _unreachable_bind(tree: ast.Module, imports: Iterable[ImportStatement]) -> ast.stmt | None:
+    """A ``__main__`` script's first ``_checkout`` import when no D3 one-liner precedes it."""
+    if not any(_is_main_block(statement) for statement in tree.body):
+        return None
+    bind = next((s.node for s in imports if '_checkout' in _imported_tops(s.node)), None)
+    one_liners = (
+        statement.lineno
+        for statement in tree.body
+        if isinstance(statement, ast.Expr) and ast.unparse(statement.value) == SCRIPTS_DIR_LINE
+    )
+    if bind is None or any(line < bind.lineno for line in one_liners):
+        return None
+    return bind
 
 
 _IDENTITY_CALLS: Final = frozenset(
@@ -667,34 +686,40 @@ def _module_violations(
 ) -> list[BindingViolation]:
     relpath = path.relative_to(root).as_posix()
     tree = ast.parse(path.read_text(encoding='utf-8'), filename=relpath)
-    contexts = list(_walk(tree))
-    found: list[BindingViolation] = []
-    unbound = _first_unbound_member_import(contexts, members)
-    if unbound is not None:
-        found.append(
-            BindingViolation(
-                relpath, unbound.lineno, BindingRule.UNBOUND_MEMBER_IMPORT, ast.unparse(unbound)
-            )
-        )
+    nodes = list(_scoped_nodes(tree))
+    scopes = {id(node): scope for node, scope in nodes if isinstance(node, ast.Import | ast.ImportFrom)}
+    imports = [statement for statement in import_statements_in_tree(tree) if statement.runtime]
     subdirectory = path.parent != root / 'scripts'
+    found: list[BindingViolation] = []
+
+    def report(node: ast.AST, rule: BindingRule) -> None:
+        found.append(BindingViolation(relpath, getattr(node, 'lineno', 0), rule, ast.unparse(node)))
+
+    unbound = _first_unbound_member_import(imports, scopes, members)
+    if unbound is not None:
+        report(unbound, BindingRule.UNBOUND_MEMBER_IMPORT)
+    unreachable = _unreachable_bind(tree, imports) if subdirectory else None
+    if unreachable is not None:
+        report(unreachable, BindingRule.UNREACHABLE_CHECKOUT)
     may_bind_members = relpath == 'scripts/_checkout.py'
     scripts_dir = os.path.normpath(root / 'scripts')
     module_level = {id(stmt.value) for stmt in tree.body if isinstance(stmt, ast.Expr)}
-    evaluate = _PathEvaluator(tree, path)
-    for node, _scope, guarded in contexts:
+    evaluate: _PathEvaluator | None = None
+    for node, _scope in nodes:
         values = _mutated_values(node)
-        if values is None or guarded:
+        if values is None:
             continue
+        if evaluate is None:
+            evaluate = _PathEvaluator(tree, path)
         targets = frozenset().union(*(evaluate(value) for value in values))
         statement = ast.unparse(node)
-        line = getattr(node, 'lineno', 0)
         if targets & member_srcs and not may_bind_members:
-            found.append(BindingViolation(relpath, line, BindingRule.MEMBER_SRC_INSERT, statement))
+            report(node, BindingRule.MEMBER_SRC_INSERT)
         canonical = id(node) in module_level and statement == SCRIPTS_DIR_LINE
         if (subdirectory and scripts_dir in targets and not canonical) or (
             not subdirectory and statement == SCRIPTS_DIR_LINE
         ):
-            found.append(BindingViolation(relpath, line, BindingRule.SCRIPTS_DIR_FORM, statement))
+            report(node, BindingRule.SCRIPTS_DIR_FORM)
     rule_order = list(BindingRule)
     return sorted(found, key=lambda violation: (violation.line, rule_order.index(violation.rule)))
 
@@ -715,9 +740,12 @@ def binding_violations(root: Path) -> list[BindingViolation]:
 
 _IMPORTS_SYS_AND_PATH = 'import sys\nfrom pathlib import Path\n\n'
 _D3_PAIR = SCRIPTS_DIR_LINE + '\n' + _BIND
+_SHARED_SRC = "str(Path(__file__).resolve().parents[1] / 'shared' / 'src')"
+_MAIN_BLOCK = "\nif __name__ == '__main__':\n    sys.exit(0)\n"
 _UNBOUND = BindingRule.UNBOUND_MEMBER_IMPORT
 _INSERT = BindingRule.MEMBER_SRC_INSERT
 _FORM = BindingRule.SCRIPTS_DIR_FORM
+_UNREACHABLE = BindingRule.UNREACHABLE_CHECKOUT
 
 
 def _refused(
@@ -791,6 +819,55 @@ _BINDING_FORMS = [
         id='member-src-insert-via-for-loop-in-a-subdirectory',
     ),
     _refused(
+        'scripts/append.py',
+        _IMPORTS_SYS_AND_PATH + f'sys.path.append({_SHARED_SRC})\n',
+        (4, _INSERT),
+        id='member-src-append',
+    ),
+    _refused(
+        'scripts/extend.py',
+        _IMPORTS_SYS_AND_PATH + f'sys.path.extend([{_SHARED_SRC}])\n',
+        (4, _INSERT),
+        id='member-src-extend',
+    ),
+    _refused(
+        'scripts/aug_assign.py',
+        _IMPORTS_SYS_AND_PATH + f'sys.path += [{_SHARED_SRC}]\n',
+        (4, _INSERT),
+        id='member-src-augmented-assignment',
+    ),
+    _refused(
+        'scripts/slice_assign.py',
+        _IMPORTS_SYS_AND_PATH + f"sys.path[0:0] = ['/opt/elsewhere'] + [*({_SHARED_SRC},)]\n",
+        (4, _INSERT),
+        id='member-src-slice-assignment-of-a-sum-with-a-starred-element',
+    ),
+    _refused(
+        'scripts/os_path.py',
+        'import os\nimport sys\n\n'
+        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'shared', 'src'))\n",
+        (4, _INSERT),
+        id='member-src-os-path-join-of-dirname',
+    ),
+    _refused(
+        'scripts/main_bound.py',
+        "if __name__ == '__main__':\n    import _checkout as _checkout\nimport shared\n",
+        (3, _UNBOUND),
+        id='bound-only-under-a-main-guard',
+    ),
+    _refused(
+        'scripts/sub/cli_without_one_liner.py',
+        _IMPORTS_SYS_AND_PATH + _BIND + 'import shared\n' + _MAIN_BLOCK,
+        (4, _UNREACHABLE),
+        id='subdirectory-cli-without-the-one-liner',
+    ),
+    _refused(
+        'scripts/sub/cli_late_one_liner.py',
+        _IMPORTS_SYS_AND_PATH + _BIND + SCRIPTS_DIR_LINE + '\nimport shared\n' + _MAIN_BLOCK,
+        (4, _UNREACHABLE),
+        id='subdirectory-cli-with-the-one-liner-after-the-bind',
+    ),
+    _refused(
         'scripts/sub/parent_parent.py',
         _IMPORTS_SYS_AND_PATH
         + 'sys.path.insert(0, str(Path(__file__).resolve().parent.parent))\n'
@@ -808,6 +885,7 @@ _BINDING_FORMS = [
         + _BIND
         + 'import shared\n',
         (5, _FORM),
+        (6, _UNREACHABLE),
         id='subdirectory-one-liner-under-main-guard',
     ),
     _refused(
@@ -828,10 +906,36 @@ _BINDING_FORMS = [
     _accepted('scripts/bound.py', _BIND + 'import shared\n', id='bound'),
     _accepted(
         'scripts/type_checking.py',
-        'import typing\nfrom typing import TYPE_CHECKING\n\n'
+        'import typing\nimport typing as t\nfrom typing import TYPE_CHECKING\n\n'
         'if TYPE_CHECKING:\n    import sampler\n'
-        'if typing.TYPE_CHECKING:\n    from shared import x\n',
+        'if typing.TYPE_CHECKING:\n    from shared import x\n'
+        'if t.TYPE_CHECKING:\n    from shared import y\n',
         id='type-checking-only-imports',
+    ),
+    _accepted(
+        'scripts/main_both.py',
+        "if __name__ == '__main__':\n    import _checkout as _checkout\n    import shared\n",
+        id='bound-inside-the-same-main-guard',
+    ),
+    _accepted(
+        'scripts/cli.py',
+        'import sys\n\n' + _BIND + 'import shared\n' + _MAIN_BLOCK,
+        id='top-level-cli-binds-without-the-one-liner',
+    ),
+    _accepted(
+        'scripts/sub/cli.py',
+        _IMPORTS_SYS_AND_PATH + _D3_PAIR + 'import shared\n' + _MAIN_BLOCK,
+        id='subdirectory-cli-with-the-d3-pair',
+    ),
+    _accepted(
+        'scripts/sub/library.py',
+        _BIND + 'import shared\n',
+        id='subdirectory-library-binds-without-the-one-liner',
+    ),
+    _accepted(
+        'scripts/sub/stdlib_cli.py',
+        'import sys\n' + _MAIN_BLOCK,
+        id='subdirectory-stdlib-cli-needs-no-one-liner',
     ),
     _accepted(
         'scripts/lazy.py',
@@ -953,26 +1057,46 @@ def test_the_live_scripts_tree_binds_every_member_import_through_checkout(direct
     )
 
 
-_SUBDIR_CLIS = (
-    'legibility/census',
-    'legibility/census_trigger',
-    'legibility/check_transcript_persistence',
-    'legibility/check_trickle_health',
-    'legibility/codebook',
-    'legibility/coder',
-    'legibility/digest',
-    'legibility/nightly',
-    'legibility/sampling',
-    'legibility/session_ledger',
-    'legibility/similarity',
-    'sitting/apply',
-    'sitting/nightly_prepare',
-    'sitting/prepare_sitting',
-    'sitting/return_brief',
-)
+def subdirectory_argparse_clis(root: Path) -> list[str]:
+    """Each subdirectory script with a ``__main__`` block that imports argparse and binds ``_checkout``.
+
+    Named ``<dir>/<module>`` relative to ``scripts/``. argparse is what makes
+    ``--help`` a safe run that answers with usage; a CLI that parses its own argv
+    is left to the static rule alone.
+    """
+    scripts = root / 'scripts'
+    found = []
+    for path in _scanned(root):
+        if path.parent == scripts:
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        runtime = (s.node for s in import_statements_in_tree(tree) if s.runtime)
+        tops = frozenset().union(*(_imported_tops(node) for node in runtime))
+        if {'_checkout', 'argparse'} <= tops and any(_is_main_block(s) for s in tree.body):
+            found.append(path.relative_to(scripts).with_suffix('').as_posix())
+    return found
 
 
-@pytest.mark.parametrize('cli', _SUBDIR_CLIS)
+def test_the_direct_run_probe_takes_each_bound_argparse_cli_in_a_subdirectory(
+    tmp_path: Path,
+) -> None:
+    checkout = _layout(tmp_path)
+    argparse_cli = 'import argparse\nimport sys\n' + _D3_PAIR + _MAIN_BLOCK
+    modules = {
+        'sub/cli.py': argparse_cli,
+        'sub/own_argv.py': _IMPORTS_SYS_AND_PATH + _D3_PAIR + _MAIN_BLOCK,
+        'sub/library.py': 'import argparse\n' + _BIND,
+        'sub/stdlib_cli.py': 'import argparse\nimport sys\n' + _MAIN_BLOCK,
+        'top_level_cli.py': argparse_cli,
+    }
+    for relative, source in modules.items():
+        (checkout / 'scripts' / relative).parent.mkdir(exist_ok=True)
+        (checkout / 'scripts' / relative).write_text(source, encoding='utf-8')
+
+    assert subdirectory_argparse_clis(checkout) == ['sub/cli']
+
+
+@pytest.mark.parametrize('cli', subdirectory_argparse_clis(REPO_ROOT))
 def test_a_subdirectory_cli_run_directly_imports_its_own_checkouts_members(
     tmp_path: Path, cli: str
 ) -> None:
