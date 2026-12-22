@@ -28,6 +28,7 @@ from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.mcp_envelope import McpErrorType
 from shared.task_deferral import DeferralRefusalCode
 from shared.task_priorities import pinned_storage_refusal
+from shared.task_transitions import ActorClass, TransitionVerdict
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
 TASKMASTER_UNAVAILABLE: str = 'TASKMASTER_UNAVAILABLE'
@@ -240,6 +241,74 @@ def done_provenance_via_update_task_error(task_id: str) -> dict[str, Any]:
         'task_id': task_id,
         'hint': _DONE_PROVENANCE_HINT,
     }
+
+
+class IllegalTransitionError(TaskmasterError):
+    """Raised by a backend status writer when the transition verdict refuses the write.
+
+    The one enforcement point is
+    ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify``,
+    which applies ``shared/src/shared/task_transitions.py::transition_verdict``
+    inside the write unit, so a refusal rolls back and writes nothing. Only
+    the two refusing verdicts can be raised. :meth:`to_error_dict` is the
+    historical wire dict: ``error`` is the verdict's token,
+    ``terminal_exit_rejected`` or ``illegal_transition``, and only the latter
+    carries ``actor``. Callers such as the orchestrator scheduler branch on
+    ``error`` and ``from_status``, so the dict carries no ``error_type`` key.
+    """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.ILLEGAL_TRANSITION
+
+    def __init__(
+        self,
+        task_id: str,
+        from_status: str,
+        to_status: str,
+        actor: ActorClass,
+        verdict: TransitionVerdict,
+    ) -> None:
+        if not verdict.refuses:
+            raise ValueError(
+                f'IllegalTransitionError needs a refusing verdict, got {verdict.value!r}'
+            )
+        self.task_id = task_id
+        self.from_status = from_status
+        self.to_status = to_status
+        self.actor = actor
+        self.verdict = verdict
+        super().__init__(TASKMASTER_TOOL_ERROR, self._hint())
+
+    def _hint(self) -> str:
+        if self.verdict is TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN:
+            return (
+                f'Cannot transition task from {self.from_status!r} to {self.to_status!r} '
+                'without reopen_reason. Terminal statuses (done, cancelled) are '
+                'server-side frozen; pass reopen_reason="<short explanation>" to '
+                "override — e.g. 'un-defer script', 'manual re-scope', "
+                "'reconciliation: re-implementation required'. The reason is "
+                'persisted as task metadata for audit.'
+            )
+        return (
+            f'Transition from {self.from_status!r} to {self.to_status!r} is not permitted '
+            f'for actor {str(self.actor)!r} (task-status-authority Table A). This is '
+            'enforced because task_status.enforce_transitions=True; during the '
+            'phased log-mode rollout the same verdict only logs a warning and '
+            'proceeds. If this transition should be legal, the shared Table A '
+            '(shared/src/shared/task_transitions.py) needs updating, not this gate.'
+        )
+
+    def to_error_dict(self) -> dict[str, Any]:
+        error: dict[str, Any] = {
+            'success': False,
+            'error': self.verdict.value,
+            'task_id': self.task_id,
+            'from_status': self.from_status,
+            'to_status': self.to_status,
+        }
+        if self.verdict is TransitionVerdict.ILLEGAL_EDGE:
+            error['actor'] = str(self.actor)
+        error['hint'] = self.message
+        return error
 
 
 class StatusWriteAuthorityError(TaskmasterError):
@@ -804,6 +873,7 @@ __all__ = [
     'LeakedEnvelopeMarkupError',
     'TaskmasterError',
     'TaskNotFoundError',
+    'IllegalTransitionError',
     'StatusWriteAuthorityError',
     'DoneProvenanceWriteAuthorityError',
     'DefectRecordsWriteAuthorityError',
