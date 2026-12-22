@@ -11,7 +11,6 @@ request futures and the events db.
 from __future__ import annotations
 
 import asyncio
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +33,7 @@ from _merge_lane_fakes import (
     passes,
     pinned_batch_size,
 )
+from _reverify_gate_fixtures import git
 from _scan_scene import T, event_rows, red_on, scan_runner, scanning, submit_together
 
 from orchestrator.event_store import EventType
@@ -70,13 +70,6 @@ async def _docs_request(scene: RestartScene, name: str) -> MergeRequest:
     return await branch_merge_request(scene.git_ops, scene.config, name, filename=f'{name}.md')
 
 
-def _rows(scene: RestartScene, event_type: EventType, task_id: str) -> list[dict[str, object]]:
-    return [
-        row['data'] for row in scene.events('reader').fetch_events_after([event_type], 0, 100_000)
-        if row['task_id'] == task_id
-    ]
-
-
 class TestADocsFrontVerifiesItsChainWithTheFullGate:
     """A docs request picked with code waiting heads a chain of both, verified on the remote by the full gate."""
 
@@ -91,23 +84,19 @@ class TestADocsFrontVerifiesItsChainWithTheFullGate:
             outcomes = {name: await run.run.outcome(req) for name, req in (('D', req_d), ('C', req_c))}
 
         assert {name: out.status for name, out in outcomes.items()} == {'D': 'done', 'C': 'done'}
-        assert [row['docs_route'] for row in _rows(scene, EventType.merge_dequeued, 'D')] == ['pipeline']
+        assert [row['docs_route'] for row in event_rows(scene, EventType.merge_dequeued, 'D')] == ['pipeline']
         assert chain_items(scene, 'D') == [2]
         assert [row['runner'] for row in event_rows(scene, EventType.merge_verify, 'D')] == [_REMOTE]
-        assert _rows(scene, EventType.merge_gate_resolution, 'D') == []
-        [c_final] = _rows(scene, EventType.merge_finalized, 'C')
+        assert event_rows(scene, EventType.merge_gate_resolution, 'D') == []
+        [c_final] = event_rows(scene, EventType.merge_finalized, 'C')
         assert c_final['landed_via_chain'] == 1
-        [d_final] = _rows(scene, EventType.merge_finalized, 'D')
+        [d_final] = event_rows(scene, EventType.merge_finalized, 'D')
         assert d_final['lane'] == 'docs'
 
 
 def _last_three_on_main(scene: RestartScene) -> list[str]:
     """The tmp repo's last three first-parent commits on main, oldest first."""
-    out = subprocess.run(
-        ['git', 'rev-parse', 'main~2', 'main~1', 'main'],
-        cwd=scene.config.project_root, capture_output=True, text=True, check=True,
-    )
-    return out.stdout.split()
+    return git(Path(scene.config.project_root), 'rev-parse', 'main~2', 'main~1', 'main').split()
 
 
 async def _high_docs_code(scene: RestartScene, high: str, code: str) -> tuple[MergeRequest, MergeRequest, MergeRequest]:
@@ -129,12 +118,12 @@ class TestADocsLinkLandsWithTheChain:
         assert {name: out.status for name, out in outcomes.items()} == dict.fromkeys('ADC', 'done')
         assert chain_items(scene, 'A') == [3]
         assert (chain_items(scene, 'D'), chain_items(scene, 'C')) == ([], [])
-        [d_final] = _rows(scene, EventType.merge_finalized, 'D')
+        [d_final] = event_rows(scene, EventType.merge_finalized, 'D')
         assert (d_final['lane'], d_final['landed_via_chain']) == ('docs', 1)
         assert _last_three_on_main(scene) == [outcomes[name].merge_sha for name in 'ADC']
         assert all(
             row['decided_by'] != 'docs_lane'
-            for name in 'ADC' for row in _rows(scene, EventType.merge_gate_resolution, name)
+            for name in 'ADC' for row in event_rows(scene, EventType.merge_gate_resolution, name)
         )
 
 
@@ -153,7 +142,7 @@ class TestARedBatchWithADocsMemberConvictsTheCodeCulprit:
         assert req_d.request_id in tree_tips(scene, 'S')
         landed = {row['request_id']: row['kind'] for row in batch_rows(scene, 'landed')}
         assert landed[req_d.request_id] == 'cleared'
-        assert _rows(scene, EventType.merge_docs_lane_returned, 'D') == []
+        assert event_rows(scene, EventType.merge_docs_lane_returned, 'D') == []
 
 
 class TestARedBatchWithScanningOffReleasesTheDocsMember:
