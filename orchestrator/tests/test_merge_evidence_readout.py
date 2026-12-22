@@ -41,6 +41,20 @@ from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.lineage import DeathCause, NotJudgedReason
+from orchestrator.merge_lane.lineage_shadow import (
+    CascadeDifference,
+    DeathDifference,
+    DependentRecord,
+    FailedFinding,
+    LaunchDifference,
+    NotJudgedFinding,
+    ShadowBody,
+    ShadowFinding,
+    ShadowRow,
+    ShadowSite,
+    merge_lineage_shadow_data,
+)
 from orchestrator.merge_lane.observation import (
     ChainBuild,
     read_merge_observation,
@@ -80,8 +94,18 @@ NO_ROWS_KIND_BY_SECTION = {
     'queue wait by day': 'merge_finalized',
 }
 
+#: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
+LINEAGE_SECTIONS = (
+    'lineage shadow rows by week',
+    'verify seconds run after a base died, by cause',
+    'non-dependent verify seconds the cascade cancelled',
+    'launches on a lineage-dead base',
+    'not judged',
+)
+
 SECTION_PREFIX = '-- '
 SKIPPED_PREFIX = 'rows skipped, undecodable: '
+COUNTING_PREFIX = '  counting: '
 
 
 def sections(out: str) -> dict[str, list[str]]:
@@ -105,6 +129,24 @@ def header(out: str) -> list[str]:
 
 def no_rows_line(kind: str) -> str:
     return f'  no {kind} rows yet'
+
+
+def counted(lines: list[str]) -> list[str]:
+    """A lineage section's lines under its counting rule, which must open it."""
+    assert lines and lines[0].startswith(COUNTING_PREFIX), lines
+    return lines[1:]
+
+
+def assert_no_rows_report(out: str) -> None:
+    """Every section of *out* prints its no-rows line; a lineage section's sits under its counting rule."""
+    found = sections(out)
+    assert list(found) == [*NO_ROWS_KIND_BY_SECTION, *LINEAGE_SECTIONS]
+    assert {title: found[title] for title in NO_ROWS_KIND_BY_SECTION} == {
+        title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
+    }
+    assert {title: counted(found[title]) for title in LINEAGE_SECTIONS} == {
+        title: [no_rows_line('merge_lineage_shadow')] for title in LINEAGE_SECTIONS
+    }
 
 
 def run_readout(
@@ -157,10 +199,7 @@ class TestNoRows:
     def test_every_section_prints_its_no_rows_line_and_no_figure(self, tmp_path, capsys):
         out = run_readout(empty_events_db(tmp_path), capsys)
 
-        assert list(sections(out)) == list(NO_ROWS_KIND_BY_SECTION)
-        assert sections(out) == {
-            title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-        }
+        assert_no_rows_report(out)
 
     def test_the_header_names_the_window_and_the_db(self, tmp_path, capsys):
         db = empty_events_db(tmp_path)
@@ -218,9 +257,7 @@ class TestRim:
         out = run_readout(db, capsys)
 
         assert f'{SKIPPED_PREFIX}merge_observation 1, merge_verify_cancelled 2' in header(out)
-        assert sections(out) == {
-            title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-        }
+        assert_no_rows_report(out)
 
     def test_a_row_whose_timestamp_does_not_parse_is_counted_skipped(self, tmp_path, capsys):
         """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds."""
@@ -801,3 +838,172 @@ class TestTornDownAndCutShort:
         builds = [row['data']['chain_build'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)]
         assert {'reserved': 2, 'built': 1, 'truncated_reason': None} in builds
         assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    no reason recorded: 1']
+
+
+# ---------------------------------------------------------------------------
+# The lineage shadow's sections (task 13293)
+# ---------------------------------------------------------------------------
+
+#: A Tuesday of ISO week 2026-W50, and one of 2026-W51.
+W50 = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+W51 = datetime(2026, 12, 15, 9, 0, tzinfo=UTC)
+LINEAGE_NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+
+
+@dataclasses.dataclass(frozen=True)
+class SeededDb:
+    """A tmp events db whose rows are written by their writers' data functions, then stamped *at*."""
+
+    path: Path
+    store: EventStore
+
+    @classmethod
+    def at(cls, tmp_path: Path) -> SeededDb:
+        path = empty_events_db(tmp_path)
+        return cls(path, EventStore(path, run_id='lineage-shadow'))
+
+    def emit(self, event_type: EventType, at: datetime, *, task_id: str | None = None,
+             data: dict[str, Any], duration_ms: int | None = None) -> None:
+        row_id = self.store.emit(event_type, task_id=task_id, phase='merge', data=data, duration_ms=duration_ms)
+        assert row_id is not None
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute('UPDATE events SET timestamp=? WHERE id=?', (at.isoformat(), row_id))
+
+    def shadow(self, at: datetime, site: ShadowSite, finding: ShadowFinding, body: ShadowBody) -> None:
+        row = ShadowRow(site, finding, at.timestamp(), body)
+        self.emit(EventType.merge_lineage_shadow, at, data=merge_lineage_shadow_data(row))
+
+    def verify(self, at: datetime, task_id: str) -> None:
+        self.emit(EventType.merge_verify, at, task_id=task_id, data={'passed': True}, duration_ms=60_000)
+
+    def cancel(self, at: datetime, task_id: str, cause: VerifyCancelCause = VerifyCancelCause.CASCADE) -> None:
+        cancel = VerifyCancel(cause, started_at=0.0, host='local')
+        self.emit(
+            EventType.merge_verify_cancelled, at, task_id=task_id,
+            data=merge_verify_cancelled_data(cancel, now=30.0, window=VerifyDurationWindow(maxlen=8)),
+        )
+
+
+def dependent(task_id: str, *, running: bool) -> DependentRecord:
+    return DependentRecord(f'mr-{task_id}', task_id, running, started_at=0.0)
+
+
+def death(cause: DeathCause, detail: str | None, *dependents: DependentRecord) -> DeathDifference:
+    return DeathDifference('dead0commit', cause, detail, 'mr-owner', tuple(dependents))
+
+
+def cascade(task_id: str, *, running: bool, elapsed_secs: float | None) -> CascadeDifference:
+    return CascadeDifference('mr-head', ('head0commit',), f'mr-{task_id}', task_id, running, elapsed_secs)
+
+
+def launch(task_id: str, cause: DeathCause) -> LaunchDifference:
+    return LaunchDifference(f'mr-{task_id}', task_id, 'base0commit', 'dead0commit', cause, None, 'mr-owner')
+
+
+def not_judged(reason: NotJudgedReason) -> NotJudgedFinding:
+    return NotJudgedFinding(reason, 'mr-x', None)
+
+
+def two_weeks_of_shadow_rows(tmp_path: Path) -> SeededDb:
+    """Shadow rows in 2026-W50 and 2026-W51, with the verify rows their death rows' dependents join to."""
+    db = SeededDb.at(tmp_path)
+    diff, nj = ShadowFinding.DIFFERENCE, ShadowFinding.NOT_JUDGED
+    # W50: a red death with a matched running dependent (t1, 300 s later), a
+    # dependent not running (t2) and a running one with no later row (t3).
+    db.verify(W50 - timedelta(hours=1), 't1')
+    db.shadow(W50, ShadowSite.DEATH, diff, death(
+        DeathCause.RED, None,
+        dependent('t1', running=True), dependent('t2', running=False), dependent('t3', running=True),
+    ))
+    db.verify(W50 + timedelta(seconds=300), 't1')
+    db.verify(W50 + timedelta(seconds=400), 't2')
+    db.shadow(W50 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t5', running=True, elapsed_secs=120.5))
+    db.shadow(W50 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t6', running=False, elapsed_secs=50.0))
+    db.shadow(W50 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t7', DeathCause.LEDGER))
+    db.shadow(W50 + timedelta(hours=3), ShadowSite.BASE_CHOICE, nj, not_judged(NotJudgedReason.TRAIN))
+    # W51: a withdrawn link's death, its running dependent cancelled 600 s later.
+    db.shadow(W51, ShadowSite.DEATH, diff, death(DeathCause.LINK_DECIDED, 'withdrawn', dependent('t4', running=True)))
+    db.cancel(W51 + timedelta(seconds=600), 't4')
+    db.verify(W51 + timedelta(seconds=900), 't4')
+    db.shadow(W51 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t8', running=True, elapsed_secs=30.0))
+    db.shadow(W51 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t9', running=True, elapsed_secs=None))
+    db.shadow(W51 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t10', DeathCause.LINK_DECIDED))
+    db.shadow(W51 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t11', DeathCause.LINK_DECIDED))
+    db.shadow(W51 + timedelta(hours=3), ShadowSite.LAUNCH, nj, not_judged(NotJudgedReason.DOCS_LANE))
+    db.shadow(W51 + timedelta(hours=3), ShadowSite.LAUNCH, nj, not_judged(NotJudgedReason.GATE_PARKED))
+    db.shadow(W51 + timedelta(hours=4), ShadowSite.DETECTOR, ShadowFinding.FAILED, FailedFinding('KeyError', "'x'"))
+    db.emit(EventType.merge_lineage_shadow, W51 + timedelta(hours=5), data={'site': 'nowhere'})
+    return db
+
+
+class TestLineageShadowSections:
+    """Plain sync tests over a seeded db: the readout's reader refuses a thread running an event loop (INV-8)."""
+
+    def lineage_report(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[list[str], dict[str, list[str]]]:
+        out = run_readout(two_weeks_of_shadow_rows(tmp_path).path, capsys, window='14d', now=LINEAGE_NOW)
+        found = sections(out)
+        assert list(found)[-len(LINEAGE_SECTIONS):] == list(LINEAGE_SECTIONS)
+        return header(out), {title: counted(found[title]) for title in LINEAGE_SECTIONS}
+
+    def test_rows_are_counted_per_iso_week_by_site_and_finding(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['lineage shadow rows by week'] == [
+            '  2026-W50',
+            '    cascade difference: 2',
+            '    base_choice not_judged: 1',
+            '    death difference: 1',
+            '    launch difference: 1',
+            '  2026-W51',
+            '    cascade difference: 2',
+            '    launch difference: 2',
+            '    launch not_judged: 2',
+            '    death difference: 1',
+            '    detector failed: 1',
+        ]
+
+    def test_seconds_after_a_death_join_each_running_dependent_to_its_next_verify_row(self, tmp_path, capsys):
+        """t1's earlier verify and t2 (not running) do not count; t3 has no later row in the window."""
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['verify seconds run after a base died, by cause'] == [
+            '  link_decided withdrawn: 600.0s, n 1',
+            '  red: 300.0s, n 1',
+            '  unmatched: 1',
+        ]
+
+    def test_the_cascade_seconds_sum_the_running_non_dependents_per_week(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['non-dependent verify seconds the cascade cancelled'] == [
+            '  2026-W50  120.5s, n 1',
+            '  2026-W51  30.0s, n 1',
+            '  elapsed not recorded: 1',
+        ]
+
+    def test_launches_on_a_dead_base_and_not_judged_rows_are_counted(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['launches on a lineage-dead base'] == ['  link_decided: 2', '  ledger: 1']
+        assert report['not judged'] == ['  docs_lane: 1', '  gate_parked: 1', '  train: 1']
+
+    def test_an_undecodable_shadow_row_is_counted_skipped(self, tmp_path, capsys):
+        lines, _ = self.lineage_report(tmp_path, capsys)
+
+        assert f'{SKIPPED_PREFIX}merge_lineage_shadow 1' in lines
+
+    def test_with_shadow_rows_but_none_of_a_kind_the_section_says_none(self, tmp_path, capsys):
+        """The shadow ran and wrote rows; a section none of them feeds records none, not 'no rows yet'."""
+        db = SeededDb.at(tmp_path)
+        db.shadow(W51, ShadowSite.DETECTOR, ShadowFinding.FAILED, FailedFinding('KeyError', "'x'"))
+
+        out = run_readout(db.path, capsys, window='14d', now=LINEAGE_NOW)
+
+        report = {title: counted(sections(out)[title]) for title in LINEAGE_SECTIONS}
+        assert report == {
+            'lineage shadow rows by week': ['  2026-W51', '    detector failed: 1'],
+            'verify seconds run after a base died, by cause': ['  none'],
+            'non-dependent verify seconds the cascade cancelled': ['  none'],
+            'launches on a lineage-dead base': ['  none'],
+            'not judged': ['  none'],
+        }
