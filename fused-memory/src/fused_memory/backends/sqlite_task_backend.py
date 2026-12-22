@@ -57,6 +57,7 @@ from shared.task_metadata import (
     parse_metadata,
 )
 from shared.task_metadata_wire import (
+    MUTATING_UPDATE_FIELDS,
     MetadataMode,
     TextMode,
     coerce_task_metadata,
@@ -4660,16 +4661,6 @@ def _parse_dependency_list(raw: str | None) -> list[int]:
     return out
 
 
-# The update_task parameters that make a call a write. ``status`` is absent
-# because it is refused unconditionally; ``task_id``, ``project_root``,
-# ``tag`` and the two write axes (``metadata_mode``, ``text_mode``) only
-# steer how a write is applied.
-_MUTATING_UPDATE_FIELDS: tuple[str, ...] = (
-    'prompt', 'metadata', 'title', 'description', 'details', 'priority',
-    'dependencies',
-)
-
-
 def _refuse_update_with_no_mutating_field(
     task_id: str, arguments: Mapping[str, object],
 ) -> None:
@@ -4678,11 +4669,12 @@ def _refuse_update_with_no_mutating_field(
     Keyed on the supplied arguments, never on which columns the write would
     set: ``dependencies=[]`` writes outside the column list and
     ``metadata='{}'`` is a real write, and both are not ``None``. A name in
-    ``_MUTATING_UPDATE_FIELDS`` missing from *arguments* raises ``KeyError``,
+    ``shared.task_metadata_wire::MUTATING_UPDATE_FIELDS`` missing from
+    *arguments* raises ``KeyError``,
     so the constant and the update_task signature cannot drift apart silently.
     """
-    if all(arguments[name] is None for name in _MUTATING_UPDATE_FIELDS):
-        raise NoFieldsToUpdateError('update_task', task_id, _MUTATING_UPDATE_FIELDS)
+    if all(arguments[name] is None for name in MUTATING_UPDATE_FIELDS):
+        raise NoFieldsToUpdateError('update_task', task_id, MUTATING_UPDATE_FIELDS)
 
 
 def _refuse_text_append_on_replace_only_fields(

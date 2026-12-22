@@ -2452,6 +2452,25 @@ async def test_update_task_never_persists_reserved_control_keys(backend, project
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('flag', ['append', 'metadata_mode', 'text_mode'])
+async def test_update_task_never_stores_a_call_flag_sent_inside_metadata(
+    backend, project_root, flag,
+):
+    """Each update_task call flag, the retired one and both write axes, is dropped from the stored blob (task 2682)."""
+    await backend.add_task(project_root=project_root, title='t', metadata=json.dumps({'source': 'x'}))
+
+    await backend.update_task(
+        '1', project_root=project_root,
+        metadata=json.dumps({flag: 'append', 'k': 1}), metadata_mode='merge',
+    )
+
+    metadata = (await backend.get_task('1', project_root=project_root))['metadata']
+    assert metadata['k'] == 1
+    assert metadata['source'] == 'x'
+    assert flag not in metadata
+
+
+@pytest.mark.asyncio
 async def test_sqlite_task_backend_has_no_add_subtask_method():
     """SqliteTaskBackend must NOT have an add_subtask method after DF-D (task 1543).
 

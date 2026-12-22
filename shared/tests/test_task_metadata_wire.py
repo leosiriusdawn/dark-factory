@@ -231,6 +231,7 @@ class TestRepairedCall:
         call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': mode, 'append': True}
         assert _wire(call)['repaired_call'] == {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': mode}
 
+    @pytest.mark.defect('review:9180:e91415f7562c')
     @pytest.mark.parametrize('extra', [{}, {'details': 'x'}])
     def test_append_true_with_merge_metadata_offers_no_repair(self, extra):
         call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge', 'append': True, **extra}
@@ -238,6 +239,45 @@ class TestRepairedCall:
         assert refused['error'] == 'append_retired'
         assert 'repaired_call' not in refused
         assert "metadata_mode='additive'" in refused['hint']
+
+    @pytest.mark.parametrize('mode', ['merge', 'additive', 'replace'])
+    def test_append_true_on_details_drops_a_mode_sent_without_metadata(self, mode):
+        # Pre-α the mode was inert here, so the call was a plain details append.
+        call = {**_CALL, 'details': 'more', 'metadata_mode': mode, 'append': True}
+        refused = _wire(call)
+        assert refused['error'] == 'append_retired'
+        assert refused['repaired_call'] == {**_CALL, 'details': 'more', 'text_mode': 'append'}
+
+    @pytest.mark.parametrize(('call', 'code'), [
+        ({**_CALL, 'append': True}, 'append_retired'),
+        ({**_CALL, 'append': False}, 'append_retired'),
+        ({**_CALL, 'text_mode': 'append'}, 'text_mode_without_text'),
+        ({**_CALL, 'metadata_mode': 'merge'}, 'metadata_mode_without_metadata'),
+    ], ids=['append-true-alone', 'append-false-alone', 'text-mode-alone', 'metadata-mode-alone'])
+    def test_a_repair_that_would_send_no_mutating_field_is_withheld(self, call, code):
+        refused = _wire(call)
+        assert refused['error'] == code
+        assert 'repaired_call' not in refused
+
+    @pytest.mark.parametrize('metadata', ['', 'not json', '[1]', '"text"', 'null'])
+    def test_a_repair_carrying_non_object_metadata_is_withheld(self, metadata):
+        refused = _wire({**_CALL, 'metadata': metadata})
+        assert refused['error'] == 'metadata_mode_required'
+        assert 'repaired_call' not in refused
+
+    def test_a_repair_keeps_metadata_sent_as_a_json_object_string(self):
+        call = {**_CALL, 'metadata': '{"k": 1}'}
+        assert _wire(call)['repaired_call'] == {**call, 'metadata_mode': 'merge'}
+
+    @pytest.mark.parametrize('extra', [
+        {'metadata': {'k': 1}},
+        {'details': 'more', 'append': True},
+        {'title': 't', 'metadata_mode': 'merge'},
+    ])
+    def test_a_repair_is_withheld_when_status_is_sent(self, extra):
+        refused = _wire({**_CALL, 'status': 'done', **extra})
+        assert refused['error_type'] == 'WriteModeError'
+        assert 'repaired_call' not in refused
 
     def test_append_false_on_metadata_repairs_to_merge(self):
         call = {**_CALL, 'metadata': {'k': 1}, 'append': False}

@@ -39,6 +39,7 @@ from shared.mcp_envelope import McpErrorType, error_envelope
 
 __all__ = [
     'METADATA_MODES',
+    'MUTATING_UPDATE_FIELDS',
     'REPLACE_ONLY_FIELDS',
     'TEXT_MODES',
     'MetadataMode',
@@ -63,6 +64,16 @@ TEXT_MODES: tuple[TextMode, ...] = get_args(TextMode)
 
 REPLACE_ONLY_FIELDS: tuple[str, ...] = ('title', 'description', 'priority')
 """Text columns ``text_mode`` never governs: a write always replaces them."""
+
+MUTATING_UPDATE_FIELDS: tuple[str, ...] = (
+    'prompt', 'metadata', 'title', 'description', 'details', 'priority',
+    'dependencies',
+)
+"""The ``update_task`` arguments that make a call a write; a call sending none is refused.
+
+``status`` is absent because it is refused unconditionally; the task id,
+``project_root``, ``tag`` and the two write axes only steer how a write is applied.
+"""
 
 
 def replace_only_offenders(text_mode: str, sent: Collection[str]) -> tuple[str, ...]:
@@ -194,6 +205,10 @@ class WriteModeError(ValueError):
                 # Pre-α refused this pair as a contradiction (task 3581): honouring
                 # 'merge' replaced an authored memory_hints blob with the stub.
                 return None
+            if not sends_metadata:
+                # Pre-α a mode with no metadata was inert, so the call was a plain
+                # details append; dropping it keeps that meaning.
+                repaired.pop('metadata_mode', None)
             if sends_metadata and repaired.get('metadata_mode') is None:
                 repaired['metadata_mode'] = 'additive' if appended else 'merge'
             sends_any_text = _sends_text(repaired) or bool(_replace_only_sent(repaired))
@@ -201,9 +216,34 @@ class WriteModeError(ValueError):
                 repaired['text_mode'] = 'append'
         else:
             return None
-        if _wire_refusal(repaired) is not None:
+        if _wire_refusal(repaired) is not None or not _resendable(repaired):
             return None
         return repaired
+
+
+def _resendable(call: Mapping[str, object]) -> bool:
+    """Whether *call* clears the floors after the write axes, so a repair offering it is not a wasted round trip.
+
+    It must send a mutating field (:data:`MUTATING_UPDATE_FIELDS`), no
+    ``status`` (always refused), and any ``metadata`` must be a JSON object.
+    """
+    if call.get('status') is not None:
+        return False
+    if all(call.get(name) is None for name in MUTATING_UPDATE_FIELDS):
+        return False
+    metadata = call.get('metadata')
+    return metadata is None or _is_json_object(metadata)
+
+
+def _is_json_object(raw: object) -> bool:
+    if isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    try:
+        return isinstance(json.loads(raw), dict)
+    except ValueError:
+        return False
 
 
 def _sends_text(call: Mapping[str, object]) -> bool:
@@ -254,8 +294,9 @@ def resolve_wire_write_modes(
     their wire names). Returns the refusal dict when the call sends the
     retired ``append`` or :func:`write_modes` refuses its axes; otherwise the
     resolved ``(metadata_mode, text_mode)`` pair. A refusal carries a
-    ``repaired_call`` only when resending it is safe: never for an append
-    aimed at a replace-only column.
+    ``repaired_call`` only when resending it is safe and can land: never for
+    an append aimed at a replace-only column, nor for a call the next floors
+    refuse (one sending ``status``, no mutating field, or non-object metadata).
     """
     if call.get('append') is not None:
         return WriteModeError('append_retired', value=call['append']).to_error_dict(call)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import os
@@ -12055,17 +12056,13 @@ def create_mcp_server(
         """
         # The complete wire argument map, as sent (an argument left at its
         # default is omitted): a write-mode refusal's repaired_call is built from it.
+        # It is read off the signature, so a new parameter cannot be left out of
+        # the repair an agent resends verbatim. This must stay the first statement:
+        # it reads the arguments before the body rebinds any of them.
+        arguments = locals()
         sent_call = {
-            name: value for name, value in {
-                'id': id, 'project_root': project_root, 'prompt': prompt,
-                'metadata': metadata, 'append': append, 'tag': tag,
-                'metadata_mode': metadata_mode, 'text_mode': text_mode,
-                'title': title, 'description': description, 'details': details,
-                'priority': priority, 'status': status, 'dependencies': dependencies,
-                'agent_id': agent_id, 'client_op_id': client_op_id,
-                'expected_text_fp': expected_text_fp,
-            }.items()
-            if value is not None and not (name == 'text_mode' and value == 'replace')
+            name: arguments[name] for name, default in _UPDATE_TASK_WIRE_DEFAULTS.items()
+            if arguments[name] is not None and arguments[name] != default
         }
         identity, _ = _resolve_identity(agent_id, None, ctx)
         agent_id = identity.raw
@@ -12152,6 +12149,13 @@ def create_mcp_server(
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
         return with_polarity_warnings(result, _polarity)
+
+    # update_task's wire parameters and their defaults, for its sent_call.
+    _UPDATE_TASK_WIRE_DEFAULTS: dict[str, object] = {
+        name: parameter.default
+        for name, parameter in inspect.signature(update_task).parameters.items()
+        if name != 'ctx'
+    }
 
     @mcp.tool()
     @mcp_tool_errors()

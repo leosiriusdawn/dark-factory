@@ -279,7 +279,41 @@ async def test_the_retired_append_is_refused_with_a_repaired_call(
     assert await interceptor.get_task('1', str(tmp_path)) == before
 
 
+_EVERY_ARGUMENT = {
+    'id': '1', 'project_root': '/project', 'prompt': 'p', 'metadata': {'k': 1},
+    'tag': 'master', 'title': 't', 'description': 'd', 'details': 'x',
+    'priority': 'low', 'dependencies': ['2'], 'agent_id': 'claude-spot',
+    'client_op_id': 'op-1', 'expected_text_fp': 'fp',
+}
+
+
 @pytest.mark.asyncio
+async def test_a_repaired_call_carries_every_update_task_parameter_sent(mcp_server_with_tasks):
+    """A repaired_call is resent verbatim, so it must keep every argument the caller sent.
+
+    Pinned against the tool's declared parameters: one added to the signature
+    and dropped from the repair fails here. ``status`` and ``append`` are
+    excluded because each is refused whenever it is sent, so no repair carries
+    it; ``text_mode`` is covered by the second call because ``'append'``
+    cannot travel with the replace-only columns of the first.
+    """
+    tool = next(t for t in await mcp_server_with_tasks.list_tools() if t.name == 'update_task')
+    declared = set(tool.inputSchema['properties'])
+    text_call = {'id': '1', 'project_root': '/project', 'details': 'x', 'text_mode': 'append',
+                 'metadata': {'k': 1}}
+
+    repaired = []
+    for call in (_EVERY_ARGUMENT, text_call):
+        result = await mcp_server_with_tasks._tool_manager.call_tool('update_task', call)
+        assert result['error'] == 'metadata_mode_required', result
+        assert result['repaired_call'] == {**call, 'metadata_mode': 'merge'}
+        repaired.append(result['repaired_call'])
+
+    assert set(repaired[0]) | set(repaired[1]) == declared - {'status', 'append'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:9180:e91415f7562c')
 async def test_merge_with_the_retired_append_offers_no_repair_and_keeps_authored_hints(
     real_task_stack, tmp_path,
 ):
