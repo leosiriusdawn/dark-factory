@@ -18,8 +18,14 @@ from enum import StrEnum
 
 from shared.merge_evidence import Evidence
 
+from orchestrator.merge_lane.contained_entries import built_on_commits
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseLedger
-from orchestrator.merge_lane.remerge_base import entry_bases, entry_commit, entry_successor_base
+from orchestrator.merge_lane.remerge_base import (
+    entry_bases,
+    entry_commit,
+    entry_successor_base,
+    tree_contains,
+)
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InflightEntry,
@@ -32,9 +38,11 @@ from orchestrator.merge_lane.types import (
 __all__ = [
     'Death',
     'DeathCause',
+    'Dependent',
     'Landability',
     'Lineage',
     'NotJudgedReason',
+    'TipJudgement',
     'Verdict',
 ]
 
@@ -93,6 +101,26 @@ class Landability:
 
 
 _LANDABLE = Landability(Verdict.LANDABLE)
+
+
+@dataclass(frozen=True)
+class TipJudgement:
+    """The newest landable successor base and the request that owns it; *not_judged* when an
+    unjudged entry was met first.  All three are None when the walk found nothing to stack on."""
+
+    tip: str | None
+    owner_request_id: str | None
+    not_judged: NotJudgedReason | None
+
+
+@dataclass(frozen=True)
+class Dependent:
+    """An entry or built item whose tree holds a commit, and whether its verify is running."""
+
+    request_id: str
+    task_id: str
+    running: bool
+    started_at: float | None
 _LANDED = frozenset({'done', 'already_merged'})
 
 
@@ -324,6 +352,52 @@ class Lineage:
             return Landability(Verdict.NOT_JUDGED, not_judged=reason)
         return _LANDABLE
 
+    def live_tip(self) -> TipJudgement:
+        """Walk the entries newest to oldest to the first landable successor base.
+
+        A base equal to main ends the walk, as remerge_base.py::_newest_live_base does.
+        """
+        for entry in reversed(self.entries):
+            base = entry_successor_base(entry)
+            if base is None:
+                continue
+            if base.strip() == self.main_sha:
+                break
+            judged = self.landable(base)
+            if judged.verdict is Verdict.NOT_JUDGED:
+                return TipJudgement(None, None, judged.not_judged)
+            if judged.verdict is Verdict.LANDABLE:
+                return TipJudgement(base.strip(), entry.item.request.request_id, None)
+        return TipJudgement(None, None, None)
+
+    def dependents(self, commit: str) -> tuple[Dependent, ...]:
+        """The entries and built items, never *commit*'s owner, whose tree holds *commit*.
+
+        A published root-resolved tree holds it as a built-on member
+        (contained_entries.built_on_commits); otherwise the recorded base
+        chain reaches it (remerge_base.tree_contains).
+        """
+        target = commit.strip()
+        owner = self._owners.get(target)
+        skip = owner.request_id if owner is not None else None
+        found = [
+            _entry_dependent(e) for e in self.entries
+            if e.item.request.request_id != skip and self._entry_holds(e, target)
+        ]
+        found += [
+            Dependent(i.request.request_id, i.request.task_id, running=False, started_at=None)
+            for i in self.built_items
+            if i.request.request_id != skip and tree_contains(i.base_sha, target, self.entries)
+        ]
+        return tuple(found)
+
+    def _entry_holds(self, entry: InflightEntry, commit: str) -> bool:
+        tree = entry.tree
+        if tree is not None and tree.root_commit is not None:
+            return commit in built_on_commits(tree)
+        item = entry.item
+        return isinstance(item, RealMergeItem) and tree_contains(item.base_sha, commit, self.entries)
+
     def deaths(self) -> dict[str, Death]:
         """Every commit recorded dead in its own right, by commit.
 
@@ -331,6 +405,18 @@ class Lineage:
         the last is its newest commit; off-lane recorded deaths come last.
         """
         return dict(self._deaths)
+
+
+def _entry_dependent(entry: InflightEntry) -> Dependent:
+    request = entry.item.request
+    return Dependent(request.request_id, request.task_id, _running(entry), entry.started_at)
+
+
+def _running(entry: InflightEntry) -> bool:
+    """Whether *entry*'s verify, or its parked gate's re-verify, is still running."""
+    task = entry.verify_task
+    gate = entry.gate
+    return (task is not None and not task.done()) or (gate is not None and not gate.task.done())
 
 
 def _index(owner: _Owner, owners: dict[str, _Owner], below: dict[str, str]) -> tuple[str, ...]:

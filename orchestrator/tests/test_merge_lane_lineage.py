@@ -27,7 +27,7 @@ from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
 
 from orchestrator.config import GitConfig
-from orchestrator.merge_lane import contained_entries, remerge_base
+from orchestrator.merge_lane import contained_entries, remerge_base, tested_tree
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -44,7 +44,6 @@ from orchestrator.merge_lane.lineage import (
     Verdict,
 )
 from orchestrator.merge_lane.remerge_base import entry_bases, entry_successor_base
-from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     InflightEntry,
     InflightStatus,
@@ -455,7 +454,7 @@ def _random_frontier(
 ) -> tuple[list[InflightEntry], DeadBaseLedger]:
     """3-8 entries, each on main or an earlier entry's successor base; some chained with a resolved tree."""
     entries: list[InflightEntry] = []
-    trees: list[TestedTree] = []
+    trees: list[tested_tree.TestedTree] = []
     for i in range(rng.randint(3, 8)):
         bases = [MAIN, *(b for b in map(entry_successor_base, entries) if b is not None)]
         base = rng.choice(bases)
