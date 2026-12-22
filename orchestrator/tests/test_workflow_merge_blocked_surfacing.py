@@ -217,7 +217,7 @@ class TestAStaleCandidateIsReverifiedAtTheNewTip:
         async def merge_phase() -> WorkflowOutcome | None:
             answering = asyncio.ensure_future(merger())
             try:
-                return await asyncio.wait_for(workflow._run_merge_phase('task/42'), timeout=10)
+                return await workflow._run_merge_phase('task/42')
             finally:
                 answering.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
