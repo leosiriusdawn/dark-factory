@@ -118,6 +118,8 @@ SHARED_LEAF_SPELLING_DEBT = governed_exceptions(
         'scripts/sitting/ownership.py::escalation-queue-path::data/escalations/l2-handover.md': Debt(TicketRef('tkt_0RYE3Z1FMPA0V81N3MF7C7A719')),
         'scripts/verify_host_hygiene.py::tasks-db-path::.taskmaster/tasks/tasks.db': Debt(TicketRef('tkt_0RYE3Z1FMPA0V81N3MF7C7A719')),
         'scripts/watcher-rearm.sh::escalation-queue-path::QUEUE_DIR="$PROJECT_ROOT/data/escalations"': Debt(TicketRef('tkt_0RYE3Z6PAHHVZ93AH75X0FNYDZ')),
+        'skills/review-all/scripts/program/return_contract.py::capability-manifest-md-twin-suffix::.capability-manifest.md': Debt(TicketRef('tkt_0RYEBCN3QA7TBHAK9NMQBG6ETN')),
+        'skills/review-all/scripts/program/return_contract.py::capability-manifest-sidecar-suffix::.capability-manifest.yaml': Debt(TicketRef('tkt_0RYEBCN3QA7TBHAK9NMQBG6ETN')),
         'skills/review-all/scripts/program/state.py::mcp-initialize-handshake::protocolVersion': Debt(TaskRef(14810)),
     },
 )
