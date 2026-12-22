@@ -3508,6 +3508,19 @@ class MergeRejoinConfig(BaseModel):
     )
 
 
+class LandedOutboxConfig(BaseModel):
+    """Age bound on the landed rows RC-3 keeps for parked tasks (merge_lane/worker.py::reconcile_landed_row, 'skipped_parked')."""
+
+    parked_row_max_age_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a landed-outbox row RC-3 keeps for a parked task may age '
+            'before one blocking L1 lists it; the row is kept either way.'
+        ),
+    )
+
+
 class FlakeLedgerConfig(BaseModel):
     """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
 
@@ -6865,6 +6878,7 @@ class OrchestratorConfig(BaseSettings):
     # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
     flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
     merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
+    landed_outbox: LandedOutboxConfig = Field(default_factory=LandedOutboxConfig)
 
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
@@ -8342,6 +8356,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
     # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
     _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
+    # Read at each landed-outbox reconcile pass (Harness._reconcile_landed_outbox).
+    _submodel_leaf_paths('landed_outbox', LandedOutboxConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
