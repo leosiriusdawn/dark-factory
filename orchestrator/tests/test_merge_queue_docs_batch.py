@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _batch_state_scene import (
@@ -45,7 +46,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 _REMOTE = 'batch-remote'
 
 
-def _docs_scene(tmp_path: Path, **overrides: object) -> RestartScene:
+def _docs_scene(tmp_path: Path, **overrides: Any) -> RestartScene:
     """A deep-chain scene with the narrow merge gate on, so a ``*.md``-only request is placed in the docs lane."""
     return deep_scene(
         tmp_path, narrow_merge_gate=NarrowMergeGateConfig(enabled=True, docs_paths=['*.md']), **overrides,
@@ -100,10 +101,10 @@ class TestADocsFrontVerifiesItsChainWithTheFullGate:
         assert d_final['lane'] == 'docs'
 
 
-def _first_parent_history(scene: RestartScene) -> list[str]:
-    """main's first-parent commits, oldest first."""
+def _last_three_on_main(scene: RestartScene) -> list[str]:
+    """The tmp repo's last three first-parent commits on main, oldest first."""
     out = subprocess.run(
-        ['git', 'rev-list', '--first-parent', '--reverse', 'main'],
+        ['git', 'rev-parse', 'main~2', 'main~1', 'main'],
         cwd=scene.config.project_root, capture_output=True, text=True, check=True,
     )
     return out.stdout.split()
@@ -130,7 +131,7 @@ class TestADocsLinkLandsWithTheChain:
         assert (chain_items(scene, 'D'), chain_items(scene, 'C')) == ([], [])
         [d_final] = _rows(scene, EventType.merge_finalized, 'D')
         assert (d_final['lane'], d_final['landed_via_chain']) == ('docs', 1)
-        assert _first_parent_history(scene)[-3:] == [outcomes[name].merge_sha for name in 'ADC']
+        assert _last_three_on_main(scene) == [outcomes[name].merge_sha for name in 'ADC']
         assert all(
             row['decided_by'] != 'docs_lane'
             for name in 'ADC' for row in _rows(scene, EventType.merge_gate_resolution, name)
