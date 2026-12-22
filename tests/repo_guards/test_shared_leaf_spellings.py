@@ -5,9 +5,10 @@ fact one home: the store paths in ``shared/src/shared/project_layout.py``, the
 landing-merge subject in ``shared/src/shared/merge_subject.py``, the recon-stage
 prefixes in ``shared/src/shared/agent_identity.py``, the wire ``error_type``
 codes in ``shared/src/shared/mcp_envelope.py``, the MCP initialize handshake in
-``shared/src/shared/mcp_session.py`` and the override-store DDL in
-``shared/src/shared/scheduler_overrides.py``. This gate fails when a tracked
-non-test file spells one of those facts a second time.
+``shared/src/shared/mcp_session.py``, the override-store DDL in
+``shared/src/shared/scheduler_overrides.py`` and the capability-manifest sidecar
+and ``.md`` twin suffixes in ``shared/src/shared/capability_manifest.py``. This
+gate fails when a tracked non-test file spells one of those facts a second time.
 
 The matchers live in ``shared_leaf_spellings_scan.py``; the tolerated second
 spellings are keys in ``shared_leaf_spellings_allowlist.DEBT_SITES``, each owned
@@ -28,6 +29,7 @@ from typing import NamedTuple
 
 import pytest
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
+from shared.capability_manifest import MD_TWIN_SUFFIX, SIDECAR_SUFFIX
 from shared.mcp_envelope import McpErrorType
 from shared.merge_subject import format_merge_subject
 from shared.project_layout import (
@@ -227,6 +229,18 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
         "DDL = 'CREATE TABLE park_eviction_requests (task_id TEXT)'",
         'CREATE TABLE park_eviction_requests',
     ),
+    *(
+        row
+        for name, family, suffix in (
+            ('sidecar', Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX, SIDECAR_SUFFIX),
+            ('md-twin', Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX, MD_TWIN_SUFFIX),
+        )
+        for row in (
+            (f'{name}-suffix-constant', family, f'SUFFIX = {suffix!r}', suffix),
+            (f'{name}-suffix-glob', family, f'pattern = {"*" + suffix!r}', '*' + suffix),
+            (f'{name}-suffix-concatenated-path', family, f'p = stem + {suffix!r}', suffix),
+        )
+    ),
 )
 
 
@@ -297,7 +311,7 @@ def test_a_store_spelling_in_another_familys_home_is_still_a_finding() -> None:
 
 def test_a_spelling_in_a_docstring_is_not_a_finding() -> None:
     src = (
-        f'"""{_RUNS_DB}"""\n'
+        f'"""{",".join((_RUNS_DB, SIDECAR_SUFFIX, MD_TWIN_SUFFIX))}"""\n'
         'class C:\n'
         f'    """{_ESCALATIONS}"""\n'
         '    def m(self):\n'
@@ -328,12 +342,27 @@ _SILENT_ROWS: tuple[tuple[str, str], ...] = (
     ('reverse-merge-subject', "s = f'" + _REVERSE_TEMPLATE + "'"),
     ('merge-prose', f'msg = {_MERGE_HEAD + "request rejected"!r}'),
     ('store-path-in-prose', f'msg = {"queue at " + _ESCALATIONS + " is full"!r}'),
+    ('sidecar-suffix-in-help-prose', f'parser.add_argument("--all", help={"the tracked *" + SIDECAR_SUFFIX + " sidecars"!r})'),
+    ('md-twin-suffix-in-help-prose', f'parser.add_argument("--twins", help={"each " + MD_TWIN_SUFFIX + " twin"!r})'),
 )
 
 
 @pytest.mark.parametrize('statement', [row[1] for row in _SILENT_ROWS], ids=[row[0] for row in _SILENT_ROWS])
 def test_an_unreadable_value_or_prose_is_silent(statement: str) -> None:
     assert _scan(_seeded(statement)) == []
+
+
+@pytest.mark.parametrize(
+    ('suffix', 'family'),
+    [
+        pytest.param(SIDECAR_SUFFIX, Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX, id='sidecar'),
+        pytest.param(MD_TWIN_SUFFIX, Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX, id='md-twin'),
+    ],
+)
+def test_a_capability_manifest_suffix_is_read_as_its_own_family_only(suffix: str, family: Family) -> None:
+    findings = _scan(_seeded(f'S = {suffix!r}'))
+
+    assert findings == [Finding(_SEEDED_PY, _SEEDED_LINE, family, suffix)]
 
 
 def test_the_recon_queue_is_not_read_as_the_escalation_queue() -> None:
@@ -423,6 +452,8 @@ _SHELL_ROWS: tuple[tuple[str, Family, str], ...] = (
         '"capabilities":{},"clientInfo":{"name":"x","version":"0"}}}\'',
     ),
     ('overrides-ddl', Family.OVERRIDE_STORE_DDL, "sqlite3 \"$db\" 'CREATE TABLE overrides (x)'"),
+    ('sidecar-suffix-ls-files', Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX, f"git ls-files -- '*{SIDECAR_SUFFIX}'"),
+    ('md-twin-suffix-path', Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX, f'cat "$STEM{MD_TWIN_SUFFIX}"'),
 )
 
 
