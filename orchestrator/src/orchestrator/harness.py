@@ -12335,7 +12335,7 @@ class Harness:
         # docstring) for why neither ceiling in this method can see the class of
         # failure that detector catches.
         if report.requeue_cause.counts_toward_no_progress:
-            self._maybe_zero_progress_requeue_alert(task_id, report)
+            await self._maybe_zero_progress_requeue_alert(task_id, report)
 
         if report.outcome == WorkflowOutcome.REQUEUED:
             attempt_cost = report.cost_usd + report.steward_cost_usd
@@ -12390,7 +12390,7 @@ class Harness:
             self.scheduler.clear_requeue_count(task_id)
         return requeued
 
-    def _maybe_zero_progress_requeue_alert(
+    async def _maybe_zero_progress_requeue_alert(
         self, task_id: str, report: TaskReport,
     ) -> None:
         """Fold one dispatch into the zero-progress streak; alarm at threshold.
@@ -12436,7 +12436,7 @@ class Harness:
             if not cfg.enabled:
                 return
 
-            emit_zero_progress_requeue_alert(
+            await emit_zero_progress_requeue_alert(
                 escalation_queue=self._escalation_queue,
                 event_store=self.event_store,
                 task_id=task_id,
