@@ -106,14 +106,16 @@ def _make_infra_esc(
     )
 
 
-async def _drive_orphan_resume(harness: Harness, esc: Escalation) -> None:
-    """Fire the orphan resume path and drain it.
+async def _drive_orphan_resume(
+    harness: Harness, esc: Escalation, *, parent: Escalation | None = None,
+) -> None:
+    """Fire the orphan resume path, or a cascade member's when *parent* rules it, and drain it.
 
     ``_on_escalation_resolved`` is SYNC and schedules the cascade coroutine onto
     ``_background_tasks`` — without the gather the assertions race the write.
     """
     harness._escalation_events.pop(esc.task_id, None)
-    deliver(harness, esc)
+    deliver(harness, esc, parent=parent)
     await asyncio.gather(*list(harness._background_tasks))
 
 
@@ -465,10 +467,8 @@ class TestCascadeStatusRejectionEscalates:
             _make_infra_esc(task_id=tid, resolved_by='interactive:coordinator'),
             cascade_parent_id='esc-77-1',
         )
-        harness._escalation_events.pop(tid, None)
 
-        deliver(harness, member, parent=cascade_parent(member))
-        await asyncio.gather(*list(harness._background_tasks))
+        await _drive_orphan_resume(harness, member, parent=cascade_parent(member))
 
         [filed] = _filed_for(queue, tid)
         detail = filed.detail or ''
