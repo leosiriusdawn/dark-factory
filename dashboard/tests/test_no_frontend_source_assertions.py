@@ -756,7 +756,12 @@ def ratchet_failures(measurement: Measurement, exempt: Mapping[str, TaskRef]) ->
     ]
 
 
-_REDUX ="REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
+def _with_redux(source: str) -> str:
+    """*source*, dedented, after a module-level REDUX naming the static/redux directory."""
+    redux = "REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
+    return redux + textwrap.dedent(source)
+
+
 _FIXTURES = served_script_fixtures(
     textwrap.dedent(
         """
@@ -789,10 +794,10 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
 @pytest.mark.parametrize(
     'source',
     [
-        pytest.param(_REDUX + "(REDUX / 'tabs.jsx').read_text()\n", id='read-text'),
-        pytest.param(_REDUX + "open(REDUX / 'data.js')\n", id='open-builtin'),
+        pytest.param(_with_redux("(REDUX / 'tabs.jsx').read_text()\n"), id='read-text'),
+        pytest.param(_with_redux("open(REDUX / 'data.js')\n"), id='open-builtin'),
         pytest.param(
-            _REDUX + "[p.read_text() for p in sorted(REDUX.glob('*.jsx'))]\n",
+            _with_redux("[p.read_text() for p in sorted(REDUX.glob('*.jsx'))]\n"),
             id='glob-comprehension',
         ),
         pytest.param("client.get('/static/redux/tabs.jsx').text\n", id='served-text'),
@@ -806,8 +811,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
         ),
         pytest.param("client.get(f'/static/redux/{name}').text\n", id='served-f-string'),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 def _src(path):
                     return path.read_text()
@@ -827,8 +831,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='served-scripts-listed-by-index-html',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 for i, path in enumerate(sorted(REDUX.glob('*.jsx'))):
                     path.read_text()
@@ -837,8 +840,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='unpacked-from-enumerate-over-a-glob',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 FILES = {'tabs': REDUX / 'tabs.jsx'}
                 for name, path in FILES.items():
@@ -848,8 +850,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='unpacked-from-dict-items',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 FILES = {'tabs': REDUX / 'tabs.jsx'}
                 [p.read_text() for _, p in FILES.items()]
@@ -858,8 +859,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='unpacked-in-a-comprehension',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 NAMES = ['tabs.jsx']
                 for n, p in zip(NAMES, [REDUX / n for n in NAMES]):
@@ -869,8 +869,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='unpacked-from-zip',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 name, path = 'tabs', REDUX / 'tabs.jsx'
                 path.read_text()
@@ -879,8 +878,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             id='assignment-unpacking',
         ),
         pytest.param(
-            _REDUX
-            + textwrap.dedent(
+            _with_redux(
                 """
                 first, *rest = sorted(REDUX.glob('*.jsx'))
                 for path in rest:
@@ -893,10 +891,6 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
 )
 def test_reading_a_frontend_script_offends(source: str) -> None:
     assert Clause.READ in {offence.clause for offence in _offences(source)}
-
-
-def _with_redux(source: str) -> str:
-    return _REDUX + textwrap.dedent(source)
 
 
 _LOCAL_RESPONSE_FIXTURE = textwrap.dedent(
@@ -1141,7 +1135,7 @@ def test_a_read_through_a_pytest_injected_value_offends(source: str, script: str
         ),
         pytest.param('def test_x(index_html_body):\n    ...\n', id='html-fixture'),
         pytest.param(
-            _REDUX + "subprocess.run([node, str(REDUX / 'tabs.jsx')])\n",
+            _with_redux("subprocess.run([node, str(REDUX / 'tabs.jsx')])\n"),
             id='executes-the-script-by-path',
         ),
         pytest.param(
