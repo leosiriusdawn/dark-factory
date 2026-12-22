@@ -13,6 +13,7 @@ import contextlib
 import functools
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import (
     AsyncIterator,
@@ -25,7 +26,7 @@ from collections.abc import (
 )
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -999,6 +1000,44 @@ async def _task_row_columns(conn: aiosqlite.Connection) -> tuple[str, ...]:
     return tuple(column for column in TASK_COLUMNS if column in present)
 
 
+CANDIDATE_KEY_SCOPE_SQL: Final[str] = "status != 'cancelled'"
+"""The rows a live ``candidate_key`` must be unique among, within one tag.
+
+The survivor lookups (:func:`_raise_candidate_key_collision`) read it, and the
+live ``ux_tasks_candidate_key`` index must carry exactly it
+(:func:`_check_candidate_key_index_scope`). The migrations keep their own
+literal predicates: changing this constant needs a new migration that rebuilds
+the index.
+"""
+
+_CANDIDATE_KEY_INDEX_WHERE: Final[str] = f'candidate_key IS NOT NULL AND {CANDIDATE_KEY_SCOPE_SQL}'
+
+
+class CandidateKeyIndexScopeError(RuntimeError):
+    """The live ``ux_tasks_candidate_key`` WHERE clause is not the survivor scope.
+
+    Raised at write-connection bring-up, so a store whose index and survivor
+    lookups disagree about which rows are unique is refused, not served.
+    """
+
+
+def _check_candidate_key_index_scope(index_sql: str) -> None:
+    """Raise :class:`CandidateKeyIndexScopeError` unless *index_sql*'s WHERE clause is the scope.
+
+    Whitespace runs compare as one space, because SQLite keeps the CREATE
+    INDEX text as written and a store's statement may be split across lines.
+    """
+    parts = re.split(r'\bWHERE\b', index_sql, maxsplit=1, flags=re.IGNORECASE)
+    live = ' '.join(parts[1].split()) if len(parts) == 2 else ''
+    if live != _CANDIDATE_KEY_INDEX_WHERE:
+        raise CandidateKeyIndexScopeError(
+            f'ux_tasks_candidate_key has WHERE clause {live!r}, expected '
+            f'{_CANDIDATE_KEY_INDEX_WHERE!r}: the survivor lookups and the index '
+            'would disagree about which rows are unique. A narrowed or widened '
+            'scope needs a new migration that rebuilds the index.'
+        )
+
+
 async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     """True iff the ``ux_tasks_candidate_key`` partial UNIQUE index exists on ``tasks``.
 
@@ -1017,11 +1056,21 @@ async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     ``SqliteTaskBackend._candidate_key_index_cache`` (which
     ``reaudit_candidate_key_index`` refreshes from ``user_version`` after a
     live rebuild, without calling this) and reused by the write
-    paths so a hot add_task/update_task loop doesn't re-run ``PRAGMA
-    index_list`` on every call.
+    paths so a hot add_task/update_task loop doesn't re-read the schema on
+    every call.
+
+    A present index must carry the survivor scope: its WHERE clause is
+    checked by :func:`_check_candidate_key_index_scope`, which raises
+    :class:`CandidateKeyIndexScopeError` rather than report a mismatched
+    index present (D9a).
     """
-    index_rows = await (await conn.execute('PRAGMA index_list(tasks)')).fetchall()
-    return any(row[1] == 'ux_tasks_candidate_key' for row in index_rows)
+    rows = await conn.execute_fetchall(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_tasks_candidate_key'",
+    )
+    for row in rows:
+        _check_candidate_key_index_scope(row[0])
+        return True
+    return False
 
 
 def _usable_timestamp(value: Any) -> bool:
@@ -1698,6 +1747,42 @@ _ReadAll = Callable[[str, Iterable[Any]], Awaitable[Iterable[aiosqlite.Row]]]
 """Run one SELECT and return every row: ``AtomicConnection.read_all`` or ``execute_fetchall``."""
 
 
+def _is_unique_violation(exc: sqlite3.IntegrityError) -> bool:
+    """True iff *exc* is a UNIQUE index violation (not PRIMARY KEY, NOT NULL, CHECK ...)."""
+    return getattr(exc, 'sqlite_errorname', None) == 'SQLITE_CONSTRAINT_UNIQUE'
+
+
+async def _raise_candidate_key_collision(
+    read_all: _ReadAll,
+    *,
+    tag: str,
+    candidate_key: str,
+    exclude_id: int | None = None,
+) -> None:
+    """Raise :class:`DuplicateCandidateKeyError` naming the in-scope survivor, if one exists.
+
+    The survivor is the lowest-id row of *tag* with *candidate_key* inside
+    :data:`CANDIDATE_KEY_SCOPE_SQL`, other than *exclude_id*. Returns when
+    there is none, so the caller re-raises its own error unchanged.
+    """
+    sql = (
+        'SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? '
+        f'AND {CANDIDATE_KEY_SCOPE_SQL}'
+    )
+    params: list[Any] = [tag, candidate_key]
+    if exclude_id is not None:
+        sql += ' AND id != ?'
+        params.append(exclude_id)
+    rows = list(await read_all(sql + ' ORDER BY id LIMIT 1', params))
+    if rows:
+        raise DuplicateCandidateKeyError(
+            existing_id=rows[0]['id'],
+            existing_status=rows[0]['status'],
+            tag=tag,
+            candidate_key=candidate_key,
+        )
+
+
 def _int_task_ids(ids: Iterable[str]) -> list[int]:
     """The numeric ids among *ids*; a non-numeric id is dropped, so it reads as an unknown task."""
     int_ids: list[int] = []
@@ -2209,22 +2294,32 @@ class SqliteTaskBackend:
             db_path = tasks_db(project_root)
             await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
             conn = await connect_daemon(str(db_path))
-            conn.row_factory = aiosqlite.Row
-            await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
-            await conn.execute('PRAGMA foreign_keys=OFF')
-            await conn.executescript(TASK_STORE_DDL)
-            await conn.commit()
-            await _migrate(
-                conn,
-                project_root=project_root,
-                residual_dup_escalation_cb=self._residual_dup_escalation_cb,
-            )
-            # Cache once per project_root — see the field docstring in
-            # __init__ for why this is safe to compute a single time here
-            # rather than on every claimant write.
-            self._claimant_columns_cache[project_root] = await _claimant_columns_present(conn)
-            self._task_row_columns_cache[project_root] = await _task_row_columns(conn)
-            self._candidate_key_index_cache[project_root] = await _candidate_key_index_present(conn)
+            try:
+                conn.row_factory = aiosqlite.Row
+                await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
+                await conn.execute('PRAGMA foreign_keys=OFF')
+                await conn.executescript(TASK_STORE_DDL)
+                await conn.commit()
+                await _migrate(
+                    conn,
+                    project_root=project_root,
+                    residual_dup_escalation_cb=self._residual_dup_escalation_cb,
+                )
+                # Cache once per project_root — see the field docstring in
+                # __init__ for why this is safe to compute a single time here
+                # rather than on every claimant write.
+                claimant_columns = await _claimant_columns_present(conn)
+                task_row_columns = await _task_row_columns(conn)
+                # Raises CandidateKeyIndexScopeError for a mismatched index (D9a).
+                index_present = await _candidate_key_index_present(conn)
+            except BaseException:
+                # A refused or failed bring-up leaks no connection.
+                with contextlib.suppress(Exception):
+                    await conn.close()
+                raise
+            self._claimant_columns_cache[project_root] = claimant_columns
+            self._task_row_columns_cache[project_root] = task_row_columns
+            self._candidate_key_index_cache[project_root] = index_present
             access = AtomicConnection(conn)
             self._write_accesses[project_root] = access
             logger.info('SqliteTaskBackend opened %s', db_path)
@@ -2878,29 +2973,19 @@ class SqliteTaskBackend:
                 conn, set_columns, set_values, tag, tid,
             )
         except sqlite3.IntegrityError as exc:
-            # Only the candidate_key partial UNIQUE index is mapped to a
-            # typed collision (mirrors add_task's collision mapping); any
-            # other integrity violation is unrelated and re-raised
-            # untouched. Reachable via the narrow un-cancel path (see
-            # set_task_status's docstring). Nothing in this transaction has
-            # been written yet when this is the first write statement, so
-            # this survivor lookup sees the same state a post-rollback read
-            # would (this row's own candidate_key/status are unaffected,
-            # having never been applied).
-            if row_candidate_key is None or 'candidate_key' not in str(exc):
+            # A UNIQUE violation with an in-scope survivor is a typed
+            # collision (mirrors add_task's mapping); anything else,
+            # survivorless UNIQUE included, propagates unchanged (D9).
+            # Reachable via the narrow un-cancel path (see set_task_status's
+            # docstring). Nothing in this transaction has been written yet
+            # when this is the first write statement, so this survivor
+            # lookup sees the same state a post-rollback read would.
+            if row_candidate_key is None or not _is_unique_violation(exc):
                 raise
-            survivor_cursor = await conn.execute(
-                "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                (tag, row_candidate_key),
+            await _raise_candidate_key_collision(
+                conn.execute_fetchall, tag=tag, candidate_key=row_candidate_key,
             )
-            survivor = await survivor_cursor.fetchone()
-            raise DuplicateCandidateKeyError(
-                existing_id=survivor['id'] if survivor is not None else None,
-                existing_status=survivor['status'] if survivor is not None else None,
-                tag=tag,
-                candidate_key=row_candidate_key,
-            ) from exc
+            raise
 
         verify_cursor = await conn.execute(
             'SELECT status FROM tasks WHERE tag = ? AND id = ?', (tag, tid),
@@ -3553,19 +3638,9 @@ class SqliteTaskBackend:
                 if candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    guard_cursor = await conn.execute(
-                        "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                        "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                        (tag, candidate_key),
+                    await _raise_candidate_key_collision(
+                        conn.execute_fetchall, tag=tag, candidate_key=candidate_key,
                     )
-                    guard_row = await guard_cursor.fetchone()
-                    if guard_row is not None:
-                        raise DuplicateCandidateKeyError(
-                            existing_id=guard_row['id'],
-                            existing_status=guard_row['status'],
-                            tag=tag,
-                            candidate_key=candidate_key,
-                        )
 
                 await conn.execute(
                     """
@@ -3608,33 +3683,22 @@ class SqliteTaskBackend:
                 'message': f'Successfully added new task #{next_id}',
             }
         except sqlite3.IntegrityError as exc:
-            # Only the partial UNIQUE index on candidate_key is mapped to a
-            # typed collision — any other integrity violation (e.g. a PRIMARY
-            # KEY clash, which the id high-water allocation above should make
-            # unreachable) is unrelated and re-raised untouched. SQLite names
-            # the violated columns in the message ('UNIQUE constraint failed:
-            # tasks.tag, tasks.candidate_key'), and this is the only index
-            # that references candidate_key, so the substring check is
-            # unambiguous. A NULL candidate_key can never trip this index
-            # (the partial predicate excludes it), so it's checked first.
-            if candidate_key is None or 'candidate_key' not in str(exc):
+            # A typed collision needs a UNIQUE violation (by sqlite_errorname,
+            # never by message text) AND an in-scope survivor with this
+            # (tag, candidate_key). Anything else propagates unchanged (D9):
+            # a PRIMARY KEY clash, a NOT NULL, and a UNIQUE violation of some
+            # other index with no survivor. A NULL candidate_key can never
+            # trip the partial index, so it is checked first.
+            if candidate_key is None or not _is_unique_violation(exc):
                 raise
             # The write unit above has already rolled back the failed INSERT
-            # (zero orphan rows) by the time this except runs. Look up the
-            # surviving non-cancelled row with this (tag, candidate_key) in
-            # one atomic read over the same cached connection.
+            # (zero orphan rows) by the time this except runs, so the lookup
+            # is one atomic read over the same cached connection.
             access = await self._get_write_access(project_root)
-            survivor = await access.read_one(
-                "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                (tag, candidate_key),
+            await _raise_candidate_key_collision(
+                access.read_all, tag=tag, candidate_key=candidate_key,
             )
-            raise DuplicateCandidateKeyError(
-                existing_id=survivor['id'] if survivor is not None else None,
-                existing_status=survivor['status'] if survivor is not None else None,
-                tag=tag,
-                candidate_key=candidate_key,
-            ) from exc
+            raise
 
     async def update_task(
         self,
@@ -3843,19 +3907,10 @@ class SqliteTaskBackend:
                 if new_candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    guard_cursor = await conn.execute(
-                        "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                        "AND status != 'cancelled' AND id != ? ORDER BY id LIMIT 1",
-                        (tag, new_candidate_key, tid),
+                    await _raise_candidate_key_collision(
+                        conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
+                        exclude_id=tid,
                     )
-                    guard_row = await guard_cursor.fetchone()
-                    if guard_row is not None:
-                        raise DuplicateCandidateKeyError(
-                            existing_id=guard_row['id'],
-                            existing_status=guard_row['status'],
-                            tag=tag,
-                            candidate_key=new_candidate_key,
-                        )
 
             # updated_at always advances on a write that supplies a mutating
             # field, even one whose values equal the stored ones; a call that
@@ -3872,30 +3927,20 @@ class SqliteTaskBackend:
                     set_values,
                 )
             except sqlite3.IntegrityError as exc:
-                # Only the candidate_key partial UNIQUE index is mapped to a
-                # typed collision (mirrors add_task; fm-task-dedup W8 task A2
-                # review amendment); any other integrity violation is
-                # unrelated and re-raised untouched. Reachable only when this
-                # call recomputed candidate_key above (title/metadata
-                # touched) and the new key collides with another
-                # non-cancelled row of the same tag. Nothing in this
-                # transaction has been written yet — this is the first write
-                # statement — so this survivor lookup sees the same state a
-                # post-rollback read would.
-                if new_candidate_key is None or 'candidate_key' not in str(exc):
+                # A UNIQUE violation with an in-scope survivor is a typed
+                # collision (mirrors add_task); anything else, survivorless
+                # UNIQUE included, propagates unchanged (D9). Reachable only
+                # when this call recomputed candidate_key above
+                # (title/metadata touched). Nothing in this transaction has
+                # been written yet — this is the first write statement — so
+                # this survivor lookup sees the same state a post-rollback
+                # read would.
+                if new_candidate_key is None or not _is_unique_violation(exc):
                     raise
-                survivor_cursor = await conn.execute(
-                    "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                    "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                    (tag, new_candidate_key),
+                await _raise_candidate_key_collision(
+                    conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
                 )
-                survivor = await survivor_cursor.fetchone()
-                raise DuplicateCandidateKeyError(
-                    existing_id=survivor['id'] if survivor is not None else None,
-                    existing_status=survivor['status'] if survivor is not None else None,
-                    tag=tag,
-                    candidate_key=new_candidate_key,
-                ) from exc
+                raise
 
             # Dependencies: replace-mode only. Empty list clears all deps.
             # Runs after the UPDATE above, the unit's first write, as the

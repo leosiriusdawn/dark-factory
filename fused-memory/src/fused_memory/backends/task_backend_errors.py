@@ -115,11 +115,14 @@ class DuplicateCandidateKeyError(TaskmasterError):
     explicitly and return a ``'combined'``-style result pointing at
     ``existing_id``.
 
+    The SQLite backend raises it only after reading a survivor
+    (``sqlite_task_backend.py::_raise_candidate_key_collision``); any other
+    ``sqlite3.IntegrityError``, a survivorless UNIQUE violation included,
+    propagates unchanged.
+
     Attributes:
-        existing_id: The surviving row's task id (``int``), or ``None`` if
-            the post-collision lookup somehow found no matching row.
-        existing_status: The surviving row's current status, or ``None``
-            under the same fallback condition.
+        existing_id: The surviving row's task id (``int``).
+        existing_status: The surviving row's current status.
         tag: The tag the collision occurred under.
         candidate_key: The colliding ``candidate_key`` value.
     """
