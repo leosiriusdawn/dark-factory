@@ -36,13 +36,6 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
-    return subprocess.run(
-        ['git', 'merge-base', '--is-ancestor', ancestor, descendant],
-        cwd=repo, env=git_env_with_ceiling(repo), capture_output=True,
-    ).returncode == 0
-
-
 @dataclass(frozen=True)
 class _Scene:
     git_ops: GitOps
@@ -96,6 +89,7 @@ class TestOvertakenCandidate:
 
         stale = await scene.overtaken()
 
+        assert stale is not None
         assert stale == StaleCandidate(verified_tip=scene.merged_tip, live_tip=live)
         assert stale.verified_tip == _git(scene.repo, 'rev-parse', f'{scene.merge_sha}^2')
         assert stale.live_tip == _git(scene.repo, 'rev-parse', BRANCH)
@@ -112,15 +106,15 @@ class TestOvertakenCandidate:
         _git(scene.worktree, 'reset', '--hard', 'main')
         live = await scene.commit('feature.txt', 'feature\n', 'Add feature, rewritten')
 
-        assert not _is_ancestor(scene.repo, scene.merged_tip, live)
-        assert not _is_ancestor(scene.repo, live, scene.merged_tip)
+        assert not await scene.git_ops.is_ancestor(scene.merged_tip, live)
+        assert not await scene.git_ops.is_ancestor(live, scene.merged_tip)
         assert await scene.overtaken() is None
 
     @pytest.mark.asyncio
     async def test_a_rewrite_with_new_content_is_stale(self, scene: _Scene):
         _git(scene.worktree, 'reset', '--hard', 'main')
         live = await scene.commit('other.txt', 'other\n', 'Something else')
-        assert not _is_ancestor(scene.repo, scene.merged_tip, live)
+        assert not await scene.git_ops.is_ancestor(scene.merged_tip, live)
 
         assert await scene.overtaken() == StaleCandidate(
             verified_tip=scene.merged_tip, live_tip=live,
