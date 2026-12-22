@@ -70,7 +70,7 @@ class TestFetchTaskRuntime:
         async with httpx.AsyncClient() as client:
             assert await fetch_task_runtime(client, {}) == {}
 
-    async def test_unknown_task_fields_survive_the_decode(self):
+    async def test_a_reply_with_unknown_task_fields_still_decodes(self):
         from dashboard.data.task_runtime import fetch_task_runtime
         wire = TaskRuntimeSnapshot(
             tasks=[TaskRuntimeEntry(**_entry_kwargs(task_id=7))],
@@ -182,6 +182,7 @@ class TestProbeReasonDiscriminator:
     misdiagnosed as an orchestrator outage for exactly this reason.
     """
 
+    @virtual_clock_test
     async def test_timeout_is_deadline_exceeded_not_unreachable(self):
         """A fired probe deadline is the DASHBOARD's budget expiring — it says
         nothing about the orchestrator's health."""

@@ -61,7 +61,9 @@
 # carry a timing mark, and moved the probe-generic deadline tests onto
 # virtual_clock_test in dashboard/tests/test_escalation_probe.py: the
 # test_escalations_data.py, test_merge_halt.py and test_merge_queue_data.py
-# entries left, and test_task_runtime.py dropped from 3 to 1.
+# entries left, and test_task_runtime.py dropped from 3 to 1.  Every test
+# that drives a PerPortMcpHandler latency knob past a probe deadline runs on
+# virtual_clock_test, so the handler's mark hides no real-clock wait.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import json
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
 from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -146,16 +145,16 @@ class TestProbeFailuresAreContained:
     """
 
     @pytest.mark.parametrize(
-        'exc',
+        ('exc', 'failure'),
         [
-            httpx.ConnectError('refused'),
-            httpx.ReadTimeout('no bytes'),
-            _server_error(),
-            TimeoutError('whole-operation deadline'),
-            ValueError('soft failure'),
-            OSError('network is unreachable'),
-            httpx.ReadError('connection reset by peer'),
-            RuntimeError('session state went sideways'),
+            (httpx.ConnectError('refused'), 'unreachable'),
+            (httpx.ReadTimeout('no bytes'), 'deadline'),
+            (_server_error(), 'unreachable'),
+            (TimeoutError('whole-operation deadline'), 'deadline'),
+            (ValueError('soft failure'), 'bad_reply'),
+            (OSError('network is unreachable'), 'unreachable'),
+            (httpx.ReadError('connection reset by peer'), 'unreachable'),
+            (RuntimeError('session state went sideways'), 'unreachable'),
         ],
         ids=[
             'connect_error',
@@ -168,7 +167,7 @@ class TestProbeFailuresAreContained:
             'runtime_error',
         ],
     )
-    async def test_failure_marks_only_that_project_offline(self, exc):
+    async def test_failure_marks_only_that_project_offline(self, exc, failure):
         """Listed explicitly, not derived from the site's catch tuple, so this
         pins the behaviour independently of how that tuple is spelled."""
         from dashboard.data.merge_halt import get_merge_halt_status
@@ -185,7 +184,7 @@ class TestProbeFailuresAreContained:
         assert result['proj8108']['wired'] is False
         assert result['proj8108']['halted'] is False
         assert 'error' in result['proj8108']
-        assert result['proj8108']['failure'] in {'unreachable', 'deadline', 'bad_reply'}
+        assert result['proj8108']['failure'] == failure
 
     async def test_a_list_reply_marks_only_that_project_offline(self):
         from dashboard.data.merge_halt import get_merge_halt_status
@@ -226,10 +225,6 @@ class TestProjectHaltStatus:
 
 
 _HEALTHY_PORT, _RESET_PORT, _LIST_PORT = 8631, 8632, 8633
-_LIVE_QUEUE_REPLY = json.loads(
-    (Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures'
-     / 'merge_queue_snapshot_chain.json').read_text(),
-)
 
 
 def test_one_bad_orchestrator_cannot_500_the_merge_queue_route(client, tmp_path, monkeypatch):
@@ -249,7 +244,7 @@ def test_one_bad_orchestrator_cannot_500_the_merge_queue_route(client, tmp_path,
     handler = PerPortMcpHandler(
         tool_replies={
             (_HEALTHY_PORT, 'get_merge_halt_status'): {'wired': True, 'halted': False},
-            (_HEALTHY_PORT, 'get_merge_queue'): _LIVE_QUEUE_REPLY,
+            (_HEALTHY_PORT, 'get_merge_queue'): MERGE_QUEUE_CHAIN_REPLY,
         },
         replies={_LIST_PORT: []},
         raise_ports={_RESET_PORT: httpx.ReadError('connection reset by peer')},

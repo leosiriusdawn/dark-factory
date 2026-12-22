@@ -44,14 +44,14 @@ async def _probe(
     handler: PerPortMcpHandler,
     urls: dict[str, str],
     *,
-    project=_dict_only,
+    projector=_dict_only,
     tool: str = _TOOL,
     arguments: dict | None = None,
     per_call_timeout: float = 2.0,
 ) -> dict[str, ProbeReading]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await probe_escalation_urls(
-            client, urls, tool, arguments or {}, project,
+            client, urls, tool, arguments or {}, projector,
             per_call_timeout=per_call_timeout,
         )
 
@@ -66,7 +66,7 @@ class TestReadings:
         handler = PerPortMcpHandler(replies={8100: {'a': 1}, 8101: {'b': 2}})
         result = await _probe(
             handler, escalation_urls(8100, 8101),
-            project=lambda reply: ('projected', reply),
+            projector=lambda reply: ('projected', reply),
             arguments={'compact': True},
         )
         assert result == {
@@ -145,7 +145,7 @@ async def test_a_project_type_error_is_a_bad_reply():
         raise TypeError('unhashable thing')
 
     handler = PerPortMcpHandler(replies={_FAILING: {'x': 1}})
-    result = await _probe(handler, escalation_urls(_FAILING), project=explode)
+    result = await _probe(handler, escalation_urls(_FAILING), projector=explode)
     reading = result[f'proj{_FAILING}']
     assert reading.failure is FanoutFailureKind.BAD_REPLY
     assert reading.detail == 'TypeError: unhashable thing'
@@ -153,7 +153,7 @@ async def test_a_project_type_error_is_a_bad_reply():
 
 async def test_a_projection_to_none_is_a_bad_reply():
     handler = PerPortMcpHandler(replies={_FAILING: {'x': 1}})
-    result = await _probe(handler, escalation_urls(_FAILING), project=lambda _reply: None)
+    result = await _probe(handler, escalation_urls(_FAILING), projector=lambda _reply: None)
     reading = result[f'proj{_FAILING}']
     assert reading.failure is FanoutFailureKind.BAD_REPLY
     assert reading.detail == f'ValueError: {_TOOL} projected no value'
@@ -175,10 +175,11 @@ async def test_a_slow_port_beyond_the_budget_is_a_deadline():
 
 @virtual_clock_test
 async def test_a_whole_operation_expiry_names_its_budget():
-    # Each post stays inside its own per-request bound, but the cold
-    # session's three posts together outrun the enclosing deadline.
-    per_call = 0.5
-    handler = PerPortMcpHandler(slow_ports={8105: 1.0})
+    # Each post (1.2s) stays inside its own per-request bound (2.0s), but the
+    # cold session's three posts together (3.6s) outrun the enclosing
+    # deadline (2.0 + 1.0s headroom), so the detail must name that budget.
+    per_call = 2.0
+    handler = PerPortMcpHandler(slow_ports={8105: 1.2})
     result = await _probe(handler, escalation_urls(8105), per_call_timeout=per_call)
     reading = result['proj8105']
     assert reading.failure is FanoutFailureKind.DEADLINE
@@ -313,7 +314,7 @@ async def _ticks(handler: PerPortMcpHandler, urls: dict[str, str], n: int, **kwa
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         for _ in range(n):
             await probe_escalation_urls(
-                client, urls, kwargs.get('tool', _TOOL), {}, kwargs.get('project', _dict_only),
+                client, urls, kwargs.get('tool', _TOOL), {}, kwargs.get('projector', _dict_only),
                 per_call_timeout=kwargs.get('per_call_timeout', 2.0),
             )
 
@@ -401,7 +402,7 @@ class TestPerLabelTransitionLog:
             raise TypeError('unhashable thing')
 
         handler = PerPortMcpHandler(replies={_FAILING: {'x': 1}})
-        await _ticks(handler, escalation_urls(_FAILING), 1, project=explode)
+        await _ticks(handler, escalation_urls(_FAILING), 1, projector=explode)
 
         [warning] = _records(probe_log, 'WARNING')
         assert warning.exc_info is not None and warning.exc_info[0] is TypeError

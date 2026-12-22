@@ -16,12 +16,12 @@ import copy
 import dataclasses
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
 from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 
 from dashboard.data.datum import Datum, DatumState
@@ -38,11 +38,7 @@ from dashboard.data.merge_queue import (
     resolve_verifying_now,
 )
 
-FIXTURE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / 'shared' / 'tests' / 'fixtures' / 'merge_queue_snapshot_chain.json'
-)
-FIXTURE: dict[str, Any] = json.loads(FIXTURE_PATH.read_text())
+FIXTURE: dict[str, Any] = MERGE_QUEUE_CHAIN_REPLY
 
 
 def _reply() -> dict[str, Any]:

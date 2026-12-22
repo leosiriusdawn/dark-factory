@@ -91,7 +91,7 @@ async def _read_one(
     base_url: str,
     tool: str,
     arguments: Mapping[str, object],
-    project: Callable[[object], T],
+    projector: Callable[[object], T],
     per_call_timeout: float,
 ) -> T | _Failed:
     try:
@@ -108,7 +108,7 @@ async def _read_one(
             return _Failed(classify_fanout_failure(exc), exc)
         return _Failed(FanoutFailureKind.UNREACHABLE, exc, unanticipated=True)
     try:
-        value = project(reply)
+        value = projector(reply)
     except Exception as exc:
         return _Failed(
             FanoutFailureKind.BAD_REPLY, exc, unanticipated=not isinstance(exc, ValueError),
@@ -183,13 +183,13 @@ async def probe_escalation_urls(
     urls: Mapping[str, str],
     tool: str,
     arguments: Mapping[str, object],
-    project: Callable[[object], T],
+    projector: Callable[[object], T],
     *,
     per_call_timeout: float,
 ) -> dict[str, ProbeReading[T]]:
     """Call *tool* on every URL in *urls* concurrently; return ``{label: reading}``.
 
-    *project* turns a reply into the label's value; any exception it raises
+    *projector* turns a reply into the label's value; any exception it raises
     makes that label a ``BAD_REPLY``. A failure on the wire drops that URL's
     MCP session, so the next probe re-handshakes.
     """
@@ -198,7 +198,7 @@ async def probe_escalation_urls(
     labels = list(urls)
     base_urls = [mcp_server_base(urls[label]) for label in labels]
     outcomes = await asyncio.gather(*(
-        _read_one(client, base_url, tool, arguments, project, per_call_timeout)
+        _read_one(client, base_url, tool, arguments, projector, per_call_timeout)
         for base_url in base_urls
     ))
     readings: dict[str, ProbeReading[T]] = {}

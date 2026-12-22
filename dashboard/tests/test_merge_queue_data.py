@@ -2634,7 +2634,7 @@ class TestFetchLiveMergeQueuesFailure:
             'error': proj['error'], 'failure': 'bad_reply',
             'verifying_now': proj['verifying_now'],
         }
-        assert '1' in proj['error']
+        assert 'entry 1 ' in proj['error']
         assert proj['verifying_now'].state is DatumState.UNKNOWN
 
     @pytest.mark.asyncio
@@ -3091,7 +3091,8 @@ class TestProjectLiveQueue:
 
     def test_verifying_now_is_the_same_replys_second_projection(self):
         import copy
-        from pathlib import Path
+
+        from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
 
         from dashboard.data.merge_chains import project_verifying_now
         from dashboard.data.merge_queue import (
@@ -3099,10 +3100,7 @@ class TestProjectLiveQueue:
             project_live_queue,
         )
 
-        reply = json.loads(
-            (Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures'
-             / 'merge_queue_snapshot_chain.json').read_text(),
-        )
+        reply = copy.deepcopy(MERGE_QUEUE_CHAIN_REPLY)
         live = project_live_queue(copy.deepcopy(reply), now=QUEUE_NOW)
 
         assert live['verifying_now'] == Datum(
@@ -3128,7 +3126,7 @@ class TestProjectLiveQueue:
     def test_a_non_dict_entry_is_refused_naming_its_index(self):
         from dashboard.data.merge_queue import project_live_queue
 
-        with pytest.raises(ValueError, match='1'):
+        with pytest.raises(ValueError, match='entry 1 '):
             project_live_queue(_snapshot([{'task_id': '1'}, 'not-an-entry']), now=QUEUE_NOW)
 
     @pytest.mark.asyncio

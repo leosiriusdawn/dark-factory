@@ -23,8 +23,7 @@ WARNING belong to
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, assert_never
 
 import httpx
 from shared.task_runtime_state import TaskRuntimeSnapshot
@@ -36,15 +35,20 @@ from dashboard.data.mcp_fanout import FanoutFailureKind
 # event-loop starvation instead of reporting it.
 DEFAULT_PER_CALL_TIMEOUT = 2.0
 
-_OFFLINE_REASON: Mapping[FanoutFailureKind, Literal['unreachable', 'deadline_exceeded']] = {
-    FanoutFailureKind.DEADLINE: 'deadline_exceeded',
-    FanoutFailureKind.UNREACHABLE: 'unreachable',
-    FanoutFailureKind.BAD_REPLY: 'unreachable',
-}
-
-
 def _offline_snapshot(kind: FanoutFailureKind, _detail: str) -> TaskRuntimeSnapshot:
-    return TaskRuntimeSnapshot(offline=True, offline_reason=_OFFLINE_REASON[kind])
+    # Runs in fetch_task_runtime, outside the probe's per-label containment,
+    # so a kind with no reason would take down every caller. The match is
+    # exhaustive: a new FanoutFailureKind member fails pyright at
+    # assert_never rather than raising KeyError at request time.
+    reason: Literal['unreachable', 'deadline_exceeded']
+    match kind:
+        case FanoutFailureKind.DEADLINE:
+            reason = 'deadline_exceeded'
+        case FanoutFailureKind.UNREACHABLE | FanoutFailureKind.BAD_REPLY:
+            reason = 'unreachable'
+        case _:
+            assert_never(kind)
+    return TaskRuntimeSnapshot(offline=True, offline_reason=reason)
 
 
 async def fetch_task_runtime(
