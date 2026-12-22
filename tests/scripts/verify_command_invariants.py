@@ -10,8 +10,9 @@ in a second hand-written copy for exactly the reason the five command-parsing
 copies below did, and the same rule applies to both. Everything in the WHY IT
 EXISTS and IMPORT ME sections is written about the command helpers, but is meant
 about this module. Since task 5769 it also holds :func:`marked_body`, the
-slug-keyed form of that extraction, and since task 6883
-:func:`marked_bullet_command`, its labelled-bullet command form.
+slug-keyed form of that extraction, since task 6883
+:func:`marked_bullet_command`, its labelled-bullet command form, and since task
+9244 :func:`marked_table_rows`, its markdown-table form.
 
 WHY IT EXISTS. A trio of command-parsing helpers — pick the ``&&`` segment that
 invokes the checker, extract that checker's positional targets, decide whether a
@@ -668,3 +669,43 @@ def marked_bullet_command(
         label=f"the {bullet_label!r} command",
         task=task,
     ).strip()
+
+
+_TABLE_SEPARATOR = re.compile(r"^\|[\s:|-]+\|$")
+
+
+def marked_table_rows(
+    text: str, *, slug: str, source: str, label: str, task: str
+) -> list[tuple[str, ...]]:
+    """The body rows of the markdown table in *slug*'s span, as stripped cells.
+
+    The header is found by position, the pipe row before the first separator
+    line, so it and the separator are dropped and every other row reaches the
+    caller, in document order, outer pipes removed and each cell stripped. Every
+    malformed span raises through :func:`marked_body`; a span holding no
+    separator or no body row raises here. Which cell is the key column, and what
+    it may hold, belong to the caller.
+    """
+    body = marked_body(text, slug=slug, source=source, label=label, task=task)
+    begin, _ = _slug_markers(slug)
+    pipe_lines = [
+        line.strip() for line in body.splitlines() if line.strip().startswith("|")
+    ]
+    separators = [
+        index for index, line in enumerate(pipe_lines) if _TABLE_SEPARATOR.match(line)
+    ]
+    assert separators, (
+        f"no markdown table separator line inside the {begin!r} span in "
+        f"{source} (task {task}). The span must hold one markdown table: "
+        f"{label}."
+    )
+    rows = [
+        tuple(cell.strip() for cell in line.strip("|").split("|"))
+        for line in pipe_lines[separators[0] + 1 :]
+    ]
+    assert rows, (
+        f"the table inside the {begin!r} span in {source} has no body row "
+        f"(task {task}). The span must hold one markdown table, {label}, and "
+        f"an empty one pins nothing."
+    )
+    return rows
