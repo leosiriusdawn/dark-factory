@@ -10608,7 +10608,9 @@ def create_mcp_server(
                 not deprecated.
 
                 Cheaper non-bypassing alternative: supply accurate
-                ``metadata.files`` / ``files_to_modify``.  When those attest
+                ``metadata.files`` (the one declared-files key;
+                ``metadata.files_to_modify`` is refused as
+                ``files_to_modify_retired``).  When those attest
                 work in the filing project, the task-3106
                 attribution gate suppresses the prose advisory on its own, with
                 no bypass and no audit record.  Use only when sure the task

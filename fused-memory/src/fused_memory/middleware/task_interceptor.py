@@ -23,7 +23,12 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
-from shared.declared_files import declared_files
+from shared.declared_files import (
+    DECLARED_FILES_KEY,
+    FilesToModifyRetiredError,
+    declared_files,
+    refuse_retired_files_key,
+)
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
     derive_declared_scope,
@@ -323,15 +328,6 @@ _T = TypeVar('_T')
 # consumer of this constant is the combine-guard refusal WARNING below,
 # which uses it to build the `declared` dict named in the log line.
 _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always_escalates')
-
-# The metadata keys through which a filer DECLARES a deliverable, in the order
-# ``TaskInterceptor._extract_deliverable_signals_from_meta`` unions them.
-# ``TaskInterceptor._pure_consolidation_gate_topic`` reads the same keys for
-# mere presence, so the two cannot disagree about what counts as a declaration.
-# The retired ``metadata.modules`` is deliberately absent
-# (plans/metadata-modules-retirement-prd.md decision 6).
-_DELIVERABLE_SIGNAL_KEYS = ('files', 'files_to_modify')
-
 
 class JournalledRefusal(Protocol):
     """A gate refusal the interceptor journals as a failed status write and returns as its wire dict."""
@@ -2287,7 +2283,9 @@ class TaskInterceptor:
                     return _reopen_freshness_err
 
                 if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
-                    declared = _extract_metadata_files(before)
+                    declared = list(declared_files(
+                        before.get('metadata') if isinstance(before, dict) else None,
+                    ))
                     if declared:
                         missing = await asyncio.to_thread(_missing_files, project_root, declared)
                         if missing:
@@ -3338,64 +3336,6 @@ class TaskInterceptor:
         return list(declared_files(meta))
 
     @staticmethod
-    def _extract_deliverable_signals_from_meta(meta: dict) -> list[str]:
-        """Extract the UNION of declared deliverable signals from *meta*.
-
-        Reads ``files`` then ``files_to_modify``, coercing a scalar string to
-        a one-element list, ``str()``-coercing each entry, dropping falsy
-        ones, and deduplicating while preserving first-occurrence order.
-
-        SEPARATE HELPER, NOT A WIDENING of
-        :meth:`_extract_meta_files_from_meta` — deliberately (task 3106).
-        That helper feeds the FILES-CERTAIN hard reject
-        (:func:`check_files_for_scope`) and the cross-repo tagger
-        (:func:`all_files_foreign_owner`), where its ``files``-over-
-        ``files_to_modify`` PRECEDENCE is correct because those callers need
-        ONE authoritative declared file list.
-
-        Attribution wants the widest view of what the filer declared, and
-        this list feeds ONLY :meth:`_local_attesting_signals`, so it can
-        never weaken a rejection.  :func:`local_attesting_signals` documents
-        how the extra entries are treated in BOTH directions — they can
-        attest, and a foreign one vetoes.  The retired ``metadata.modules``
-        contributes nothing in either direction: it neither attests nor
-        vetoes.
-        """
-        out: list[str] = []
-        seen: set[str] = set()
-        for key in _DELIVERABLE_SIGNAL_KEYS:
-            values = meta.get(key) or []
-            if isinstance(values, str):
-                values = [values]
-            if not isinstance(values, (list, tuple, set)):
-                # Malformed caller metadata (``files_to_modify: 5``,
-                # ``files_to_modify: {...}``).  ``metadata`` is still
-                # unvalidated kwargs at this seam and raw_metadata_dict
-                # warns-and-continues rather than raising, so
-                # degrade the same way: an unusable value contributes NO
-                # signal (falling back to the unchanged advisory) instead of
-                # raising ``TypeError`` out of ``submit_task`` as an
-                # unstructured crash.  A dict is the quiet variant —
-                # iterating it would walk its KEYS and could silently attest.
-                logger.warning(
-                    'task_metadata.schema_warning source=%s error=%s '
-                    '(type=%s); deliverable-signal key discarded',
-                    'TaskInterceptor._extract_deliverable_signals_from_meta',
-                    f'metadata.{key} is not a list/tuple/set of paths',
-                    type(values).__name__,
-                )
-                continue
-            for value in values:
-                if not value:
-                    continue
-                entry = str(value)
-                if entry in seen:
-                    continue
-                seen.add(entry)
-                out.append(entry)
-        return out
-
-    @staticmethod
     def _build_candidate(kwargs: dict[str, Any]) -> CandidateTask | None:
         """Extract a CandidateTask from any task-shaped mapping.
 
@@ -3504,12 +3444,12 @@ class TaskInterceptor:
         :meth:`_all_files_foreign_owner`, and, like it, returns the WITNESS
         rather than a bare bool so the caller can name it in the log.
 
-        Reads the parsed metadata rather than ``candidate.files_to_modify``:
-        the candidate's list has already been narrowed by
-        :meth:`_extract_meta_files_from_meta`'s ``files``-over-
-        ``files_to_modify`` precedence, so it is the wrong signal for
-        attribution, which wants the UNION (see
-        :meth:`_extract_deliverable_signals_from_meta`).
+        The signals are the declared files,
+        :func:`shared.declared_files.declared_files` over *meta*: the same
+        list the FILES-certain check and the cross-repo tagger read, so
+        attribution and rejection can never disagree about what was declared.
+        The retired ``metadata.modules`` and ``metadata.files_to_modify``
+        contribute nothing in either direction.
 
         Returns ``[]`` when no :attr:`_prefix_registry` is configured — with
         no owner map nothing can attest, so the caller falls through to the
@@ -3518,9 +3458,7 @@ class TaskInterceptor:
         registry = self._prefix_registry
         if registry is None:
             return []
-        return local_attesting_signals(
-            self._extract_deliverable_signals_from_meta(meta), project_id, registry,
-        )
+        return local_attesting_signals(list(declared_files(meta)), project_id, registry)
 
     @staticmethod
     def _pure_consolidation_gate_topic(meta: dict) -> str | None:
@@ -3534,14 +3472,14 @@ class TaskInterceptor:
         ``reconciliation/consolidation_gate.py::declared_gate_topic`` and
         outcome (3) of :mod:`fused_memory.middleware.path_scope_guard`.
 
-        "Declares" means the key carries a value at all, malformed or not:
-        :meth:`_extract_deliverable_signals_from_meta` discards a
-        ``files_to_modify: 5`` as unusable, but the filer still claimed a
-        deliverable, so that gate is not pure and keeps the advisory.  The
-        retired ``metadata.modules`` is not a declaration, so a gate carrying
-        it stays pure.
+        "Declares" means ``metadata.files`` carries a value at all, malformed
+        or not: :func:`shared.declared_files.declared_files` reads a
+        ``files: 5`` as no path, but the filer still claimed a deliverable, so
+        that gate is not pure and keeps the advisory.  The retired
+        ``metadata.modules`` is not a declaration, so a gate carrying it stays
+        pure.
         """
-        if any(meta.get(key) for key in _DELIVERABLE_SIGNAL_KEYS):
+        if meta.get(DECLARED_FILES_KEY):
             return None
         return declared_gate_topic(meta)
 
@@ -4894,6 +4832,14 @@ class TaskInterceptor:
                 kwargs['metadata'] = _with_derived_bundle_keys(kwargs['metadata'])
             except FollowupBundleInvalid as exc:
                 return FollowupItemsRefusedError(exc).to_error_dict()
+
+        # The retired metadata.files_to_modify, judged on the caller's incoming keys only (PRD
+        # review-all-s10 row 27). Before the path guard, so a refused call fires no scope
+        # escalation and gets no stamp, and before the planning_mode split, which it covers.
+        try:
+            refuse_retired_files_key(coerce_task_metadata(kwargs.get('metadata')))
+        except FilesToModifyRetiredError as exc:
+            return exc.to_error_dict()
 
         # Path-scope guard: reject before persisting if the candidate references
         # paths owned by another project.  The guard runs for every project
@@ -6663,6 +6609,11 @@ class TaskInterceptor:
            mode, by :func:`update_metadata_payload`, with the canonical
            ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
            from then on every gate and the backend read the one resolved dict.
+           A resolved payload carrying the retired ``metadata.files_to_modify``
+           is then refused (incoming keys only; a stored row still carrying it is
+           never judged) with ``FilesToModifyRetiredError.to_error_dict()``:
+           ``error='files_to_modify_retired'`` and a ``repaired_call`` whose
+           metadata moves the paths into ``metadata.files``.
         2. ``_backlog_gate`` — before the write lock, rejects when the reconciliation
            backlog exceeds the project threshold; returns ``BacklogVerdict.to_error_dict()``
            which has the shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
@@ -6839,6 +6790,7 @@ class TaskInterceptor:
         """
         if 'metadata' in kwargs:
             kwargs = {**kwargs, 'metadata': update_metadata_payload(task_id, kwargs['metadata'])}
+            refuse_retired_files_key(kwargs['metadata'])
         if err := _reject_directory_locks_in_update_metadata(task_id, kwargs.get('metadata')):
             return err
         tag = kwargs.get('tag')
@@ -7685,47 +7637,6 @@ def _extract_status(task_data: dict) -> str:
     return 'unknown'
 
 
-def _extract_metadata_files(task_data: Any) -> list[str]:
-    """Return ``metadata.files`` as a list[str] from a Taskmaster task dict.
-
-    Silently returns ``[]`` when the field is absent, empty, or the task_data /
-    metadata are not dicts — these are benign-absent paths and the phantom-done
-    gate simply does not fire.
-
-    Emits a WARNING when ``metadata.files`` is *present* but not a list (the gate
-    would silently self-exempt), and when a non-empty files list yields dropped
-    non-str / empty entries (partial data loss is observable).
-    """
-    if not isinstance(task_data, dict):
-        return []
-    metadata = task_data.get('metadata')
-    if not isinstance(metadata, dict):
-        return []
-    files = metadata.get('files')
-    if files is None:
-        # Benign absent — phantom-done gate simply does not fire.
-        return []
-    if not isinstance(files, list):
-        logger.warning(
-            "_extract_metadata_files: metadata.files is present but not a list "
-            "(type=%s); treating as empty. got: %s",
-            type(files).__name__,
-            repr(files)[:200],
-        )
-        return []
-    filtered = [f for f in files if isinstance(f, str) and f]
-    if files and len(filtered) < len(files):
-        dropped = len(files) - len(filtered)
-        logger.warning(
-            "_extract_metadata_files: dropped %d non-str/empty entr%s from metadata.files. "
-            "got: %s",
-            dropped,
-            'y' if dropped == 1 else 'ies',
-            repr(files)[:200],
-        )
-    return filtered
-
-
 def _missing_files(project_root: str, declared: list[str]) -> list[str]:
     """Return the subset of ``declared`` that does not exist under ``project_root``."""
     root = Path(project_root)
@@ -8000,7 +7911,7 @@ def _write_refusal(exc: Exception) -> dict[str, Any]:
 
 def _logged_write_refusal(op: str, task_id: str, exc: Exception) -> dict[str, Any]:
     """Log one line for a refused *op* on *task_id*, then render it; an unexpected class gets its traceback."""
-    expected = isinstance(exc, (TaskmasterError, WriteModeError))
+    expected = isinstance(exc, (TaskmasterError, WriteModeError, FilesToModifyRetiredError))
     logger.log(
         logging.WARNING if expected else logging.ERROR,
         '%s refused for task %s: error_type=%s', op, task_id, wire_error_type(exc),

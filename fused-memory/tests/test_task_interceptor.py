@@ -9206,22 +9206,6 @@ class TestProseAdvisoryDeliverableAttribution:
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
     @pytest.mark.asyncio
-    async def test_owned_files_to_modify_entry_suppresses(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """The files_to_modify leg (legacy curator-internal key) attests too."""
-        result, calls = await self._submit(
-            interceptor_with_store, tmp_path,
-            metadata={'files_to_modify': ['fused-memory/src/x.py']},
-        )
-
-        meta = await _persisted_candidate_metadata(ticket_store, result)
-        assert 'possible_scope_mismatch' not in meta, f'got: {meta!r}'
-        assert calls == [], f'got: {calls!r}'
-
-    # -- RETAINED PROTECTION: no positive attribution → advisory unchanged --
-
-    @pytest.mark.asyncio
     async def test_only_unowned_declared_files_still_advises(
         self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
@@ -9240,43 +9224,6 @@ class TestProseAdvisoryDeliverableAttribution:
             interceptor_with_store, tmp_path, metadata={'files': ['README.md']},
         )
 
-        await _assert_prose_advisory_fired(ticket_store, result, calls)
-
-    @pytest.mark.asyncio
-    async def test_mixed_union_with_foreign_in_unchecked_key_still_advises(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """A foreign entry the HARD REJECT never saw must not be suppressed.
-
-        check_files_for_scope classifies only _extract_meta_files' output:
-        ``files``, or (when absent) ``files_to_modify`` — never a
-        ``files_to_modify`` entry shadowed by a present ``files`` key.
-        Attribution reads the wider UNION. Without the foreign-veto in
-        local_attesting_signals this shape would fall through BOTH: the
-        reject only classifies the local ``files`` entry and returns ok, then
-        the local entry suppresses the advisory — so a submission declaring
-        foreign work would get neither the reject nor the advisory it used to
-        get.
-        """
-        registry = _two_project_registry(tmp_path)
-        # Anti-vacuity: the foreign entry IS classified to the other project,
-        # and the hard reject demonstrably does NOT see it (files shadows it).
-        assert registry.project_for_path('crates/widget.rs') == 'reify'
-        metadata = {
-            'files': ['fused-memory/src/x.py'],
-            'files_to_modify': ['crates/widget.rs'],
-        }
-        assert TaskInterceptor._extract_meta_files({'metadata': metadata}) == [
-            'fused-memory/src/x.py',
-        ], 'The hard reject must not see the foreign entry, or this proves nothing'
-
-        result, calls = await self._submit(
-            interceptor_with_store, tmp_path, metadata=metadata,
-        )
-
-        # Still CREATED — the veto only declines to suppress; it never
-        # promotes the advisory into a rejection (task 2206 blast radius
-        # unchanged).
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
     @pytest.mark.asyncio
@@ -9501,36 +9448,16 @@ class TestProseAdvisoryConsolidationGateAttribution:
 
         await _assert_prose_advisory_fired(ticket_store, result, calls)
 
-    @pytest.mark.asyncio
-    async def test_gate_with_foreign_shadowed_files_to_modify_entry_still_advises(
-        self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
-    ):
-        """A declared deliverable hands attribution to the task-3106 rule,
-        whose foreign veto keeps the advisory; the hard reject never reads a
-        ``files_to_modify`` entry shadowed by ``files``."""
-        metadata = self._gate_metadata(
-            files=['fused-memory/src/x.py'], files_to_modify=['crates/widget.rs'],
-        )
-        assert TaskInterceptor._extract_meta_files({'metadata': metadata}) == [
-            'fused-memory/src/x.py',
-        ], 'The hard reject must not see the foreign entry, or this proves nothing'
-
-        result, calls = await self._submit_gate(
-            interceptor_with_store, tmp_path, metadata=metadata,
-        )
-
-        await _assert_prose_advisory_fired(ticket_store, result, calls)
-
     @pytest.mark.parametrize('malformed', [5, {'fused-memory/src/x.py': 1}])
     @pytest.mark.asyncio
     async def test_gate_with_malformed_deliverable_declaration_still_advises(
         self, malformed, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
-        """An unusable ``files_to_modify`` value yields no attesting signal,
+        """An unusable ``files`` value yields no attesting signal,
         but the filer still declared a deliverable, so the gate is not pure."""
         result, calls = await self._submit_gate(
             interceptor_with_store, tmp_path,
-            metadata=self._gate_metadata(files_to_modify=malformed),
+            metadata=self._gate_metadata(files=malformed),
         )
 
         await _assert_prose_advisory_fired(ticket_store, result, calls)
@@ -9540,8 +9467,8 @@ class TestProseAdvisoryConsolidationGateAttribution:
         self, interceptor_with_store, ticket_store, taskmaster, tmp_path,
     ):
         """A retired key declares nothing, so the gate stays pure
-        (plans/metadata-modules-retirement-prd.md decision 6).  The key
-        tuple is shared, so the purity check and the attribution union
+        (plans/metadata-modules-retirement-prd.md decision 6).  The purity
+        check and attribution both read only ``metadata.files``, so they
         cannot disagree about it."""
         result, calls = await self._submit_gate(
             interceptor_with_store, tmp_path,
@@ -9648,141 +9575,6 @@ class TestExtractMetaFiles:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for TaskInterceptor._extract_deliverable_signals_from_meta (task 3106)
-# ---------------------------------------------------------------------------
-
-
-class TestExtractDeliverableSignals:
-    """Unit tests for the _extract_deliverable_signals_from_meta static helper.
-
-    Deliberately DIVERGES from _extract_meta_files: it takes the UNION of
-    ``files`` ∪ ``files_to_modify`` rather than the files-over-files_to_modify
-    PRECEDENCE, and is a separate helper rather than a widening of it — the
-    helper's own docstring carries why, and local_attesting_signals carries
-    how the extra key is then treated.  ``modules`` is retired
-    (plans/metadata-modules-retirement-prd.md decision 6) and is not read.
-    These tests pin the union shape, the coercion rules, and the
-    warn-and-discard degrade on malformed values.
-    """
-
-    @staticmethod
-    def _signals(kwargs):
-        """Parse then extract, as _path_guard_or_skip composes the two."""
-        meta = raw_metadata_dict(kwargs.get('metadata'), source='test')
-        return TaskInterceptor._extract_deliverable_signals_from_meta(meta)
-
-    def test_files_key_only(self):
-        kwargs = {'metadata': {'files': ['a/x.py']}}
-        assert self._signals(kwargs) == ['a/x.py']
-
-    def test_files_to_modify_key_only(self):
-        kwargs = {'metadata': {'files_to_modify': ['b/y.py']}}
-        assert self._signals(kwargs) == ['b/y.py']
-
-    def test_retired_modules_key_contributes_no_signal(self):
-        """A historical ``modules`` carrier declares nothing to attribution."""
-        kwargs = {'metadata': {'modules': ['c/z']}}
-        assert self._signals(kwargs) == []
-
-    def test_files_and_files_to_modify_union_in_declared_order(self):
-        """UNION, not precedence — contrasted inline with _extract_meta_files.
-
-        The contrast assertion pins the divergence as INTENTIONAL: for the
-        SAME kwargs the hard-reject extractor still returns only ``files``.
-        The retired ``modules`` key rides along in the input and is ignored.
-        """
-        kwargs = {
-            'metadata': {
-                'files': ['a/x.py'],
-                'files_to_modify': ['b/y.py'],
-                'modules': ['c/z'],
-            }
-        }
-        assert self._signals(kwargs) == ['a/x.py', 'b/y.py']
-        # Divergence pinned: the FILES-certain extractor keeps its precedence.
-        assert TaskInterceptor._extract_meta_files(kwargs) == ['a/x.py']
-
-    def test_duplicates_deduped_first_occurrence_wins(self):
-        kwargs = {
-            'metadata': {
-                'files': ['a/x.py', 'dup.py'],
-                'files_to_modify': ['dup.py', 'b/y.py', 'a/x.py', 'c/z'],
-            }
-        }
-        assert self._signals(kwargs) == [
-            'a/x.py', 'dup.py', 'b/y.py', 'c/z',
-        ]
-
-    def test_scalar_string_value_coerced_to_list(self):
-        """Matches _extract_meta_files_from_meta's scalar-str coercion."""
-        kwargs = {'metadata': {'files_to_modify': 'b/y.py'}}
-        assert self._signals(kwargs) == ['b/y.py']
-
-    def test_falsy_entries_dropped_and_non_strings_coerced(self):
-        kwargs = {
-            'metadata': {'files': ['', None, 'src/bar.py'], 'files_to_modify': [42]},
-        }
-        assert self._signals(kwargs) == [
-            'src/bar.py', '42',
-        ]
-
-    def test_scalar_non_string_value_is_discarded_not_raised(self):
-        """A non-iterable value degrades to no signal — it never raises.
-
-        ``metadata`` is unvalidated caller kwargs at this seam and
-        ``raw_metadata_dict`` warns-and-continues rather than raising, so this
-        helper must too: a malformed submission is a graceful degrade (the
-        prose advisory then fires unchanged), not a ``TypeError`` escaping
-        ``submit_task`` as an unstructured crash.
-        """
-        assert self._signals(
-            {'metadata': {'files_to_modify': 5}},
-        ) == []
-        assert self._signals(
-            {'metadata': {'files': 5}},
-        ) == []
-        # A malformed key discards only ITSELF; well-formed siblings survive.
-        assert self._signals(
-            {'metadata': {'files': ['a/x.py'], 'files_to_modify': 5}},
-        ) == ['a/x.py']
-
-    def test_dict_value_is_discarded_rather_than_iterated_as_keys(self):
-        """The quiet variant: a dict must not attest off its KEYS.
-
-        Plain iteration would yield ``'fused-memory/src'`` here and could
-        silently suppress a prose advisory on metadata the author never
-        meant as a path list.
-        """
-        assert self._signals(
-            {'metadata': {'files_to_modify': {'fused-memory/src': 1}}},
-        ) == []
-
-    def test_tuple_and_set_values_are_accepted(self):
-        """Sequence shapes other than list still carry signal."""
-        assert self._signals(
-            {'metadata': {'files': ('a/x.py', 'b/y.py')}},
-        ) == ['a/x.py', 'b/y.py']
-        assert self._signals(
-            {'metadata': {'files_to_modify': {'c/z'}}},
-        ) == ['c/z']
-
-    def test_json_string_metadata_parsed_via_same_path(self):
-        """JSON-string metadata goes through raw_metadata_dict, as _extract_meta_files does."""
-        kwargs = {'metadata': '{"files": ["a/x.py"], "files_to_modify": ["b/y.py"]}'}
-        assert self._signals(kwargs) == ['a/x.py', 'b/y.py']
-
-    def test_missing_non_dict_or_keyless_metadata_returns_empty(self):
-        assert self._signals({}) == []
-        assert self._signals({'metadata': None}) == []
-        assert self._signals(
-            {'metadata': ['some', 'list']},
-        ) == []
-        assert self._signals(
-            {'metadata': {'priority': 'low'}},
-        ) == []
-
-
-# ---------------------------------------------------------------------------
 # Regression tests — prompt-only fallback must also scan metadata files
 # ---------------------------------------------------------------------------
 
@@ -9866,7 +9658,7 @@ class TestPathGuardFallbackMetadataFilesNegativeControl:
                 project_root='/some-other-project',
                 prompt='Refactor foo/bar.py routing',
                 # No title — prompt-only path
-                metadata={'files_to_modify': ['foo/bar.py', 'src/baz.py']},
+                metadata={'files': ['foo/bar.py', 'src/baz.py']},
             )
         finally:
             await _cancel_interceptor_workers(interceptor_with_store)
@@ -13904,127 +13696,7 @@ async def test_get_tasks_threads_statuses(interceptor, taskmaster):
     )
 
 
-# ── task-1810 step-11/12: _extract_metadata_files WARNING on present-but-malformed ──
-
-_TI_LOGGER = 'fused_memory.middleware.task_interceptor'
 _MD_LOGGER = 'fused_memory.middleware.metadata_dict'
-
-
-class TestExtractMetadataFilesWarns:
-    """Module-level _extract_metadata_files emits WARNING when metadata.files is
-    present-but-malformed.
-
-    Step-11 (RED): all malformed paths return silently.
-    Step-12 (GREEN): WARNING when files present-but-not-a-list, and when non-str/empty entries
-    are dropped from a non-empty list.
-    """
-
-    def _fn(self):
-        from fused_memory.middleware.task_interceptor import _extract_metadata_files
-        return _extract_metadata_files
-
-    def test_files_not_a_list_returns_empty_and_warns(self, caplog):
-        """{'metadata':{'files':'a.py'}} => [] AND a WARNING.
-
-        Currently RED: isinstance-guard returns [] silently.
-        """
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': 'a.py'}})
-        assert result == [], f"expected [], got {result!r}"
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            "expected a WARNING when metadata.files is present but not a list; "
-            f"got warns={[r.message for r in warns]!r}"
-        )
-
-    def test_list_with_dropped_entries_warns(self, caplog):
-        """{'metadata':{'files':['ok.py', 123, '']}} => ['ok.py'] AND a WARNING noting drops.
-
-        Currently RED: filter runs silently, no WARNING emitted.
-        """
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': ['ok.py', 123, '']}})
-        assert result == ['ok.py'], f"expected ['ok.py'], got {result!r}"
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            "expected a WARNING noting dropped non-str/empty entries; "
-            f"got warns={[r.message for r in warns]!r}"
-        )
-
-    def test_absent_files_key_no_warning(self, caplog):
-        """REGRESSION: metadata dict with no 'files' key => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {}})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"absent files must not emit WARNINGs; got {warns!r}"
-
-    def test_absent_metadata_no_warning(self, caplog):
-        """REGRESSION: task dict with no 'metadata' key => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'id': '1', 'title': 'task'})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"absent metadata must not emit WARNINGs; got {warns!r}"
-
-    def test_non_dict_task_data_no_warning(self, caplog):
-        """REGRESSION: non-dict task_data => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn('not-a-dict')
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"non-dict task_data must not emit WARNINGs; got {warns!r}"
-
-    def test_empty_files_list_no_warning(self, caplog):
-        """REGRESSION: metadata.files=[] => [] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': []}})
-        assert result == []
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"empty files list must not emit WARNINGs; got {warns!r}"
-
-    def test_valid_files_list_no_warning(self, caplog):
-        """REGRESSION: metadata.files=['a.py','b.py'] => ['a.py','b.py'] with ZERO warnings."""
-        import logging
-        fn = self._fn()
-        with caplog.at_level(logging.WARNING, logger=_TI_LOGGER):
-            result = fn({'metadata': {'files': ['a.py', 'b.py']}})
-        assert result == ['a.py', 'b.py']
-        warns = [
-            r for r in caplog.records
-            if r.name == _TI_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, f"valid files list must not emit WARNINGs; got {warns!r}"
 
 
 # ── task 2166 step-5: metadata discard WARN ──
