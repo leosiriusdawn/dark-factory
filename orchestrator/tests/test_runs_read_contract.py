@@ -85,6 +85,8 @@ from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, re
 from shared.runs_read.scheduler import SchedulerStateRow, scheduler_state_rows
 from shared.runs_read.task_results import (
     TaskResultRow,
+    done_results_by_day,
+    latest_done_result_per_task,
     review_cycle_totals,
     task_results_in_window,
 )
@@ -171,6 +173,16 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert (row.run_id, row.task_id, row.project_id) == (_RUN_ID, _TASK, _PROJECT)
     assert row.outcome == "done"
     assert row.completed_at.tzinfo is not None
+
+
+def _check_latest_done_result_per_task(latest: Mapping[str, datetime] | None) -> None:
+    assert latest is not None
+    assert list(latest) == [_TASK]
+    assert latest[_TASK].tzinfo is not None
+
+
+def _check_done_results_by_day(counts: Mapping[str, int]) -> None:
+    assert dict(counts) == {datetime.now(UTC).date().isoformat(): 1}
 
 
 def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
@@ -311,6 +323,14 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.task_results.latest_done_result_per_task": _Row(
+        build=latest_done_result_per_task,
+        check_real=_check_latest_done_result_per_task,
+    ),
+    "shared.runs_read.task_results.done_results_by_day": _Row(
+        build=done_results_by_day,
+        check_real=_check_done_results_by_day,
     ),
     "shared.runs_read.scheduler.scheduler_state_rows": _Row(
         build=scheduler_state_rows,
