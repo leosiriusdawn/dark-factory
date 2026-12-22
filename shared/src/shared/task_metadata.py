@@ -1364,8 +1364,9 @@ class SchemaWarning(BaseModel):
     field: str
     code: str
     message: str
-    # The exception parse_metadata raises for this finding under enforce=True;
-    # None for a finding enforce mode accepts (unknown_key). Never serialised.
+    # The exception parse_metadata raises for this finding under enforce=True,
+    # held without its traceback (see _carried); None for a read-direction
+    # finding and for one enforce mode accepts (unknown_key). Never serialised.
     enforced_as: BaseException | None = Field(default=None, exclude=True, repr=False)
 
 
@@ -1829,6 +1830,16 @@ def _cardinality_mismatch_message(
     )
 
 
+def _carried(exc: BaseException, direction: Literal['read', 'write']) -> BaseException | None:
+    """*exc* as a write finding's ``enforced_as``, or None for a read, which nothing enforces.
+
+    The traceback is dropped: it pins :func:`parse_metadata`'s frame, whose
+    ``warnings`` list holds the finding that holds *exc*, a reference cycle per
+    finding. A caller that raises it gets a fresh traceback anyway.
+    """
+    return exc.with_traceback(None) if direction == 'write' else None
+
+
 def parse_metadata(
     blob: object,
     *,
@@ -1882,7 +1893,7 @@ def parse_metadata(
                     field=_WHOLE_METADATA_FIELD,
                     code='unparseable_json',
                     message=f'metadata is not valid JSON: {exc}',
-                    enforced_as=exc,
+                    enforced_as=_carried(exc, direction),
                 )
             )
             return TaskMetadata(), warnings
@@ -1898,7 +1909,7 @@ def parse_metadata(
                 field=_WHOLE_METADATA_FIELD,
                 code='not_an_object',
                 message=f'metadata is not a JSON object: got {type(decoded).__name__}',
-                enforced_as=not_an_object,
+                enforced_as=_carried(not_an_object, direction),
             )
         )
         return TaskMetadata(), warnings
@@ -1940,7 +1951,7 @@ def parse_metadata(
                     field=key,
                     code='wrong_cardinality',
                     message=str(wrong_shape),
-                    enforced_as=wrong_shape,
+                    enforced_as=_carried(wrong_shape, direction),
                 )
             )
             # No reassignment of `parsed`: the raw value survives into
@@ -1974,7 +1985,10 @@ def parse_metadata(
             if direction == 'write' and enforce:
                 raise
             warnings.append(
-                SchemaWarning(field=key, code='invalid_submodel', message=str(exc), enforced_as=exc)
+                SchemaWarning(
+                    field=key, code='invalid_submodel', message=str(exc),
+                    enforced_as=_carried(exc, direction),
+                )
             )
 
     try:
@@ -2018,7 +2032,7 @@ def parse_metadata(
                         field=key,
                         code='invalid_field',
                         message='; '.join(errors_by_field[key]),
-                        enforced_as=exc,
+                        enforced_as=_carried(exc, direction),
                     )
                 )
         else:
@@ -2031,7 +2045,7 @@ def parse_metadata(
                     field=_WHOLE_METADATA_FIELD,
                     code='invalid_metadata',
                     message=str(exc),
-                    enforced_as=exc,
+                    enforced_as=_carried(exc, direction),
                 )
             )
 

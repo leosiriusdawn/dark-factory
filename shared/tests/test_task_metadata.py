@@ -3224,3 +3224,22 @@ class TestWarningCarriesEnforcedException:
     def test_fatal_warning_never_serialises_its_exception(self):
         _, warnings = parse_metadata('{not json', direction='write', enforce=False)
         assert 'enforced_as' not in warnings[0].model_dump()
+
+    @pytest.mark.parametrize(
+        'blob',
+        [pytest.param('{not json', id='unparseable_json'), pytest.param({'milestone': {'mode': 'bogus'}}, id='bogus_milestone')],
+    )
+    def test_a_read_finding_carries_no_exception(self, blob):
+        """Nothing enforces a read, so a read-direction finding holds no exception."""
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='read')
+        assert warnings and [w.enforced_as for w in warnings] == [None] * len(warnings)
+
+    @pytest.mark.parametrize(
+        'blob',
+        [pytest.param('{not json', id='unparseable_json'), pytest.param({'milestone': {'mode': 'bogus'}}, id='bogus_milestone')],
+    )
+    def test_a_carried_exception_holds_no_traceback(self, blob):
+        """A caught exception's traceback would pin parse_metadata's frame, and with it the warning."""
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='write', enforce=False)
+        enforced = warnings[0].enforced_as
+        assert enforced is not None and enforced.__traceback__ is None
