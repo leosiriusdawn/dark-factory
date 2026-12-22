@@ -20,21 +20,12 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute -- same reasoning and same form as
-# coder.py and census.py (tasks 2881/2882/3329). An editable install puts the
-# MAIN checkout's shared/src on sys.path for a bare `python3`, so without this
-# a copy running from a worktree would build the MAIN checkout's gate.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from dotenv import load_dotenv  # noqa: E402
-from shared.config_models import UsageCapConfig  # noqa: E402
-from shared.usage_gate import UsageGate  # noqa: E402
+import _checkout as _checkout
+from dotenv import load_dotenv
+from shared.config_models import UsageCapConfig
+from shared.usage_gate import UsageGate
 
 logger = logging.getLogger("legibility.account_pool")
 

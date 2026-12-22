@@ -41,12 +41,10 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, assert_never, overload
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 from legibility import census_identity, census_state, codebook, layout, state_docs
 from legibility.config import Census, LegibilityConfig, load_config, project_root_mismatch
-
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
 from shared.mcp_session import McpCallError, SyncMcpSession
 
 logger = logging.getLogger("legibility.census_trigger")

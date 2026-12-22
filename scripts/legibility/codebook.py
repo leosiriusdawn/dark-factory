@@ -25,20 +25,9 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 import yaml
-
-# Self-bootstrap for a standalone `python scripts/legibility/codebook.py` run,
-# which puts only scripts/legibility/ (not scripts/) on sys.path. Mirrors
-# coder.py's identical guard.
-if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-# Bind `shared` to this checkout, as coder.py::_SHARED_SRC does, so a worktree
-# run validates keys against its own shared.finding_key. No module-level
-# assignment precedes the imports below, so they need no E402 suppression.
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
 from legibility import invariants
 from shared.finding_key import KEY_PATTERN, is_finding_key
 
