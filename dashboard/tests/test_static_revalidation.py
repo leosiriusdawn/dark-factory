@@ -13,11 +13,12 @@ import os
 from pathlib import Path
 
 import pytest
+from _asset_build_swap import installed_asset_build
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from starlette.testclient import TestClient
 
-from dashboard.asset_build import AssetBuild, app_asset_build, install_asset_build, tree_identity
+from dashboard.asset_build import AssetBuild, tree_identity
 from dashboard.static_assets import RevalidatingStaticFiles
 
 pytestmark = pytest.mark.medium
@@ -113,11 +114,8 @@ def build_tree(client, tmp_path: Path):
     tree = tmp_path / 'redux'
     tree.mkdir()
     (tree / 'app.jsx').write_text('const App = () => null;\n')
-    original = app_asset_build(app)
-    assert original is not None
-    install_asset_build(app, AssetBuild(tree, max_age_s=0))
-    yield tree
-    install_asset_build(app, original)
+    with installed_asset_build(app, AssetBuild(tree, max_age_s=0)):
+        yield tree
 
 
 def test_the_shell_page_etag_follows_the_build_it_injects(client, build_tree: Path) -> None:
