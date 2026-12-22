@@ -10,6 +10,7 @@ from _merge_test_schedule_fit_rows import (
     FakeOutcomeTotals,
     RaisingEventRows,
     class_entry,
+    failing_entry,
     fit_sources,
     flake_row,
     leg_unit,
@@ -18,6 +19,8 @@ from _merge_test_schedule_fit_rows import (
     schedule_block,
     unavailable_block,
 )
+from _merge_test_schedule_gate_scene import A_FILES, B_FILES, answering, green, open_gate_scene, red
+from _merge_test_schedule_gate_scene import A as MODULE_A
 from shared.run_events import EventType
 
 from orchestrator.event_store import EventStore
@@ -29,7 +32,13 @@ from orchestrator.merge_test_schedule.fit_inputs import (
     OutcomeStore,
     read_fit_inputs,
 )
-from orchestrator.merge_test_schedule.model import FileClass, ModelFit, fit_model
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    Catch,
+    FileClass,
+    ModelFit,
+    fit_model,
+)
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify_evidence import Leg, UnitOutcome
 from orchestrator.verify_outcome_store import (
@@ -281,3 +290,150 @@ class TestExposure:
         inputs = _hazard_inputs(store, now=datetime.now(UTC))
 
         assert _exposure(inputs) == {FileClass.REST: 30}
+
+
+_RED_AT = NOW - timedelta(days=20)
+C = 'orchestrator/tests/test_c.py'
+D = 'orchestrator/tests/test_d.py'
+
+
+def _catches(inputs: FitInputs) -> list[tuple[FileClass, str]]:
+    return sorted((catch.cls, catch.path) for catch in inputs.catches)
+
+
+def _red_row(events: FakeEventRows, at: datetime, *paths: str, task_id: str = '1', **data) -> None:
+    failing = [failing_entry(path, 'rest') for path in paths]
+    events.merge_verify(at, task_id=task_id, passed=False, schedule=schedule_block(failing=failing), **data)
+
+
+class TestCatches:
+    def test_a_red_rows_priced_failing_entries_are_catches(self):
+        events = FakeEventRows()
+        failing = [
+            failing_entry(A, 'rest'), failing_entry(B, 'recent_red'),
+            failing_entry(C, 'changed'), failing_entry(D, 'gate_only'),
+        ]
+        events.merge_verify(_RED_AT, passed=False, schedule=schedule_block(failing=failing))
+        events.merge_verify(
+            _RED_AT, task_id='2', passed=True, schedule=schedule_block(failing=[failing_entry(C, 'rest')]),
+        )
+
+        inputs = _hazard_inputs(events)
+
+        assert _catches(inputs) == [(FileClass.RECENT_RED, B), (FileClass.REST, A)]
+        fit = _fit(inputs, HAZARDS)
+        assert {cls: fit.catches[cls] for cls in PRICED_CLASSES} == {
+            FileClass.RECENT_RED: 1, FileClass.OLDER_RED: 0, FileClass.GUARD: 0, FileClass.REST: 1,
+        }
+        assert inputs.source_counts['red_verifies'] == 1
+        assert inputs.source_counts['catch_sightings'] == 2
+        assert inputs.source_counts['catches'] == 2
+
+    def test_an_inherited_merge_probe_of_the_task_makes_the_red_mains(self):
+        events = FakeEventRows()
+        _red_row(events, _RED_AT, A)
+        events.main_probe(_RED_AT + timedelta(hours=1), 'inherited')
+
+        inputs = _hazard_inputs(events)
+
+        assert _catches(inputs) == []
+        assert inputs.source_counts['main_red_verifies'] == 1
+
+    @pytest.mark.parametrize(
+        'probe',
+        [
+            {'verdict': 'task_own'},
+            {'verdict': 'failsafe'},
+            {'verdict': 'inherited', 'task_id': '2'},
+            {'verdict': 'inherited', 'role': 'task'},
+            {'verdict': 'inherited', 'after': timedelta(hours=25)},
+            {'verdict': 'inherited', 'after': -timedelta(hours=1)},
+        ],
+        ids=['task-own', 'failsafe', 'another-task', 'task-role', 'too-late', 'before-the-red'],
+    )
+    def test_a_probe_that_does_not_answer_the_red_leaves_it_a_catch(self, probe):
+        events = FakeEventRows()
+        _red_row(events, _RED_AT, A)
+        after = probe.pop('after', timedelta(hours=1))
+        events.main_probe(_RED_AT + after, **probe)
+
+        inputs = _hazard_inputs(events)
+
+        assert _catches(inputs) == [(FileClass.REST, A)]
+        assert inputs.source_counts['main_red_verifies'] == 0
+
+    @pytest.mark.parametrize(
+        ('first', 'second', 'caught'),
+        [('task_own', 'inherited', [(FileClass.REST, A)]), ('inherited', 'task_own', [])],
+    )
+    def test_the_first_probe_after_the_red_decides(self, first, second, caught):
+        events = FakeEventRows()
+        _red_row(events, _RED_AT, A)
+        events.main_probe(_RED_AT + timedelta(hours=1), first)
+        events.main_probe(_RED_AT + timedelta(hours=2), second)
+
+        assert _catches(_hazard_inputs(events)) == caught
+
+    @pytest.mark.parametrize(
+        ('later', 'caught'),
+        [
+            ({'after': timedelta(days=3)}, 1),
+            ({'after': timedelta(days=8)}, 2),
+            ({'task_id': '2', 'chain_request_ids': ['r2']}, 2),
+            ({'task_id': '2', 'chain_request_ids': ['r1']}, 1),
+        ],
+        ids=['same-task-3-days-later', 'same-task-8-days-later', 'another-task-and-request', 'shared-request-only'],
+    )
+    def test_a_later_red_joins_a_counted_catch_under_the_join_rule(self, later, caught):
+        events = FakeEventRows()
+        _red_row(events, _RED_AT, A, chain_request_ids=['r1'])
+        after = later.pop('after', timedelta(hours=1))
+        later.setdefault('chain_request_ids', ['r1'])
+        _red_row(events, _RED_AT + after, A, **later)
+
+        inputs = _hazard_inputs(events)
+
+        assert len(inputs.catches) == caught
+        assert inputs.source_counts['catches_joined'] == 2 - caught
+
+    def test_overflow_and_main_reds_are_counted(self):
+        events = FakeEventRows()
+        for task_id, overflow in (('1', 3), ('2', 2)):
+            events.merge_verify(
+                _RED_AT, task_id=task_id, passed=False,
+                schedule=schedule_block(failing=[failing_entry(A, 'rest')], failing_overflow=overflow),
+            )
+        events.main_probe(_RED_AT + timedelta(minutes=5), 'inherited', task_id='2')
+
+        inputs = _hazard_inputs(events)
+
+        assert inputs.source_counts['failing_overflow'] == 5
+        assert inputs.source_counts['red_verifies'] == 2
+        assert inputs.source_counts['main_red_verifies'] == 1
+        assert _catches(inputs) == [(FileClass.REST, A)]
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_the_reader_reads_the_block_the_gate_writes(tmp_path):
+    scene = await open_gate_scene(tmp_path)
+    await scene.verify(scene.merge('t1', {'README.md': '# t1\n'}), answering(green()))
+    failing = A_FILES[0]
+    await scene.verify(scene.merge('t2', {'README.md': '# t2\n'}), answering(red({MODULE_A: [failing]})))
+
+    inputs = read_fit_inputs(fit_sources(FakeOutcomeTotals([]), events=scene.events), HAZARDS, datetime.now(UTC))
+
+    assert isinstance(inputs, FitInputs), inputs
+    blocks = [row['data']['schedule'] for row in scene.merge_verify_rows()]
+    assert [block['status'] for block in blocks] == ['planned', 'planned']
+    expected: dict[FileClass, int] = {}
+    for block in blocks:
+        for cls, entry in block['by_class'].items():
+            if FileClass(cls) in PRICED_CLASSES:
+                expected[FileClass(cls)] = expected.get(FileClass(cls), 0) + entry['files'] * block['new_members']
+    assert sum(expected.values()) == 2 * len((*A_FILES, *B_FILES))
+    assert _exposure(inputs) == expected
+    assert scene.events.fetch_events_by_type(EventType.main_probe) == []
+    (entry,) = blocks[1]['failing']
+    assert entry['path'] == failing
+    assert inputs.catches == (Catch(FileClass(entry['cls']), failing),)
