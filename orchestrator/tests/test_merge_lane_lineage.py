@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from _lineage_scene import (
     MAIN,
+    Decided,
     LineageScene,
     Link,
     docs_entry,
@@ -245,7 +246,7 @@ class TestOwnerDecided:
         )
 
     @pytest.mark.parametrize('status', ['blocked', 'conflict', 'superseded'])
-    async def test_a_request_resolved_not_landed_is_dead(self, scene: LineageScene, status: str) -> None:
+    async def test_a_request_resolved_not_landed_is_dead(self, scene: LineageScene, status: Decided) -> None:
         decided = scene.entry('d', base=MAIN, commit='sha-d')
         resolve(decided.item.request, status)
         death = _dead(_lineage([decided]), 'sha-d')

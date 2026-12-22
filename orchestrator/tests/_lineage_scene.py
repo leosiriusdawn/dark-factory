@@ -59,9 +59,13 @@ def pass_facts(duration_secs: float = 1.0) -> VerdictFacts:
     )
 
 
-def resolve(request: MergeRequest, status: str) -> None:
+Decided = Literal['done', 'blocked', 'conflict', 'superseded']
+"""The outcome statuses the lineage tests resolve a request with."""
+
+
+def resolve(request: MergeRequest, status: Decided) -> None:
     """Resolve *request*'s result future with an outcome of *status*."""
-    request.result.set_result(MergeOutcome(status=status))  # type: ignore[arg-type]
+    request.result.set_result(MergeOutcome(status=status))
 
 
 @dataclass(frozen=True)
