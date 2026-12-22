@@ -9,12 +9,14 @@ cannot account for stands as before.
 """
 from __future__ import annotations
 
+import logging
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git_fault_shim import fail_git
 from _git_fixtures import seed_repo
 from _orch_helpers import git_env_with_ceiling
 
@@ -136,3 +138,64 @@ class TestOvertakenCandidate:
             cwd=scene.repo, env=git_env_with_ceiling(scene.repo), capture_output=True,
         ).returncode != 0
         assert await scene.overtaken() is None
+
+
+_LOGGER = 'orchestrator.merge_lane.stale_candidate'
+
+
+def _red_stands_logged(caplog: pytest.LogCaptureFixture) -> bool:
+    return any(
+        record.levelno == logging.WARNING and BRANCH in record.getMessage()
+        for record in caplog.records
+        if record.name == _LOGGER
+    )
+
+
+class TestAGitErrorClaimsNoStaleness:
+    """A git read that cannot answer never makes a candidate stale.
+
+    Each shim is installed after the scene is built, because the fixture's
+    merge and commits run the same subcommands. Two shims chain: the second's
+    real git resolves to the first through the already-prefixed PATH.
+    """
+
+    @pytest.mark.defect('review:3962:6b304ac160e5')
+    @pytest.mark.asyncio
+    async def test_a_reset_branch_with_unreadable_ancestry_and_cherry_is_not_stale(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        _git(scene.worktree, 'reset', '--hard', 'main')
+        fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
+        fail_git(monkeypatch, tmp_path / 'no-cherry', 'cherry*')
+        caplog.set_level(logging.WARNING, logger=_LOGGER)
+
+        assert await scene.overtaken() is None
+        assert _red_stands_logged(caplog)
+
+    @pytest.mark.defect('review:3962:6b304ac160e5')
+    @pytest.mark.asyncio
+    async def test_a_patch_equal_rewrite_with_an_unreadable_cherry_is_not_stale(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        _git(scene.worktree, 'reset', '--hard', 'main')
+        await scene.commit('feature.txt', 'feature\n', 'Add feature, rewritten')
+        fail_git(monkeypatch, tmp_path / 'no-cherry', 'cherry*')
+        caplog.set_level(logging.WARNING, logger=_LOGGER)
+
+        assert await scene.overtaken() is None
+        assert _red_stands_logged(caplog)
+
+    @pytest.mark.defect('review:3962:6b304ac160e5')
+    @pytest.mark.asyncio
+    async def test_a_new_commit_with_unreadable_ancestry_claims_nothing(
+        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
+        fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
+        caplog.set_level(logging.WARNING, logger=_LOGGER)
+
+        assert await scene.overtaken() is None
+        assert _red_stands_logged(caplog)
