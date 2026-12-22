@@ -8,10 +8,9 @@ Imports no test file and no merge-lane module.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import _pytest_ignore_fixtures as fixtures
@@ -44,10 +43,8 @@ from orchestrator.verify_cache.observation_store import (
     store_of,
 )
 
-#: The fake clock's first reading's base; every scene time is relative to it.
-T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
-MOVED_AT = T0 - timedelta(hours=1)
-PLAIN_AT = T0 - timedelta(minutes=30)
+MOVED_AT = fixtures.T0 - timedelta(hours=1)
+PLAIN_AT = fixtures.T0 - timedelta(minutes=30)
 RUN_KEY = 'replayed-run-key-0001'
 MERGE_VERIFY_MS = 42_500
 
@@ -60,40 +57,6 @@ GREEN_LEFT_OUT = ('alpha/tests/test_c.py', 'beta/tests/test_d.py')
 #: The plain pass's module timings: (wall, cpu user, cpu system). gamma is not replayed.
 PLAIN_MODULES = {'alpha': (4.0, 3.0, 1.0), 'beta': (6.0, 2.0, 0.5), 'gamma': (50.0, 9.0, 9.0)}
 
-_RECORD = '''\
-import os
-
-
-def _record(node):
-    with open(os.environ[{marker!r}], 'a', encoding='utf-8') as marker:
-        marker.write(node + '\\n')
-'''
-
-_NEEDS_B = _RECORD.format(marker=fixtures.MARKER_ENV) + '''
-import builtins
-
-
-def test_a():
-    _record('alpha/tests/test_a.py::test_a')
-    assert getattr(builtins, '_df_fixture_b_imported', False), 'test_b.py was not collected'
-'''
-
-_SETS_FLAG = _RECORD.format(marker=fixtures.MARKER_ENV) + '''
-import builtins
-
-builtins._df_fixture_b_imported = True
-
-
-def test_b():
-    _record('alpha/tests/test_b.py::test_b')
-'''
-
-
-def _recording(path: str) -> str:
-    name = f'test_{Path(path).stem.removeprefix("test_")}'
-    return _RECORD.format(marker=fixtures.MARKER_ENV) + f'\n\ndef {name}():\n    _record({fixtures.node_id(path)!r})\n'
-
-
 def _module_yaml(prefix: str) -> str:
     return yaml.safe_dump({'test_command': f'uv run --directory {prefix} pytest tests/ -q'})
 
@@ -104,24 +67,12 @@ FILES: Mapping[str, str] = {
     'README.md': 'scene\n',
     'alpha/orchestrator.yaml': _module_yaml('alpha'),
     'beta/orchestrator.yaml': _module_yaml('beta'),
-    'alpha/tests/test_a.py': _NEEDS_B,
-    'alpha/tests/test_b.py': _SETS_FLAG,
-    'alpha/tests/test_c.py': _recording('alpha/tests/test_c.py'),
-    'beta/tests/test_d.py': _recording('beta/tests/test_d.py'),
-    'beta/tests/test_e.py': _recording('beta/tests/test_e.py'),
+    'alpha/tests/test_a.py': fixtures.NEEDS_B_TEST,
+    'alpha/tests/test_b.py': fixtures.SETS_FLAG_TEST,
+    'alpha/tests/test_c.py': fixtures.recording_test('alpha/tests/test_c.py'),
+    'beta/tests/test_d.py': fixtures.recording_test('beta/tests/test_d.py'),
+    'beta/tests/test_e.py': fixtures.recording_test('beta/tests/test_e.py'),
 }
-
-
-class StepClock:
-    """A clock that advances *step* on every reading, from T0."""
-
-    def __init__(self, step: timedelta = timedelta(seconds=3)) -> None:
-        self.now = T0
-        self.step = step
-
-    def __call__(self) -> datetime:
-        self.now += self.step
-        return self.now
 
 
 @dataclass
@@ -243,13 +194,7 @@ async def build_scene(
     worktree = tmp_path / 'lane'
     git(main, 'worktree', 'add', '-q', '-b', 'lane', str(worktree), 'main')
     marker = tmp_path / 'marker.txt'
-    bin_dir = tmp_path / 'bin'
-    fixtures.write_uv_shim(bin_dir)
-    env = fixtures.fixture_env(bin_dir, marker)
-    monkeypatch.setenv('PATH', env['PATH'])
-    monkeypatch.setenv(fixtures.MARKER_ENV, env[fixtures.MARKER_ENV])
-    for name in [name for name in os.environ if name.startswith('PYTEST_XDIST')]:
-        monkeypatch.delenv(name)
+    fixtures.install_fixture_env(monkeypatch, tmp_path / 'bin', marker)
     monkeypatch.setenv('ORCH_PROJECT_ROOT', str(worktree))
     tip = git(main, 'rev-parse', 'HEAD')
     scene = ReplayScene(

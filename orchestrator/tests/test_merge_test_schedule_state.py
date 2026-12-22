@@ -28,12 +28,14 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    excluded_bits,
     is_bound_due,
     plan_selection,
     uncovered_moves,
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
+    MainMove,
     ModeState,
     ScheduleStore,
     WouldLeakRow,
@@ -44,6 +46,7 @@ from orchestrator.merge_test_schedule.state import (
     left_out_at,
     read_mode_state,
     read_model_fit,
+    read_newest_moves,
     read_snapshot,
     read_would_leaks,
     recent_red_rows,
@@ -969,9 +972,6 @@ class TestReadNewestMoves:
     """The public reader of main_move rows (task 12428), seeded only through record_move."""
 
     async def test_rows_come_newest_first_with_every_field(self, repo, git, store):
-        from orchestrator.merge_test_schedule.plan import excluded_bits
-        from orchestrator.merge_test_schedule.state import MainMove, read_newest_moves
-
         seed = repo.head()
         tip1 = repo.commit({'README.md': '1\n'})
         await _move(store, git, tip1, 'k1', moved_from=seed)
@@ -999,8 +999,6 @@ class TestReadNewestMoves:
         assert all(move.moved_at.tzinfo is not None for move in moves)
 
     async def test_limit_bounds_the_count(self, repo, git, store):
-        from orchestrator.merge_test_schedule.state import read_newest_moves
-
         tips = [repo.commit({'README.md': f'{n}\n'}) for n in range(3)]
         for n, tip in enumerate(tips):
             await _move(store, git, tip, f'k{n}')
@@ -1011,14 +1009,10 @@ class TestReadNewestMoves:
         assert [move.tip_commit for move in moves] == [tips[2], tips[1]]
 
     async def test_a_store_that_does_not_exist_reads_as_no_moves(self, store):
-        from orchestrator.merge_test_schedule.state import read_newest_moves
-
         assert await read_newest_moves(store, 5) == ()
         assert not store.path.exists()
 
     async def test_an_unreadable_store_is_state_unreadable(self, store):
-        from orchestrator.merge_test_schedule.state import read_newest_moves
-
         store.path.write_bytes(b'this is not a database ' * 64)
 
         result = await read_newest_moves(store, 5)
@@ -1026,3 +1020,21 @@ class TestReadNewestMoves:
         assert isinstance(result, ScheduleUnavailable)
         assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
         assert result.detail
+
+    async def test_a_naive_stored_move_time_is_state_unreadable(self, repo, git, store):
+        await _move(store, git, repo.head(), 'k1')
+        with sqlite3.connect(store.path) as conn:
+            conn.execute('UPDATE main_move SET moved_at = ?', (NOW.replace(tzinfo=None).isoformat(),))
+
+        result = await read_newest_moves(store, 5)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert 'moved_at' in result.detail
+
+    async def test_a_naive_move_time_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match='MainMove.moved_at'):
+            MainMove(
+                seq=1, tip_commit='c' * 40, moved_at=NOW.replace(tzinfo=None), members=1, run_key=None,
+                mode=Mode.LOG, enumeration_digest=None, excluded_bits=None,
+            )

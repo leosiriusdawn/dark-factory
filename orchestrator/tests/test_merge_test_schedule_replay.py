@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,9 +21,9 @@ from _merge_test_schedule_replay_scene import (
     RUN_KEY,
     SUBSET_ONLY,
     ReplayScene,
-    StepClock,
     build_scene,
 )
+from _pytest_ignore_fixtures import T0, StepClock
 
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule.plan import enumeration_digest
@@ -59,8 +59,6 @@ from orchestrator.verify_cache.observation_store import (
 )
 
 pytestmark = pytest.mark.medium
-
-T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 
 
 def _record(**changes) -> ReplayRecord:

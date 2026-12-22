@@ -64,9 +64,16 @@ class ReplayedLeg:
 
     @property
     def collected_nothing(self) -> bool:
-        """The session ended with pytest's no-tests exit and named no failure: every file it collects was left out."""
+        """The leg left files out and its session ended with pytest's no-tests exit, naming no failure: every
+        file it collects was left out. A no-tests exit from a leg that left nothing out is a red leg: the
+        command collected nothing at that commit for some other reason."""
         run = self.module_run
-        return run.ended is EndedBy.EXIT and run.returncode == PYTEST_NO_TESTS_COLLECTED and not run.failures
+        return (
+            bool(self.excluded)
+            and run.ended is EndedBy.EXIT
+            and run.returncode == PYTEST_NO_TESTS_COLLECTED
+            and not run.failures
+        )
 
 
 def scheduled_test_runs(

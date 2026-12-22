@@ -287,11 +287,14 @@ class PlannedRun:
     pinned by tests for the reason above. It is provenance, so
     ``verify_evidence.plan_hash`` ignores it like ``reason``.
     ``widened_to_full_suite`` is the one way to unscope a run, and it clears
-    both ``scoped_targets`` and ``kept_by``.
+    ``scoped_targets``, ``kept_by`` and both exclusion fields below.
 
     ``excluded_targets`` are the repo-relative files the run's command leaves
     out with ``--ignore``, and ``trimmed_exclusions`` how many left-out files
     were dropped so the command fits one argument; both empty unless SCHEDULED.
+    A rewrite away from SCHEDULED (``widened_to_full_suite``,
+    ``PytestSlotRewrite.applied_to``) clears them; its caller supplies the
+    rewritten ``cmd``, as verify.py::_executed_fallback_plan does.
     """
 
     module_prefix: str
@@ -320,7 +323,10 @@ class PlannedRun:
 
     def widened_to_full_suite(self, reason: str) -> PlannedRun:
         """This run unscoped to its full suite, so it names and keeps no targets."""
-        return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
+        return replace(
+            self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=(),
+            excluded_targets=(), trimmed_exclusions=0,
+        )
 
 
 _PYTEST_REASON_PREFIX = 'pytest:'
@@ -349,7 +355,7 @@ class PytestSlotRewrite:
             return run.widened_to_full_suite(self.reason)
         return replace(
             run, scope_kind=ScopeKind.FILE_SCOPED, reason=self.reason,
-            scoped_targets=self.scoped_targets, kept_by=self.kept_by,
+            scoped_targets=self.scoped_targets, kept_by=self.kept_by, excluded_targets=(), trimmed_exclusions=0,
         )
 
 

@@ -5,6 +5,7 @@ own pytest command leaves out, and how they fit one argument (task 12428).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import _pytest_ignore_fixtures as fixtures
@@ -13,7 +14,20 @@ import pytest
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify_cmd import parse_config_command, render, with_ignored
 from orchestrator.verify_evidence import Leg
-from orchestrator.verify_plan import PlannedRun, VerifyPlan, derive_verify_plan, planned_run_leg
+from orchestrator.verify_exclusion import (
+    COMMAND_HEADROOM_BYTES,
+    MAX_COMMAND_BYTES,
+    LeftOutFiles,
+    exclude,
+)
+from orchestrator.verify_plan import (
+    PlannedRun,
+    PytestSlotRewrite,
+    ScopeKind,
+    VerifyPlan,
+    derive_verify_plan,
+    planned_run_leg,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -26,8 +40,6 @@ _SCRIPTS = (
 
 class TestExcludeMembership:
     def test_only_files_under_a_root_are_excluded(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         cmd = parse_config_command(_MODULE)
         left_out = LeftOutFiles(left_out_seconds={
             'orchestrator/tests/test_b.py': 3.0,
@@ -42,8 +54,6 @@ class TestExcludeMembership:
         assert result.cmd == with_ignored(cmd, result.excluded)
 
     def test_excluded_is_sorted_and_repo_relative(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         cmd = parse_config_command(_MODULE)
         left_out = LeftOutFiles(left_out_seconds={
             'orchestrator/tests/test_z.py': 1.0,
@@ -61,8 +71,6 @@ class TestExcludeMembership:
         assert result.cmd == with_ignored(cmd, result.excluded)
 
     def test_files_under_either_root_are_excluded(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         cmd = parse_config_command(_SCRIPTS)
         left_out = LeftOutFiles(left_out_seconds={
             'tests/scripts/test_x.py': 1.0,
@@ -76,8 +84,6 @@ class TestExcludeMembership:
         assert result.cmd == with_ignored(cmd, result.excluded)
 
     def test_nothing_belonging_returns_cmd_unchanged(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         cmd = parse_config_command(_MODULE)
         left_out = LeftOutFiles(left_out_seconds={'escalation/tests/test_e.py': 2.0})
 
@@ -93,8 +99,6 @@ class TestExcludeMembership:
         'mypy src/',
     ])
     def test_unstructured_command_excludes_nothing(self, raw):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         cmd = parse_config_command(raw)
         left_out = LeftOutFiles(left_out_seconds={'shared/tests/test_s.py': 2.0})
 
@@ -116,13 +120,6 @@ class TestExcludeTrimming:
         }
 
     def test_overflowing_list_is_trimmed_to_fit(self):
-        from orchestrator.verify_exclusion import (
-            COMMAND_HEADROOM_BYTES,
-            MAX_COMMAND_BYTES,
-            LeftOutFiles,
-            exclude,
-        )
-
         seconds = self._overflowing()
         cmd = parse_config_command(_MODULE)
 
@@ -140,8 +137,6 @@ class TestExcludeTrimming:
         assert result.cmd == with_ignored(cmd, result.excluded)
 
     def test_ties_drop_by_path(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         seconds = dict.fromkeys(self._overflowing(), 1.0)
         cmd = parse_config_command(_MODULE)
 
@@ -152,8 +147,6 @@ class TestExcludeTrimming:
         assert max(dropped) < min(result.excluded)
 
     def test_same_input_gives_same_result(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         seconds = self._overflowing()
         cmd = parse_config_command(_MODULE)
 
@@ -163,8 +156,6 @@ class TestExcludeTrimming:
         assert first == second
 
     def test_fitting_list_trims_nothing(self):
-        from orchestrator.verify_exclusion import LeftOutFiles, exclude
-
         seconds = dict(list(self._overflowing().items())[:50])
         cmd = parse_config_command(_MODULE)
 
@@ -245,12 +236,6 @@ def _runs_of(plan: VerifyPlan, leg: Leg) -> dict[str, PlannedRun]:
     return {run.module_prefix: run for run in plan.runs if planned_run_leg(run) is leg}
 
 
-def _scheduled_kind():
-    from orchestrator.verify_plan import ScopeKind
-
-    return ScopeKind.SCHEDULED
-
-
 class TestScheduledPlanKind:
     def test_no_selection_changes_nothing(self):
         without = _plan()
@@ -260,8 +245,6 @@ class TestScheduledPlanKind:
         assert json.dumps(with_none.to_dict(), sort_keys=True) == json.dumps(without.to_dict(), sort_keys=True)
 
     def test_every_pytest_run_is_scheduled_with_its_left_out_files_ignored(self):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         plan = _plan(selection=LeftOutFiles(left_out_seconds=_LEFT_OUT))
 
         tests = _runs_of(plan, Leg.TEST)
@@ -270,15 +253,13 @@ class TestScheduledPlanKind:
             run = tests[mc.prefix]
             assert mc.test_command is not None
             expected = _EXPECTED_EXCLUDED[mc.prefix]
-            assert run.scope_kind is _scheduled_kind()
+            assert run.scope_kind is ScopeKind.SCHEDULED
             assert run.cmd == with_ignored(parse_config_command(mc.test_command), expected)
             assert run.excluded_targets == expected
             assert run.trimmed_exclusions == 0
             assert run.scoped_targets == ()
 
     def test_lint_and_type_runs_equal_the_unscheduled_plan(self):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         plain = _plan()
         scheduled = _plan(selection=LeftOutFiles(left_out_seconds=_LEFT_OUT))
 
@@ -286,8 +267,6 @@ class TestScheduledPlanKind:
             assert _runs_of(scheduled, leg) == _runs_of(plain, leg)
 
     def test_a_shared_tests_scripts_file_is_left_out_of_both_modules(self):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         plan = _plan(selection=LeftOutFiles(left_out_seconds={'tests/scripts/test_shared.py': 1.0}))
 
         tests = _runs_of(plan, Leg.TEST)
@@ -298,21 +277,17 @@ class TestScheduledPlanKind:
             assert '--ignore tests/scripts/test_shared.py' in render(run.cmd)
 
     def test_a_file_the_schedule_never_heard_of_is_left_out_of_nothing(self):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         plan = _plan(selection=LeftOutFiles(left_out_seconds=_LEFT_OUT))
 
         assert 'orchestrator/tests/test_new.py' in _EXISTING
         assert all('orchestrator/tests/test_new.py' not in run.excluded_targets for run in plan.runs)
 
     def test_only_scheduled_runs_carry_the_exclusion_keys(self):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         plan = _plan(selection=LeftOutFiles(left_out_seconds=_LEFT_OUT))
 
         for run in plan.runs:
             record = run.to_dict()
-            if run.scope_kind is _scheduled_kind():
+            if run.scope_kind is ScopeKind.SCHEDULED:
                 assert record['excluded_targets'] == list(run.excluded_targets)
                 assert record['trimmed_exclusions'] == run.trimmed_exclusions
             else:
@@ -323,12 +298,6 @@ class TestScheduledPlanKind:
             assert 'trimmed_exclusions' not in run.to_dict()
 
     def test_an_overflowing_selection_is_trimmed_to_fit(self):
-        from orchestrator.verify_exclusion import (
-            COMMAND_HEADROOM_BYTES,
-            MAX_COMMAND_BYTES,
-            LeftOutFiles,
-        )
-
         stem = 'test_' + 'a_very_long_scheduled_test_file_name_' * 2
         seconds = {f'orchestrator/tests/area_{i % 40:02d}/{stem}{i:05d}.py': float(i) for i in range(4000)}
 
@@ -339,6 +308,27 @@ class TestScheduledPlanKind:
         assert run.trimmed_exclusions > 0
         assert len(run.excluded_targets) + run.trimmed_exclusions == len(seconds)
         assert len(render(run.cmd).encode()) <= MAX_COMMAND_BYTES - COMMAND_HEADROOM_BYTES
+
+    @staticmethod
+    def _trimmed_scheduled_run() -> PlannedRun:
+        run = _runs_of(_plan(selection=LeftOutFiles(left_out_seconds=_LEFT_OUT)), Leg.TEST)['orchestrator']
+        assert run.excluded_targets
+        return replace(run, trimmed_exclusions=2)
+
+    def test_widening_a_scheduled_run_clears_its_exclusions(self):
+        widened = self._trimmed_scheduled_run().widened_to_full_suite('pytest: widened')
+
+        assert widened.scope_kind is ScopeKind.FULL_SUITE
+        assert (widened.excluded_targets, widened.trimmed_exclusions) == ((), 0)
+
+    @pytest.mark.parametrize('targets', [(), ('orchestrator/tests/test_a.py',)], ids=['widened', 'file-scoped'])
+    def test_a_pytest_slot_rewrite_of_a_scheduled_run_clears_its_exclusions(self, targets):
+        applied = PytestSlotRewrite('pytest: rewritten', scoped_targets=targets).applied_to(
+            self._trimmed_scheduled_run(),
+        )
+
+        assert applied.scope_kind is not ScopeKind.SCHEDULED
+        assert (applied.excluded_targets, applied.trimmed_exclusions) == ((), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -381,8 +371,6 @@ class TestRenderedIgnoreIsExecuted:
     @pytest.mark.large
     @pytest.mark.parametrize('workers', ['', ' -n 2'])
     def test_module_form_runs_every_file_but_the_left_out_one(self, fixture_repo, workers):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         mc = ModuleConfig(prefix='orchestrator', test_command=_MODULE + workers)
         plan = _plan(modules=[mc], selection=LeftOutFiles(left_out_seconds={'orchestrator/tests/test_b.py': 1.0}))
 
@@ -394,8 +382,6 @@ class TestRenderedIgnoreIsExecuted:
     @pytest.mark.large
     @pytest.mark.parametrize('workers', [' -n 0', ' -n 2'])
     def test_root_form_runs_every_file_but_the_left_out_one(self, fixture_repo, workers):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         mc = ModuleConfig(prefix='scripts', test_command=_SCRIPTS + workers)
         plan = _plan(modules=[mc], selection=LeftOutFiles(left_out_seconds={'tests/scripts/test_sb.py': 1.0}))
 
@@ -406,8 +392,6 @@ class TestRenderedIgnoreIsExecuted:
 
     @pytest.mark.large
     def test_a_shared_file_is_left_out_by_both_modules_commands(self, fixture_repo):
-        from orchestrator.verify_exclusion import LeftOutFiles
-
         modules = [
             ModuleConfig(prefix='scripts', test_command=_SCRIPTS + ' -n 2'),
             ModuleConfig(prefix='tests/scripts', test_command=_TESTS_SCRIPTS + ' -n 2'),

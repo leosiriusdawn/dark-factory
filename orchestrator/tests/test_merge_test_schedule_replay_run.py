@@ -6,51 +6,33 @@ a real pytest session executing the rendered command, ``--ignore`` included.
 
 from __future__ import annotations
 
-import os
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import _pytest_ignore_fixtures as fixtures
 import pytest
 import yaml
+from _pytest_ignore_fixtures import StepClock
 
 from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.merge_test_schedule.replay_run import (
+    PYTEST_NO_TESTS_COLLECTED,
+    NotReplayable,
+    ReplayedLeg,
+    run_legs,
+    scheduled_test_runs,
+)
+from orchestrator.offline_lane_records import EndedBy
+from orchestrator.verify_cache.audit_run import ModuleRun
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV
+from orchestrator.verify_cache.observation_store import CpuTimes
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_exclusion import LeftOutFiles
 from orchestrator.verify_plan import ScopeKind, derive_verify_plan, planned_run_leg
 
 pytestmark = pytest.mark.medium
 
-_RECORD = '''\
-import os
-
-
-def _record(node):
-    with open(os.environ[{marker!r}], 'a', encoding='utf-8') as marker:
-        marker.write(node + '\\n')
-'''
-
-_NEEDS_B = _RECORD.format(marker=fixtures.MARKER_ENV) + '''
-import builtins
-
-
-def test_a():
-    _record('alpha/tests/test_a.py::test_a')
-    assert getattr(builtins, '_df_fixture_b_imported', False), 'test_b.py was not collected'
-'''
-
-_SETS_FLAG = _RECORD.format(marker=fixtures.MARKER_ENV) + '''
-import builtins
-
-builtins._df_fixture_b_imported = True
-
-
-def test_b():
-    _record('alpha/tests/test_b.py::test_b')
-'''
-
-_RECORDS_CACHE_MODE = _RECORD.format(marker=fixtures.MARKER_ENV) + f'''
+_RECORDS_CACHE_MODE = fixtures.RECORDING_PRELUDE + f'''
 
 def test_env():
     _record('{VERIFY_CACHE_ENV}=' + os.environ.get('{VERIFY_CACHE_ENV}', '<unset>'))
@@ -65,8 +47,6 @@ ENUMERATION = (
     'gamma/tests/test_g.py',
 )
 
-T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
-
 
 class _Tree:
     """Modules alpha, beta and gamma, each `uv run --directory <m> pytest tests/ -q`, at ``root``."""
@@ -77,19 +57,13 @@ class _Tree:
         self.sessions_path = tmp_path / 'sessions.txt'
         self.log_dir = tmp_path / 'logs'
         self.log_dir.mkdir()
-        bin_dir = tmp_path / 'bin'
-        fixtures.write_uv_shim(bin_dir)
-        env = fixtures.fixture_env(bin_dir, self.marker)
-        monkeypatch.setenv('PATH', env['PATH'])
-        monkeypatch.setenv(fixtures.MARKER_ENV, env[fixtures.MARKER_ENV])
-        for name in [name for name in os.environ if name.startswith('PYTEST_XDIST')]:
-            monkeypatch.delenv(name)
+        fixtures.install_fixture_env(monkeypatch, tmp_path / 'bin', self.marker)
         monkeypatch.setenv(fixtures.SESSIONS_ENV, str(self.sessions_path))
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.root))
         for module in ('alpha', 'beta', 'gamma'):
             self._module(module)
-        fixtures.write_test(self.root, 'alpha/tests/test_a.py', _NEEDS_B)
-        fixtures.write_test(self.root, 'alpha/tests/test_b.py', _SETS_FLAG)
+        fixtures.write_test(self.root, 'alpha/tests/test_a.py', fixtures.NEEDS_B_TEST)
+        fixtures.write_test(self.root, 'alpha/tests/test_b.py', fixtures.SETS_FLAG_TEST)
         fixtures.write_recording_tests(self.root, ['alpha/tests/test_c.py', 'beta/tests/test_d.py', 'gamma/tests/test_g.py'])
         fixtures.write_test(self.root, 'beta/tests/test_env.py', _RECORDS_CACHE_MODE)
         self.config_path = self.root / 'dark-factory-orchestrator.yaml'
@@ -117,26 +91,12 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Tree:
     return _Tree(tmp_path, monkeypatch)
 
 
-class _StepClock:
-    """A clock that advances *step* on every reading."""
-
-    def __init__(self, step: timedelta) -> None:
-        self.now = T0
-        self.step = step
-
-    def __call__(self) -> datetime:
-        self.now += self.step
-        return self.now
-
-
 def _absent(_path: str) -> str | None:
     return None
 
 
 class TestScheduledTestRuns:
     def test_one_scheduled_test_leg_per_module_in_prefix_order(self, tree):
-        from orchestrator.merge_test_schedule.replay_run import scheduled_test_runs
-
         config = tree.config()
         left_out = LeftOutFiles(left_out_seconds={'alpha/tests/test_b.py': 1.0, 'gamma/tests/test_g.py': 2.0})
 
@@ -153,8 +113,6 @@ class TestScheduledTestRuns:
         }
 
     def test_a_config_without_full_merge_breadth_is_not_replayable(self, tree):
-        from orchestrator.merge_test_schedule.replay_run import NotReplayable, scheduled_test_runs
-
         config = tree.config().model_copy(update={'merge_verify_breadth': 'scoped'})
 
         result = scheduled_test_runs(tree.root, config, ENUMERATION, LeftOutFiles(left_out_seconds={}))
@@ -164,12 +122,10 @@ class TestScheduledTestRuns:
 
 
 async def _replayed(tree: _Tree, left_out: dict[str, float], clock=None):
-    from orchestrator.merge_test_schedule.replay_run import run_legs, scheduled_test_runs
-
     config = tree.config()
     legs = scheduled_test_runs(tree.root, config, ENUMERATION, LeftOutFiles(left_out_seconds=left_out))
     assert isinstance(legs, tuple)
-    clock = clock or _StepClock(timedelta(seconds=1))
+    clock = clock or StepClock(timedelta(seconds=1))
     return await run_legs(tree.root, config, legs, clock=clock, log_dir=tree.log_dir)
 
 
@@ -193,7 +149,7 @@ class TestRunLegs:
 
     @pytest.mark.large
     async def test_wall_seconds_come_from_the_clock_and_cpu_from_the_run(self, tree):
-        replayed = await _replayed(tree, {}, clock=_StepClock(timedelta(seconds=2.5)))
+        replayed = await _replayed(tree, {}, clock=StepClock(timedelta(seconds=2.5)))
 
         assert [leg.wall_seconds for leg in replayed] == [2.5, 2.5, 2.5]
         for leg in replayed:
@@ -218,8 +174,6 @@ class TestRunLegs:
 
     @pytest.mark.large
     async def test_a_module_with_every_file_left_out_collected_nothing(self, tree):
-        from orchestrator.merge_test_schedule.replay_run import PYTEST_NO_TESTS_COLLECTED
-
         replayed = await _replayed(tree, {'gamma/tests/test_g.py': 1.0})
 
         gamma = replayed[2]
@@ -228,3 +182,19 @@ class TestRunLegs:
         assert gamma.module_run.failures == ()
         assert gamma.collected_nothing is True
         assert replayed[0].collected_nothing is False
+
+
+class TestCollectedNothing:
+    @staticmethod
+    def _leg(tmp_path: Path, excluded: tuple[str, ...], *, returncode: int = PYTEST_NO_TESTS_COLLECTED) -> ReplayedLeg:
+        run = ModuleRun('gamma', returncode, EndedBy.EXIT, (), tmp_path / 'gamma.log', cpu=CpuTimes(0.25, 0.0))
+        return ReplayedLeg(run, excluded, wall_seconds=1.0)
+
+    def test_a_no_tests_exit_of_a_leg_that_left_files_out_collected_nothing(self, tmp_path):
+        assert self._leg(tmp_path, ('gamma/tests/test_g.py',)).collected_nothing is True
+
+    def test_a_no_tests_exit_of_a_leg_that_left_nothing_out_is_a_red_leg(self, tmp_path):
+        assert self._leg(tmp_path, ()).collected_nothing is False
+
+    def test_another_exit_never_collected_nothing(self, tmp_path):
+        assert self._leg(tmp_path, ('gamma/tests/test_g.py',), returncode=0).collected_nothing is False

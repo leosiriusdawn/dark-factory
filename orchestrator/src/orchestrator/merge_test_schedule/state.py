@@ -861,6 +861,9 @@ class MainMove:
     enumeration_digest: str | None
     excluded_bits: str | None
 
+    def __post_init__(self) -> None:
+        require_aware('MainMove.moved_at', self.moved_at)
+
 
 _NEWEST_MOVES = (
     'SELECT seq, tip_commit, moved_at, members, run_key, mode, enumeration_digest, excluded_bits '

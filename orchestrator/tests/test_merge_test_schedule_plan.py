@@ -38,6 +38,8 @@ from orchestrator.merge_test_schedule.plan import (
     select_or_unavailable,
     uncovered_moves,
 )
+from orchestrator.verify_cmd import parse_config_command
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
 _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 _PRICES = Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05)
@@ -309,9 +311,6 @@ class TestSelectionForThePlanner:
         assert selection.left_out_seconds == {'A/tests/test_a.py': 4.0, 'B/tests/test_c.py': 0.5}
 
     def test_with_trimmed_takes_the_plans_trimmed_count(self):
-        from orchestrator.verify_cmd import parse_config_command
-        from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
-
         selection = _selection(_decision('A/tests/test_a.py', None, 4.0))
         cmd = parse_config_command('pytest tests/')
         plan = VerifyPlan(runs=(
