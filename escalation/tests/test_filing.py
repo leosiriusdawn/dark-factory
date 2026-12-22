@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 from escalation.archive import archive_dir_for_date
 from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
@@ -768,6 +769,9 @@ class TestLadder:
 # ---------------------------------------------------------------------------
 
 _FILING_CHILD = Path(__file__).parent / '_filing_child.py'
+#: CPU seconds of its own one filing child may spend before the test calls it
+#: hung; bounded on the child's own time, so a loaded host cannot expire it.
+_CHILD_OWN_TIME_BUDGET_S = 25.0
 _STORM = SentinelSubject(Sentinel.FM_READ_STORM)
 
 
@@ -805,7 +809,6 @@ class TestOpenAtLevel:
         assert suppressed[0].open_id == filed[0].id
         assert [e.id for e in _pending(queue, _STORM.task_id, 1)] == [filed[0].id]
 
-    @pytest.mark.timeout(60)
     def test_row7_two_processes_give_one_record(self, tmp_path):
         queue_dir = tmp_path / 'queue'
         EscalationQueue(queue_dir)
@@ -819,13 +822,19 @@ class TestOpenAtLevel:
         lines: list[str] = []
         try:
             for proc in procs:
-                out, err = proc.communicate(timeout=50)
+                wait_on_own_time(
+                    proc.pid, lambda proc=proc: exited_unreaped(proc.pid),
+                    budget=_CHILD_OWN_TIME_BUDGET_S,
+                )
+            for proc in procs:
+                out, err = proc.communicate()
                 assert proc.returncode == 0, err
                 lines.extend(out.split())
         finally:
             for proc in procs:
                 if proc.poll() is None:
                     proc.kill()
+                    proc.wait()
         assert len(lines) == 2 * count
         assert lines.count('Filed') == 1
         assert lines.count('Suppressed') == 2 * count - 1
