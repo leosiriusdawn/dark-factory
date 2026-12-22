@@ -87,7 +87,10 @@ class MergeTestScheduleConfig(BaseModel):
         default_factory=lambda: ['uv.lock', 'pyproject.toml', 'conftest.py', 'df_pytest_isolation.py'],
         description='Repo-root files whose change is recorded on the snapshot; they force nothing.',
     )
-    replay_runs_per_day: int = Field(default=2, ge=0, description='Subset replays the daily fit may run.')
+    replay_runs_per_day: int = Field(
+        default=2, ge=0,
+        description='Subset replays the merge-schedule-replay offline-lane command may run per UTC day; 0 never runs one.',
+    )
     stop: StopRuleConfig = Field(default_factory=StopRuleConfig, description='The leak-rate stop rule.')
 
     @field_validator('mode', mode='before')

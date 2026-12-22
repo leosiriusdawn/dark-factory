@@ -532,6 +532,19 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "merge-test-schedule replay": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root may be a linked worktree; the schedule store, runs.db, observation store and replay records read and written are its main checkout's."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] [NODES]..."
+  },
   "probe-models": {
     "options": [
       [

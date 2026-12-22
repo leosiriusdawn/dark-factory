@@ -848,6 +848,51 @@ async def record_move(
     )
 
 
+@dataclass(frozen=True)
+class MainMove:
+    """One main_move row: no run key is an advance the lane did not make, no bits a landing with no selection."""
+
+    seq: int
+    tip_commit: str
+    moved_at: datetime
+    members: int
+    run_key: str | None
+    mode: Mode
+    enumeration_digest: str | None
+    excluded_bits: str | None
+
+    def __post_init__(self) -> None:
+        require_aware('MainMove.moved_at', self.moved_at)
+
+
+_NEWEST_MOVES = (
+    'SELECT seq, tip_commit, moved_at, members, run_key, mode, enumeration_digest, excluded_bits '
+    'FROM main_move ORDER BY seq DESC LIMIT ?'
+)
+
+
+def _main_move_from_row(row: Sequence[Any]) -> MainMove:
+    seq, tip_commit, moved_at, members, run_key, mode, digest, bits = row
+    return MainMove(
+        seq=seq, tip_commit=tip_commit, moved_at=datetime.fromisoformat(moved_at), members=members,
+        run_key=run_key, mode=Mode(mode), enumeration_digest=digest, excluded_bits=bits,
+    )
+
+
+def _read_newest_moves_sync(store: ScheduleStore, limit: int) -> tuple[MainMove, ...] | ScheduleUnavailable:
+    try:
+        with _reading(store) as conn:
+            rows = [] if conn is None else conn.execute(_NEWEST_MOVES, (limit,)).fetchall()
+        return tuple(_main_move_from_row(row) for row in rows)
+    except (sqlite3.Error, ValueError) as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: main_move: {exc!r}')
+
+
+async def read_newest_moves(store: ScheduleStore, limit: int) -> tuple[MainMove, ...] | ScheduleUnavailable:
+    """The newest *limit* moves of main, newest first; none when the store does not exist yet."""
+    return await asyncio.to_thread(_read_newest_moves_sync, store, limit)
+
+
 def _advance_cursor_sync(store: ScheduleStore) -> int | ScheduleUnavailable:
     try:
         with _writing(store) as conn:
