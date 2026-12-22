@@ -30,6 +30,7 @@ from fused_memory.backends.falkor_indices import (
     expected_index_set,
     normalize_index_records,
 )
+from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import (
     AssembledPayload,
@@ -1536,7 +1537,7 @@ class ReconciliationHarness:
             )
             return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.fetch_error)
 
-    async def _fetch_task_count_census(self, project_root: ProjectRoot) -> dict[str, str]:
+    async def _fetch_task_count_census(self, project_root: ProjectRoot) -> dict[str, str] | None:
         """Fetch the authoritative {id: status} map from taskmaster.get_statuses_fresh().
 
         Reads via get_statuses_fresh (task 2388), not get_statuses: get_statuses
@@ -1560,29 +1561,31 @@ class ReconciliationHarness:
         that persists across consecutive cycles, so this is an accepted
         trade-off for surfacing real drift instead of masking it.
 
-        Mirrors _fetch_filtered_task_tree's fail-open posture: guard against a
-        falsy taskmaster, an empty project_root, and any exception raised by
-        get_statuses_fresh — all degrade to an empty dict so the caller can
-        distinguish 'not available' from a real status map.
+        A skipped census is None, never an empty dict: a falsy taskmaster, an
+        empty project_root, a StatusCensusUnavailable (one structured WARNING
+        naming its cause), any other exception and a non-dict result all skip
+        the cross-check for this cycle. A read-only diagnostic must never fail
+        the cycle it diagnoses, hence the generic handler. A real dict,
+        including {}, is a census.
 
         Args:
             project_root: Absolute path to the project root for taskmaster.
 
         Returns:
-            {id: status} map, or {} when taskmaster is unavailable or the call fails.
+            {id: status} map, or None when the census is skipped this cycle.
         """
         if not self.taskmaster:
             logger.info(
                 'reconciliation.task_count_census_taskmaster_disabled',
                 extra={'project_root': project_root},
             )
-            return {}
+            return None
         if not project_root:
             logger.info(
                 'reconciliation.task_count_census_empty_project_root',
                 extra={'project_root_repr': repr(project_root)},
             )
-            return {}
+            return None
         try:
             statuses = await self.taskmaster.get_statuses_fresh(project_root=project_root)
             if isinstance(statuses, dict):
@@ -1594,12 +1597,22 @@ class ReconciliationHarness:
                 repr(statuses)[:200],
                 project_root,
             )
-            return {}
+            return None
+        except StatusCensusUnavailable as exc:
+            logger.warning(
+                'reconciliation.task_count_census_unavailable',
+                extra={
+                    'project_root': project_root,
+                    'db_path': str(exc.db_path),
+                    'cause': exc.cause,
+                },
+            )
+            return None
         except Exception as exc:
             logger.warning(
                 f'_fetch_task_count_census failed for {project_root!r}: {exc}'
             )
-            return {}
+            return None
 
     async def _check_graphiti_queue_health(self, project_id: ProjectId) -> dict | None:
         """Read the Graphiti async-queue health (dead and parked counts) for project_id.
@@ -1836,7 +1849,7 @@ class ReconciliationHarness:
                 )
 
     async def _reconcile_status_correction(
-        self, project_id: str, statuses: dict[str, str]
+        self, project_id: str, statuses: dict[str, str] | None
     ) -> dict | None:
         """Diff the cached Mem0 project_status_correction memory against the
         live get_statuses census and supersede it on divergence.
@@ -1850,8 +1863,8 @@ class ReconciliationHarness:
         Args:
             project_id: Project identifier — scopes the metadata query and writes.
             statuses: Compact {id: status} map from get_statuses(), already
-                fetched by run_full_cycle.  Empty/falsy means the live census is
-                unavailable.
+                fetched by run_full_cycle.  None means the census was skipped;
+                empty or None both skip the supersede.
 
         Returns:
             None when statuses is empty (fail-open: no supersede attempted, and
