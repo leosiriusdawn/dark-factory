@@ -17,6 +17,7 @@ Step-by-step TDD (matching plan.json):
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -25,6 +26,20 @@ from _task_units import measured_unit, units_by_label
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from dashboard.data.scheduler import clear_scheduler_state
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
+
+SNAPSHOT_TTL = 5.0
+"""The scheduler snapshot cache's TTL in the policies these tests install on fake time."""
+
+
+def _scheduler_cache_on(clock: Callable[[], float], ttl: float = SNAPSHOT_TTL) -> None:
+    """Install a registry whose scheduler snapshot cache is *ttl* long on *clock*."""
+    install_caches(CacheRegistry.build({'scheduler': CachePolicy(ttl_seconds=ttl, clock=clock)}))
+
+
+def _scheduler_cache_never_expiring() -> None:
+    """Install a registry whose scheduler snapshot cache outlives any test."""
+    install_caches(CacheRegistry.build({'scheduler': CachePolicy(ttl_seconds=9999.0)}))
 
 
 @pytest.fixture(autouse=True)
@@ -1058,7 +1073,7 @@ def test_scheduler_endpoint_serves_each_path_and_root_once(client):
 
 
 async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expiry(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config, fake_clock
 ):
     """get_scheduler_snapshot returns cached result within TTL and re-fetches after expiry.
 
@@ -1066,8 +1081,9 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
     both calls must return identical (state_tuple, snapshot_at), the state_tuple must
     equal the empty 6-tuple, and snapshot_at must be a non-None ISO-8601 string.
 
-    Part (b) Expiry: after _scheduler_cache_clear() + TTL set to 0.0, two calls
-    should each invoke the inner collector (counter == 2).
+    Part (b) Expiry: on a scheduler cache installed on fake time, a call, then
+    the clock advanced by the TTL, then a second call should each invoke the
+    inner collector (counter == 2).
     """
     from unittest.mock import AsyncMock, patch
 
@@ -1095,16 +1111,16 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
     from datetime import datetime as _dt
     _dt.fromisoformat(snapshot_at1)  # raises ValueError if not valid ISO
 
-    # Part (b): expiry — reset cache and TTL
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 0.0)
+    # Part (b): expiry — a cache on fake time, advanced past its TTL
+    _scheduler_cache_on(fake_clock)
     mock_collector2 = AsyncMock(return_value=empty_state_tuple)
     with patch('dashboard.data.scheduler.collect_scheduler_state', new=mock_collector2):
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
+        fake_clock.advance(SNAPSHOT_TTL)
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
 
     assert mock_collector2.call_count == 2, (
-        f'expected 2 calls after TTL=0.0, got {mock_collector2.call_count}'
+        f'expected 2 calls across an expired TTL, got {mock_collector2.call_count}'
     )
 
 
@@ -1114,7 +1130,7 @@ async def test_get_scheduler_snapshot_caches_within_ttl_and_refetches_after_expi
 
 
 async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config
 ):
     """Concurrent cache misses collapse to a single underlying collection.
 
@@ -1128,9 +1144,8 @@ async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
 
     import dashboard.data.scheduler as sched
 
-    sched._scheduler_cache_clear()
-    # Disable TTL expiry so the test doesn't race against monotonic time
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 9999.0)
+    # A TTL no test outlives, so the test doesn't race against monotonic time
+    _scheduler_cache_never_expiring()
 
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
     counter = 0
@@ -1167,25 +1182,26 @@ async def test_get_scheduler_snapshot_single_flight_collapses_concurrent_misses(
 
 # ---------------------------------------------------------------------------
 # task-2218 step-5: guard the TTLCache swap — hooks (_scheduler_cache_clear,
-# runtime-monkeypatchable _SCHEDULER_TTL_SECONDS) and single-flight must
-# survive get_scheduler_snapshot's cache moving onto mcp_fanout.TTLCache.
+# an installed CachePolicy's TTL and clock) and single-flight must survive
+# get_scheduler_snapshot's cache moving onto the app's CacheRegistry.
 # ---------------------------------------------------------------------------
 
 
 async def test_get_scheduler_snapshot_ttlcache_preserves_hooks_and_single_flight(
-    dummy_client, dummy_config, monkeypatch
+    dummy_client, dummy_config, fake_clock
 ):
     """One test exercising all three TTLCache-backed seams together.
 
     (a) Within TTL: two sequential calls invoke the collector once and return
         an identical (state_tuple, snapshot_at) pair.
-    (b) After _scheduler_cache_clear() + monkeypatching _SCHEDULER_TTL_SECONDS
-        to 0.0: two calls each invoke the collector (the callable/monkeypatched
-        TTL must still be honored, not a value captured once at construction).
-    (c) After _scheduler_cache_clear() + TTL 9999.0: three concurrent callers
-        on a cold cache (gated by an asyncio.Event) collapse onto exactly one
-        collector invocation and all three receive the same snapshot_at
-        (single-flight is preserved by TTLCache.get_or_refresh).
+    (b) On a registry whose scheduler policy runs on fake time: a call, the
+        clock advanced by that policy's TTL, then a second call each invoke
+        the collector (the installed policy's TTL and clock are the ones
+        honored, read from ``caches()`` at each call).
+    (c) On a cold cache whose TTL is 9999.0: three concurrent callers
+        (gated by an asyncio.Event) collapse onto exactly one collector
+        invocation and all three receive the same snapshot_at (single-flight
+        is preserved by TTLCache.get_or_refresh).
 
     Complements (rather than replaces) the pre-existing dedicated cache and
     single-flight tests above — this test's job is specifically to guard that
@@ -1210,21 +1226,20 @@ async def test_get_scheduler_snapshot_ttlcache_preserves_hooks_and_single_flight
     assert result1 == result2
     assert result1[1] is not None
 
-    # (b) TTL=0.0 monkeypatch — still honored after clear
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 0.0)
+    # (b) an installed policy on fake time — its TTL and clock are honored
+    _scheduler_cache_on(fake_clock)
     mock_collector_b = AsyncMock(return_value=empty_state_tuple)
     with patch('dashboard.data.scheduler.collect_scheduler_state', new=mock_collector_b):
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
+        fake_clock.advance(SNAPSHOT_TTL)
         await sched.get_scheduler_snapshot(dummy_client, dummy_config)
 
     assert mock_collector_b.call_count == 2, (
-        'callable/monkeypatched TTL=0.0 must force a re-fetch on every call'
+        "the installed policy's TTL, passed on its clock, must force a re-fetch"
     )
 
-    # (c) single-flight on a cold cache with TTL restored to a large value
-    sched._scheduler_cache_clear()
-    monkeypatch.setattr(sched, '_SCHEDULER_TTL_SECONDS', 9999.0)
+    # (c) single-flight on a cold cache whose TTL is a large value
+    _scheduler_cache_never_expiring()
     counter = 0
     started = asyncio.Event()
     release = asyncio.Event()
