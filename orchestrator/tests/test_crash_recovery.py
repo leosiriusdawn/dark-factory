@@ -4870,8 +4870,11 @@ class TestSessionResumeStorm:
         """Genuine failures inside the window file exactly one storm L1 however
         many follow (the dedup holds); one surviving resume retires the run, so
         the next run reaches the threshold again from 1."""
+        # The window is not under test, and note_resume_failed reads the real
+        # monotonic clock, so make it one no run of this test can outlast
+        # (storm_window_secs has no upper bound).
         harness.config.session_resume = SessionResumeConfig(
-            fallback_storm_threshold=3, storm_window_secs=60,
+            fallback_storm_threshold=3, storm_window_secs=10**9,
         )
         q = self._queue()
         q.has_open_l1 = MagicMock(side_effect=lambda _s: q.submit.call_count > 0)
