@@ -1096,10 +1096,13 @@ class MemoryMetadataConfig(BaseModel):
 # --- Task status transition authority (task 2175, rho1b) ---
 
 class TaskStatusConfig(BaseModel):
-    """Governs the ``TaskInterceptor`` transition-legality gate (Table A).
+    """Governs the transition verdict of ``SqliteTaskBackend``'s status writers (Table A).
 
-    Backed by ``shared.task_transitions.is_legal_transition`` (the shared
-    (from, to, actor) legality table). This is a top-level config section —
+    ``SqliteTaskBackend.set_task_status`` / ``set_status_and_stamp_audit``
+    apply ``shared.task_transitions.transition_verdict`` (the shared
+    (from, to, actor) legality table) to every status write; this flag decides
+    only whether an edge outside the actor's table is refused or logged. A
+    terminal exit without a reopen_reason is refused either way (task 9248). This is a top-level config section —
     NOT nested under ``taskmaster`` — because it governs a schema shared with
     the orchestrator, mirroring ``TaskMetadataConfig``.
     """
@@ -1109,8 +1112,8 @@ class TaskStatusConfig(BaseModel):
         description=(
             "RED-TIER/restart-only log-mode gate: False (default) => an "
             "illegal (from,to,actor) transition emits an 'illegal_transition "
-            "would-reject' WARNING at the interceptor and the write "
-            "proceeds; True => a typed illegal_transition rejection. "
+            "would-reject' WARNING at the backend's status writers and the "
+            "write proceeds; True => a typed illegal_transition rejection. "
             "Flipped only after the Gamma soak; not hot-reloadable."
         ),
     )

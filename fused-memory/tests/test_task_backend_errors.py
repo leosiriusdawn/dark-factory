@@ -10,10 +10,13 @@ hint is pinned by its load-bearing phrases, since it is prose that may grow.
 from __future__ import annotations
 
 import pytest
+from shared.task_transitions import ActorClass, TransitionVerdict
 
 from fused_memory.backends.task_backend_errors import (
+    TASKMASTER_TOOL_ERROR,
     DependencyCycle,
     DoneProvenanceWriteAuthorityError,
+    IllegalTransitionError,
     MetadataNotAnObjectError,
     StatusWriteAuthorityError,
     TaskmasterError,
@@ -213,3 +216,88 @@ def test_dependency_cycle_refuses_a_malformed_path(cycle: tuple[int, ...], invar
         DependencyCycle('update_task', cycle)
 
     assert repr(cycle) in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# IllegalTransitionError — the backend's transition-verdict refusal (task
+# 9248). Its dicts are the historical interceptor gate dicts, byte for byte.
+# ---------------------------------------------------------------------------
+
+
+def test_illegal_transition_error_terminal_exit_dict_is_the_historical_shape():
+    error = IllegalTransitionError(
+        '7', 'done', 'pending', ActorClass.ORCHESTRATOR,
+        TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN,
+    )
+
+    assert error.to_error_dict() == {
+        'success': False,
+        'error': 'terminal_exit_rejected',
+        'task_id': '7',
+        'from_status': 'done',
+        'to_status': 'pending',
+        'hint': (
+            "Cannot transition task from 'done' to 'pending' "
+            'without reopen_reason. Terminal statuses (done, cancelled) are '
+            'server-side frozen; pass reopen_reason="<short explanation>" to '
+            "override — e.g. 'un-defer script', 'manual re-scope', "
+            "'reconciliation: re-implementation required'. The reason is "
+            'persisted as task metadata for audit.'
+        ),
+    }
+
+
+def test_illegal_transition_error_edge_dict_is_the_historical_shape():
+    error = IllegalTransitionError(
+        '7', 'in-progress', 'pending', ActorClass.RECONCILIATION,
+        TransitionVerdict.ILLEGAL_EDGE,
+    )
+
+    assert error.to_error_dict() == {
+        'success': False,
+        'error': 'illegal_transition',
+        'task_id': '7',
+        'from_status': 'in-progress',
+        'to_status': 'pending',
+        'actor': 'reconciliation',
+        'hint': (
+            "Transition from 'in-progress' to 'pending' is not permitted "
+            "for actor 'reconciliation' (task-status-authority Table A). This is "
+            'enforced because task_status.enforce_transitions=True; during the '
+            'phased log-mode rollout the same verdict only logs a warning and '
+            'proceeds. If this transition should be legal, the shared Table A '
+            '(shared/src/shared/task_transitions.py) needs updating, not this gate.'
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    'verdict', [TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN, TransitionVerdict.ILLEGAL_EDGE],
+)
+def test_illegal_transition_error_dict_has_no_error_type_key(verdict):
+    error = IllegalTransitionError('7', 'done', 'pending', ActorClass.HUMAN, verdict)
+
+    assert 'error_type' not in error.to_error_dict()
+
+
+def test_illegal_transition_error_is_a_taskmaster_error_carrying_its_fields():
+    error = IllegalTransitionError(
+        '7', 'in-progress', 'pending', ActorClass.RECONCILIATION,
+        TransitionVerdict.ILLEGAL_EDGE,
+    )
+
+    assert isinstance(error, TaskmasterError)
+    assert error.code == TASKMASTER_TOOL_ERROR
+    assert error.task_id == '7'
+    assert error.from_status == 'in-progress'
+    assert error.to_status == 'pending'
+    assert error.actor is ActorClass.RECONCILIATION
+    assert error.verdict is TransitionVerdict.ILLEGAL_EDGE
+
+
+@pytest.mark.parametrize(
+    'verdict', [TransitionVerdict.LEGAL, TransitionVerdict.UNENFORCED_ILLEGAL_EDGE],
+)
+def test_illegal_transition_error_refuses_a_non_refusing_verdict(verdict):
+    with pytest.raises(ValueError, match=verdict.value):
+        IllegalTransitionError('7', 'in-progress', 'pending', ActorClass.HUMAN, verdict)

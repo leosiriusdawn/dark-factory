@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from shared.task_priorities import PRIORITY_RANK, PRIORITY_TIERS
+from shared.task_transitions import ActorClass
 
 from fused_memory.utils.target_store_preflight import assert_task_store_populated
 
@@ -456,7 +457,9 @@ async def apply_changes(
 
     for task_id in plan.get('cancellations', []):
         try:
-            await backend.set_task_status(task_id, 'cancelled', project_root, tag)
+            await backend.set_task_status(
+                task_id, 'cancelled', project_root, tag, actor=ActorClass.HUMAN,
+            )
             logger.info('Cancelled task %s', task_id)
             cancelled += 1
         except Exception as exc:

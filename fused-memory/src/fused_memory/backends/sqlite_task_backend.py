@@ -69,6 +69,7 @@ from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
 from shared.task_timestamp import format_task_timestamp
+from shared.task_transitions import ActorClass, TransitionVerdict, transition_verdict
 
 from fused_memory.backends.defect_records import (
     DEFECT_RECORD_KEYS,
@@ -99,6 +100,7 @@ from fused_memory.backends.task_backend_errors import (
     DependencyCycle,
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
+    IllegalTransitionError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     MetadataTooDeepError,
@@ -137,7 +139,7 @@ from fused_memory.backends.task_rows_sql import (
     task_rows_query,
 )
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
-from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.config.schema import TaskmasterConfig, TaskStatusConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.candidate_key_escalation import (
     emit_residual_candidate_key_escalation,
@@ -1989,6 +1991,7 @@ class SqliteTaskBackend:
         config: TaskmasterConfig | None = None,
         *,
         task_metadata_enforce: bool = False,
+        task_status: TaskStatusConfig | None = None,
         residual_dup_escalation_cb: Any = None,
     ) -> None:
         self.config = config
@@ -1998,6 +2001,11 @@ class SqliteTaskBackend:
         # True is enforce-mode — the same violation raises and the write is
         # rolled back. See config.schema.TaskMetadataConfig.
         self._task_metadata_enforce = task_metadata_enforce
+        # RED-TIER / restart-only (task 9248): whether an edge outside the
+        # actor's Table A set is refused (True) or only logged (False). A
+        # terminal exit without a reopen reason is refused either way. None
+        # means the schema default, so TaskStatusConfig stays its one home.
+        self._enforce_transitions = (task_status or TaskStatusConfig()).enforce_transitions
         # Injectable escalation seam for the v3->v4 migration's residual-dup
         # skip path (fm-task-dedup W8 task A2) — defaults to the production
         # helper so escalations fire without any server wiring; tests inject
@@ -2791,6 +2799,9 @@ class SqliteTaskBackend:
         tid: int,
         task_id: str,
         status: str,
+        old_status: str,
+        actor: ActorClass,
+        reopen_reason: str | None,
         row_candidate_key: str | None,
         claimant_run_id: str | None,
         heartbeat_at: str | None,
@@ -2821,7 +2832,27 @@ class SqliteTaskBackend:
 
         Does not mutate the caller's ``set_columns``/``set_values`` lists —
         the claimant tri-state columns are appended to local copies.
+
+        The one enforcement point of the status-transition verdict (task
+        9248): before the ``UPDATE`` it judges ``old_status -> status`` for
+        ``actor`` with :func:`shared.task_transitions.transition_verdict`,
+        where ``old_status`` is the row the caller read inside this same
+        ``_write_unit``. A refusing verdict raises
+        :class:`IllegalTransitionError`, which rolls the unit back so nothing
+        is written; an edge refused only under enforcement logs an
+        ``illegal_transition would-reject`` WARNING and the write proceeds.
         """
+        verdict = transition_verdict(
+            old_status, status, actor,
+            reopen_reason=reopen_reason, enforce=self._enforce_transitions,
+        )
+        if verdict.refuses:
+            raise IllegalTransitionError(task_id, old_status, status, actor, verdict)
+        if verdict is TransitionVerdict.UNENFORCED_ILLEGAL_EDGE:
+            logger.warning(
+                'illegal_transition would-reject %s->%s actor=%s task_id=%s',
+                old_status, status, actor, task_id,
+            )
         # Copy rather than append in place: callers build these lists fresh
         # per call today, but the helper should not rely on that — mutating
         # caller-owned lists in place is a surprising contract for a shared
@@ -2893,6 +2924,8 @@ class SqliteTaskBackend:
         project_root: str,
         tag: str | None = None,
         *,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
         claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
         pending_since_now: str | None = None,
@@ -2905,6 +2938,11 @@ class SqliteTaskBackend:
         plain status change must never wipe a live claimant. Fails safe
         (WARNING, status-only write, no error) when the claimant columns are
         absent from a not-yet-migrated connection.
+
+        ``actor`` is the writer the transition verdict judges, and
+        ``reopen_reason`` is what lets a write leave ``done``/``cancelled``;
+        a refused verdict raises :class:`IllegalTransitionError` and writes
+        nothing (see :meth:`_write_status_and_verify`).
 
         Raises :class:`DuplicateCandidateKeyError` (fm-task-dedup W8 task A2
         review amendment) instead of letting a raw ``sqlite3.IntegrityError``
@@ -2992,6 +3030,9 @@ class SqliteTaskBackend:
                     tid=tid,
                     task_id=task_id,
                     status=status,
+                    old_status=old_status,
+                    actor=actor,
+                    reopen_reason=reopen_reason,
                     row_candidate_key=row_candidate_key,
                     claimant_run_id=claimant_run_id,
                     heartbeat_at=heartbeat_at,
@@ -3018,6 +3059,8 @@ class SqliteTaskBackend:
         tag: str | None = None,
         *,
         audit_fields: dict,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
         clear_keys: frozenset[str] = frozenset(),
         claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
@@ -3041,8 +3084,11 @@ class SqliteTaskBackend:
         AND updates the status column in a SINGLE ``UPDATE`` inside ONE
         ``_write_unit`` — both commit or both roll back.
 
-        Reuses the same claimant tri-state handling and IntegrityError ->
-        DuplicateCandidateKeyError collision mapping as :meth:`set_task_status`.
+        Reuses the same claimant tri-state handling, IntegrityError ->
+        DuplicateCandidateKeyError collision mapping and transition verdict
+        (``actor``, ``reopen_reason``) as :meth:`set_task_status`. The
+        verdict reads only ``reopen_reason``, never a ``reopen_reason`` key
+        inside ``audit_fields``.
 
         Post-write read-back verify (task 2649, requirement #3): ``newStatus``
         is re-SELECTed from the row after the ``UPDATE``, never a fabricated
@@ -3144,6 +3190,9 @@ class SqliteTaskBackend:
                     tid=tid,
                     task_id=task_id,
                     status=status,
+                    old_status=old_status,
+                    actor=actor,
+                    reopen_reason=reopen_reason,
                     row_candidate_key=row_candidate_key,
                     claimant_run_id=claimant_run_id,
                     heartbeat_at=heartbeat_at,

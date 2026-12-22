@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
+from shared.task_transitions import ActorClass
 
 from fused_memory.server.tools import create_mcp_server
 
@@ -127,7 +128,7 @@ class TestMemoryToolAgreement:
 async def _task_in(stack: HermeticTaskStack, status: str) -> str:
     task_id = await stack.file_task('B7 agreement probe')
     if status != 'pending':
-        await stack.backend.set_task_status(task_id, status, stack.root)
+        await stack.backend.set_task_status(task_id, status, stack.root, actor=ActorClass.HUMAN)
     return task_id
 
 

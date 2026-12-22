@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 from shared.task_metadata_wire import MetadataMode, TextMode
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.landed_files_index import (
@@ -214,11 +215,19 @@ class TaskBackendProtocol(Protocol):
         project_root: str,
         tag: str | None = None,
         *,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
         claimant_run_id: str | None = None,
         heartbeat_at: str | None = None,
         pending_since_now: str | None = None,
     ) -> SetTaskStatusResult | StatusWriteNotPersistedResult:
         """Update ``status``, optionally stamping the claimant columns.
+
+        ``actor`` (required) is the writer the backend's transition verdict
+        judges, and ``reopen_reason`` is what lets a write leave a terminal
+        status; a refused verdict raises
+        ``fused_memory/backends/task_backend_errors.py::IllegalTransitionError``
+        and writes nothing (task 9248).
 
         ``claimant_run_id``/``heartbeat_at`` (task 2182, PRD C4/D4) are
         optional keyword-only params. Implementations treat them as tri-state

@@ -46,6 +46,7 @@ from fused_memory.backends.task_backend_errors import (
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
     FollowupItemsRefusedError,
+    IllegalTransitionError,
     LeakedEnvelopeMarkupError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
@@ -87,6 +88,7 @@ WIRE_CODES: dict[type[BaseException], str] = {
     MetadataTooDeepError: 'MetadataTooDeepError',
     AppendUnsupportedFieldError: 'AppendUnsupportedFieldError',
     NoFieldsToUpdateError: 'NoFieldsToUpdateError',
+    IllegalTransitionError: 'IllegalTransitionError',
     # backends/defect_records.py
     DefectWriteRefused: 'DefectWriteRefused',
     DefectEventInvalid: 'DefectEventInvalid',

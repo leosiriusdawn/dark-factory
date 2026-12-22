@@ -23,6 +23,7 @@ from shared.followup_hold_records import (
     FollowupHolder,
     PromotionCause,
 )
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -203,7 +204,7 @@ async def _partly_released_holder(stack: Stack) -> tuple[str, str, str]:
     holder = await _seed_holder(stack)
     held = await _seed_held(stack, holder, 'H')
     unheld = await _seed_unheld(stack, holder)
-    await stack.backend.set_task_status(holder, 'cancelled', stack.root)
+    await stack.backend.set_task_status(holder, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     return holder, held, unheld
 
 

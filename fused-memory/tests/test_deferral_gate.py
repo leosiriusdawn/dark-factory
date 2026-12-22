@@ -262,9 +262,12 @@ async def test_entry_without_record_is_refused_and_journalled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal_status', ['done', 'cancelled'])
-async def test_terminal_row_answers_the_terminal_exit_gate_first(
+async def test_terminal_row_answers_the_deferral_gate_before_the_backend_verdict(
     stack: Stack, terminal_status: str,
 ) -> None:
+    # D7 (task 9248): the interceptor holds no transition gate, so the
+    # deferral gate answers first, and only a write that clears it meets the
+    # backend's terminal-exit refusal.
     task_id = await stack.seed(terminal_status, f'row 1 from {terminal_status}')
     condition = _until_condition(f'row 1 from {terminal_status}')
 
@@ -276,7 +279,7 @@ async def test_terminal_row_answers_the_terminal_exit_gate_first(
         'set_task_status', id=task_id, status='deferred', reopen_reason='re-scope',
     )
 
-    assert bare['error'] == 'terminal_exit_rejected', bare
+    assert bare['error'] == 'deferral_required', bare
     assert recorded['error'] == 'terminal_exit_rejected', recorded
     assert reopened['error'] == 'deferral_required', reopened
     await _assert_untouched(stack, task_id, terminal_status)

@@ -42,6 +42,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.project_layout import escalation_queue_dir
+from shared.task_transitions import ActorClass
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import ProjectRoot
@@ -153,7 +154,7 @@ async def _bypass_cancel(stack: Stack, parent: str, superseded_by: Collection[st
             metadata=json.dumps({'superseded_by': [int(task) for task in superseded_by]}),
             metadata_mode='merge',
         )
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
 
 
 async def _statuses(stack: Stack, *tasks: str) -> dict[str, str]:
@@ -801,7 +802,7 @@ async def test_a_candidate_cancelled_before_the_re_read_is_skipped_as_settled(
     parent, child = await _parent_with_one_dependent(stack)
 
     async def cancel_child() -> None:
-        await stack.backend.set_task_status(child, 'cancelled', stack.root)
+        await stack.backend.set_task_status(child, 'cancelled', stack.root, actor=ActorClass.HUMAN)
 
     swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, cancel_child), parent)
 
@@ -858,7 +859,9 @@ async def test_a_parent_reopened_before_the_re_read_stops_the_block_route_and_th
     parent, child = await _parent_with_one_dependent(stack)
 
     async def reopen_parent() -> None:
-        await stack.backend.set_task_status(parent, 'pending', stack.root)
+        await stack.backend.set_task_status(
+            parent, 'pending', stack.root, actor=ActorClass.HUMAN, reopen_reason='reopened mid-sweep',
+        )
 
     swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, reopen_parent), parent)
 

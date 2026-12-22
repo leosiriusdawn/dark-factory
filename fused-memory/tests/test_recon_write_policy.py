@@ -31,9 +31,11 @@ import pytest_asyncio
 from _census_helpers import census_lines
 from _fm_helpers import LoopFreedomProbe, as_async_run_git
 from shared.task_metadata import _BLESSED_METADATA_KEYS, parse_metadata
+from shared.task_transitions import ActorClass
 
 import fused_memory.services.live_workflow_detector as detector_module
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
@@ -2662,53 +2664,57 @@ class TestGate2PendingAwaitingDependency:
 
     @pytest.mark.asyncio
     async def test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate(
-        self, interceptor, taskmaster, monkeypatch,
+        self, reconciler, event_buffer, tmp_path, monkeypatch,
     ):
         """The dispatch write rides set_task_status under _write_lock, so a dispatch
-        that raced a rule-6 recon cancel is refused at the terminal-exit gate rather
-        than overwriting it."""
-        row = _task_8162(dependencies=[9739])
-        written: list[str] = []
-        entered = asyncio.Event()
-        released = asyncio.Event()
+        that raced a rule-6 recon cancel is refused by the backend's transition
+        verdict (task 9248) rather than overwriting it. Real backend; only the
+        blocking dependency read is wrapped."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            dependency = (await backend.add_task(project_root=root, title='dependency'))['id']
+            await backend.set_task_status(dependency, 'in-progress', root, actor=ActorClass.HUMAN)
+            target = (await backend.add_task(
+                project_root=root, title='target', dependencies=str(dependency),
+                metadata=json.dumps({'task_kind': 'normal'}),
+            ))['id']
+            entered = asyncio.Event()
+            released = asyncio.Event()
+            read_statuses = backend.get_statuses_raw
 
-        async def get_task(*args, **kwargs):
-            return dict(row)
+            async def statuses(project_root, tag=None, ids=None):
+                if ids is not None:
+                    entered.set()
+                    await released.wait()
+                return await read_statuses(project_root, tag=tag, ids=ids)
 
-        async def write_status(task_id, status, *args, **kwargs):
-            row['status'] = status
-            written.append(status)
-            return {'success': True}
+            monkeypatch.setattr(backend, 'get_statuses_raw', statuses)
+            self._force_orchestrator_live(monkeypatch)
+            interceptor = TaskInterceptor(backend, reconciler, event_buffer)
 
-        async def statuses(project_root, tag=None, ids=None):
-            if ids is None:
-                return {}  # the cancel-children gate's project-wide read
-            entered.set()
-            await released.wait()
-            return {'9739': 'in-progress'}
+            recon = asyncio.create_task(
+                interceptor.set_task_status(target, 'cancelled', root, agent_id=AGENT_ID),
+            )
+            await entered.wait()
+            claim = asyncio.create_task(interceptor.set_task_status(
+                target, 'in-progress', root,
+                claimant_run_id=f'run-{target}',
+                heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
+                agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
+            ))
+            for _ in range(50):
+                await asyncio.sleep(0)
+            released.set()
+            recon_result, claim_result = await asyncio.gather(recon, claim)
 
-        taskmaster.get_task = AsyncMock(side_effect=get_task)
-        taskmaster.set_task_status = AsyncMock(side_effect=write_status)
-        taskmaster.set_status_and_stamp_audit = AsyncMock(side_effect=write_status)
-        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
-        self._force_orchestrator_live(monkeypatch)
-
-        recon = asyncio.create_task(self._cancel(interceptor))
-        await entered.wait()
-        claim = asyncio.create_task(interceptor.set_task_status(
-            '8162', 'in-progress', '/project',
-            claimant_run_id='run-8162',
-            heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
-            agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
-        ))
-        for _ in range(50):
-            await asyncio.sleep(0)
-        released.set()
-        recon_result, claim_result = await asyncio.gather(recon, claim)
-
-        assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
-        assert claim_result.get('error') == 'terminal_exit_rejected'
-        assert written == ['cancelled']
+            assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+            assert 'error' not in recon_result, recon_result
+            assert claim_result.get('error') == 'terminal_exit_rejected', claim_result
+            assert (await backend.get_statuses(root))[target] == 'cancelled'
+        finally:
+            await backend.close()
 
     # --- cross-project external_deps at the interceptor seam (task 8599) ---
 

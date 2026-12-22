@@ -31,9 +31,14 @@ from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass, TransitionVerdict
 
 from fused_memory.backends.sqlite_task_backend import _merge_metadata
-from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
+from fused_memory.backends.task_backend_errors import (
+    DependencyCycle,
+    IllegalTransitionError,
+    TaskmasterError,
+)
 from fused_memory.config.schema import (
     CuratorConfig,
     FusedMemoryConfig,
@@ -5929,7 +5934,7 @@ async def test_done_to_done_repair_refreshed_stamp_persists_against_real_backend
                 },
             },
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
         interceptor = TaskInterceptor(
             backend, None, event_buffer, provenance_stamp_clock=fixed_stamp_clock,
@@ -6203,7 +6208,7 @@ async def test_set_task_status_done_to_done_repair_persists_against_real_backend
         await backend.stamp_audit_metadata(
             '1', str(tmp_path), {'done_provenance': {'commit': sha}},
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
         interceptor = TaskInterceptor(backend, None, event_buffer)
         result = await interceptor.set_task_status(
@@ -7478,33 +7483,27 @@ async def test_cancel_ticket_race_returns_noop_with_actual_status(
 
 
 @pytest.mark.asyncio
-async def test_terminal_exit_rejects_done_to_pending_without_reason(
+@pytest.mark.parametrize(
+    ('reason', 'forwarded'), [('  un-defer script  ', 'un-defer script'), (None, None)],
+)
+async def test_terminal_exit_forwards_the_stripped_reopen_reason_to_the_backend(
     interceptor,
     taskmaster,
+    reason,
+    forwarded,
 ):
-    """done -> pending with no reopen_reason returns terminal_exit_rejected."""
+    """The backend's transition verdict judges the terminal exit (task 9248):
+    the interceptor passes it the stripped reopen_reason, or None when none
+    was given, and holds no gate of its own."""
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'done', 'title': 'T'},
     )
-    result = await interceptor.set_task_status('1', 'pending', '/project')
-    assert result.get('error') == 'terminal_exit_rejected', result
-    assert result.get('from_status') == 'done'
-    assert result.get('to_status') == 'pending'
-    # The backing Taskmaster must NOT be mutated when the gate trips.
-    taskmaster.set_task_status.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_terminal_exit_rejects_cancelled_to_pending_without_reason(
-    interceptor,
-    taskmaster,
-):
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'cancelled', 'title': 'T'},
+    await interceptor.set_task_status('1', 'pending', '/project', reopen_reason=reason)
+    writer = (
+        taskmaster.set_status_and_stamp_audit if reason else taskmaster.set_task_status
     )
-    result = await interceptor.set_task_status('1', 'pending', '/project')
-    assert result.get('error') == 'terminal_exit_rejected'
-    taskmaster.set_task_status.assert_not_called()
+    writer.assert_awaited_once()
+    assert writer.await_args.kwargs['reopen_reason'] == forwarded
 
 
 @pytest.mark.asyncio
@@ -7538,18 +7537,14 @@ async def test_terminal_exit_accepts_with_reopen_reason(
 
 
 @pytest.mark.asyncio
-async def test_terminal_exit_rejects_empty_string_reason(interceptor, taskmaster):
-    """A whitespace-only reopen_reason is treated as missing."""
+async def test_a_blank_reopen_reason_is_forwarded_as_none(interceptor, taskmaster):
+    """A whitespace-only reopen_reason is treated as missing: the backend sees None."""
     taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'done', 'title': 'T'},
+        return_value={'id': '1', 'status': 'pending', 'title': 'T'},
     )
-    result = await interceptor.set_task_status(
-        '1',
-        'pending',
-        '/project',
-        reopen_reason='   ',
-    )
-    assert result.get('error') == 'terminal_exit_rejected'
+    await interceptor.set_task_status('1', 'in-progress', '/project', reopen_reason='   ')
+    taskmaster.set_task_status.assert_awaited_once()
+    assert taskmaster.set_task_status.await_args.kwargs['reopen_reason'] is None
 
 
 @pytest.mark.asyncio
@@ -7592,51 +7587,33 @@ async def test_terminal_exit_event_payload_includes_reopen_reason(
 
 
 @pytest.mark.asyncio
-async def test_csv_set_task_status_runs_per_id_gates(interceptor, taskmaster):
-    """CSV task_id input applies the terminal-exit gate to each id independently."""
-    statuses = {'1': 'done', '2': 'pending', '3': 'pending'}
-
-    async def get_task(task_id, project_root, tag=None):
-        return {'id': task_id, 'status': statuses[task_id], 'title': 'T'}
-
-    taskmaster.get_task.side_effect = get_task
-
-    result = await interceptor.set_task_status(
-        '1,2,3',
-        'pending',
-        '/project',
+async def test_csv_set_task_status_renders_one_ids_backend_refusal(interceptor, taskmaster):
+    """CSV input writes per id: one id's backend IllegalTransitionError is
+    rendered as that id's dict, the others still write, and the batch reports
+    success False."""
+    statuses = {'1': 'done', '2': 'in-progress', '3': 'pending'}
+    refusal = IllegalTransitionError(
+        '1', 'done', 'pending', ActorClass.HUMAN, TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN,
     )
-    assert 'results' in result
-    per_id = {r['task_id']: r['result'] for r in result['results']}
-    # Task 1 was 'done' — rejected by the gate.
-    assert per_id['1'].get('error') == 'terminal_exit_rejected'
-    # Task 2 is already 'pending' — no-op.
-    assert per_id['2'].get('no_op') is True
-    # Task 3 is also 'pending' — no-op.
-    assert per_id['3'].get('no_op') is True
-    # all_ok is False because one id hit the gate.
-    assert result['success'] is False
-
-
-@pytest.mark.asyncio
-async def test_csv_set_task_status_mixed_statuses_partial_success(
-    interceptor,
-    taskmaster,
-):
-    """CSV input where some ids succeed and others hit the gate."""
-    statuses = {'1': 'done', '2': 'in-progress'}
 
     async def get_task(task_id, project_root, tag=None):
         return {'id': task_id, 'status': statuses[task_id], 'title': 'T'}
 
-    taskmaster.get_task.side_effect = get_task
+    async def write(task_id, status, *args, **kwargs):
+        if task_id == '1':
+            raise refusal
+        return {'success': True}
 
-    result = await interceptor.set_task_status('1,2', 'pending', '/project')
+    taskmaster.get_task.side_effect = get_task
+    taskmaster.set_task_status.side_effect = write
+
+    result = await interceptor.set_task_status('1,2,3', 'pending', '/project')
+
     per_id = {r['task_id']: r['result'] for r in result['results']}
-    assert per_id['1'].get('error') == 'terminal_exit_rejected'
-    # Task 2: in-progress -> pending, standard allowed transition.
-    assert per_id['2'].get('success') is True or 'error' not in per_id['2']
-    assert result['success'] is False  # overall false because 1 failed
+    assert per_id['1'] == refusal.to_error_dict()
+    assert 'error' not in per_id['2'], per_id['2']
+    assert per_id['3'].get('no_op') is True
+    assert result['success'] is False
 
 
 # ---------------------------------------------------------------------------
@@ -11991,7 +11968,7 @@ async def test_planning_mode_end_to_end_batch_with_dependencies(tmp_path):
         return {'id': tid, 'title': kwargs.get('title') or 'untitled'}
 
     async def fake_set_status(
-        task_id, status, project_root, tag=None, *, pending_since_now=None,
+        task_id, status, project_root, tag=None, *, actor, reopen_reason=None, pending_since_now=None,
     ):
         statuses[task_id] = status
         return {'success': True, 'task_id': task_id, 'status': status}
@@ -13105,178 +13082,53 @@ async def test_predone_hook_per_project_isolation(
 
 
 # ---------------------------------------------------------------------------
-# Task 2175 (rho1b): transition-legality gate — log-mode (Table A, C3/D5/D6)
+# Task 9248: the interceptor holds no transition gate; it names the actor the
+# backend's verdict judges (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify).
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_transition_gate_logs_actor_specific_illegal_and_proceeds(
+@pytest.mark.parametrize(
+    ('agent_id', 'actor'),
+    [
+        ('recon-stage-7', ActorClass.RECONCILIATION),
+        (None, ActorClass.HUMAN),
+        ('claude-task-9', ActorClass.HUMAN),
+    ],
+)
+async def test_the_status_write_names_the_parsed_actor(
     interceptor,
     taskmaster,
-    caplog,
-):
-    """RECONCILIATION may never leave in-progress (Table A's one actor restriction).
-
-    Default `interceptor` fixture carries no config, so enforce_transitions is
-    off (log-mode default False): the gate emits a grep-stable WARNING but the
-    write still proceeds.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', agent_id='recon-stage-7'
-        )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert any(
-        'illegal_transition would-reject in-progress->pending actor=reconciliation' in r.message
-        for r in caplog.records
-    ), f'got records: {[(r.levelno, r.message) for r in caplog.records]}'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('agent_id', [None, 'claude-task-9'])
-async def test_transition_gate_safe_open_human_actor_no_warning(
-    interceptor,
-    taskmaster,
-    caplog,
     agent_id,
+    actor,
 ):
-    """HUMAN actor (header-less write, or an interactive claude-task-* session) gets
-    the safe-open union: in-progress->pending IS legal for HUMAN, so no
-    would-reject warning fires and the write proceeds.
-    """
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
     )
 
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', agent_id=agent_id
-        )
+    result = await interceptor.set_task_status('1', 'pending', '/project', agent_id=agent_id)
 
     assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning: {[r.message for r in caplog.records]}'
+    taskmaster.set_task_status.assert_awaited_once()
+    assert taskmaster.set_task_status.await_args.kwargs['actor'] is actor
 
 
 @pytest.mark.asyncio
-async def test_transition_gate_no_false_positive_on_legal_transition(
-    interceptor,
-    taskmaster,
-    caplog,
-):
-    """pending->in-progress (ordinary dispatch) never warns, regardless of actor."""
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'pending', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'in-progress', '/project', agent_id='orchestrator-x'
-        )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning: {[r.message for r in caplog.records]}'
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_authorized_reopen_no_false_warning(
-    interceptor,
-    taskmaster,
-    caplog,
-):
-    """A terminal exit already authorized by the terminal-exit gate (a non-empty
-    reopen_reason) must not ALSO trip a false 'would-reject done->pending'
-    warning from the transition-legality gate — reopen must be threaded into
-    is_legal_transition, not left to default False.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'done', 'title': 'T'}
-    )
-
-    with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
-        result = await interceptor.set_task_status(
-            '1', 'pending', '/project', reopen_reason='un-defer script', agent_id='orchestrator-x'
-        )
-
-    assert 'error' not in result, result
-    # reopen_reason makes this an audit-carrying write (task 2649).
-    taskmaster.set_status_and_stamp_audit.assert_called_once()
-    assert not any(
-        'illegal_transition would-reject' in r.message for r in caplog.records
-    ), f'unexpected would-reject warning on an authorized reopen: {[r.message for r in caplog.records]}'
-
-
-@pytest.fixture
-def config_with_transitions_enforced():
-    """FusedMemoryConfig with task_status.enforce_transitions=True."""
-    cfg = FusedMemoryConfig()
-    cfg.task_status.enforce_transitions = True
-    return cfg
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_enforce_mode_rejects_illegal_transition(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    config_with_transitions_enforced,
-):
-    """With enforce_transitions=True, an actor-specific illegal transition is
-    rejected with a typed error and the backing Taskmaster is never mutated.
-    """
+async def test_the_interceptor_renders_a_backend_edge_refusal(interceptor, taskmaster):
+    """An enforced edge refusal raised by the backend is answered as its dict."""
     taskmaster.get_task = AsyncMock(
         return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
     )
-    interceptor = TaskInterceptor(
-        taskmaster, reconciler, event_buffer, config=config_with_transitions_enforced,
+    refusal = IllegalTransitionError(
+        '1', 'in-progress', 'pending', ActorClass.RECONCILIATION, TransitionVerdict.ILLEGAL_EDGE,
     )
+    taskmaster.set_task_status.side_effect = refusal
 
     result = await interceptor.set_task_status(
         '1', 'pending', '/project', agent_id='recon-stage-7'
     )
 
-    assert result.get('error') == 'illegal_transition', result
-    assert result.get('from_status') == 'in-progress'
-    assert result.get('to_status') == 'pending'
-    assert 'actor' in result
-    taskmaster.set_task_status.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_transition_gate_enforce_mode_safe_open_human_actor(
-    taskmaster,
-    reconciler,
-    event_buffer,
-    config_with_transitions_enforced,
-):
-    """Enforce-mode still safe-opens for the HUMAN actor (D5/A4): an unattributed
-    write is never rejected by the actor dimension, only by a truly-illegal
-    (from,to) pair or an unknown status.
-    """
-    taskmaster.get_task = AsyncMock(
-        return_value={'id': '1', 'status': 'in-progress', 'title': 'T'}
-    )
-    interceptor = TaskInterceptor(
-        taskmaster, reconciler, event_buffer, config=config_with_transitions_enforced,
-    )
-
-    result = await interceptor.set_task_status(
-        '1', 'pending', '/project', agent_id=None
-    )
-
-    assert 'error' not in result, result
-    taskmaster.set_task_status.assert_called_once()
+    assert result == refusal.to_error_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -14530,13 +14382,12 @@ async def test_get_ticket_row_without_a_store_raises_not_configured(interceptor)
 # --------------------------------------------------------------------------- #
 # Gate ORDER in _apply_status_transition (task 3112, step-15b)
 #
-# The consolidation-closure gate was inserted between two existing gates. These
-# pin that insertion point mechanically: the pre-done hook gate must still run
-# BEFORE it, and the transition-legality gate must still run AFTER it. Without
-# this, a later edit could hoist the new gate above the hook (spending a store
-# read on a transition the hook was going to refuse anyway) or drop it below
-# the legality check (letting a log-mode illegal_transition WARNING be emitted
-# for a transition that is then refused) and nothing would notice.
+# The consolidation-closure gate sits between the pre-done hook and the status
+# write, where the backend's transition verdict now runs (task 9248). These pin
+# that order mechanically: the hook must still run BEFORE the closure gate, and
+# the status write AFTER it. Without this, a later edit could hoist the closure
+# gate above the hook (spending a store read on a transition the hook was going
+# to refuse anyway) and nothing would notice.
 # --------------------------------------------------------------------------- #
 
 
@@ -14566,7 +14417,7 @@ def _order_member(n, *, canonical=None):
     }
 
 
-def _wire_order_spies(interceptor, monkeypatch, *, members, hook_result=None):
+def _wire_order_spies(interceptor, taskmaster, monkeypatch, *, members, hook_result=None):
     """Install three ordered spies and return the shared call-order list.
 
     One list, three appenders — an ORDER assertion, not three independent
@@ -14587,14 +14438,11 @@ def _wire_order_spies(interceptor, monkeypatch, *, members, hook_result=None):
         order.append('consolidation_scroll')
         return list(members)
 
-    def _spy_is_legal_transition(old_status, status, actor, **kwargs):
-        order.append('transition_legality')
-        return True
+    async def _spy_status_write(*args, **kwargs):
+        order.append('status_write')
+        return {'success': True}
 
-    monkeypatch.setattr(
-        'fused_memory.middleware.task_interceptor.is_legal_transition',
-        _spy_is_legal_transition,
-    )
+    taskmaster.set_task_status.side_effect = _spy_status_write
     # No count collaborator: the count call would be a second 'consolidation'
     # entry and would blur the single ordering signal this asserts.
     interceptor.set_consolidation_scroll(_scroll)
@@ -14615,12 +14463,13 @@ def order_interceptor(taskmaster, reconciler, event_buffer):
 
 
 @pytest.mark.asyncio
-async def test_gate_chain_order_is_hook_then_consolidation_then_legality(
+async def test_gate_chain_order_is_hook_then_consolidation_then_status_write(
     order_interceptor, taskmaster, monkeypatch
 ):
     """The documented chain, end to end, on a transition every gate passes."""
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1, canonical=True), _order_member(2)],
     )
@@ -14628,7 +14477,7 @@ async def test_gate_chain_order_is_hook_then_consolidation_then_legality(
     result = await order_interceptor.set_task_status('1', 'done', '/project')
 
     assert 'error' not in result, result
-    assert order == ['pre_done_hook', 'consolidation_scroll', 'transition_legality']
+    assert order == ['pre_done_hook', 'consolidation_scroll', 'status_write']
     taskmaster.set_task_status.assert_called_once()
 
 
@@ -14644,6 +14493,7 @@ async def test_pre_done_hook_still_runs_before_the_consolidation_gate(
     """
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1), _order_member(2)],
         hook_result={
@@ -14661,18 +14511,15 @@ async def test_pre_done_hook_still_runs_before_the_consolidation_gate(
 
 
 @pytest.mark.asyncio
-async def test_transition_legality_gate_still_runs_after_the_consolidation_gate(
+async def test_the_status_write_runs_after_the_consolidation_gate(
     order_interceptor, taskmaster, monkeypatch
 ):
-    """A closure refusal short-circuits before the legality gate.
-
-    Log-mode legality (the default) emits a would-reject WARNING rather than
-    returning, so running it on a transition that is about to be refused would
-    put a phantom illegal_transition line in the log for a write that never
-    happened.
+    """A closure refusal short-circuits before the status write, so the
+    backend's transition verdict never judges a write the closure gate refused.
     """
     order = _wire_order_spies(
         order_interceptor,
+        taskmaster,
         monkeypatch,
         members=[_order_member(1), _order_member(2)],  # no canonical
     )
