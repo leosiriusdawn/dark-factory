@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
-from _park_test_helpers import ParkWorld, event_payloads, make_task, park_world
+from _park_test_helpers import ParkWorld, event_data_for, event_payloads, make_task, park_world
 from _psi_admission_yaml import cpu_arm_cfg
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
@@ -217,3 +218,61 @@ async def test_a_pin_phase_winner_passes_over_the_pins_ranked_above_it(scheduler
     assert await queue.tick(w.scheduler) == 'P2', 'P1 is lock-blocked by H; P2 dispatches in the pin phase'
 
     assert w.scheduler.get_state_snapshot().passed_over_counts == {'P1': 1}
+
+
+# ---------------------------------------------------------------------------
+# task_passed_over: emitted at stride multiples, the INV-4 storm escape
+# ---------------------------------------------------------------------------
+
+
+async def test_task_passed_over_is_emitted_at_each_stride_multiple(schedulers: Schedulers, tmp_path: Path):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=5, passed_over_event_stride=2)
+
+    await _dispatch_winners(w, queue, 1, 5)
+
+    assert event_data_for(w.store, 'task_passed_over', 'T') == [
+        {'passed_over_count': 2, 'stride': 2, 'rank': 1, 'dispatched_task_id': 'W2'},
+        {'passed_over_count': 4, 'stride': 2, 'rank': 1, 'dispatched_task_id': 'W4'},
+    ]
+    assert [(d['passed_over_count'], d['rank']) for d in event_data_for(w.store, 'task_passed_over', 'U')] == [
+        (2, 2), (4, 2),
+    ], 'U is ranked second, below T'
+
+
+@pytest.mark.usefixtures('code_default_config')
+async def test_the_default_stride_emits_nothing_while_the_snapshot_carries_every_count(
+    schedulers: Schedulers, tmp_path: Path,
+):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=5)
+    assert w.scheduler.config.passed_over_event_stride == 100, 'premise: the code default'
+
+    await _dispatch_winners(w, queue, 1, 5)
+
+    assert event_payloads(w.store, 'task_passed_over') == []
+    assert w.scheduler.get_state_snapshot().passed_over_counts == {'T': 5, 'U': 5}
+
+
+async def test_the_stride_is_read_at_each_emission(schedulers: Schedulers, tmp_path: Path):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=6, passed_over_event_stride=2)
+    await _dispatch_winners(w, queue, 1, 2)
+
+    w.scheduler.config.passed_over_event_stride = 3  # validated assignment, as a hot reload applies it
+    await _dispatch_winners(w, queue, 3, 6)
+
+    emitted = [(d['passed_over_count'], d['stride']) for d in event_data_for(w.store, 'task_passed_over', 'T')]
+    assert emitted == [(2, 2), (3, 3), (6, 3)], 'ticks 3-6 emit at the new stride'
+
+
+async def test_a_recording_failure_never_aborts_the_dispatch(
+    schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=1)
+    # Past validation, as no reload could set it: record_scan refuses it.
+    object.__setattr__(w.scheduler.config, 'passed_over_event_stride', 0)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+        assert await queue.tick(w.scheduler) == 'W1', 'the claimed winner still dispatches'
+
+    assert 'W1' in w.scheduler.lock_table.snapshot_held_by_task(), 'W1 holds its lock'
+    assert any('Passed-over' in record.getMessage() for record in caplog.records), 'the failure is logged'
+    assert event_payloads(w.store, 'task_passed_over') == []
