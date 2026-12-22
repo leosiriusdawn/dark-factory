@@ -9,7 +9,7 @@ in-suite live reify guards it replaces are retired (task 11623).  Operations:
 WHY THIS IS A SCRIPT AND NOT A TEST.  The lock-charter predicate is mirrored
 across two repositories: reify's ``scripts/lock-charter-guard.sh`` (the α copy,
 bash) and dark-factory's ``shared.locking`` (the γ copy, Python, which
-``fused_memory.middleware.lock_charter_guard`` re-exports).  Keeping them in
+``fused_memory.middleware.lock_charter_guard`` reads).  Keeping them in
 agreement is real and necessary work.  Doing it from INSIDE dark-factory's pytest suite is what
 caused the 2026-07-29 incident:
 
@@ -42,7 +42,7 @@ agree" forever, while nothing is being compared.
 
 WHERE THE γ VECTOR COMES FROM.  The vectors are read from ``shared.locking``,
 their one Python home: ``fused_memory.middleware.lock_charter_guard``
-re-exports the same objects (task 9204).  Only ``shared`` is importable from
+holds no copy of them (task 9204).  Only ``shared`` is importable from
 this script's gate lane (``uv run --project shared``; ``shared/pyproject.toml``
 declares no fused-memory dependency), so importing them through fused-memory
 would make this file uncollectable in the lane that lints and type-checks it.

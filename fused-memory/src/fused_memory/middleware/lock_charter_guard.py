@@ -23,8 +23,9 @@ filename allowlist, same strip/segment/ext algorithm.
 
 The predicate and both vectors (``FILE_EXTENSIONS``,
 ``EXTENSIONLESS_FILENAMES``, ``is_file_path``, ``directory_locks``) are
-``shared.locking``'s, imported and re-exported here so this module's callers
-keep importing them from it.  ``shared.locking`` holds them so that
+``shared.locking``'s, and callers import them from there.  This module holds
+no copy and re-exports none: it imports only ``FILE_EXTENSIONS``, which its
+unrecognised-extension check reads.  ``shared.locking`` holds them so that
 ``orchestrator.scheduler`` (α) can import them without a ``fused_memory`` →
 ``orchestrator`` cross-package edge (no-cross-package-edge convention
 documented at
@@ -41,16 +42,12 @@ from __future__ import annotations
 from typing import Any
 
 from shared.declared_files import declared_files
-from shared.locking import EXTENSIONLESS_FILENAMES, FILE_EXTENSIONS, directory_locks, is_file_path
+from shared.locking import FILE_EXTENSIONS
 
 from fused_memory.middleware.deterministic_task_guard import DETERMINISTIC_ROUTING_HINT
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 
 __all__ = [
-    'EXTENSIONLESS_FILENAMES',
-    'FILE_EXTENSIONS',
-    'is_file_path',
-    'directory_locks',
     'extract_files',
     'lock_charter_error',
 ]

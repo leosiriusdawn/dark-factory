@@ -45,6 +45,7 @@ from shared.followup_items import (
     with_derived_bundle_keys,
 )
 from shared.git_async import run_git
+from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
 from shared.task_metadata import DoneProvenance, ExternalDep
@@ -207,7 +208,6 @@ from fused_memory.middleware.live_task_write_guard import (
     guarded_recon_task_write,
 )
 from fused_memory.middleware.lock_charter_guard import (
-    directory_locks,
     extract_files,
     lock_charter_error,
 )

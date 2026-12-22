@@ -13,18 +13,16 @@ from pathlib import Path
 import pytest
 import shared.locking as shared_locking
 from _census_helpers import census_lines
+from shared.locking import EXTENSIONLESS_FILENAMES, directory_locks, is_file_path
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.middleware import lock_charter_guard
 from fused_memory.middleware.gitignored_deliverable_guard import (
     GitignoredDeliverableFinding,
     gitignored_deliverable_reject,
 )
 from fused_memory.middleware.lock_charter_guard import (
-    EXTENSIONLESS_FILENAMES,
-    FILE_EXTENSIONS,
-    directory_locks,
     extract_files,
-    is_file_path,
     lock_charter_error,
 )
 
@@ -36,9 +34,9 @@ _SOURCE = 'lock_charter_guard.extract_files'
 # ---------------------------------------------------------------------------
 # What this suite pins about the vectors, and what it deliberately does not:
 #
-# One Python home (test_vectors_are_shared_locking_s_own_objects): the
-#   predicate and both vectors are shared.locking's, imported here, not a
-#   copy.  Their tier-1 literal pin is shared/tests/test_locking.py's
+# One Python home (test_lock_charter_guard_reads_shared_locking_s_own_vector):
+#   the predicate and both vectors are shared.locking's, and this suite imports
+#   them from there; lock_charter_guard holds no copy and re-exports none.  Their tier-1 literal pin is shared/tests/test_locking.py's
 #   (TestFileExtensionsDriftGuard, TestExtensionlessFilenamesDriftGuard).  The
 #   canonical lists below stay because the corpus tests here read them.
 #
@@ -70,16 +68,18 @@ _CANONICAL_EXTENSIONS = [
     'yaml', 'yml',
 ]
 
-def test_vectors_are_shared_locking_s_own_objects():
-    """lock_charter_guard re-exports shared.locking's predicate; it holds no copy.
+def test_lock_charter_guard_reads_shared_locking_s_own_vector():
+    """lock_charter_guard's unrecognised-extension check reads shared.locking's FILE_EXTENSIONS; it holds no copy.
 
     Identity, not equality: an equal copy is a second home that can drift
-    (task 9204).  The literal pin of the vectors is shared/tests/test_locking.py's.
+    (task 9204).  The module exports none of shared.locking's names, so each
+    has one import path.  The literal pin of the vectors is
+    shared/tests/test_locking.py's.
     """
-    assert FILE_EXTENSIONS is shared_locking.FILE_EXTENSIONS
-    assert EXTENSIONLESS_FILENAMES is shared_locking.EXTENSIONLESS_FILENAMES
-    assert is_file_path is shared_locking.is_file_path
-    assert directory_locks is shared_locking.directory_locks
+    assert lock_charter_guard.FILE_EXTENSIONS is shared_locking.FILE_EXTENSIONS
+    assert not {
+        'EXTENSIONLESS_FILENAMES', 'FILE_EXTENSIONS', 'directory_locks', 'is_file_path',
+    } & set(lock_charter_guard.__all__)
 
 
 # ---------------------------------------------------------------------------
@@ -278,8 +278,8 @@ def test_leading_dot_directories_stay_directories(path):
 #
 # The corpora below are VERBATIM DUPLICATES of the α copies in
 # shared/tests/test_locking.py.  They were pinned twice while two predicate
-# copies existed; since task 9204 this module re-exports shared.locking's one
-# predicate, so the duplication is a follow-up, and byte-identity keeps the two
+# copies existed; since task 9204 both suites test shared.locking's one
+# predicate, so the duplication is a follow-up (task 14921), and byte-identity keeps the two
 # suites diffable by eye until then.
 #
 # EVIDENCE — `git ls-files -s` over BOTH repos, re-measured 2026-08-09 (and
@@ -427,7 +427,7 @@ def test_accept_corpus_covers_every_canonical_extension():
     Coverage is derived from ``is_file_path`` itself rather than from a
     hand-written re-implementation of its segment parsing (there are already
     two real implementations: ``shared.locking``, which this module
-    re-exports, and α's bash).
+    imports, and α's bash).
     A path counts for ``ext`` only if the predicate under test ACCEPTS it and it
     ends in ``.<ext>``; because every canonical extension is dot-free (asserted
     first), ``path.endswith('.' + ext)`` holds iff the substring after the path's
@@ -855,7 +855,7 @@ class TestLockCharterError:
     def test_hint_names_shared_locking_as_the_one_python_home(self, path):
         """The allowlist remedy names one Python file to edit: shared.locking's.
 
-        lock_charter_guard re-exports the vectors (task 9204), so a hint that
+        lock_charter_guard holds no copy of the vectors (task 9204), so a hint that
         still told the caller to edit it too would name a file with no vector in it.
         """
         hint = lock_charter_error([path])['hint']

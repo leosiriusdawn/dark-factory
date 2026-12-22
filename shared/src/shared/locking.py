@@ -14,39 +14,20 @@ enforcement point) can import them without a ``fused_memory`` dependency
 ``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16``).
 
 This is their one Python home.  ``fused_memory.middleware.lock_charter_guard``
-(γ) imports ``FILE_EXTENSIONS``, ``EXTENSIONLESS_FILENAMES``, ``is_file_path``
-and ``directory_locks`` from here and re-exports them; it holds no copy
-(task 9204).  The tier-1 literal pin of both vectors is
-``shared/tests/test_locking.py``'s (``TestFileExtensionsDriftGuard``,
-``TestExtensionlessFilenamesDriftGuard``).
+(γ) holds no copy and re-exports none (task 9204): its callers import these
+names from here, and it imports only ``FILE_EXTENSIONS``.  The tier-1 literal
+pin of both vectors is ``shared/tests/test_locking.py``'s
+(``TestFileExtensionsDriftGuard``, ``TestExtensionlessFilenamesDriftGuard``).
 
 Extension allowlist rationale (reify PRD §11 Q2):
 - PRD-explicit: rs ri toml cpp c h hpp md json yaml yml lock py sh ts tsx js txt step stl
 - Corpus-evidenced: css mjs html jsonc gcode service
 - Common source siblings: cc cxx hh mts cts cjs jsx scss svg png
-- git-ls-files sweep 2026-07-28 (reify #5726 / dark_factory #3117) — 22
-  tracked-file extensions across reify + dark-factory that this list
-  misclassified as directories; supersedes #4676's "OQ#2 resolved" completeness
-  claim FOR THIS LIST, which was a 22-extension undercount:
-  conf diff envrc example example-systemd-config gitattributes gitignore gitkeep
-  gitmodules golden grammar icns ico jq jsonl log manifest npmrc python-version
-  template timer typed
+- The rest came from tracked-file sweeps, listed with their dates on the
+  ``FILE_EXTENSIONS`` definition below, with its admission rule.
 
-Extension-LESS filename rationale (dark_factory #3248):
-- The extension allowlist above can never reach a final segment with no dot at
-  all — there is no token to look up — so every extension-less tracked FILE
-  (``LICENSE``, ``Dockerfile``, ``hooks/pre-commit``, ``hooks/project-checks``)
-  classified as a DIRECTORY.  Two distinct faults followed: γ rejected such a
-  declaration outright with a LockCharterViolation, and α — silently — stripped
-  it, so a task declaring ONLY such paths got an empty charter and fell through
-  to a per-task ``task-<id>`` synthetic lock that conflicts with nothing.
-- Fixed with a SECOND enumerated frozenset rather than a general rule, for the
-  same reason the extension list stays enumerated: "an extension-less segment
-  naming an executable is a file" is not evaluable as pure string (C-P3) and
-  would re-admit real directories.
-- Vector measured by ``git ls-files -s`` over both repos; submodule gitlinks
-  (mode 160000) deliberately excluded.  Full evidence and the admission rule
-  are on the ``EXTENSIONLESS_FILENAMES`` definition below.
+The extension-LESS filename vector (dark_factory #3248), its evidence and its
+admission rule are on the ``EXTENSIONLESS_FILENAMES`` definition below.
 
 STATUS — cross-repo agreement on the extension-less vector (#3248)
 -------------------------------------------------------------------
@@ -62,8 +43,8 @@ opening one; no reify follow-up is owed.
 WHAT IS ACTUALLY ENFORCED, precisely, and where:
 
   * Tier 1, on the gate: each vector against a literal in
-    ``shared/tests/test_locking.py``.  γ re-exports these objects, so there
-    is no second Python copy to compare.
+    ``shared/tests/test_locking.py``.  γ holds no copy of these objects, so
+    there is no second Python copy to compare.
   * α/γ == bash, OFF the gate: ``scripts/check_lock_charter_drift.py``
     compares both vectors with reify's ``--list-extensions`` and
     ``--list-extensionless``, and sweeps reify's tracked corpus, nightly via
@@ -328,8 +309,8 @@ def directory_locks(files: list[Any]) -> list[str]:
     """Return the ordered, de-duplicated list of directory-like entries in *files*.
 
     Non-string, empty, and whitespace-only tokens are silently skipped, as
-    ``shared.declared_files.declared_files`` drops them.  Order is preserved from the input; duplicates are collapsed to the first
-    occurrence.
+    ``shared.declared_files.declared_files`` drops them.  Order is preserved
+    from the input; duplicates are collapsed to the first occurrence.
     """
     seen: set[str] = set()
     result: list[str] = []

@@ -57,8 +57,8 @@ HEAL_SITES = (
 )
 """Every file a mirror edit touches: the vectors' one Python copy and its two test vectors.
 
-``fused_memory.middleware.lock_charter_guard`` re-exports ``shared.locking``'s
-vectors (task 9204), so it holds nothing to edit.
+``fused_memory.middleware.lock_charter_guard`` reads ``shared.locking``'s
+vectors and holds no copy (task 9204), so it has nothing to edit.
 """
 
 CHECK_COMMAND = 'uv run --project shared python scripts/check_lock_charter_drift.py'

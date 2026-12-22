@@ -7257,7 +7257,7 @@ main on one host and a correct mirror fix on another.
 pin committed data only: dark-factory's one Python copy of the vectors,
 `shared/src/shared/locking.py`, against the literals in
 `shared/tests/test_locking.py` (`fused_memory.middleware.lock_charter_guard`
-re-exports it, task 9204), and this checkout's own tracked corpus
+holds no copy, task 9204), and this checkout's own tracked corpus
 (`tests/repo_guards/test_lock_charter_tracked_corpus.py`). A reify-side change
 to its extension or extension-less list no longer reds any dark-factory merge,
 on any host.

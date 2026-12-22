@@ -24,8 +24,8 @@ pytestmark = [pytest.mark.whole_tree_guard]
 # Update _CANONICAL_EXTENSIONS AND FILE_EXTENSIONS together when the allowlist
 # changes, and the _CANONICAL_EXTENSIONS copy in
 # fused-memory/tests/test_lock_charter_guard.py, whose corpus tests read it.
-# fused_memory.middleware.lock_charter_guard re-exports this module's vectors
-# (task 9204), so this is the one tier-1 literal pin.
+# fused_memory.middleware.lock_charter_guard holds no copy of this module's
+# vectors (task 9204), so this is the one tier-1 literal pin.
 # ---------------------------------------------------------------------------
 
 _CANONICAL_EXTENSIONS = [
@@ -46,9 +46,9 @@ _CANONICAL_EXTENSIONS = [
 # ---------------------------------------------------------------------------
 # Classification corpora — deliberate verbatim duplicates of the corpora in
 # fused-memory/tests/test_lock_charter_guard.py.  They were pinned twice while
-# lock_charter_guard held its own copy of the predicate; since task 9204 it
-# re-exports this module's, so both suites classify through one object and the
-# duplication is a follow-up.  Keeping the two lists byte-identical is what lets
+# lock_charter_guard held its own copy of the predicate; since task 9204 both
+# suites import this module's, so they classify through one object and the
+# duplication is a follow-up (task 14921).  Keeping the two lists byte-identical is what lets
 # a reader diff them until then.
 #
 # Rejected alternative: factor the corpora into one fixture module both suites
@@ -398,8 +398,8 @@ class TestIsFilePath:
         fused-memory/tests/test_lock_charter_guard.py, which also carries the
         complementary corpus→allowlist sweep over both repos' tracked files.
         That sweep is deliberately NOT duplicated here: it checks a repo-level
-        property of the tree (no tracked extension is missing), and γ
-        re-exports this module's vector, so a second subprocess sweep would
+        property of the tree (no tracked extension is missing), and γ reads
+        this module's vector, so a second subprocess sweep would
         add cost without adding detection power.
 
         Coverage is derived from ``is_file_path`` itself rather than a
@@ -587,8 +587,8 @@ class TestFileExtensionsDriftGuard:
     """Pin shared.locking.FILE_EXTENSIONS to the canonical extension vector.
 
     This is the one Python copy's drift guard: lock_charter_guard (γ)
-    re-exports this object, pinned identical by
-    fused-memory/tests/test_lock_charter_guard.py::test_vectors_are_shared_locking_s_own_objects.
+    reads this object, pinned identical by
+    fused-memory/tests/test_lock_charter_guard.py::test_lock_charter_guard_reads_shared_locking_s_own_vector.
     """
 
     def test_extension_drift_guard(self):
