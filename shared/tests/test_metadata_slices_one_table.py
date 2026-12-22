@@ -30,12 +30,13 @@ from __future__ import annotations
 import ast
 import importlib.util
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from shared.task_metadata import SliceSpec, registered_slices
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
@@ -56,6 +57,16 @@ _SHAPES: tuple[str, ...] = ('setitem', 'delitem', *_MUTATOR_METHODS, 'augassign'
 
 #: The packages the PRD names; the glob must reach every one, or the scan proves nothing.
 _REQUIRED_SRC_TREES = frozenset({'dashboard/src', 'fused-memory/src', 'orchestrator/src', 'shared/src'})
+
+#: The entry modules a process starts through; each must see the same table.
+ENTRY_MODULES = (
+    'shared.task_metadata',
+    'fused_memory.backends.sqlite_task_backend',
+    'orchestrator.scheduler',
+    'orchestrator.cli',
+    'dashboard.app',
+    'fused_memory.server.tools',
+)
 
 
 @dataclass(frozen=True, order=True)
@@ -251,6 +262,28 @@ def scan_source(source: str, *, path: Path, module: str) -> ScanResult:
     return ScanResult(findings, resolved + len(own_names))
 
 
+@dataclass(frozen=True)
+class ProbeResult:
+    """What a fresh interpreter saw: the entry module's file, the table module's file, its table."""
+
+    entry_file: str
+    table_file: str
+    slices: list[list[str]]
+
+
+def fingerprint(slices: Mapping[str, SliceSpec]) -> list[list[str]]:
+    """Each row of *slices* as ``[key, model module.qualname, cardinality]``, sorted."""
+    return sorted(
+        [key, f'{spec.model.__module__}.{spec.model.__qualname__}', spec.cardinality]
+        for key, spec in slices.items()
+    )
+
+
+def probe_slice_table(entry: str, *, extra_sys_path: Iterable[Path] = ()) -> ProbeResult:
+    """The table a fresh ``python -I`` reads after importing *entry* first, bound to this checkout."""
+    raise NotImplementedError
+
+
 def src_trees() -> list[Path]:
     """Every top-level ``*/src`` directory of the checkout."""
     return sorted(path for path in REPO_ROOT.glob('*/src') if path.is_dir())
@@ -339,4 +372,39 @@ def test_no_module_under_any_src_tree_mutates_a_shared_task_metadata_binding():
     assert target_module_seen == TARGET_MODULE, (
         f'{TARGET_FILE} was scanned as {target_module_seen!r}, not {TARGET_MODULE!r}, '
         'so its registrar branch never ran'
+    )
+
+
+@pytest.mark.parametrize('entry', ENTRY_MODULES, ids=ENTRY_MODULES)
+def test_a_fresh_interpreter_entering_through_an_entry_module_validates_the_in_process_table(entry: str):
+    probe = probe_slice_table(entry)
+
+    assert Path(probe.table_file) == TARGET_FILE, (
+        f'entering through {entry}, the child bound {probe.table_file}, not this checkout\'s '
+        f'{TARGET_FILE}: scripts/_checkout.py did not put this checkout first'
+    )
+    assert Path(probe.entry_file).is_relative_to(REPO_ROOT), (
+        f'entering through {entry}, the child imported it from {probe.entry_file}, outside {REPO_ROOT}'
+    )
+    assert probe.slices == fingerprint(registered_slices()), (
+        f'a process entering through {entry} validates a different slice table than this one:\n'
+        f'  child:      {probe.slices}\n'
+        f'  in-process: {fingerprint(registered_slices())}'
+    )
+
+
+def test_the_probe_reads_the_table_after_its_entry_module_ran(tmp_path: Path):
+    (tmp_path / 'seeded_slice_rebinding_entry.py').write_text(
+        'import shared.task_metadata as tm\n'
+        "tm.SLICES = tm.slice_table(*(s for k, s in tm.SLICES.items() if k != 'deploy_state'))\n",
+        encoding='utf-8',
+    )
+
+    probe = probe_slice_table('seeded_slice_rebinding_entry', extra_sys_path=(tmp_path,))
+
+    expected = [row for row in fingerprint(registered_slices()) if row[0] != 'deploy_state']
+    assert probe.slices == expected, (
+        'the probe must read the table after its entry module rebound it, without deploy_state:\n'
+        f'  probe:    {probe.slices}\n'
+        f'  expected: {expected}'
     )
