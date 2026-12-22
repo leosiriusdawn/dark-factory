@@ -49,7 +49,7 @@ from escalation.categories import require_registered_category
 # models only under TYPE_CHECKING), so there is no cycle.  Imported under its
 # real, public name for the same reason as `max_severity` below.
 from escalation.declared_pins import normalise_declarers
-from escalation.landing_index import IndexEntry, LandingIndex, TaskIndexRead
+from escalation.landing_index import IndexEntry, IndexTombstone, LandingIndex, TaskIndexRead
 
 # max_severity lives in models.py beside the KNOWN_SEVERITIES vocabulary it must
 # stay total over (task 3976), so server.py can share it without reaching for a
@@ -444,6 +444,19 @@ def landing_index_for(queue_dir: Path) -> LandingIndex:
     return LandingIndex(Path(queue_dir) / LANDING_INDEX_SUBDIR)
 
 
+@dataclass(frozen=True)
+class TaskHistory:
+    """One task's records in a queue: the live ones, and the ones pruned past retention.
+
+    ``pruned`` holds the task's tombstones whose id is not among ``records``,
+    each as written by ``archive.prune_archive`` from the record it parsed, so
+    a pruned record that never had a filed line is still reported.
+    """
+
+    records: tuple[Escalation, ...]
+    pruned: tuple[IndexTombstone, ...]
+
+
 def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
     """Map each member id to the ids of the pending level-2 records listing it.
 
@@ -795,6 +808,25 @@ class EscalationQueue:
         return self._records_for_task(
             task_id, index_read, status=status, level=level, agent_role=agent_role,
         )
+
+    def get_task_history(self, task_id: str, *, level: int | None = None) -> TaskHistory:
+        """*task_id*'s default-read records and its pruned tombstones, both filtered by *level*.
+
+        ``records`` is what ``get_by_task(task_id, level=level)`` returns.  A
+        tombstone is filtered on its own level, and one whose id is a live
+        record is not reported pruned.  Records pruned before the landing index
+        began left no tombstone, so they appear in neither field.
+        """
+        index_read = self._read_task_index(task_id)
+        records = self._records_for_task(
+            task_id, index_read, status=None, level=level, agent_role=None,
+        )
+        live = {esc.id for esc in records}
+        pruned = tuple(
+            t for t in index_read.tombstones
+            if t.id not in live and (level is None or t.level == level)
+        )
+        return TaskHistory(tuple(records), pruned)
 
     def _read_task_index(self, task_id: str) -> TaskIndexRead:
         """*task_id*'s landing-index lines; an unreadable index file is a WARNING and reads empty."""
