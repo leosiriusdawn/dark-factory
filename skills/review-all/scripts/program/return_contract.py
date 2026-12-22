@@ -8,11 +8,12 @@ refuses to import while any key of ``state.RETURN_KEYS`` lacks one.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import types
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import state
@@ -42,13 +43,16 @@ class ExampleIdentity:
 
 
 MANIFEST_SUFFIX = '.capability-manifest.md'
+"""Mirrors ``shared.capability_manifest.MD_TWIN_SUFFIX``, restated because this program imports no third-party
+package (Import rule); pinned by ``tests/scripts/test_review_all_program_return_contract.py``."""
 SIDECAR_SUFFIX = '.capability-manifest.yaml'
+"""Mirrors ``shared.capability_manifest.SIDECAR_SUFFIX``, restated and pinned like MANIFEST_SUFFIX."""
 
 
 def family_path(prd_path: str, suffix: str) -> str:
-    """The PRD family member beside *prd_path*: its stem plus *suffix* (MANIFEST_SUFFIX or SIDECAR_SUFFIX)."""
-    prd = PurePosixPath(prd_path)
-    return str(prd.with_name(prd.stem + suffix))
+    """*prd_path* less one trailing ``.md``, plus *suffix*: mirrors ``shared.capability_manifest``'s
+    ``sidecar_path`` / ``md_twin_path``, restated and pinned like MANIFEST_SUFFIX."""
+    return re.sub(r'\.md$', '', prd_path) + suffix
 
 
 _Builder = Callable[[ExampleIdentity], Any]
