@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
@@ -61,12 +62,11 @@ from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck, LinesBase
 from shared.quality_series.rows import Cost, LandingRow, Outcomes
 from shared.task_statuses import TaskStatus
+from shared.testing_fake_clock import FakeClock
 
-import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus, task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -76,6 +76,14 @@ from dashboard.data.quality_snapshots import BASELINE_HOME
 from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    LINEAGE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
 from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
@@ -174,7 +182,7 @@ CHECK_OWNER: DeliveredCheckOwner = {
 }
 """The delivered_check_owner of the one dependency_capability record the check-owner scenario files."""
 
-CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': escalation_corpus.CORPUS_TTL_SECONDS, 'b': 3600.0}
+CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': ESCALATION_CORPUS_POLICY.ttl_seconds, 'b': 3600.0}
 """Each corpus generation's TTL; the counts must not depend on it."""
 
 MEMORY_OPS: tuple[tuple[str, str], ...] = (
@@ -306,6 +314,13 @@ def _get(client: TestClient, path: str, **params: str) -> dict[str, Any]:
     return resp.json()
 
 
+_UNIT_TTL = 15.0
+"""The snapshot unit's TTL under :func:`_canned_roots`, whose clock passes it at every reading."""
+
+_LINEAGE_TTL = 300.0
+"""The lineage read's TTL in the policy the lapsed-lineage scenario installs on fake time."""
+
+
 @contextmanager
 def _canned_roots(
     client: TestClient,
@@ -314,6 +329,7 @@ def _canned_roots(
     *,
     schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
     furnish: Mapping[str, Callable[[Path], object]] | None = None,
+    policies: Mapping[str, CachePolicy] = MappingProxyType({}),
 ) -> Iterator[Callable[[datetime], dict[str, Any]]]:
     """Configure the app over one tmp root per substrate; yield GET /tasks at a named instant.
 
@@ -321,8 +337,11 @@ def _canned_roots(
     the substrate its root is labelled with, and every scheduler read by
     *schedulers* (see :class:`_SchedulerByRoot`), so no read reaches a live
     fused-memory. *furnish* lays out a labelled root's files before the first
-    read. The unit TTL is zero, so every acquisition reads the substrate and a
+    read. The unit cache's clock reads one TTL later at every reading, so no
+    stored unit is ever fresh: every acquisition reads the substrate and a
     failure lands on the very next one; the last good store is what survives.
+    *policies* are installed beside that unit policy, for the other caches a
+    scenario puts on its own clock.
     """
     roots = [workdir / label for label in substrates]
     for root in roots:
@@ -330,6 +349,15 @@ def _canned_roots(
         if furnish is not None and root.name in furnish:
             furnish[root.name](root)
     app.state.config = DashboardConfig(project_root=roots[0], known_project_roots=roots[1:])
+    unit_clock = FakeClock()
+
+    def a_ttl_later() -> float:
+        unit_clock.advance(_UNIT_TTL)
+        return unit_clock()
+
+    install_caches(CacheRegistry.build(
+        {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=a_ttl_later), **policies},
+    ))
     forget_served_reads()
 
     def render(at: datetime) -> dict[str, Any]:
@@ -341,7 +369,6 @@ def _canned_roots(
             patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot(substrates)),
             patch('dashboard.data.scheduler.mcp_tool_call', new=_SchedulerByRoot(schedulers or {})),
             patch('dashboard.data.active_tasks.fetch_task_runtime', new=AsyncMock(return_value={})),
-            patch.object(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0),
         ):
             yield render
     finally:
@@ -609,11 +636,14 @@ def _corpus_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         _file_escalations(app.state.config)
         for hours, (generation, ttl) in enumerate(CORPUS_TTL_GENERATIONS.items()):
             at = T0 + timedelta(hours=hours)
+            policy = CachePolicy(ttl_seconds=ttl)
+            install_caches(CacheRegistry.build({
+                'task_snapshot': caches().task_snapshot.policy,
+                'escalation_corpus': policy,
+                'analytics': policy,
+            }))
             forget_escalation_corpus()
-            with (
-                patch.object(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl),
-                installed_clock(app, fixed_clock(at)),
-            ):
+            with installed_clock(app, fixed_clock(at)):
                 bodies[f'escalations_{generation}'] = _get(client, ESCALATIONS)
                 bodies[f'analytics_{generation}'] = _get(client, ESCALATION_ANALYTICS)
         forget_escalation_corpus()
@@ -952,14 +982,19 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
                 LANES_ROOT: _furnish_lanes(tree, ledger_readable=ledger_readable, queue=queue),
                 QUEUELESS_ROOT: write_project_runs_db,
             }
+            lineage_clock = FakeClock()
+            lapsing = {'lineage': replace(
+                LINEAGE_POLICY, ttl_seconds=_LINEAGE_TTL, clock=lineage_clock,
+            )}
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
+                policies=lapsing if lineage_lapses else {},
             ) as render_tasks:
                 if lineage_lapses:
                     render_prds_settled(client, T0)
                     substrate.fail_when = _lineage_read
-                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
-                        bodies[name] = render_prds_settled(client, T0)
+                    lineage_clock.advance(_LINEAGE_TTL)
+                    bodies[name] = render_prds_settled(client, T0)
                 else:
                     bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:

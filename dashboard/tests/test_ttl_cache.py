@@ -1,10 +1,11 @@
 """Tests for dashboard.data.ttl_cache: the dashboard's single-flight TTL cache.
 
 Driven only through the module's public seams: CachePolicy, TTLCache's
-get_fresh / get_or_refresh / key_state / clear / cancel_live_bypasses, and
-reap_detached_refreshes. key_state is the observation seam, so no test reads
-a private attribute of the cache or of an asyncio object. A test that needs a
-short lock bound or rewarn interval builds a CachePolicy with it.
+get_fresh / get_or_refresh / key_state / clear / cancel_live_bypasses / policy,
+reap_detached_refreshes, and CacheRegistry with install_caches / caches.
+key_state is the observation seam, so no test reads a private attribute of the
+cache or of an asyncio object. A test that needs a short lock bound or rewarn
+interval builds a CachePolicy with it.
 """
 
 from __future__ import annotations
@@ -14,26 +15,54 @@ import contextlib
 import dataclasses
 import gc
 import logging
+import os
+import sys
 import threading
+import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
+import shared
 from _dashboard_helpers import WedgedBypass, drain, wedge_one_bypass
+from shared.testing_fake_clock import FakeClock
+from shared.testing_own_time import run_on_own_time
 from shared.testing_virtual_clock import virtual_clock_test
 
+import dashboard.data.ttl_cache as ttl_cache_module
 from dashboard.data import shutdown_reap
+from dashboard.data.datum import Datum, DatumState
 from dashboard.data.ttl_cache import (
+    ANALYTICS_POLICY,
     DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS,
     DEFAULT_REWARN_EVERY,
+    ESCALATION_CORPUS_POLICY,
+    LINEAGE_FAILED_READS_POLICY,
+    LINEAGE_POLICY,
+    MEMORY_EVALS_POLICY,
+    PRD_DOCUMENTS_POLICY,
+    SCHEDULER_POLICY,
+    SCHEDULER_STATE_POLICY,
+    TASK_ACTIVITY_POLICY,
+    TASK_LOOKUP_POLICY,
+    TASK_SNAPSHOT_POLICY,
     CachePolicy,
+    CacheRegistry,
     KeyState,
     SlotPhase,
     TTLCache,
+    caches,
+    install_caches,
     reap_detached_refreshes,
 )
 
 pytestmark = pytest.mark.medium
+
+_PROBE_OWN_TIME_BUDGET_SECS = 60.0
+"""A fresh interpreter importing ttl_cache, bounded by the child's own time rather than the host's wall clock."""
 
 
 # ── the policy contract ─────────────────────────────────────────────────
@@ -79,6 +108,22 @@ class TestCachePolicy:
         assert policy.max_live_bypasses_per_key == 3
         assert policy.rewarn_every == DEFAULT_REWARN_EVERY
         assert policy.eviction_ttl_multiple == 4
+        assert policy.clock is time.monotonic, (
+            'a policy built from its TTL alone measures time on the monotonic clock'
+        )
+
+    def test_the_clock_is_not_a_checked_field(self):
+        readings: list[None] = []
+
+        def before_the_epoch() -> float:
+            readings.append(None)
+            return -5.0
+
+        policy = CachePolicy(ttl_seconds=60.0, clock=before_the_epoch)
+        assert policy.clock is before_the_epoch, (
+            'a clock is a time source, not a quantity: no > 0 check applies to it'
+        )
+        assert readings == [], 'a clock must not be read at construction'
 
     def test_a_policy_is_frozen(self):
         policy = CachePolicy(ttl_seconds=60.0)
@@ -86,17 +131,26 @@ class TestCachePolicy:
             dataclasses.FrozenInstanceError, setattr, policy, 'ttl_seconds', 1.0,
         )
 
-    def test_a_callable_ttl_is_accepted_unvalidated_even_at_zero(self):
-        calls: list[None] = []
+    def test_a_callable_ttl_is_refused_naming_the_field(self):
+        """A TTL is a number; a test makes time pass through the policy's clock instead."""
+        def one_second() -> float:
+            return 1.0
 
-        def zero() -> float:
-            calls.append(None)
-            return 0.0
+        a_callable: Any = one_second
+        with pytest.raises(TypeError) as raised:
+            CachePolicy(ttl_seconds=a_callable)
+        assert 'ttl_seconds' in str(raised.value)
 
-        policy = CachePolicy(ttl_seconds=zero)
-        assert calls == [], 'a callable TTL must not be called at construction'
-        assert policy.resolve_ttl() == 0.0
-        assert CachePolicy(ttl_seconds=12.5).resolve_ttl() == 12.5
+    @pytest.mark.parametrize('field', _POLICY_FIELDS)
+    def test_a_field_that_is_not_a_number_is_refused_naming_field_and_value(self, field):
+        not_a_number: Any = '60'
+        with pytest.raises(TypeError) as raised:
+            dataclasses.replace(CachePolicy(ttl_seconds=60.0), **{field: not_a_number})
+        message = str(raised.value)
+        assert field in message, f'the refusal must name the field {field!r}: {message!r}'
+        assert repr(not_a_number) in message, (
+            f'the refusal must name the offending value: {message!r}'
+        )
 
     def test_an_unseen_key_reads_cold(self):
         cache: TTLCache[int] = TTLCache(CachePolicy(ttl_seconds=60.0))
@@ -155,19 +209,27 @@ class TestCoreCache:
         assert state.phase is SlotPhase.FRESH
         assert isinstance(state.age_seconds, float) and state.age_seconds >= 0
 
-    async def test_a_callable_ttl_is_resolved_at_each_check(self):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+    async def test_freshness_and_age_are_measured_on_the_policys_clock(self, fake_clock):
+        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=10.0, clock=fake_clock))
         refresh = _Counted()
-
         await cache.get_or_refresh('k', refresh)
-        assert cache.key_state('k').phase is SlotPhase.FRESH
 
-        ttl[0] = 0.0
-        assert cache.key_state('k').phase is SlotPhase.STALE
+        fake_clock.advance(9.5)
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.FRESH, 'inside the TTL on the policy clock'
+        assert state.age_seconds == 9.5, 'the age is the policy clock\'s advance, exactly'
+        assert cache.get_fresh('k') == 'value'
+
+        fake_clock.advance(0.5)
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.STALE, 'a TTL reached on the policy clock is stale'
+        assert state.age_seconds == 10.0
         assert cache.get_fresh('k') is None
         await cache.get_or_refresh('k', refresh)
-        assert refresh.calls == 2, 'a TTL lowered to 0.0 must force the next call to refresh'
+        assert refresh.calls == 2, 'a stale entry must be refreshed by the next call'
+        assert cache.key_state('k') == KeyState(
+            phase=SlotPhase.FRESH, age_seconds=0.0, waiters=0, live_bypasses=0, bypass_streak=0,
+        ), 'the refresh is stamped on the policy clock too'
 
     async def test_concurrent_cold_callers_run_one_refresh(self):
         cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=60.0))
@@ -238,14 +300,15 @@ class TestCoreCache:
         assert after.calls == 1
 
     @pytest.mark.parametrize('n_keys', [1, 50, 400])
-    async def test_key_space_is_bounded_by_disuse(self, n_keys):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+    async def test_key_space_is_bounded_by_disuse(self, n_keys, fake_clock):
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         refresh = _Counted()
         for i in range(n_keys):
             await cache.get_or_refresh(f'root|o={i}', refresh)
 
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
         await cache.get_or_refresh('a new key', refresh)
 
         stale = [
@@ -266,34 +329,40 @@ class TestCoreCache:
         assert cache.key_state('keep-me').phase is SlotPhase.FRESH
         assert cache.get_fresh('keep-me') == 'value'
 
-    async def test_a_sweep_drops_a_value_past_the_horizon_even_while_its_key_is_busy(self):
-        """A value past ``ttl * eviction_ttl_multiple`` is gone, so a TTL that grows back cannot revive it."""
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+    async def test_a_sweep_drops_a_value_past_the_horizon_even_while_its_key_is_busy(
+        self, fake_clock,
+    ):
+        """A value past ``ttl * eviction_ttl_multiple`` is gone, even from a slot whose lock is held."""
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         await cache.get_or_refresh('k', _Counted('old'))
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
+        assert cache.key_state('k').age_seconds is not None, 'precondition: the old value is held'
         refreshing = _Counted('new', gate=asyncio.Event())
         caller = asyncio.create_task(cache.get_or_refresh('k', refreshing))
-        await refreshing.entered.wait()  # its sweep ran with the TTL at 0.0
+        await refreshing.entered.wait()  # its sweep ran past the horizon
 
-        ttl[0] = 60.0
-        assert cache.get_fresh('k') is None, (
-            'a value past the eviction horizon must not be served again when the TTL grows'
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.REFRESHING, 'the slot stays: its lock is held'
+        assert state.age_seconds is None, (
+            'a value past the eviction horizon must be dropped even while its key is busy'
         )
         assert refreshing.gate is not None
         refreshing.gate.set()
         assert await caller == 'new'
         assert cache.get_fresh('k') == 'new'
 
-    async def test_a_sweep_never_reclaims_a_slot_a_caller_still_needs(self):
+    async def test_a_sweep_never_reclaims_a_slot_a_caller_still_needs(self, fake_clock):
         """The released-but-not-yet-resumed window: the lock reads free while a waiter is woken.
 
         This test's own coroutine is the lock holder, so the code after its
         ``get_or_refresh`` returns runs before the woken waiter resumes. The
         cold miss on 'other' never yields, so its sweep runs in that window too.
         """
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         refresh = _Counted('offline', gate=asyncio.Event())
 
         async def queue_a_waiter_then_release() -> asyncio.Task[object]:
@@ -308,7 +377,7 @@ class TestCoreCache:
         releaser = asyncio.create_task(queue_a_waiter_then_release())
         assert await cache.get_or_refresh('k', refresh, cache_ok=_never) == 'offline'
 
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
 
         async def instant() -> object:
             return 'other'
@@ -355,8 +424,9 @@ _CACHE_LOGGER = 'dashboard.data.ttl_cache'
 
 def _bounded(
     *,
-    ttl_seconds: float | Callable[[], float] = 60.0,
+    ttl_seconds: float = 60.0,
     max_live_bypasses_per_key: int = CachePolicy.max_live_bypasses_per_key,
+    clock: Callable[[], float] = time.monotonic,
 ) -> CachePolicy:
     """A policy with a short lock bound, for a test on the virtual clock."""
     return CachePolicy(
@@ -364,6 +434,7 @@ def _bounded(
         lock_acquire_timeout_seconds=_BOUND,
         max_live_bypasses_per_key=max_live_bypasses_per_key,
         rewarn_every=3,
+        clock=clock,
     )
 
 
@@ -724,11 +795,15 @@ class TestLiveBypassCap:
 class TestBypassSweepsAndLogs:
     @virtual_clock_test
     async def test_a_bypass_sweep_reclaims_an_unrelated_ancient_key(self):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(_bounded(ttl_seconds=lambda: ttl[0]))
+        # The cache's own clock, not the virtual loop's: the bypass below races
+        # loop time, and only the TTL is meant to pass.
+        clock = FakeClock()
+        ttl = 60.0
+        policy = _bounded(ttl_seconds=ttl, clock=clock)
+        cache: TTLCache[object] = TTLCache(policy)
         await cache.get_or_refresh('ancient', _Counted())
         holder = await _hold(cache, 'k')
-        ttl[0] = 0.0
+        clock.advance(ttl * policy.eviction_ttl_multiple)
         assert cache.key_state('ancient').phase is SlotPhase.STALE
 
         bypass = _Counted(gate=asyncio.Event())
@@ -1115,3 +1190,167 @@ class TestReapIsScopedToTheRunningLoop:
                 'still find it at its own shutdown'
             )
             await drain(*mine.callers)
+
+
+# ── the registry (C3, δ2 half) ──────────────────────────────────────────
+
+_CACHE_FIELDS: dict[str, CachePolicy] = {
+    'scheduler': SCHEDULER_POLICY,
+    'task_snapshot': TASK_SNAPSHOT_POLICY,
+    'task_lookup': TASK_LOOKUP_POLICY,
+    'escalation_corpus': ESCALATION_CORPUS_POLICY,
+    'analytics': ANALYTICS_POLICY,
+    'memory_evals': MEMORY_EVALS_POLICY,
+    'lineage_failed_reads': LINEAGE_FAILED_READS_POLICY,
+}
+"""Each TTLCache field of the registry, and its production policy."""
+
+_SERVED_FIELDS: dict[str, CachePolicy] = {
+    'scheduler_state': SCHEDULER_STATE_POLICY,
+    'prd_documents': PRD_DOCUMENTS_POLICY,
+    'task_activity': TASK_ACTIVITY_POLICY,
+    'lineage': LINEAGE_POLICY,
+}
+"""Each ServedRead field with a policy of its own, and that policy."""
+
+_POLICY_BEARING = {**_CACHE_FIELDS, **_SERVED_FIELDS}
+
+
+def _an_override() -> CachePolicy:
+    """A policy no production constant equals: its clock is a FakeClock of its own."""
+    return CachePolicy(ttl_seconds=7.0, clock=FakeClock())
+
+
+def _policies(registry: CacheRegistry) -> Counter[CachePolicy]:
+    return Counter(cache.policy for cache in registry.all())
+
+
+class TestCacheRegistry:
+    @pytest.mark.parametrize('name', sorted(_CACHE_FIELDS))
+    def test_a_built_cache_field_carries_its_production_policy(self, name):
+        cache = getattr(CacheRegistry.build(), name)
+        assert isinstance(cache, TTLCache)
+        assert cache.policy == _CACHE_FIELDS[name]
+
+    def test_a_build_without_overrides_runs_every_cache_on_production(self):
+        assert _policies(CacheRegistry.build()) == Counter(_POLICY_BEARING.values()), (
+            'every TTLCache the registry built, those inside its ServedReads among them, '
+            'carries its production policy'
+        )
+
+    @pytest.mark.parametrize('name', sorted(_POLICY_BEARING))
+    def test_an_override_replaces_exactly_the_named_fields_policy(self, name):
+        override = _an_override()
+        registry = CacheRegistry.build({name: override})
+
+        expected = Counter(_POLICY_BEARING.values())
+        expected[_POLICY_BEARING[name]] -= 1
+        expected[override] += 1
+        assert _policies(registry) == +expected, (
+            f'overriding {name!r} must change that one cache and leave the rest on production'
+        )
+        if name in _CACHE_FIELDS:
+            assert getattr(registry, name).policy is override
+
+    @pytest.mark.parametrize('name', ['no_such_cache', 'served_corpus'])
+    def test_an_override_naming_no_policy_bearing_field_is_refused(self, name):
+        with pytest.raises(ValueError) as raised:
+            CacheRegistry.build({name: _an_override()})
+        message = str(raised.value)
+        assert repr(name) in message, f'the refusal must name the offending key: {message!r}'
+        missing = [accepted for accepted in _POLICY_BEARING if accepted not in message]
+        assert missing == [], f'the refusal must name every accepted name; missing {missing}'
+
+    def test_the_registry_is_frozen(self):
+        registry = CacheRegistry.build()
+        pytest.raises(
+            dataclasses.FrozenInstanceError,
+            setattr, registry, 'task_snapshot', TTLCache(TASK_SNAPSHOT_POLICY),
+        )
+
+    def test_all_lists_each_cache_once(self):
+        built = CacheRegistry.build().all()
+        assert len(built) == len(_POLICY_BEARING)
+        assert len({id(cache) for cache in built}) == len(built)
+
+    @pytest.mark.parametrize('name', sorted(_SERVED_FIELDS))
+    async def test_a_served_fields_own_cache_is_among_all(self, name):
+        override = _an_override()
+        registry = CacheRegistry.build({name: override})
+        as_of = datetime(2026, 12, 22, tzinfo=UTC)
+
+        async def read() -> Datum[int]:
+            return Datum(1, as_of, DatumState.FRESH, None, 30)
+
+        await getattr(registry, name).serve('k', read, now=as_of, freshness_bound_seconds=30)
+
+        (inner,) = [cache for cache in registry.all() if cache.policy is override]
+        assert inner.key_state('k').phase is SlotPhase.FRESH, (
+            f'the cache all() lists for {name!r} is the one its ServedRead serves through'
+        )
+
+    def test_two_builds_share_no_cache(self):
+        first, second = CacheRegistry.build(), CacheRegistry.build()
+        assert not {id(cache) for cache in first.all()} & {id(cache) for cache in second.all()}
+        assert first.served_corpus is not second.served_corpus
+
+    def test_the_installed_registry_is_the_one_caches_answers(self):
+        registry = CacheRegistry.build()
+        install_caches(registry)
+        assert caches() is registry
+        replacement = CacheRegistry.build()
+        install_caches(replacement)
+        assert caches() is replacement
+
+    def test_before_any_install_caches_raises_naming_install_caches(self):
+        sources = [
+            Path(ttl_cache_module.__file__).resolve().parents[2],
+            Path(shared.__file__).resolve().parents[1],
+        ]
+        inherited = os.environ.get('PYTHONPATH')
+        environ = {
+            **os.environ,
+            'PYTHONPATH': os.pathsep.join(
+                [str(source) for source in sources] + ([inherited] if inherited else []),
+            ),
+        }
+        ran = run_on_own_time(
+            [sys.executable, '-c', 'from dashboard.data.ttl_cache import caches; caches()'],
+            budget=_PROBE_OWN_TIME_BUDGET_SECS, env=environ,
+        )
+        assert ran.returncode == 1, ran.stderr
+        assert 'LookupError' in ran.stderr, ran.stderr
+        assert 'install_caches' in ran.stderr, ran.stderr
+
+
+class TestProductionPolicies:
+    def test_each_production_ttl_is_the_decided_value(self):
+        assert {name: policy.ttl_seconds for name, policy in _POLICY_BEARING.items()} == {
+            'scheduler': 5.0,
+            'scheduler_state': 5.0,
+            'task_snapshot': 15.0,
+            'task_lookup': 600.0,
+            'escalation_corpus': 60.0,
+            'analytics': 60.0,
+            'memory_evals': 60.0,
+            'prd_documents': 30.0,
+            'task_activity': 60.0,
+            'lineage': 300.0,
+            'lineage_failed_reads': 30.0,
+        }
+
+    def test_only_the_lineage_policies_raise_the_lock_bound(self):
+        bounds = {
+            name: policy.lock_acquire_timeout_seconds for name, policy in _POLICY_BEARING.items()
+        }
+        assert bounds.pop('lineage') == 100.0
+        assert bounds.pop('lineage_failed_reads') == 100.0
+        assert set(bounds.values()) == {DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS}
+        assert LINEAGE_POLICY.lock_acquire_timeout_seconds > DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
+        assert (
+            LINEAGE_FAILED_READS_POLICY.lock_acquire_timeout_seconds
+            > DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
+        )
+
+    def test_every_production_policy_measures_time_on_the_monotonic_clock(self):
+        assert {policy.clock for policy in _POLICY_BEARING.values()} == {time.monotonic}

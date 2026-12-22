@@ -45,14 +45,16 @@ import pytest
 from _dashboard_helpers import (
     IDLE_BACKGROUND_LOOPS,
     app_with_loops,
+    apply_isolated_env,
     drive_metrics_loop,
     enable_samplers,
 )
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
-from dashboard.app import _build_http_limits
+from dashboard.app import _build_http_limits, lifespan
 from dashboard.config import DashboardConfig
+from dashboard.data.ttl_cache import CacheRegistry, caches
 from dashboard.loops import BurndownStore, MetricsStore
 
 
@@ -427,3 +429,30 @@ async def test_metrics_loop_uses_the_handles_it_was_passed_not_app_state(
         'app.state.db (an interleaving lifespan closed pool, whose get() silently returns '
         'None) instead of its own pool argument'
     )
+
+
+@pytest.mark.medium
+async def test_each_lifespan_installs_the_cache_registry_it_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dashboard's caches are app-scoped: lifespan builds a registry, installs it, and
+    parks it on ``app.state.caches``. A lifespan entered later installs its own, and the
+    outer's exit restores nothing, the same shape as every other app.state handle here.
+    """
+    apply_isolated_env(monkeypatch, tmp_path)
+    with (
+        patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+        patch('dashboard.loops.collect_metrics_snapshot', new=AsyncMock(return_value=None)),
+    ):
+        outer_app = FastAPI(lifespan=lifespan)
+        async with lifespan(outer_app):
+            outer = outer_app.state.caches
+            assert isinstance(outer, CacheRegistry)
+            assert caches() is outer, 'lifespan must install the registry it parks on app.state'
+
+            inner_app = FastAPI(lifespan=lifespan)
+            async with lifespan(inner_app):
+                inner = inner_app.state.caches
+                assert isinstance(inner, CacheRegistry)
+                assert inner is not outer, 'each lifespan builds a registry of its own'
+                assert caches() is inner, 'the lifespan entered last is the one installed'

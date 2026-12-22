@@ -17,6 +17,7 @@ import dashboard.data.task_activity as task_activity
 from dashboard.data.datum import DatumState
 from dashboard.data.prd_view import MOVING_WINDOW_DAYS
 from dashboard.data.task_activity import acquire_activity, clear_activity_state
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
 NOW = datetime(2026, 11, 5, 9, 0, tzinfo=UTC)
 
@@ -141,10 +142,14 @@ async def test_no_connection_for_a_known_reason_is_unknown_with_that_reason(tmp_
 
 
 async def test_no_connection_after_a_good_read_serves_the_last_good_activity(
-    tmp_path, monkeypatch,
+    tmp_path, fake_clock,
 ):
+    ttl = 60.0
+    install_caches(CacheRegistry.build(
+        {'task_activity': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+    ))
     good = await activity_of(tmp_path, events=EVENTS, task_results=TASK_RESULTS)
-    monkeypatch.setattr(task_activity, 'ACTIVITY_TTL_SECONDS', 0.0)
+    fake_clock.advance(ttl)
 
     datum = await acquire_activity(
         None, tmp_path, now=NOW + timedelta(seconds=1), absent_reason=WALK_TIMED_OUT,

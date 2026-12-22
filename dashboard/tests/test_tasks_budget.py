@@ -33,7 +33,7 @@ import pytest
 from _browser_abort import browser_abort_ms
 
 from dashboard.data import active_tasks, task_lookup, task_snapshot, tasks
-from dashboard.data.ttl_cache import CachePolicy
+from dashboard.data.ttl_cache import TASK_LOOKUP_POLICY, TASK_SNAPSHOT_POLICY, CachePolicy
 
 # The tightest real caller of /api/v2/dashboard/tasks is the dashboard's own
 # poll loop, whose fetch wrapper aborts the request after the delay data.js
@@ -181,12 +181,12 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
     [
         pytest.param(
             active_tasks.TASKS_BUDGET.per_project,
-            task_snapshot.SNAPSHOT_CACHE_POLICY,
+            TASK_SNAPSHOT_POLICY,
             id='active_tasks.TASKS_BUDGET.per_project',
         ),
         pytest.param(
             task_lookup.LOOKUP_BUDGET_SECONDS,
-            task_lookup.LOOKUP_CACHE_POLICY,
+            TASK_LOOKUP_POLICY,
             id='task_lookup.LOOKUP_BUDGET_SECONDS',
         ),
     ],

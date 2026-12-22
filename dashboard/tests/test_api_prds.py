@@ -49,6 +49,13 @@ from dashboard.api import prds
 from dashboard.data import escalation_corpus, served_read, task_lineage
 from dashboard.data.census import build_census
 from dashboard.data.prd_view import Segment
+from dashboard.data.ttl_cache import (
+    LINEAGE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -168,7 +175,7 @@ def test_done_tasks_are_counted_from_the_lineage_read(client, tmp_path):
 def test_a_task_closed_inside_the_lineage_ttl_is_confirmed_by_one_ids_read(client, tmp_path):
     tree = prd_tree()
     later = T0 + timedelta(seconds=20)
-    assert (later - T0).total_seconds() < task_lineage.LINEAGE_TTL_SECONDS
+    assert (later - T0).total_seconds() < LINEAGE_POLICY.ttl_seconds
     with canned_prd_roots(client, tmp_path, {ROOT: tree}) as render:
         render_prds_settled(client, T0)
         before = len(_ids_reads(tree))
@@ -399,12 +406,20 @@ def test_a_held_corpus_walk_degrades_only_the_view_when_the_run_ledger_opens_col
 
 
 def test_a_failed_corpus_walk_after_a_good_one_serves_the_last_good_walk(
-    client, tmp_path, monkeypatch,
+    client, tmp_path, monkeypatch, fake_clock,
 ):
-    monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+    corpus_ttl = 60.0
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
+        # After canned_prd_roots installed its registry, keeping its unit policy.
+        policy = CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock)
+        install_caches(CacheRegistry.build({
+            'task_snapshot': caches().task_snapshot.policy,
+            'escalation_corpus': policy,
+            'analytics': policy,
+        }))
         first = render(T0)['PRD_VIEW'][ROOT]
         monkeypatch.setattr(escalation_corpus, 'walk_corpus', _unreadable_walk)
+        fake_clock.advance(corpus_ttl)
         second = render(T0 + timedelta(seconds=1))['PRD_VIEW'][ROOT]
 
     assert first['state'] == 'fresh', first['reason']

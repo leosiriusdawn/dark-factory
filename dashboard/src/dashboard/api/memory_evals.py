@@ -1,8 +1,10 @@
 """`/api/v2/dashboard/memory-evals` — memory-eval trends, verdicts and escalations.
 
-The artifact scan runs in a worker thread behind this module's single-flight
-TTL cache; ``api_memory_evals``'s docstring states what is and is not cached,
-and why. ``_memory_evals_cache_clear`` is the tests' hook for emptying it.
+The artifact scan runs in a worker thread behind the app's single-flight
+``memory_evals`` TTL cache (``dashboard.data.ttl_cache.caches``, on
+``ttl_cache.py::MEMORY_EVALS_POLICY``); ``api_memory_evals``'s docstring states
+what is and is not cached, and why. ``_memory_evals_cache_clear`` is the tests'
+hook for emptying it.
 """
 
 from __future__ import annotations
@@ -24,20 +26,14 @@ from dashboard.data.escalation_corpus import (
     reconciliation_queue,
 )
 from dashboard.data.memory_evals import build_memory_evals, root_scan_succeeded
-from dashboard.data.ttl_cache import CachePolicy, TTLCache
+from dashboard.data.ttl_cache import TTLCache, caches
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-_MEMORY_EVALS_TTL_SECONDS = 60.0
-_memory_evals_cache: TTLCache[dict] = TTLCache(
-    CachePolicy(ttl_seconds=lambda: _MEMORY_EVALS_TTL_SECONDS)
-)
-
-
 def _memory_evals_cache_clear() -> None:
     """Clear the memory-evals TTL cache (test hook)."""
-    _memory_evals_cache.clear()
+    caches().memory_evals.clear()
 
 
 @router.get('/api/v2/dashboard/memory-evals')
@@ -103,5 +99,6 @@ async def api_memory_evals(request: Request) -> JSONResponse:
             build_memory_evals, memory_evals_dir, corpus, queue.id, now=now,
         )
 
-    result = await _memory_evals_cache.get_or_refresh(key, _refresh, cache_ok=root_scan_succeeded)
+    cache: TTLCache[dict] = caches().memory_evals
+    result = await cache.get_or_refresh(key, _refresh, cache_ok=root_scan_succeeded)
     return JSONResponse(redux_api.shape_memory_evals(**result, escalation_queue=queue.id))

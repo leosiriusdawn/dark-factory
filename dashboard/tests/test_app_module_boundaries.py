@@ -82,7 +82,6 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.burndown': ('_BURNDOWN_WINDOWS', 'api_burndown'),
     'dashboard.api.merge_queue': ('api_merge_queue',),
     'dashboard.api.escalations': (
-        '_analytics_memo',
         '_analytics_memo_clear',
         'api_escalations',
         'api_escalation_analytics',
@@ -118,8 +117,6 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.curator': ('_CURATOR_ENDPOINT_TIMEOUT_SECONDS', 'api_curator'),
     'dashboard.api.scheduler': ('api_scheduler',),
     'dashboard.api.memory_evals': (
-        '_MEMORY_EVALS_TTL_SECONDS',
-        '_memory_evals_cache',
         '_memory_evals_cache_clear',
         'api_memory_evals',
     ),
