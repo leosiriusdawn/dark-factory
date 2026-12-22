@@ -2283,9 +2283,7 @@ class TaskInterceptor:
                     return _reopen_freshness_err
 
                 if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
-                    declared = list(declared_files(
-                        before.get('metadata') if isinstance(before, dict) else None,
-                    ))
+                    declared = list(declared_files(before.get('metadata')))
                     if declared:
                         missing = await asyncio.to_thread(_missing_files, project_root, declared)
                         if missing:

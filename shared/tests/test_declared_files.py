@@ -19,6 +19,7 @@ from shared.declared_files import (
     RETIRED_FILES_KEY,
     FilesToModifyRetiredError,
     declared_files,
+    declared_paths,
     refuse_retired_files_key,
 )
 from shared.mcp_envelope import wire_error_type
@@ -98,6 +99,30 @@ def test_declared_files_does_not_mutate_its_input() -> None:
     declared_files(metadata)
 
     assert metadata == before
+
+
+# ---------------------------------------------------------------------------
+# declared_paths: the one path-list rule, for any field that carries one
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        'a.py', '  ', ['a.py', 42, '', ' ', 'b.py'], ('a.py',), {'a.py': 1}, {'a.py'}, 5, None,
+    ],
+    ids=['str', 'blank-str', 'list', 'tuple', 'dict', 'set', 'int', 'none'],
+)
+def test_declared_files_reads_its_value_by_declared_paths(value: Any) -> None:
+    assert declared_files({'files': value}) == declared_paths(value)
+
+
+def test_declared_paths_keeps_non_blank_str_entries_in_order() -> None:
+    assert declared_paths(['b.py', 7, '  ', 'a.py', 'b.py']) == ('b.py', 'a.py', 'b.py')
+
+
+def test_declared_paths_reads_a_str_as_one_path() -> None:
+    assert declared_paths('a.py') == ('a.py',)
 
 
 # ---------------------------------------------------------------------------

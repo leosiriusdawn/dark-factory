@@ -156,7 +156,7 @@ class BriefingScope:
         return cls(
             task_id=str(raw_id) if raw_id is not None and str(raw_id) else None,
             title=task.get('title') or '',
-            files=declared_files(metadata if isinstance(metadata, Mapping) else None),
+            files=declared_files(metadata),
             hint_queries=executed_hint_queries(metadata),
         )
 

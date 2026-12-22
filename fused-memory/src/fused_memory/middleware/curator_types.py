@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
-from shared.declared_files import declared_files
+from shared.declared_files import declared_files, declared_paths
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.defects import (
     DEFECTS_METADATA_KEY,
@@ -770,22 +770,17 @@ def stored_task_title(task: Mapping[str, Any]) -> str:
 def stored_task_files(task: Mapping[str, Any]) -> list[str]:
     """The files a stored task dict declares.
 
-    Two arms. A task in the curator's wire shape carries
-    :data:`CURATOR_FILES_FIELD` at top level: a str is one path, a list or
-    tuple its truthy entries as str, and any other value declares nothing.
-    Otherwise the task's metadata is read through
-    :func:`shared.declared_files.declared_files`; a non-mapping metadata
-    declares nothing.
+    Two arms, one path-list rule (:func:`shared.declared_files.declared_paths`:
+    a str is one path, a list or tuple its non-blank str entries, any other
+    value none). A task in the curator's wire shape carries
+    :data:`CURATOR_FILES_FIELD` at top level, and that value is read. Otherwise
+    the task's metadata is read through
+    :func:`shared.declared_files.declared_files`.
     """
     files = task.get(CURATOR_FILES_FIELD)
     if files is None:
-        meta = task.get('metadata')
-        return list(declared_files(meta)) if isinstance(meta, Mapping) else []
-    if isinstance(files, str):
-        return [files]
-    if isinstance(files, (list, tuple)):
-        return [str(f) for f in files if f]
-    return []
+        return list(declared_files(task.get('metadata')))
+    return list(declared_paths(files))
 
 
 def stored_task_embedding_text(task: Mapping[str, Any]) -> str | None:

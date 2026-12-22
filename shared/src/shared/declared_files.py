@@ -1,7 +1,10 @@
 """A task's declared files: one key, one reader, in every package.
 
 ``metadata.files`` (:data:`DECLARED_FILES_KEY`) is the one key a task declares
-the files it changes under, and :func:`declared_files` is its one reader:
+the files it changes under, and :func:`declared_files` is its one reader. It
+reads the value by :func:`declared_paths`, the one rule for what a path list
+is, which a reader of another field that carries a path list (the curator's
+own ``files_to_modify`` field) applies too:
 
 - a ``str`` is one path, never shredded into characters;
 - a list or tuple keeps its non-blank ``str`` entries, in order, with no
@@ -32,6 +35,7 @@ __all__ = [
     'RETIRED_FILES_KEY',
     'FilesToModifyRetiredError',
     'declared_files',
+    'declared_paths',
     'refuse_retired_files_key',
 ]
 
@@ -42,8 +46,11 @@ RETIRED_FILES_KEY: Final = 'files_to_modify'
 """The retired metadata key: refused on the way in, never read."""
 
 
-def _paths(value: object) -> tuple[str, ...]:
-    """The paths one declared-files *value* names: a str is one path, a list or tuple its non-blank str entries."""
+def declared_paths(value: object) -> tuple[str, ...]:
+    """The paths one path-list *value* names: a str is one path, a list or tuple its non-blank str entries.
+
+    Any other value names none. Pure, like :func:`declared_files`.
+    """
     if isinstance(value, str):
         return (value,) if value.strip() else ()
     if isinstance(value, (list, tuple)):
@@ -58,7 +65,7 @@ def declared_files(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
     """
     if not isinstance(metadata, Mapping):
         return ()
-    return _paths(metadata.get(DECLARED_FILES_KEY))
+    return declared_paths(metadata.get(DECLARED_FILES_KEY))
 
 
 class FilesToModifyRetiredError(ValueError):
@@ -82,7 +89,7 @@ class FilesToModifyRetiredError(ValueError):
 
     def __init__(self, incoming: Mapping[str, Any]) -> None:
         merged = list(declared_files(incoming))
-        merged += [path for path in _paths(incoming.get(RETIRED_FILES_KEY)) if path not in merged]
+        merged += [path for path in declared_paths(incoming.get(RETIRED_FILES_KEY)) if path not in merged]
         repaired = {
             key: copy.deepcopy(value) for key, value in incoming.items() if key != RETIRED_FILES_KEY
         }

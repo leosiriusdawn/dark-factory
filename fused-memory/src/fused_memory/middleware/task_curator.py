@@ -322,7 +322,7 @@ CURATOR_OUTPUT_SCHEMA: dict[str, Any] = {
                 'title': {'type': 'string'},
                 'description': {'type': 'string'},
                 'details': {'type': 'string'},
-                'files_to_modify': {
+                CURATOR_FILES_FIELD: {
                     'type': 'array',
                     'items': {'type': 'string'},
                 },
@@ -342,7 +342,7 @@ _REWRITTEN_TASK_SCHEMA: dict[str, Any] = {
         'title': {'type': 'string'},
         'description': {'type': 'string'},
         'details': {'type': 'string'},
-        'files_to_modify': {'type': 'array', 'items': {'type': 'string'}},
+        CURATOR_FILES_FIELD: {'type': 'array', 'items': {'type': 'string'}},
         'priority': {'type': 'string'},
     },
 }
@@ -2100,7 +2100,7 @@ class TaskCurator:
                 'task_id': task_id,
                 'title': title,
                 'description': description[:1000],
-                'files_to_modify': files or [],
+                CURATOR_FILES_FIELD: files or [],
                 'priority': priority or DEFAULT_TIER,
                 'project_id': project_id,
                 'updated_at': datetime.now(UTC).isoformat(),
