@@ -47,6 +47,7 @@ from shared_leaf_spellings_scan import (
     finding_keys,
     in_scope,
     python_findings,
+    shell_findings,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
@@ -350,3 +351,81 @@ def test_finding_keys_carry_no_line_and_number_a_repeat() -> None:
         f'a.py::{Family.RUNS_DB_PATH}::x/runs.db#2',
         f'b.py::{Family.MERGE_SUBJECT}::Merge task/',
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Shell: literal lines
+# --------------------------------------------------------------------------- #
+
+_SEEDED_SH = 'synthetic/seeded.sh'
+_SH_PREAMBLE = '#!/usr/bin/env bash\nset -euo pipefail\n'
+_SH_LINE = 3
+
+_SHELL_ROWS: tuple[tuple[str, Family, str], ...] = (
+    ('escalation-queue', Family.ESCALATION_QUEUE_PATH, f'QUEUE_DIR="$ROOT/{_ESCALATIONS}"'),
+    ('recon-queue', Family.RECONCILIATION_ESCALATION_QUEUE_PATH, f'Q="$ROOT/{_RECON_ESCALATIONS}"'),
+    ('runs-db', Family.RUNS_DB_PATH, f'DB="${{1:-$ROOT/{_RUNS_DB}}}"'),
+    ('tasks-db', Family.TASKS_DB_PATH, f'sqlite3 "$ROOT/{"/".join(_TASKS_DB_PARTS)}"'),
+    ('scheduler-state', Family.SCHEDULER_STATE_JSON_PATH, f'cat "$D/{PurePosixPath(_SCHEDULER_STATE).name}"'),
+    ('overrides-db', Family.SCHEDULER_OVERRIDES_DB_PATH, f'"$D/{_OVERRIDES_DB_NAME}"'),
+    ('park-eviction-db', Family.PARK_EVICTION_REQUESTS_DB_PATH, f'"$D/{_PARK_EVICTION_DB_NAME}"'),
+    ('merge-grep-vars', Family.MERGE_SUBJECT, f'--grep="{format_merge_subject("${branch}", "${MAIN_BRANCH}")}" \\'),
+    ('merge-grep-branch-prefix', Family.MERGE_SUBJECT, f"--grep='^{_MERGE_HEAD}task/'"),
+    ('recon-stage-glob', Family.RECON_STAGE_PREFIX, f'case "$a" in {_RECON_PREFIX}*)'),
+    ('recon-stage-anchored-regex', Family.RECON_STAGE_PREFIX, f"grep '^{_RECON_ALIAS_PREFIX}'"),
+    ('error-type-jq', Family.ERROR_TYPE_LITERAL, f"jq -e '.error_type == \"{McpErrorType.TASK_NOT_FOUND.value}\"'"),
+    (
+        'mcp-initialize-body',
+        Family.MCP_INITIALIZE_HANDSHAKE,
+        'body=\'{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26",'
+        '"capabilities":{},"clientInfo":{"name":"x","version":"0"}}}\'',
+    ),
+    ('overrides-ddl', Family.OVERRIDE_STORE_DDL, "sqlite3 \"$db\" 'CREATE TABLE overrides (x)'"),
+)
+
+
+def _seeded_sh(line: str) -> str:
+    return _SH_PREAMBLE + '    ' + line + '\n' + 'echo done\n'
+
+
+def test_the_shell_table_covers_every_family() -> None:
+    assert {row[1] for row in _SHELL_ROWS} == set(Family)
+
+
+@pytest.mark.parametrize(('family', 'line'), [row[1:] for row in _SHELL_ROWS], ids=[row[0] for row in _SHELL_ROWS])
+def test_a_seeded_shell_line_is_one_finding(family: Family, line: str) -> None:
+    findings = shell_findings(_SEEDED_SH, _seeded_sh(line))
+
+    assert findings == [Finding(_SEEDED_SH, _SH_LINE, family, line.strip())]
+
+
+@pytest.mark.parametrize(('family', 'line'), [row[1:] for row in _SHELL_ROWS], ids=[row[0] for row in _SHELL_ROWS])
+def test_a_shell_line_in_its_own_home_is_not_a_finding(family: Family, line: str) -> None:
+    findings = shell_findings(HOMES[family], _seeded_sh(line))
+
+    assert [finding for finding in findings if finding.family is family] == []
+
+
+def test_a_shell_line_is_one_finding_per_family_however_often_it_matches() -> None:
+    line = f'cp "$A/{_RUNS_DB}" "$B/{_RUNS_DB}"'
+
+    assert shell_findings(_SEEDED_SH, _seeded_sh(line)) == [Finding(_SEEDED_SH, _SH_LINE, Family.RUNS_DB_PATH, line)]
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        pytest.param(f'# QUEUE_DIR="$ROOT/{_ESCALATIONS}"\n', id='comment'),
+        pytest.param(f'    # sqlite3 "$ROOT/{_RUNS_DB}"\n', id='indented-comment'),
+        pytest.param(f'#!/opt/{_ESCALATIONS}/bash\n', id='shebang'),
+        pytest.param(f'echo "reading {PurePosixPath(_RUNS_DB).name}"\n', id='store-name-without-separator'),
+    ],
+)
+def test_a_shell_comment_or_bare_label_is_silent(text: str) -> None:
+    assert shell_findings(_SEEDED_SH, text) == []
+
+
+def test_a_shell_recon_queue_line_is_not_read_as_the_escalation_queue() -> None:
+    findings = shell_findings(_SEEDED_SH, f'Q="$ROOT/{_RECON_ESCALATIONS}"\n')
+
+    assert [finding.family for finding in findings] == [Family.RECONCILIATION_ESCALATION_QUEUE_PATH]
