@@ -11,12 +11,13 @@ Row 7 is not here: it was dropped with θ by the 2026-12-01 ruling.
 """
 from __future__ import annotations
 
+import itertools
 import json
 from collections import Counter
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import pytest_asyncio
@@ -308,6 +309,14 @@ class _BackendSession(HermeticMcpSession):
         return await super().call_tool(name, arguments, timeout)
 
 
+class _LockBooks(NamedTuple):
+    """One era's lock events, counted per (task id, module), and what the scheduler held at the era's end."""
+
+    acquired: Counter[tuple[str, str]]
+    released: Counter[tuple[str, str]]
+    held: Mapping[str, tuple[str, ...]]
+
+
 class _SeamWorld:
     """One real Scheduler over a real task store, on-disk stores in *tmp* and virtual clocks.
 
@@ -339,6 +348,7 @@ class _SeamWorld:
         self._session = _BackendSession(backend, self.root)
         self._ids: dict[str, str] = {}
         self._names: dict[str, str] = {}
+        self._lows = itertools.count(1)
         self.scheduler = self._build()
 
     def _era_store(self) -> EventStore:
@@ -439,6 +449,48 @@ class _SeamWorld:
     def events(self, event_type: EventType) -> list[tuple[str, dict[str, Any]]]:
         """This era's events of *event_type*, as (task id, payload)."""
         return [(row['task_id'], row['data']) for row in self.event_store.fetch_events_by_type(event_type)]
+
+    def pin(self, name: str) -> None:
+        self.overrides.set_override(self.root, self.id_of(name), pinned=True)
+
+    def pin_queue(self) -> list[tuple[str, int | None, OverrideSource, datetime | None]]:
+        """The stored pin queue as (name, pin_order, source, ttl_until), in pin order."""
+        return [
+            (self._names[task_id], row.pin_order, row.source, row.ttl_until)
+            for task_id, row in self.overrides.get_pin_queue(self.root)
+        ]
+
+    async def restart(self) -> None:
+        """Process death: nothing is released. A new era's Scheduler opens over the same stores and task store."""
+        await self.scheduler.aclose()
+        self.era += 1
+        self.event_store = self._era_store()
+        self.scheduler = self._build()
+
+    async def requeue_in_flight(self) -> None:
+        """The startup reconciler's shape: every in-progress task is written back to pending."""
+        in_flight = (await self.backend.get_tasks(self.root, statuses=['in-progress']))['tasks']
+        for task in in_flight:
+            await self._write(str(task['id']), 'pending')
+
+    def lock_books(self) -> _LockBooks:
+        """This era's lock events as (task id, module) counts, and what the scheduler holds now."""
+        return _LockBooks(
+            acquired=self._lock_pairs(EventType.lock_acquired),
+            released=self._lock_pairs(EventType.lock_released),
+            held=self.snapshot().held_by_task,
+        )
+
+    def _lock_pairs(self, event_type: EventType) -> Counter[tuple[str, str]]:
+        return Counter((task_id, module) for task_id, data in self.events(event_type) for module in data['modules'])
+
+    async def low_winner_scan(self) -> None:
+        """One scan a fresh low on its own file wins, below everything else; it is finished at once."""
+        name = f'L{next(self._lows)}'
+        await self.add(name, 'low', f'free/{name.lower()}.py')
+        await self.pend(name)
+        assert await self.tick() == name, f'the fresh low {name} should win this scan'
+        await self.finish(name)
 
 
 @pytest_asyncio.fixture
