@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar, get_args
 
 from shared import escalation_layout
 from shared.durability import durable_fsync
@@ -80,8 +80,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: The fields :meth:`EscalationQueue.refresh_pending` may rewrite.
-REFRESH_FIELDS: frozenset[str] = frozenset({'summary', 'detail', 'timestamp', 'dedupe_count'})
+#: A field :meth:`EscalationQueue.refresh_pending` may rewrite; never the claimant (task 8926).
+RefreshField = Literal['summary', 'detail', 'timestamp', 'dedupe_count']
+#: Every :data:`RefreshField`: what a refresh rewrites by default.
+REFRESH_FIELDS: frozenset[RefreshField] = frozenset(get_args(RefreshField))
 
 
 def _fd_still_names(fd: int, path: Path) -> bool:
