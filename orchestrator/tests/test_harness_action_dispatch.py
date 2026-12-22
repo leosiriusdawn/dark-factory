@@ -638,13 +638,13 @@ class TestDispatchTeardownNoKill:
             queue, 'esc-c-l2-park', [l1_a.id, l1_b.id], resolution_action='park',
         )
 
-        # Wire the queue so _resolve_escalation_action can look up the parent L2.
+        # The production wiring: the harness holds the queue whose callback it is.
         harness._escalation_queue = queue
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
         queue.set_resolve_callback(harness._on_escalation_resolved)
 
-        # Version-a: queue.park() keeps the L2 open and cascades in-memory to members.
+        # Version-a: queue.park() keeps the L2 open and delivers a parked event per member.
         queue.park(l2.id, 'park the cluster')
         await asyncio.gather(*list(harness._background_tasks))
 

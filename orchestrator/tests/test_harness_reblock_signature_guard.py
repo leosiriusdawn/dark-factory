@@ -323,9 +323,6 @@ def _make_mock_queue(*, pending_l2_root_cause: str | None = None):
 
     Exposes make_id, submit, find_pending_l2_by_root_cause, get.
     submitted_escalations is a list of submitted Escalation objects.
-
-    q.get() returns None (no parent L2) so _resolve_escalation_action falls
-    back to the legacy mapping (resolved → 'resume').
     """
     submitted: list = []
 
@@ -343,8 +340,7 @@ def _make_mock_queue(*, pending_l2_root_cause: str | None = None):
     q.submit = submit
     q.find_pending_l2_by_root_cause = find_pending_l2_by_root_cause
     q._submitted = submitted
-    # get() must return None so _resolve_escalation_action falls back to the
-    # legacy resolved→resume mapping (not an unrecognised MagicMock action).
+    # get() finds no record, where a bare MagicMock would answer a truthy mock.
     q.get = MagicMock(return_value=None)
     return q
 
