@@ -42,6 +42,11 @@ file.
   - Direct-to-main docs commits ended when migration task 8260 landed: docs
     reach main through the merge queue, and a direct commit is for a red-main
     fix only (CLAUDE.md §"Working in the main checkout").
+- **Amended 2026-12-21 (task 14035; Leo's ruling 2026-12-14).** A docs-lane
+  request rides the code pipeline while it is busy: a chain link or batch
+  member, verified by the full gate on any leased host. Only a docs request
+  picked while the lane is idle lands inline on the docs gate (see
+  [The docs merge lane](#the-docs-merge-lane-task-10996)).
 
 ## The two classes
 
@@ -190,8 +195,10 @@ ruff and pyright read `# noqa`.
   (`orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._merge_gate_decision`).
   Only the lane's in-flight verify offers it a base:
   `orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._launch`
-  passes `narrow_gate_base=item.base_sha`. A history-leg re-verify, and any
-  caller whose tree is not one merge onto a base, keeps the full gate.
+  passes `narrow_gate_base=item.base_sha`. It offers none to a docs-lane
+  request (`inflight_verify.py::_narrow_gate_base`, task 14035): a docs
+  request in the pipeline rides the full gate. A history-leg re-verify, and
+  any caller whose tree is not one merge onto a base, keeps the full gate.
 - **Execution.** A narrow decision always runs on the local host. The wire spec
   carries no narrow plan, so a remote could never be the sole narrow verdict,
   which was the incident 966f23a6 shape. It runs through
@@ -310,47 +317,55 @@ lanes in pick order, high, docs, normal.
     request into the docs lane only when intake found it docs-only and the lane
     has not returned it; any other move into docs is refused as
     `not_docs_only`.
-- **The landing.** A docs-lane request never joins the speculative chain:
-  nothing is stacked on it, and it is stacked on nothing.
-  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
-  does four things:
-  - it leases the local verify host, waiting for it when a code verify holds it
-    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
-    A narrow gate always runs on the local host, so this is the slot its checks
-    occupy: it never runs beside a local code verify, and no remote is held idle
-    while the checks run locally. A remote that frees during the wait stays free
-    for code verifies. While it waits, `get_merge_queue` shows the request as
-    `awaiting_host`;
-  - it merges onto the main tip;
-  - it decides the gate on that real merge with
-    `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
-    docs decision runs the docs command set, recorded on the
-    `merge_gate_resolution` row with `decided_by='docs_lane'`;
-  - it lands through its own CAS loop. When main moves under it, the docs gate
-    is decided again on the rebased tree against the new main tip, as a fresh
-    docs-lane merge onto that tip would be, and a docs decision re-runs the docs
-    checks there.
+- **The landing: two routes.** The busy/idle rule,
+  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::docs_route`, is
+  checked once, when the merger picks the request. Another request in flight,
+  or a high or normal request waiting in an unhalted lane, means PIPELINE;
+  otherwise INLINE.
+  - **PIPELINE (the pipeline is busy, task 14035).** The request takes the
+    ordinary speculative path: it is merged onto the speculative tip or main,
+    and it is a chain link or batch member like any code request
+    (`worker.py::SpeculativeMergeWorker.chain_snapshot` takes it as a
+    candidate). Its chain is verified by the full gate on whatever host it
+    leased: the in-flight verify offers a docs-lane request no narrow base.
+    It lands in pipeline order. A batch treats a docs member as a normal
+    member, with no docs defect rate of its own, and a red batch's culprit
+    scan or its no-scan fallback treats it like any member.
+  - **INLINE (the lane is idle).** The request never joins the speculative
+    chain: nothing is stacked on it, and it is stacked on nothing.
+    `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
+    does four things:
+    - it leases the local verify host, waiting for it when a code verify holds
+      it
+      (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
+      A narrow gate always runs on the local host, so this is the slot its
+      checks occupy: it never runs beside a local code verify, and no remote is
+      held idle while the checks run locally. While it waits,
+      `get_merge_queue` shows the request as `awaiting_host`;
+    - it merges onto the main tip;
+    - it decides the gate on that real merge with
+      `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
+      docs decision runs the docs command set, recorded on the
+      `merge_gate_resolution` row with `decided_by='docs_lane'`;
+    - it lands through its own CAS loop. When main moves under it, the docs
+      gate is decided again on the rebased tree against the new main tip, as a
+      fresh docs-lane merge onto that tip would be, and a docs decision re-runs
+      the docs checks there.
 
-  A raise or a cancel after the merge still removes the merge worktree.
-- **The cost to the merger.** The whole landing runs on the merger coroutine,
-  as a train's does: the wait for the local host (up to one code verify), the
-  merge, the docs checks and the CAS. Until it ends the merger picks nothing
-  else, not even a high-lane request, and builds no code merge ahead, so a host
-  that frees meanwhile serves only merges already built. A run of docs requests
-  lands one at a time. Docs requests are not rare: from 2026-12-04 to
-  2026-12-14 the docs lane landed about 12.5 a week. Its 25 `docs_gate`
-  verifies all ran on the local host, with a median of 74 minutes (34 to 151),
-  and 25.2 h of their 31.7 h of gate time went to the `scripts` and
-  `tests/scripts` runs, which ran serially until task 14032 kept their xdist
-  flags. How long a landing holds the merger after that fix is still to be
-  measured (task 12601). Moving the host wait off the merger is follow-up work,
-  for when `merge_heartbeat` occupancy shows the idle slot time is material.
-- **Overtaking.** A docs-lane request may therefore land ahead of code requests
-  dispatched before it. To each of them the landing is one more move of main,
-  which their re-verify gate meets as it meets any other. Where that gate
-  would run the full gate, its docs-class arm below (task 6661) runs only the
-  docs checks. Code requests still advance main in dispatch order among
-  themselves.
+    A raise or a cancel after the merge still removes the merge worktree. An
+    inline landing that has started finishes even if code arrives meanwhile.
+- **The cost to the merger.** Only an inline landing holds the merger: the
+  wait for the local host, the merge, the docs checks and the CAS run on the
+  merger coroutine, as a train's do. It is taken only when nothing is in
+  flight and nothing else waits, so no other request waits behind it at the
+  pick; code submitted during it waits until it ends. A rider costs the merger
+  no more than a code request. The case left for task 12601 to measure is the
+  idle-lane landing.
+- **Overtaking.** Only an inline landing can move main under code, when code
+  is dispatched while it runs. To such a request the landing is one more move
+  of main, which its re-verify gate meets as it meets any other; where that
+  gate would run the full gate, its docs-class arm below (task 6661) runs only
+  the docs checks. A rider never overtakes: it lands in pipeline order.
 - **Failing closed.** A decision other than docs on the request's own change,
   at the merge or on the rebased tree against the new main tip, returns the
   request to the normal lane at its original age. A main moved by code does not
@@ -358,12 +373,13 @@ lanes in pick order, high, docs, normal.
   the new tip. One
   `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
   `reason` and `path`. `merge_relane` will not move a returned request back
-  into the docs lane.
+  into the docs lane. This applies to the inline route. A rider is not
+  re-classified: the full gate is its safety.
 - **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
   and the docs lane stays empty. A journal-restored docs-lane request is placed
   in the normal lane.
-- **Halts.** The operator halt and the restart drain's admission halt hold a
-  docs landing at three points: once its host slot is granted, before each
+- **Halts.** The operator halt and the restart drain's admission halt hold an
+  inline docs landing at three points: once its host slot is granted, before each
   docs verify, and before each advance of main. A held request goes back to
   the docs lane and main does not move. A docs verify already running is not
   killed: its result is discarded at the next point. One window stays open.
@@ -372,10 +388,12 @@ lanes in pick order, high, docs, normal.
   last halt check can pass while the docs advance waits for a code request's
   advance to finish. A halt that arrives in that wait does not stop the docs
   advance, and neither does a WIP halt raised by the code request's advance.
-  The window is one advance of main long.
+  The window is one advance of main long. A rider follows the pipeline's
+  halts like any code request.
 - **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
   the `merge_heartbeat` head of line, `get_merge_queue` entries and
-  `merge_status`'s live answer.
+  `merge_status`'s live answer. `merge_dequeued` records the route as
+  `docs_route` (`inline` or `pipeline`; null off the docs lane).
 
 The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
