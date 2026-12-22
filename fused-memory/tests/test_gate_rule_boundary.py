@@ -15,11 +15,14 @@ from shared.gate_declaration import gate_declaration
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.middleware.recurring_gate_guard import find_open_gate, is_gate_submission
+from fused_memory.reconciliation.blocked_gate_audit_section import select_blocked_gate_tasks
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     declared_gate_topic,
     handrolled_member_enumeration,
 )
+from fused_memory.reconciliation.curator_gate_resolution_sweep import extract_open_gate_task_ids
+from fused_memory.reconciliation.gate_owned_finding_phrasing import extract_human_gated_task_ids
 
 _DEPLOY_BEFORE_DONE = {'kind': 'deploy', 'services': ['fused-memory']}
 _GATE_TOPIC = 'review-issues-detail-omits-suggestions'
@@ -126,3 +129,39 @@ class TestClosureReaders:
         hit = handrolled_member_enumeration(with_members)
 
         assert (hit is not None) is gate_declaration(shape).is_curator_gate
+
+
+def _active(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """One active task as FilteredTaskTree.active_tasks carries it (blocked, the gate's resting state)."""
+    return [{'id': 645, 'status': 'blocked', 'metadata': dict(metadata)}]
+
+
+class TestReconSelectors:
+    """Each recon selector reads the property lambda's table names: the rule, or its own named selector."""
+
+    @_SHAPE_PARAMS
+    def test_the_phrasing_selector_reads_is_human_gate(self, shape):
+        selected = extract_human_gated_task_ids(_active(shape)) == ['645']
+
+        assert selected is gate_declaration(shape).is_human_gate
+
+    @_SHAPE_PARAMS
+    def test_the_blocked_gate_audit_reads_awaits_human_after_deterministic_step(self, shape):
+        selected = [task['id'] for task in select_blocked_gate_tasks(_active(shape))] == [645]
+
+        assert selected is gate_declaration(shape).awaits_human_after_deterministic_step
+
+    def test_the_blocked_gate_audit_also_selects_a_stamped_row(self):
+        stamped = {
+            **ROW_23_SHAPES['row2-dark-factory-2963-stray-gate-mode'],
+            'gate_escalated_at': '2026-12-01T00:00:00+00:00',
+        }
+
+        assert gate_declaration(stamped).has_gate_escalated_at is True
+        assert [task['id'] for task in select_blocked_gate_tasks(_active(stamped))] == [645]
+
+    @_SHAPE_PARAMS
+    def test_the_curator_sweep_reads_carries_curator_resolution_mode(self, shape):
+        selected = extract_open_gate_task_ids(_active(shape)) == ['645']
+
+        assert selected is gate_declaration(shape).carries_curator_resolution_mode
