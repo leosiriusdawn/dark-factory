@@ -2117,11 +2117,21 @@ class Scheduler:
         # Backed by StreakCounter/StreakRegistry (orchestrator.streaks).  The
         # registry owns COUNTING + GC only; fire/escalate/block decisions stay
         # at the call sites below, which keep reading thresholds fresh from
-        # self.config each tick (hot-reload-safe).  The legacy dict/set
-        # attributes further down are ALIASED to each counter's backing
-        # container (same object, never rebound — see StreakCounter.gc's
-        # docstring) so every existing call site and test that reads/writes
-        # them directly keeps working unchanged.
+        # self.config each tick (hot-reload-safe).
+        #
+        # _streak_external_unresolved: per-(task_id, dep_string) consecutive
+        # ticks where the dep resolved to a sentinel (unknown_project /
+        # unknown_task / malformed).  _streak_local_backfill: the same for a
+        # LOCAL dep whose backfill get_statuses call degraded.  _streak_hold:
+        # per-task consecutive ticks the external-dep gate held dispatch, with
+        # the hold's cause — a cause change tick-over-tick restarts the run, so
+        # external_dep_gate_held.cause reflects one consecutive-run reason.
+        # _streak_resolver_degraded: per-task consecutive ticks the resolver was
+        # degraded; at threshold the task escalates via
+        # _on_external_dep_block(category='infra_issue') so a PERMANENT
+        # resolver failure reaches a human (task 1855).  All process-local (a
+        # restart is an acceptable implicit reset) and GC'd by the per-tick
+        # _streak_registry sweep.
         self._streak_external_unresolved = StreakCounter(key_fn=lambda k: k[0])
         self._streak_local_backfill = StreakCounter(key_fn=lambda k: k[0])
         self._streak_hold = StreakCounter()
@@ -2241,43 +2251,6 @@ class Scheduler:
             'park_install_blocked', self._streak_park_install_blocked
         )
 
-        # Per-(task_id, dep_string) count of consecutive ticks where the dep
-        # resolved to a sentinel (unknown_project/unknown_task/malformed).
-        # Process-local — a scheduler restart is an acceptable implicit reset,
-        # matching _requeue_counts/_skip_count idioms above.
-        # ALIASED to _streak_external_unresolved.counts (task 2124).
-        self._external_unresolved_counts = self._streak_external_unresolved.counts
-        # Per-(task_id, dep_id) count of consecutive ticks where the LOCAL dep
-        # backfill get_statuses call degraded (parse failure or empty result).
-        # Mirrors _external_unresolved_counts for local deps.  GC'd in the
-        # per-tick stale-id sweep alongside _external_unresolved_counts.
-        # ALIASED to _streak_local_backfill.counts (task 2124).
-        self._local_backfill_unresolved_counts = self._streak_local_backfill.counts
-        # Per-task_id count of consecutive ticks where the external-dep gate
-        # held dispatch (either because the resolver was degraded, or because
-        # all deps returned live non-done statuses).  Keyed by task_id (str).
-        # Process-local — same rationale as _external_unresolved_counts.
-        # GC'd alongside _external_unresolved_counts in the per-tick stale-id sweep.
-        # ALIASED to _streak_hold.counts (task 2124).
-        self._external_hold_streak = self._streak_hold.counts
-        # Tracks the most-recent cause for _external_hold_streak[task_id].
-        # Reset alongside the streak.  When the cause changes tick-over-tick
-        # (e.g. resolver degraded → dep live) the streak resets to zero so the
-        # emitted external_dep_gate_held.cause always reflects the dominant
-        # (consecutive-run) reason, not a mixed accumulation.
-        # ALIASED to _streak_hold.causes (task 2124).
-        self._external_hold_cause = self._streak_hold.causes
-        # Per-task_id count of CONSECUTIVE ticks where the resolver was degraded
-        # (external_err is not None).  Keyed by task_id (str) — whole-tick
-        # granularity (the resolver fails for every dep on a tick, so per-dep
-        # keying is unnecessary).  At threshold, the task is escalated via
-        # _on_external_dep_block(category='infra_issue') so a PERMANENT
-        # resolver/parse/transport failure reaches a human instead of waiting
-        # silently forever (prefer-loud backstop, task 1855).
-        # Process-local; GC'd in the per-tick stale-id sweep alongside
-        # _external_hold_streak / _external_hold_cause.
-        # ALIASED to _streak_resolver_degraded.counts (task 2124).
-        self._external_resolver_degraded_counts = self._streak_resolver_degraded.counts
         # --- Starvation watchdog state (tasks 1880, 3821, 9636, 12331) ---
         # The eligibility age lives in self._eligibility and the lock
         # refusals, announced tasks, cap cohort and each task's latest
@@ -2285,8 +2258,6 @@ class Scheduler:
         # counter holds the escalated set, seeded from the durable announced
         # set so a restart re-announces nothing.  Cleared when the task
         # dispatches or is GC'd.
-        # ALIASED to _streak_starvation.escalated (task 2124).
-        self._starvation_escalated = self._streak_starvation.escalated
         for tid in self._watchdog_state.announced():
             self._streak_starvation.mark_escalated(tid)
         # Whether the escalated set has been seeded from the open watchdog
@@ -3345,7 +3316,7 @@ class Scheduler:
         first time the streak reaches ``threshold`` and on each subsequent
         ``threshold``-multiple tick, so the event is durable and bounded.
 
-        Does NOT touch ``_external_unresolved_counts`` (sentinel-counter)
+        Does NOT touch ``_streak_external_unresolved`` (sentinel-counter)
         — that counter is owned by the sentinel-escalation path.
         """
         # Reset when the cause changes so emitted events always reflect a
@@ -3461,7 +3432,7 @@ class Scheduler:
             # - Bump hold streak for every pending task with external deps so the
             #   hold becomes dashboard-visible once it persists too long.
             # - Also bump the per-task resolver-degraded consecutive-tick counter
-            #   (_external_resolver_degraded_counts).  At threshold, escalate via
+            #   (_streak_resolver_degraded).  At threshold, escalate via
             #   _on_external_dep_block(category='infra_issue') — a PERMANENT
             #   resolver/parse/transport failure must reach a human (task 1855).
             #
@@ -6822,7 +6793,7 @@ class Scheduler:
         self._forget_starvation_inputs(ctx.status_map)
         await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
-            tid for tid in self._starvation_escalated
+            tid for tid in self._streak_starvation.escalated_keys()
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
         }
         # The FOUR escalating streaks — delivered_fail/delivered_hold

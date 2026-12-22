@@ -51,7 +51,7 @@ from orchestrator.scheduler import (
     files_to_modules,
     normalize_lock,
 )
-from orchestrator.streaks import StreakCounter, StreakRegistry
+from orchestrator.streaks import StreakCounter
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 
 
@@ -10049,7 +10049,7 @@ class TestApplyExternalDepPolicyCancelled:
     async def test_cancelled_dep_does_not_touch_unresolved_counter(
         self, scheduler: Scheduler
     ):
-        """Cancelled dep must NOT increment _external_unresolved_counts."""
+        """Cancelled dep must NOT increment _streak_external_unresolved."""
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_external_dep_block=AsyncMock())
 
         task = {
@@ -10064,9 +10064,9 @@ class TestApplyExternalDepPolicyCancelled:
             [task], external_cache, external_err=None
         )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Unresolved counter must remain empty for cancelled; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10155,7 +10155,7 @@ class TestApplyExternalDepPolicyUnresolved:
         )
 
         callback.assert_not_called()
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5'), 0) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
     @pytest.mark.asyncio
     async def test_sentinel_at_threshold_fires_callback(self, scheduler: Scheduler):
@@ -10192,16 +10192,16 @@ class TestApplyExternalDepPolicyUnresolved:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5')) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
         # Tick 2 — dep resolves to 'pending' (real live status)
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'pending'}, external_err=None
         )
         # Counter must be gone (reset)
-        assert ('10', 'dark_factory:5') not in scheduler._external_unresolved_counts, (
+        assert ('10', 'dark_factory:5') not in scheduler._streak_external_unresolved.tracked(), (
             f'Counter should be reset; got '
-            f'{scheduler._external_unresolved_counts!r}'
+            f'{scheduler._streak_external_unresolved.tracked()!r}'
         )
         # No callback (pending → wait silently)
         callback.assert_not_called()
@@ -10219,13 +10219,13 @@ class TestApplyExternalDepPolicyUnresolved:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('10', 'dark_factory:5')) == 1
+        assert scheduler._streak_external_unresolved.value(('10', 'dark_factory:5')) == 1
 
         # Tick 2 — dep is done
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:5': 'done'}, external_err=None
         )
-        assert ('10', 'dark_factory:5') not in scheduler._external_unresolved_counts
+        assert ('10', 'dark_factory:5') not in scheduler._streak_external_unresolved.tracked()
         callback.assert_not_called()
 
 
@@ -10272,7 +10272,7 @@ class TestApplyExternalDepPolicyTransientErr:
 
     @pytest.mark.asyncio
     async def test_transient_err_no_counter_increment(self, scheduler: Scheduler):
-        """external_err set → _external_unresolved_counts stays empty (no increment)."""
+        """external_err set → _streak_external_unresolved stays empty (no increment)."""
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_external_dep_block=AsyncMock())
         task = self._pending_task()
 
@@ -10282,8 +10282,8 @@ class TestApplyExternalDepPolicyTransientErr:
             external_err=RuntimeError('registry timeout'),
         )
 
-        assert scheduler._external_unresolved_counts == {}, (
-            f'Expected empty counter dict; got {scheduler._external_unresolved_counts!r}'
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
+            f'Expected empty counter dict; got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10298,7 +10298,7 @@ class TestApplyExternalDepPolicyTransientErr:
         await scheduler._apply_external_dep_policy(
             [task], {'dark_factory:99': 'unknown_task'}, external_err=None
         )
-        assert scheduler._external_unresolved_counts.get(('20', 'dark_factory:99')) == 1
+        assert scheduler._streak_external_unresolved.value(('20', 'dark_factory:99')) == 1
 
         # Tick 2 — transient err → counter must stay at 1 (no reset, no increment)
         await scheduler._apply_external_dep_policy(
@@ -10306,9 +10306,9 @@ class TestApplyExternalDepPolicyTransientErr:
             {'dark_factory:99': 'unknown_task'},
             external_err=RuntimeError('blip'),
         )
-        assert scheduler._external_unresolved_counts.get(('20', 'dark_factory:99')) == 1, (
+        assert scheduler._streak_external_unresolved.value(('20', 'dark_factory:99')) == 1, (
             f'Counter must be untouched on transient err; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     def test_deps_satisfied_external_resolver_failed_blocks(
@@ -10344,7 +10344,7 @@ class TestExternalDepGateHeld_ResolverDegraded:
     - After ``threshold`` consecutive degraded ticks, exactly ONE
       ``EventType.external_dep_gate_held`` event must be recorded with
       ``cause='resolver_degraded'``, ``task_id='T'``, and ``ticks==threshold``.
-    - ``_external_unresolved_counts`` must NOT have any entry — degraded ticks
+    - ``_streak_external_unresolved`` must NOT have any entry — degraded ticks
       must NOT bump the sentinel counter (fail-safe invariant from task 1580).
     - No exception must be raised even when ``_on_external_dep_block`` is None
       (no escalation on a degraded tick — only an event).
@@ -10409,7 +10409,7 @@ class TestExternalDepGateHeld_ResolverDegraded:
     async def test_degraded_resolver_does_not_bump_sentinel_counter(
         self, scheduler: Scheduler
     ):
-        """Degraded ticks must NOT touch _external_unresolved_counts (fail-safe invariant)."""
+        """Degraded ticks must NOT touch _streak_external_unresolved (fail-safe invariant)."""
         threshold = scheduler.config.max_external_dep_unresolved_cycles
         task = self._pending_task_with_ext()
 
@@ -10420,9 +10420,9 @@ class TestExternalDepGateHeld_ResolverDegraded:
                 ExternalResolverError('degraded'),
             )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Degraded ticks must NOT bump sentinel counter; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10455,10 +10455,10 @@ class TestExternalDepGateHeld_DepsLive:
     After ``threshold`` consecutive held ticks:
     - Exactly ONE ``EventType.external_dep_gate_held`` event must be recorded with
       ``cause='deps_live'``, ``task_id='T'``, ``ticks==threshold``.
-    - ``_external_unresolved_counts`` must NOT have a ``('T','upstream_proj:1')`` entry
+    - ``_streak_external_unresolved`` must NOT have a ``('T','upstream_proj:1')`` entry
       (live statuses are NOT sentinels; the sentinel counter stays clean).
     - After the hold resolves (dep becomes 'done') the hold streak is reset:
-      NO additional gate_held event; ``_external_hold_streak`` has no 'T' entry.
+      NO additional gate_held event; ``_streak_hold`` has no 'T' entry.
 
     Fails today because the live-status else-branch does not set any ``held_live``
     flag, so ``_note_external_hold`` is never called for live-status holds.
@@ -10521,7 +10521,7 @@ class TestExternalDepGateHeld_DepsLive:
     async def test_live_deps_does_not_bump_sentinel_counter(
         self, scheduler: Scheduler
     ):
-        """Live-dep ticks must NOT touch _external_unresolved_counts (live ≠ sentinel)."""
+        """Live-dep ticks must NOT touch _streak_external_unresolved (live ≠ sentinel)."""
         threshold = scheduler.config.max_external_dep_unresolved_cycles
         task = self._pending_task_with_ext()
 
@@ -10532,9 +10532,9 @@ class TestExternalDepGateHeld_DepsLive:
                 None,
             )
 
-        assert scheduler._external_unresolved_counts == {}, (
+        assert scheduler._streak_external_unresolved.tracked() == frozenset(), (
             f'Live-dep ticks must NOT bump sentinel counter; '
-            f'got {scheduler._external_unresolved_counts!r}'
+            f'got {scheduler._streak_external_unresolved.tracked()!r}'
         )
 
     @pytest.mark.asyncio
@@ -10580,9 +10580,9 @@ class TestExternalDepGateHeld_DepsLive:
         )
 
         # Streak cleared.
-        assert 'T' not in scheduler._external_hold_streak, (
-            f'After dep done: _external_hold_streak must have no "T" entry; '
-            f'got {scheduler._external_hold_streak!r}'
+        assert 'T' not in scheduler._streak_hold.tracked(), (
+            f'After dep done: _streak_hold must have no "T" entry; '
+            f'got {scheduler._streak_hold.tracked()!r}'
         )
 
 
@@ -11113,7 +11113,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
     - ``get_statuses`` is fed a malformed response (non-dict 'statuses') so the
       real method returns ``({}, EnvelopeParseError)``.
     - The backfill failure must be VISIBLE: ``orchestrator.scheduler`` WARNING
-      naming the degraded dep ids, and ``_local_backfill_unresolved_counts``
+      naming the degraded dep ids, and ``_streak_local_backfill``
       bumped for ``('B', 'A')``.
     - B remains held (fail-safe-wait) — NOT dispatched.
 
@@ -11144,7 +11144,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         """Malformed get_statuses response → WARNING + counter bump + B not dispatched.
 
         Fails today: _backfill_err is ignored → no WARNING from orchestrator.scheduler,
-        no _local_backfill_unresolved_counts attribute.
+        no _streak_local_backfill bump.
         """
         import logging
 
@@ -11187,13 +11187,10 @@ class TestAcquireNextLocalBackfillFailsSafe:
             f'got records={[(r.name, r.getMessage()) for r in caplog.records]!r}'
         )
 
-        # _local_backfill_unresolved_counts must be bumped for (B, A).
-        assert hasattr(scheduler, '_local_backfill_unresolved_counts'), (
-            '_local_backfill_unresolved_counts attribute must exist after backfill failure'
-        )
-        count = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        # _streak_local_backfill must be bumped for (B, A).
+        count = scheduler._streak_local_backfill.value(('B', 'A'))
         assert count >= 1, (
-            f'Expected _local_backfill_unresolved_counts[(B, A)] >= 1; got {count}'
+            f'Expected _streak_local_backfill[(B, A)] >= 1; got {count}'
         )
 
     @pytest.mark.asyncio
@@ -11202,10 +11199,10 @@ class TestAcquireNextLocalBackfillFailsSafe:
     ):
         """Counter must be RESET (popped) when backfill succeeds after a prior failure.
 
-        Amendment 1 (suggestion 1 from reviewer): _local_backfill_unresolved_counts
+        Amendment 1 (suggestion 1 from reviewer): _streak_local_backfill
         claims consecutive-tick semantics in its comment and warning message, but
         without a reset-on-success the count accumulates across the gap.  The fix
-        mirrors _external_unresolved_counts.pop(...) on 'done' in
+        mirrors _streak_external_unresolved.clear(...) on 'done' in
         _apply_external_dep_policy.
 
         Step 1: fail → counter bumped for (B, A).
@@ -11242,7 +11239,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.acquire_next()
 
-        assert scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0) >= 1, (
+        assert scheduler._streak_local_backfill.value(('B', 'A')) >= 1, (
             'Counter should be > 0 after first (failed) tick'
         )
 
@@ -11251,7 +11248,7 @@ class TestAcquireNextLocalBackfillFailsSafe:
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.acquire_next()
 
-        remaining = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        remaining = scheduler._streak_local_backfill.value(('B', 'A'))
         assert remaining == 0, (
             f'Expected counter reset to 0 after successful backfill; got {remaining}'
         )
@@ -11276,8 +11273,8 @@ class TestAcquireNextLocalBackfillFailsSafe:
 
         Expected:
         - orchestrator.scheduler WARNING naming A as the missing dep.
-        - _local_backfill_unresolved_counts[('B', 'A')] bumped.
-        - _local_backfill_unresolved_counts[('B', 'C')] NOT bumped (resolved).
+        - _streak_local_backfill[('B', 'A')] bumped.
+        - _streak_local_backfill[('B', 'C')] NOT bumped (resolved).
         - B NOT dispatched (A still absent from status_map → deps not satisfied).
         """
         import logging
@@ -11321,11 +11318,11 @@ class TestAcquireNextLocalBackfillFailsSafe:
         )
 
         # Counter bumped for still-missing A, not for resolved C
-        count_a = scheduler._local_backfill_unresolved_counts.get(('B', 'A'), 0)
+        count_a = scheduler._streak_local_backfill.value(('B', 'A'))
         assert count_a >= 1, (
             f'Expected counter bumped for (B, A); got {count_a}'
         )
-        count_c = scheduler._local_backfill_unresolved_counts.get(('B', 'C'), 0)
+        count_c = scheduler._streak_local_backfill.value(('B', 'C'))
         assert count_c == 0, (
             f'Expected counter 0 for resolved (B, C); got {count_c}'
         )
@@ -11814,7 +11811,7 @@ class TestExternalDepResolverDegradedEscalation:
 
     @pytest.mark.asyncio
     async def test_hold_streak_cleared_on_escalation(self, scheduler: Scheduler):
-        """Escalation must pop _external_hold_streak / _external_hold_cause.
+        """Escalation must clear _streak_hold's count and cause.
 
         After the threshold is reached and _on_external_dep_block is awaited,
         the hold streak and cause entries for the task must be absent so that no
@@ -11826,8 +11823,8 @@ class TestExternalDepResolverDegradedEscalation:
 
         # Pre-populate a hold streak to make the assertion meaningful.
         task_id = str(task['id'])
-        scheduler._external_hold_streak[task_id] = 5
-        scheduler._external_hold_cause[task_id] = 'resolver_degraded'
+        for _ in range(5):
+            scheduler._streak_hold.touch(task_id, cause='resolver_degraded')
 
         # Drive to threshold → escalation fires.
         threshold = scheduler.config.max_external_dep_unresolved_cycles
@@ -11839,13 +11836,13 @@ class TestExternalDepResolverDegradedEscalation:
             )
 
         callback.assert_called_once()
-        assert task_id not in scheduler._external_hold_streak, (
-            f'_external_hold_streak must be cleared after escalation; '
-            f'got {scheduler._external_hold_streak!r}'
+        assert scheduler._streak_hold.value(task_id) == 0, (
+            f'_streak_hold must be cleared after escalation; '
+            f'got {scheduler._streak_hold.tracked()!r}'
         )
-        assert task_id not in scheduler._external_hold_cause, (
-            f'_external_hold_cause must be cleared after escalation; '
-            f'got {scheduler._external_hold_cause!r}'
+        assert scheduler._streak_hold.cause(task_id) is None, (
+            f'_streak_hold cause must be cleared after escalation; '
+            f'got {scheduler._streak_hold.cause(task_id)!r}'
         )
 
     @pytest.mark.asyncio
@@ -12543,9 +12540,8 @@ class TestDrainBuriedOwnerRestoredEvents:
 
 class TestStreakRegistryMigration:
     """Scheduler's five hand-rolled consecutive-tick counters are backed by
-    StreakCounter/StreakRegistry (orchestrator.streaks), aliased so every
-    existing test that reads/writes the legacy dict/set attributes directly
-    keeps working unchanged (parity-preserving migration, task 2124).
+    StreakCounter/StreakRegistry (orchestrator.streaks) and swept by one
+    registry GC (task 2124).
     """
 
     def _make_scheduler(self) -> tuple['Scheduler', list]:
@@ -12559,39 +12555,6 @@ class TestStreakRegistryMigration:
         scheduler = Scheduler(config, time_source=fake_clock)
         scheduler.finish_startup()
         return scheduler, t
-
-    def test_legacy_attrs_alias_counter_containers(self):
-        """Each legacy attribute IS (identity) its StreakCounter's backing
-        container, so old inline code and new counter-method call sites
-        mutate — and observe — the exact same object.
-        """
-        scheduler, _t = self._make_scheduler()
-
-        assert isinstance(scheduler._streak_registry, StreakRegistry), (
-            'Scheduler must construct a StreakRegistry at _streak_registry'
-        )
-
-        assert scheduler._external_unresolved_counts is (
-            scheduler._streak_external_unresolved.counts
-        ), '_external_unresolved_counts must alias _streak_external_unresolved.counts'
-        assert scheduler._local_backfill_unresolved_counts is (
-            scheduler._streak_local_backfill.counts
-        ), '_local_backfill_unresolved_counts must alias _streak_local_backfill.counts'
-        assert scheduler._external_hold_streak is scheduler._streak_hold.counts, (
-            '_external_hold_streak must alias _streak_hold.counts'
-        )
-        assert scheduler._external_hold_cause is scheduler._streak_hold.causes, (
-            '_external_hold_cause must alias _streak_hold.causes'
-        )
-        assert scheduler._external_resolver_degraded_counts is (
-            scheduler._streak_resolver_degraded.counts
-        ), (
-            '_external_resolver_degraded_counts must alias '
-            '_streak_resolver_degraded.counts'
-        )
-        assert scheduler._starvation_escalated is scheduler._streak_starvation.escalated, (
-            '_starvation_escalated must alias _streak_starvation.escalated'
-        )
 
     @pytest.mark.asyncio
     async def test_terminal_before_threshold_leaves_zero_entries_in_any_registered_counter(
@@ -12628,12 +12591,11 @@ class TestStreakRegistryMigration:
         scheduler._streak_registry.register('probe', probe)
 
         # Seed the five real counters sub-threshold for task 'T'.
-        scheduler._external_unresolved_counts[('T', 'proj:1')] = 1
-        scheduler._local_backfill_unresolved_counts[('T', '2')] = 1
-        scheduler._external_hold_streak['T'] = 1
-        scheduler._external_hold_cause['T'] = 'deps_live'
-        scheduler._external_resolver_degraded_counts['T'] = 1
-        scheduler._starvation_escalated.add('T')
+        scheduler._streak_external_unresolved.bump(('T', 'proj:1'))
+        scheduler._streak_local_backfill.bump(('T', '2'))
+        scheduler._streak_hold.touch('T', cause='deps_live')
+        scheduler._streak_resolver_degraded.bump('T')
+        scheduler._streak_starvation.mark_escalated('T')
 
         # Spine entry so 'T' enters _all_tracked -> _stale_ids once terminal.
         scheduler._skip_count['T'] = 0
@@ -12646,23 +12608,10 @@ class TestStreakRegistryMigration:
 
         await scheduler.acquire_next()
 
-        for name, (counter, _on_gc) in scheduler._streak_registry._counters.items():
-            assert not counter.counts, (
-                f'counter {name!r} must have no counts entries after GC; '
-                f'got {counter.counts!r}'
-            )
-            assert not counter.causes, (
-                f'counter {name!r} must have no causes entries after GC; '
-                f'got {counter.causes!r}'
-            )
-            assert not counter.first_seen, (
-                f'counter {name!r} must have no first_seen entries after GC; '
-                f'got {counter.first_seen!r}'
-            )
-            assert not counter.escalated, (
-                f'counter {name!r} must have no escalated entries after GC; '
-                f'got {counter.escalated!r}'
-            )
+        tracked = scheduler._streak_registry.tracked()
+        assert all(not keys for keys in tracked.values()), (
+            f'every registered counter must be empty after GC; got {tracked!r}'
+        )
 
 
 # ---------------------------------------------------------------------------
