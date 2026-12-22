@@ -14288,7 +14288,7 @@ class Harness:
                         timeout_secs=self.config.info_l0_router_ticket_timeout_secs,
                         exit_kind=ExitKind.RESTART,
                     )
-            sweep.close()
+            await sweep.close()
         except Exception:
             logger.exception('info-l0-router: the startup amnesty pass failed')
 
@@ -15765,7 +15765,7 @@ class Harness:
             )
             promoted += 1
 
-        router.close()
+        await router.close()
         if promoted:
             logger.warning(
                 'Orphan L0 reaper: promoted %d escalation(s) to L1', promoted,

@@ -21648,7 +21648,7 @@ class TaskWorkflow:
         for esc in queue.get_by_task(self.task_id, status='pending', level=0):
             if router_owns(esc, enabled=True):
                 await sweep.route(esc, exit_kind=exit_kind)
-        sweep.close()
+        await sweep.close()
 
     def _router_ports(self, queue: EscalationQueue) -> RouterPorts:
         """The I/O the info-L0 router may touch from this workflow."""
