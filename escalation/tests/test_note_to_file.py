@@ -17,6 +17,7 @@ from fastmcp import FastMCP
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
 from escalation.archive import archive_dir_for_date
+from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
@@ -401,7 +402,7 @@ def _note_draft(*, severity: str = 'info') -> EscalationDraft:
         subject=TaskSubject('5751'),
         agent_role='implementer',
         severity=severity,
-        category='design_concern',
+        category=EscalationCategory.DESIGN_CONCERN,
         summary='deviated from step-4: kept the helper private',
         note_to_file=True,
     )

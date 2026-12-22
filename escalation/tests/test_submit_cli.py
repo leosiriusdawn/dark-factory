@@ -27,11 +27,11 @@ class TestSubmitCli:
         Verifies:
         - return code is 0
         - exactly one pending escalation exists in the queue
-        - level == 2 (CLI stamps L2 directly since it bypasses the server)
+        - level == 2 (the filer's born-at-L2 rule for a sentinel role)
         - task_id, severity, category, summary, detail are passed through
         - status == 'pending'
         - agent_role starts with 'orchestrator-' (default sentinel role)
-        - severity is NOT downgraded (CLI bypasses server downgrade logic)
+        - severity is NOT downgraded (the role is a sentinel role)
         """
         rc = submit.main([
             'submit',
@@ -104,10 +104,10 @@ class TestSubmitCli:
     def test_submit_rejects_non_sentinel_agent_role(self, tmp_path: Path, capsys):
         """Non-sentinel --agent-role is rejected before any disk write.
 
-        The CLI stamps level=2 directly, bypassing server.py's _chokepoint_or_submit
-        downgrade gate.  A non-sentinel role (not harness-* or orchestrator-*) would
-        produce a born-at-L2 record that violates the sentinel-namespace invariant, so
-        submit.py rejects it via parser.error() (exit code 2) before any disk write.
+        The filer would downgrade a non-sentinel role's critical/urgent severity to
+        a blocking L1, defeating the CLI's one purpose, so submit.py rejects a role
+        that is not harness-* or orchestrator-* via parser.error() (exit code 2)
+        before any disk write.
         """
         with pytest.raises(SystemExit) as exc:
             submit.main([

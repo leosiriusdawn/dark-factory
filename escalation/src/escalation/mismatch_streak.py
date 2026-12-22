@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from shared.storm_counter import KeyedStormCounters
 
+from escalation.categories import EscalationCategory
 from escalation.dedupe import DedupeConfig, compute_content_fingerprint
 from escalation.filing import (
     EscalationDraft,
@@ -38,7 +39,7 @@ DEFAULT_MISMATCH_STREAK_THRESHOLD = 5
 DEFAULT_MISMATCH_STREAK_WINDOW_SECONDS = 3600.0
 
 _AGENT_ROLE = 'harness-project-root-guard'
-_CATEGORY = 'infra_issue'
+_CATEGORY = EscalationCategory.INFRA_ISSUE
 _FINDING_CATEGORY = 'project_root_mismatch'
 _LOG_LABEL = 'project_root mismatch storm escape'
 _SUGGESTED_ACTION = (

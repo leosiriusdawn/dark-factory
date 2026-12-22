@@ -1257,7 +1257,7 @@ def _markup_residue_draft(record: Mapping[str, Any]) -> tuple[EscalationDraft, i
         # Derived from `level`, never asserted beside it: the two are one
         # decision (see _MARKUP_RESIDUE_SEVERITY).
         severity=_MARKUP_RESIDUE_SEVERITY if level >= 2 else 'blocking',
-        category=str(record.get('category') or 'mcp_markup_residue'),
+        category=EscalationCategory(str(record.get('category') or 'mcp_markup_residue')),
         # The subject is PREFIXED: a reader scanning summaries alone, which is
         # what the L2 watcher's notification shows, would otherwise have no way
         # to tell whose call leaked.
@@ -1712,7 +1712,7 @@ def create_server(
             return await file_storm_once(system_filer, _MARKUP_STORM_ALARM, record)
         try:
             draft, level = _markup_residue_draft(record)
-            outcome = await system_filer.file(draft, FilingPolicy.none(level=min(level, 1)))
+            outcome = await system_filer.file(draft, FilingPolicy.none(level=1 if level >= 1 else 0))
         except (ValueError, FilingFailed):
             log_unpreserved_residue(
                 logger, record,
@@ -1907,7 +1907,7 @@ def create_server(
                 # A report about lost framing is a notification, not a page:
                 # 'info' keeps it off the born-at-L2 human-direct route.
                 severity='info',
-                category='infra_issue',
+                category=EscalationCategory.INFRA_ISSUE,
                 summary=(
                     f"L2 amendment truncation storm: {storm['count']} truncations "
                     f"in {storm['window_seconds']}s "
@@ -1985,7 +1985,7 @@ def create_server(
                 # A report about matching precision is a notification, not a
                 # page: 'info' keeps it off the born-at-L2 human-direct route.
                 severity='info',
-                category='infra_issue',
+                category=EscalationCategory.INFRA_ISSUE,
                 # Leading tokens FIXED so a fleet-wide burst folds under one
                 # dedupe parent; the varying parts come after.
                 summary=(
@@ -3593,7 +3593,7 @@ def create_server(
                 subject=subject_for(ctx.task_id),
                 agent_role=framing.agent_role,
                 severity=_explicit_or_derived(ctx) or 'blocking',
-                category=framing.category,
+                category=EscalationCategory(framing.category),
                 summary=framing.summary,
                 detail=framing.evidence,
                 members=tuple(ctx.joining),
@@ -5283,7 +5283,7 @@ def create_server(
             subject=subject_for(task_id),
             agent_role='escalation-server',
             severity='blocking',
-            category='merge_cancelled_by_operator',
+            category=EscalationCategory.MERGE_CANCELLED_BY_OPERATOR,
             summary=(
                 f'Merge request {request_id} for task {task_id} cancelled by an '
                 'operator (merge_cancel); no workflow awaited it and the branch '
