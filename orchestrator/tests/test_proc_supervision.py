@@ -1289,7 +1289,8 @@ class TestInProcessFilingGoesThroughTheDoor:
         [esc] = read_escalations(tmp_queue_dir, 'task-door-3', status='pending')
         assert esc.level == 1
         assert esc.severity == 'blocking'
-        assert esc.summary.endswith('[downgraded:critical]')
+        assert esc.summary == 'an agent-role spec asking for a page'
+        assert esc.original_severity == 'critical'
         filed = [r.getMessage() for r in caplog.records if 'filed L' in r.getMessage()]
         assert filed == [f'proc_supervision: filed L1 infra_issue escalation {esc.id} for task task-door-3']
 

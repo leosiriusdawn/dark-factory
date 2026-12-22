@@ -163,7 +163,7 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, TypeGuard, TypeVar
 
 from shared import escalation_layout
 
@@ -402,7 +402,7 @@ class EvidenceEntry(TypedDict):
 
     Each entry records what was measured, when, and against which ref — NOT a
     causal diagnosis.  Filers put observations here (and in summary/detail) and
-    keep any causal claim on a clearly-marked `Hypothesis:` line, so a reviewer
+    put any causal claim in the record's ``hypothesis`` field, so a reviewer
     never reads an unverified guess as fact (survey §1.7 precedent: a
     "last-green" rewind recommendation named a commit that ALSO failed).
 
@@ -604,6 +604,13 @@ class ResolveAction(StrEnum):
     CLOSE_ONLY = 'close_only'
 
 
+class FilingSite(StrEnum):
+    """The filing site a reader discriminates a record on, declared by its filer (S2 PRD C4)."""
+
+    SCOPE_DIVERGENCE = 'scope_divergence'
+    DONE_STEP_COMMIT_ORPHAN = 'done_step_commit_orphan'
+
+
 _E = TypeVar('_E', bound=StrEnum)
 
 
@@ -681,6 +688,16 @@ def parse_severity(raw: object, *, record_id: str | None = None) -> Severity:
 def parse_action(raw: object, *, record_id: str | None = None) -> ResolveAction:
     """*raw* as a ResolveAction member, else UnknownEscalationValue."""
     return _parse(ResolveAction, 'resolution_action', raw, record_id)
+
+
+def parse_filing_site(raw: object, *, record_id: str | None = None) -> FilingSite:
+    """*raw* as a FilingSite member, else UnknownEscalationValue."""
+    return _parse(FilingSite, 'filing_site', raw, record_id)
+
+
+def parse_original_severity(raw: object, *, record_id: str | None = None) -> Severity:
+    """*raw* as a Severity member, else UnknownEscalationValue naming original_severity."""
+    return _parse(Severity, 'original_severity', raw, record_id)
 
 
 # Severities that cause an escalation to be created directly at L2,
@@ -1420,6 +1437,18 @@ class Escalation:
     # escalation/src/escalation/ruling_target.py::ruling_target. Zero migration
     # via the from_dict filter.
     target_task_id: str | None = None
+    # Filer-declared facts (S2 PRD C4). Zero migration via the from_dict filter.
+    # The site a reader discriminates on; written at filing, and by
+    # sweep.py::backfill_record_facts for legacy done-step records.
+    filing_site: FilingSite | None = None
+    # A stable id for this failure, declared by the filer; the default infra
+    # fold key and failure_identity read it.
+    failure_signature: str | None = None
+    # The severity requested when the filing door downgraded it (a Severity
+    # member at runtime); written by filing.py::EscalationFiler.
+    original_severity: str | None = None
+    # The filer's causal diagnosis, kept apart from the observations.
+    hypothesis: str | None = None
 
     def __post_init__(self) -> None:
         # The closed fields are parsed here, so a record holding a value
@@ -1429,6 +1458,10 @@ class Escalation:
         self.severity = parse_severity(self.severity, record_id=self.id)
         if self.resolution_action is not None:
             self.resolution_action = parse_action(self.resolution_action, record_id=self.id)
+        if self.filing_site is not None:
+            self.filing_site = parse_filing_site(self.filing_site, record_id=self.id)
+        if self.original_severity is not None:
+            self.original_severity = parse_original_severity(self.original_severity, record_id=self.id)
         # An unregistered category rehydrates verbatim (task 5257): registration
         # is enforced at queue submit, never on rehydration.
         with contextlib.suppress(ValueError):
@@ -1494,23 +1527,74 @@ def _shape_error(field: str, value: object, expected: str, record_id: str) -> Un
     return UnknownEscalationValue(field, value, (), record_id, expected=expected)
 
 
-def check_evidence(evidence: object, record_id: str) -> None:
-    """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
-    if not isinstance(evidence, list):
+def _first_non_str_key(entry: dict[Any, Any]) -> str | None:
+    return next((key for key in _EVIDENCE_KEYS if not isinstance(entry.get(key), str)), None)
+
+
+def _is_evidence_entry(entry: dict[Any, Any]) -> TypeGuard[EvidenceEntry]:
+    return _first_non_str_key(entry) is None
+
+
+def parse_evidence(raw: object, *, record_id: str) -> list[EvidenceEntry]:
+    """*raw* narrowed to a list of EvidenceEntry, else UnknownEscalationValue naming its first fault.
+
+    Each entry is kept as given, extra keys included.
+    """
+    if not isinstance(raw, list):
         raise _shape_error(
-            'evidence', evidence, 'a list of dicts with str observation, measured_at and ref',
+            'evidence', raw, 'a list of dicts with str observation, measured_at and ref',
             record_id,
         )
-    for index, entry in enumerate(evidence):
+    entries: list[EvidenceEntry] = []
+    for index, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise _shape_error(
                 f'evidence[{index}]', entry,
                 'a dict with str observation, measured_at and ref', record_id,
             )
-        for key in _EVIDENCE_KEYS:
-            value = entry.get(key, ABSENT)
-            if not isinstance(value, str):
-                raise _shape_error(f'evidence[{index}].{key}', value, 'a str', record_id)
+        if not _is_evidence_entry(entry):
+            key = _first_non_str_key(entry)
+            raise _shape_error(f'evidence[{index}].{key}', entry.get(key, ABSENT), 'a str', record_id)
+        entries.append(entry)
+    return entries
+
+
+def check_evidence(evidence: object, record_id: str) -> None:
+    """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
+    parse_evidence(evidence, record_id=record_id)
+
+
+class DeclaresFailureIdentity(Protocol):
+    """What declared_failure_identity reads: an Escalation, or a filing draft."""
+
+    @property
+    def failure_signature(self) -> str | None: ...
+
+    @property
+    def dedupe_fingerprint(self) -> str | None: ...
+
+
+def declared_failure_identity(esc: DeclaresFailureIdentity) -> str | None:
+    """The failure identity *esc*'s filer declared: its failure_signature, else its
+    dedupe_fingerprint, else None. An empty string counts as undeclared."""
+    return esc.failure_signature or esc.dedupe_fingerprint or None
+
+
+_LEGACY_IDENTITY_SUMMARY_CHARS = 120
+
+
+def failure_identity(esc: Escalation) -> str:
+    """*esc*'s declared failure identity, else ``category:normalised-summary``.
+
+    The legacy form is orchestrator/src/orchestrator/harness.py::Harness._reblock_signature's
+    rule: the summary whitespace-collapsed and lowercased, cut at 120 characters,
+    with the category not counted.
+    """
+    declared = declared_failure_identity(esc)
+    if declared is not None:
+        return declared
+    normalised = ' '.join((esc.summary or '').split()).lower()
+    return f'{esc.category}:{normalised[:_LEGACY_IDENTITY_SUMMARY_CHARS]}'
 
 
 EVAL_LANE_CONTAINMENT_RESOLVER = 'escalation-eval-lane-containment'

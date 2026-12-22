@@ -39,6 +39,7 @@ from escalation.models import (
     EscalationStatus,
     EvidenceEntry,
     EwaRateTripFacts,
+    FilingSite,
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
@@ -50,9 +51,14 @@ from escalation.models import (
     TrainState,
     UnknownEscalationValue,
     VerifyFailure,
+    declared_failure_identity,
+    failure_identity,
     max_severity,
     normalised_severity,
     parse_action,
+    parse_evidence,
+    parse_filing_site,
+    parse_original_severity,
     parse_severity,
     parse_status,
 )
@@ -127,6 +133,8 @@ _PARSERS = [
     pytest.param(parse_status, EscalationStatus, 'status', id='status'),
     pytest.param(parse_severity, Severity, 'severity', id='severity'),
     pytest.param(parse_action, ResolveAction, 'resolution_action', id='resolution_action'),
+    pytest.param(parse_filing_site, FilingSite, 'filing_site', id='filing_site'),
+    pytest.param(parse_original_severity, Severity, 'original_severity', id='original_severity'),
 ]
 
 _ILLEGAL_RAW: list[object] = ['resolvd', '', None, 'Pending', ' info ', ['pending']]
@@ -3082,3 +3090,145 @@ class TestCheckEvidencePublic:
         from escalation.models import check_evidence
 
         check_evidence([{'observation': 'o', 'measured_at': 'm', 'ref': 'r'}], 'esc-1-1')
+
+
+_FACT_FIELDS: tuple[str, ...] = ('filing_site', 'failure_signature', 'original_severity', 'hypothesis')
+
+
+class TestFilingSiteVocabulary:
+    """FilingSite: the closed set of filing sites a reader discriminates on (S2 PRD C4)."""
+
+    def test_members(self):
+        assert issubclass(FilingSite, StrEnum)
+        assert {s.name: s.value for s in FilingSite} == {
+            'SCOPE_DIVERGENCE': 'scope_divergence',
+            'DONE_STEP_COMMIT_ORPHAN': 'done_step_commit_orphan',
+        }
+
+
+class TestFilerDeclaredFactFields:
+    """filing_site, failure_signature, original_severity and hypothesis on the record (C4)."""
+
+    def test_a_minimal_record_declares_none_of_them(self):
+        record = _record()
+        for name in _FACT_FIELDS:
+            assert getattr(record, name) is None, name
+
+    def test_legacy_json_without_the_keys_rehydrates_to_none(self):
+        payload = _record().to_dict()
+        for name in _FACT_FIELDS:
+            del payload[name]
+        record = Escalation.from_json(json.dumps(payload))
+        for name in _FACT_FIELDS:
+            assert getattr(record, name) is None, name
+
+    def test_all_four_round_trip(self):
+        record = _record(
+            filing_site='done_step_commit_orphan', failure_signature='sig-1',
+            original_severity='critical', hypothesis='H: stale lock',
+        )
+        again = Escalation.from_json(record.to_json())
+        assert again.filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert again.failure_signature == 'sig-1'
+        assert again.original_severity is Severity.CRITICAL
+        assert again.hypothesis == 'H: stale lock'
+        on_disk = json.loads(record.to_json())
+        assert on_disk['filing_site'] == 'done_step_commit_orphan'
+        assert on_disk['original_severity'] == 'critical'
+
+    def test_closed_fields_become_their_members(self):
+        record = _record(filing_site='scope_divergence', original_severity='urgent')
+        assert record.filing_site is FilingSite.SCOPE_DIVERGENCE
+        assert record.original_severity is Severity.URGENT
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw', 'enum'),
+        [('filing_site', 'nope', FilingSite), ('original_severity', 'severe', Severity)],
+    )
+    def test_an_unknown_value_names_its_field(self, field_name, raw, enum):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(**{field_name: raw})
+        assert info.value.field == field_name
+        assert info.value.value == raw
+        assert info.value.legal == tuple(m.value for m in enum)
+        assert info.value.record_id == 'esc-9687-1'
+
+
+class TestDeclaredFailureIdentity:
+    """declared_failure_identity: the failure identity a filer declared, if any."""
+
+    def test_the_signature_when_set(self):
+        assert declared_failure_identity(_record(failure_signature='sig-1')) == 'sig-1'
+
+    def test_the_signature_outranks_the_fingerprint(self):
+        record = _record(failure_signature='sig-1', dedupe_fingerprint='fp-1')
+        assert declared_failure_identity(record) == 'sig-1'
+
+    def test_falls_back_to_the_fingerprint(self):
+        assert declared_failure_identity(_record(dedupe_fingerprint='fp-1')) == 'fp-1'
+
+    @pytest.mark.parametrize(
+        ('signature', 'fingerprint'), [(None, None), ('', ''), ('', None), (None, '')],
+    )
+    def test_none_when_neither_is_declared(self, signature, fingerprint):
+        record = _record(failure_signature=signature, dedupe_fingerprint=fingerprint)
+        assert declared_failure_identity(record) is None
+
+    def test_a_filing_draft_is_accepted(self):
+        from escalation.filing import EscalationDraft, TaskSubject
+
+        draft = EscalationDraft(
+            subject=TaskSubject('9724'), agent_role='implementer', severity='blocking',
+            category=EscalationCategory.INFRA_ISSUE, summary='s', failure_signature='sig-d',
+            dedupe_fingerprint='fp-d',
+        )
+        assert declared_failure_identity(draft) == 'sig-d'
+
+
+class TestFailureIdentity:
+    """failure_identity: the declared identity, else Harness._reblock_signature's legacy form."""
+
+    def test_the_declared_identity_when_there_is_one(self):
+        record = _record(failure_signature='sig-1', summary='anything at all')
+        assert failure_identity(record) == 'sig-1'
+        assert failure_identity(_record(dedupe_fingerprint='fp-1')) == 'fp-1'
+
+    def test_spacing_and_case_do_not_change_the_legacy_identity(self):
+        a = _record(category='infra_issue', summary='Merge  lost\n the LINK')
+        b = _record(category='infra_issue', summary='merge lost the link')
+        assert failure_identity(a) == failure_identity(b) == 'infra_issue:merge lost the link'
+
+    def test_the_category_separates_legacy_identities(self):
+        a = _record(category='infra_issue', summary='merge lost the link')
+        b = _record(category='design_concern', summary='merge lost the link')
+        assert failure_identity(a) != failure_identity(b)
+        assert failure_identity(b) == 'design_concern:merge lost the link'
+
+    def test_the_normalised_summary_is_cut_at_120_chars(self):
+        summary = 'x' * 130
+        identity = failure_identity(_record(category='infra_issue', summary=summary))
+        assert identity == 'infra_issue:' + 'x' * 120
+
+    def test_an_empty_summary_is_still_an_identity(self):
+        assert failure_identity(_record(category='infra_issue', summary='')) == 'infra_issue:'
+
+
+class TestParseEvidence:
+    """parse_evidence: check_evidence's validate-and-narrow sibling for the filing boundary."""
+
+    def test_well_formed_entries_come_back_with_extra_keys(self):
+        raw = [_entry(), _entry(ref='rerun#2', rerun_count=3)]
+        assert parse_evidence(raw, record_id='9724') == raw
+
+    def test_an_entry_missing_ref_is_refused(self):
+        partial = _entry()
+        del partial['ref']
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_evidence([partial], record_id='9724')
+        assert info.value.field == 'evidence[0].ref'
+        assert info.value.record_id == '9724'
+
+    def test_a_non_list_is_refused(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_evidence({'observation': 'x'}, record_id='9724')
+        assert info.value.field == 'evidence'

@@ -296,14 +296,21 @@ def gate_backlog_fingerprint_key(esc: Escalation) -> str | None:
     )
 
 
-def _default_summary_key(esc: Escalation) -> tuple[str, ...]:
-    """Default key fn: wraps summary_dedupe_key for the key_fn=None path.
+def _default_fold_key(esc: Escalation) -> str | tuple[str, ...]:
+    """Default key fn for the key_fn=None path: a declared failure_signature, else the summary prefix.
 
-    This wrapper is resolved at the find_dedupe_parent use-site (not stored as
+    A record declaring a (non-empty) ``failure_signature`` keys on that str;
+    any other record keys on ``summary_dedupe_key(esc.summary)``, a tuple.  A
+    str never equals a tuple, so a signed record folds only with another record
+    declaring the same signature, and unsigned records fold exactly as they did
+    before signatures existed (S2 PRD C4).
+
+    This function is resolved at the find_dedupe_parent use-site (not stored as
     a dataclass default) to avoid the descriptor-binding gotcha with bare
-    function defaults on dataclass fields.  The result is identical to calling
-    summary_dedupe_key(esc.summary) directly.
+    function defaults on dataclass fields.
     """
+    if esc.failure_signature:
+        return esc.failure_signature
     return summary_dedupe_key(esc.summary)
 
 
@@ -315,7 +322,8 @@ class DedupeConfig:
     - enabled         : True  — dedupe is on by default.
     - window_secs     : 600.0 — 10-minute look-back window.
     - categories      : ('infra_issue',) — only fold infra noise.
-    - key_fn          : None  — use summary_dedupe_key (default, infra path).
+    - key_fn          : None  — use _default_fold_key (default, infra path):
+                        a declared failure_signature, else summary_dedupe_key.
 
     The ``infra_dedupe_*`` field names are historical; the config is
     general-purpose.  Use ``DedupeConfig.for_recon()`` for the recon
@@ -324,16 +332,17 @@ class DedupeConfig:
     (see ``for_gate_backlog``'s docstring for why).
 
     ``key_fn`` is resolved at the ``find_dedupe_parent`` use-site: None maps
-    to ``_default_summary_key`` (wrapping ``summary_dedupe_key``).  Storing
-    None rather than the function directly avoids the dataclass
-    descriptor-binding gotcha and keeps the default path byte-identical to
-    the pre-A7a implementation.
+    to ``_default_fold_key`` (a declared failure_signature, else
+    ``summary_dedupe_key``).  Storing None rather than the function directly
+    avoids the dataclass descriptor-binding gotcha, and the default path for a
+    record without a failure_signature stays byte-identical to the pre-A7a
+    implementation.
     """
 
     infra_dedupe_enabled: bool = True
     infra_dedupe_window_secs: float = 600.0
     infra_dedupe_categories: tuple[str, ...] = ('infra_issue',)
-    key_fn: KeyFn | None = None  # None => _default_summary_key (summary prefix key)
+    key_fn: KeyFn | None = None  # None => _default_fold_key (failure_signature, else summary prefix key)
 
     @classmethod
     def for_content_fingerprint(cls, category: str) -> DedupeConfig:
@@ -476,8 +485,8 @@ def find_dedupe_parent(
       steward, L1 → escalation-watcher-auto, L2 → human), so folding an L1
       into an L0 parent would hand the record to the wrong consumer.
     - ``key_fn(parent) == key_fn(candidate)`` where key_fn is resolved from
-      ``config.key_fn`` (None → ``_default_summary_key`` wrapping
-      ``summary_dedupe_key``).
+      ``config.key_fn`` (None → ``_default_fold_key``: a declared
+      ``failure_signature``, else ``summary_dedupe_key``).
     - Age filter: ``(now - parsed(parent.timestamp)) <= window_secs``, UNLESS
       ``config.infra_dedupe_window_secs`` is ``float('inf')`` (unbounded) in
       which case the age filter is skipped entirely.  Parent timestamps are
@@ -504,8 +513,8 @@ def find_dedupe_parent(
     # raises OverflowError.
     window = None if unbounded else timedelta(seconds=config.infra_dedupe_window_secs)
 
-    # Resolve the key function: None sentinel -> default summary-prefix key.
-    _key_fn: KeyFn = config.key_fn if config.key_fn is not None else _default_summary_key
+    # Resolve the key function: None sentinel -> default fold key.
+    _key_fn: KeyFn = config.key_fn if config.key_fn is not None else _default_fold_key
 
     candidate_key = _key_fn(candidate)
     # Falsy key (None fingerprint, empty tuple, empty string) — never match to

@@ -148,17 +148,19 @@ _AGENT_FILING_CATEGORIES = (
 # common arguments. It ends inside the Args list, so each tool continues that
 # list with its own arguments.
 _FILING_CONTRACT = f"""\
-State observations as fact. In summary, detail and each evidence observation record only what you measured; put any cause on its own line prefixed 'Hypothesis:'. Never recommend a destructive intervention (a ref move, a rewind) on a single observation: re-run or re-measure first.
+State observations as fact. In summary, detail and each evidence observation record only what you measured; put any cause in hypothesis. Never recommend a destructive intervention (a ref move, a rewind) on a single observation: re-run or re-measure first.
 
 Args:
 - task_id: the task the filing is about. agent_role: your role.
 - category: {', '.join(_AGENT_FILING_CATEGORIES)}. Any registered escalation category is accepted; an unregistered one is refused, naming the closest.
 - summary: one line. detail: the full context. suggested_action: what you propose (optional).
 - worktree, workflow_state: your worktree path and the workflow's state (optional).
-- evidence: optional raw observations, each {{observation, measured_at, ref}}: a HEAD sha, a rerun result, a raw exit code. Stored verbatim.
+- evidence: optional raw observations, each {{observation, measured_at, ref}}: a HEAD sha, a rerun result, a raw exit code. A malformed entry is refused.
+- hypothesis: your causal diagnosis, kept apart from the observations (optional).
+- failure_signature: a stable id for this failure (optional); same-signature filings fold where the category folds.
 - terminal_state_is_the_bug: True when the filing stands although its task is already terminal; it then skips the auto-resolve that closes such a filing.
 - project_root: optional; when given it must name the project root this store serves, else an error and nothing is filed.
-- severity: one of {', '.join(sorted(KNOWN_SEVERITIES))}; an unknown value is refused. {' and '.join(sorted(BORN_AT_L2_SEVERITIES))} go straight to a human at L2 and are reserved for harness sentinels (agent_role starting with {' or '.join(HARNESS_SENTINEL_ROLE_PREFIXES)}): any other role's filing at either is downgraded to 'blocking'.
+- severity: one of {', '.join(sorted(KNOWN_SEVERITIES))}; an unknown value is refused. {' and '.join(sorted(BORN_AT_L2_SEVERITIES))} go straight to a human at L2 and are reserved for harness sentinels (agent_role starting with {' or '.join(HARNESS_SENTINEL_ROLE_PREFIXES)}): any other role's filing at either is downgraded to 'blocking', the request kept as original_severity.
 """
 
 ESCALATE_BLOCKER_DESCRIPTION = f"""\

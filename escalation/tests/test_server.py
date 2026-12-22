@@ -34,7 +34,7 @@ from shared.merge_state import MergeReason
 from escalation import server as escalation_server
 from escalation.amendments import MAX_AMENDMENTS
 from escalation.canonical import canonical_root_cause
-from escalation.dedupe import DedupeConfig, summary_dedupe_key
+from escalation.dedupe import DedupeConfig
 from escalation.grant_delivery import GrantDelivery
 from escalation.merge_status_answer import hint_for
 from escalation.models import Escalation, Sentinel
@@ -1801,13 +1801,13 @@ class TestChokepointSeverityDowngrade:
     (A) AGENT-ROLE DOWNGRADE — agent_role='implementer', severity in critical/urgent:
         - result['status'] == 'queued'
         - on-disk record: severity=='blocking', level==0
-        - summary has '[downgraded:critical]' / '[downgraded:urgent]' appended as suffix
-          (appended so summary_dedupe_key's first-three-token slice is preserved)
+        - original_severity records the requested 'critical' / 'urgent'; the
+          summary is kept as written
         - a WARNING is emitted on logger 'escalation.filing'
 
     (B) SENTINEL EXEMPTION — harness-/orchestrator- prefixed roles keep born-at-L2:
         - on-disk record: severity unchanged, level==2
-        - summary NOT modified (no marker appended)
+        - summary kept as written, no original_severity
         - NO WARNING logged
     """
 
@@ -1864,15 +1864,10 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_blocker_agent_role_downgrade_summary_suffixed(
+    async def test_blocker_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_blocker agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_blocker agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} summary'
@@ -1888,15 +1883,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
-        )
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(original_summary), (
-            f"severity={severity!r}: dedupe key must be preserved after appending marker"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     @pytest.mark.asyncio
@@ -1959,15 +1950,10 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_info_agent_role_downgrade_summary_suffixed(
+    async def test_info_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_info agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_info agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} info summary'
@@ -1983,12 +1969,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     # --- (B) Sentinel exemption (harness- and orchestrator- prefixes) ---
@@ -2031,10 +2016,10 @@ class TestChokepointSeverityDowngrade:
         'harness-stranded-blocked-reaper',
         'orchestrator-watcher-supervisor',
     ])
-    async def test_sentinel_role_summary_not_prefixed(
+    async def test_sentinel_role_summary_and_severity_kept(
         self, tmp_path: Path, sentinel_role: str,
     ):
-        """Sentinel roles are exempt: summary is NOT prefixed with '[downgraded:...]'."""
+        """Sentinel roles are exempt: the summary as written, no original_severity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = 'sentinel critical escalation'
@@ -2050,8 +2035,8 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        assert not esc.summary.startswith('[downgraded:'), (
-            f"sentinel_role={sentinel_role!r}: summary must NOT be prefixed, got: {esc.summary!r}"
+        assert esc.original_severity is None, (
+            f"sentinel_role={sentinel_role!r}: no downgrade, so no original_severity; got: {esc.original_severity!r}"
         )
         assert esc.summary == original_summary, (
             f"sentinel_role={sentinel_role!r}: summary must be unchanged, got: {esc.summary!r}"
@@ -5885,22 +5870,19 @@ class TestGetMergeQueue:
 
 
 class TestDowngradeDedupeCorrectness:
-    """Downgraded marker must not corrupt the summary_dedupe_key.
+    """A downgrade must not change the summary_dedupe_key.
 
-    summary_dedupe_key() keys on the FIRST three whitespace tokens.  When the
-    marker was PREPENDED ('[downgraded:critical] {summary}'), every token
-    shifted: downgraded criticals never matched equivalent normally-filed
-    'blocking' parents (defeating dedupe), and unrelated criticals whose first
-    two words matched could false-merge on the constant leading token.
+    summary_dedupe_key() keys on the FIRST three whitespace tokens.  A
+    downgrade records the requested severity in original_severity and keeps
+    the summary as written (S2 PRD C4), so a downgraded filing keys exactly as
+    the same summary filed at 'blocking':
 
-    The fix (step-6) APPENDS the marker so the leading tokens are unchanged.
-    All four tests below fail on current (prepend) code and pass once the
-    marker is appended:
-
-    (1) PRISTINE KEY — key(esc.summary) == key(original)
+    (1) PRISTINE KEY — the summary as written, the request in original_severity
     (2) FOLDS INTO BLOCKING PARENT — downgraded critical matches blocking parent
     (3) TWO AGENT-CRITICALS DEDUPE — second downgraded critical folds into first
     (4) DISTINCT SUMMARIES DO NOT MERGE — different 3rd token keeps them separate
+    (5) SHORT SUMMARIES FOLD — boundary row 12: a summary of fewer than three
+        tokens folds into an identical earlier blocking filing
     """
 
     # IMPORTANT: DedupeConfig() folds only category='infra_issue' (default
@@ -5913,14 +5895,11 @@ class TestDowngradeDedupeCorrectness:
 
     @pytest.mark.asyncio
     async def test_pristine_key_equals_original_summary_key(self, tmp_path: Path):
-        """(1) PRISTINE KEY — downgraded record key == original summary key.
+        """(1) PRISTINE KEY — the downgraded record keeps the summary as written.
 
-        After downgrade, summary_dedupe_key(esc.summary) must equal
-        summary_dedupe_key(original_summary) so the record can fold into a
-        normally-filed 'blocking' parent with the same summary.
-
-        On current (prepend) code this FAILS because the key shifts to
-        ('downgradedcritical', first, second) instead of (first, second, third).
+        So summary_dedupe_key(esc.summary) equals the original summary's key,
+        and the record can fold into a normally-filed 'blocking' parent with
+        the same summary.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -5938,20 +5917,9 @@ class TestDowngradeDedupeCorrectness:
         assert result['status'] == 'queued', f'Expected queued, got: {result}'
         esc = queue.get(result['id'])
         assert esc is not None
-        # The marker must be present somewhere in the summary (not stripped)
-        assert '[downgraded:critical]' in esc.summary, (
-            f'Expected downgrade marker in summary, got: {esc.summary!r}'
-        )
-        # KEY INVARIANT: downgraded summary's key must equal the original key
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(S), (
-            f'summary_dedupe_key mismatch after downgrade:\n'
-            f'  downgraded key: {summary_dedupe_key(esc.summary)}\n'
-            f'  original key:   {summary_dedupe_key(S)}\n'
-            f'  esc.summary: {esc.summary!r}'
-        )
-        # The original text must appear FIRST (not after the marker)
-        assert esc.summary.startswith(S), (
-            f'Expected summary to start with original text {S!r}, got: {esc.summary!r}'
+        assert esc.summary == S, f'Expected the summary as written, got: {esc.summary!r}'
+        assert esc.original_severity == 'critical', (
+            f'Expected original_severity critical, got: {esc.original_severity!r}'
         )
 
     @pytest.mark.asyncio
@@ -5961,9 +5929,6 @@ class TestDowngradeDedupeCorrectness:
         Pre-seed a pending severity='blocking', category='infra_issue' parent
         with summary S; then file an agent critical infra_issue with the SAME
         summary S via escalate_blocker; assert result['status']=='dedup_skipped'.
-
-        On current (prepend) code this FAILS because the downgraded key
-        ('downgradedcritical', ...) never matches the parent's ('fused', ...).
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6004,10 +5969,6 @@ class TestDowngradeDedupeCorrectness:
         File two agent critical infra_issue escalations with the same summary S:
         first must be 'queued', second must be 'dedup_skipped' with parent_id
         pointing at the first.
-
-        This passes on BOTH current (prepend) and fixed (append) code because
-        both records get the same marker → same key.  It locks the invariant
-        so any future change that breaks the folding fails this test.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6047,10 +6008,6 @@ class TestDowngradeDedupeCorrectness:
           _SUMMARY_A = 'fused memory connection timeout'
           _SUMMARY_B = 'fused memory disk full'
         Both must be 'queued' — their keys differ at the 3rd token.
-
-        On current (prepend) code this FAILS because both summaries collapse
-        to ('downgradedcritical', 'fused', 'memory'), causing the second to
-        return 'dedup_skipped' instead of 'queued'.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6082,35 +6039,17 @@ class TestDowngradeDedupeCorrectness:
             'SUMMARY_A and SUMMARY_B must produce separate records'
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "<3-token summaries: appended '[downgraded:...]' marker leaks into the "
-            "dedupe key, so the downgraded record won't fold into its blocking parent. "
-            "Fix requires stripping the trailing marker inside summary_dedupe_key "
-            "(dedupe.py) before taking the 3-token slice — outside α2 scope."
-        ),
-    )
     @pytest.mark.asyncio
     @pytest.mark.parametrize('summary', ['merge', 'lost link'])
     async def test_short_summary_folds_into_blocking_parent(
         self, tmp_path: Path, summary: str,
     ):
-        """KNOWN LIMITATION: <3-token summaries don't fold into equivalently-worded parents.
+        """(5) Boundary row 12: a two-token summary folds with an identical earlier blocking filing.
 
-        summary_dedupe_key() takes the first 3 normalised tokens.  For a summary
-        with fewer than 3 real tokens (e.g. 'merge' or 'lost link'), the appended
-        '[downgraded:critical]' marker becomes a key token:
-          'merge'      → key ('merge',)                  (original)
-          'merge [downgraded:critical]' → key ('merge','downgradedcritical')  (downgraded)
-          'lost link'  → key ('lost','link')              (original)
-          'lost link [downgraded:critical]' → key ('lost','link','downgradedcritical')
-
-        These keys differ, so the downgraded record is filed as a new escalation
-        instead of folding into the existing blocking parent.
-
-        To make these tests green, strip a trailing '[downgraded:...]' inside
-        summary_dedupe_key (or use a dedicated severity field) — see dedupe.py.
+        summary_dedupe_key() takes up to the first 3 normalised tokens, so a
+        summary of fewer than three tokens keys on all of them.  The downgrade
+        leaves the summary as written, so the downgraded filing keys exactly as
+        the blocking parent does and folds into it.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6793,6 +6732,139 @@ class TestEscalateEvidenceParam:
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.evidence == [], f"Expected evidence=[], got: {esc.evidence!r}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_with_an_extra_key_is_stored_with_the_key(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+        evidence = [{**self._EVIDENCE[0], 'rerun_count': 3}]
+
+        result = await call(server, evidence=evidence, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.evidence == evidence
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_missing_ref_is_refused_and_writes_nothing(self, tmp_path: Path, call):
+        queue_dir = tmp_path / 'esc'
+        queue = EscalationQueue(queue_dir)
+        server = create_server(queue, startup_sweep=False)
+        partial = {'observation': 'exit code 134', 'measured_at': 'sha=abc123'}
+
+        result = await call(server, evidence=[partial], **_COMMON_KWARGS)
+
+        assert set(result) == {'error'}, result
+        assert 'evidence[0].ref' in result['error']
+        assert list(queue_dir.glob('esc-*.json')) == []
+
+
+class TestEscalateDeclaredFacts:
+    """escalate_info/escalate_blocker take hypothesis and failure_signature (S2 PRD C4).
+
+    The hypothesis is stored apart from the observations; a declared
+    failure_signature folds same-signature infra filings whatever their
+    summaries (boundary row 13 at the tool).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_hypothesis_is_stored_apart_from_the_summary_and_detail(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(
+            server, hypothesis='H: stale lock', detail='observed: exit 134', **_COMMON_KWARGS,
+        )
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.hypothesis == 'H: stale lock'
+        assert esc.summary == _COMMON_KWARGS['summary']
+        assert esc.detail == 'observed: exit 134'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_failure_signature_is_stored(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, failure_signature='sig-1', **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.failure_signature == 'sig-1'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_omitting_both_leaves_them_unset(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert (esc.hypothesis, esc.failure_signature) == (None, None)
+
+    async def _file_infra(self, server, summary: str, **kwargs: Any) -> dict[str, Any]:
+        return await call_blocker(
+            server, task_id='task-row13', agent_role='implementer', category='infra_issue',
+            summary=summary, **kwargs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_row13_same_signature_filings_fold_whatever_their_summaries(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='sig-x')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_a_padded_signature_folds_with_the_bare_one(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature=' sig-x ')
+
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_blank_signatures_are_absent_and_do_not_fold_together(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature=' ')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='\t')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'queued', second
+        stored = queue.get(first['id'])
+        assert stored is not None
+        assert stored.failure_signature is None
+
+    @pytest.mark.asyncio
+    async def test_row13_unsigned_filings_fold_on_the_summary_prefix_as_before(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one')
+        same_prefix = await self._file_infra(server, 'alpha beta gamma two')
+        other_prefix = await self._file_infra(server, 'alpha beta delta three')
+
+        assert first['status'] == 'queued', first
+        assert same_prefix['status'] == 'dedup_skipped', same_prefix
+        assert same_prefix['parent_id'] == first['id']
+        assert other_prefix['status'] == 'queued', other_prefix
 
 
 class TestResolveIssueEscalateModel:
@@ -7894,8 +7966,8 @@ class TestFilingClaimantIdentityStamp:
 
     @pytest.mark.asyncio
     async def test_stamp_survives_the_c4_d3_severity_downgrade(self, tmp_path: Path):
-        """A non-sentinel role's 'critical' is rewritten to 'blocking' with a
-        '[downgraded:critical]' summary suffix — and still carries the identity."""
+        """A non-sentinel role's 'critical' is rewritten to 'blocking', the request
+        kept in original_severity — and still carries the identity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(
             queue,
@@ -7908,7 +7980,7 @@ class TestFilingClaimantIdentityStamp:
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.severity == 'blocking'
-        assert '[downgraded:critical]' in esc.summary
+        assert esc.original_severity == 'critical'
         assert esc.filing_claimant_run_id == self._ID
 
     @pytest.mark.asyncio
