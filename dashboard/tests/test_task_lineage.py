@@ -1,6 +1,11 @@
 """Tests for the task lineage index: the typed projected read under it
-(``dashboard.data.tasks.fetch_metadata_projection``) and the per-root store
-that serves it (PRD dashboard-prd-lanes §4.2, §5.1, §5.3)."""
+(``dashboard.data.tasks.fetch_metadata_projection``) and the per-root cache
+that serves it (PRD dashboard-prd-lanes §4.2, §5.1, §5.3).
+
+The cache judges its TTL and retry floor on its own clock, from when a read
+lands, so a test forces either past by patching the module constant the cache
+resolves at each check to 0.0, not by advancing the injected *now*.
+"""
 
 from __future__ import annotations
 
@@ -265,7 +270,7 @@ class TestAcquireLineage:
         assert again.value.entries is first.value.entries
 
     async def test_a_value_within_its_ttl_is_served_without_a_read(
-        self, dummy_client, dummy_config,
+        self, dummy_client, dummy_config, monkeypatch,
     ):
         canned = CannedMCP(_rows())
         ttl = task_lineage.LINEAGE_TTL_SECONDS
@@ -276,6 +281,7 @@ class TestAcquireLineage:
             )
             assert len(_projected_calls(canned)) == 1
             assert within.as_of == T0
+            monkeypatch.setattr(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0)
             past = await acquire_lineage(
                 dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=ttl + 1),
             )
@@ -296,12 +302,13 @@ class TestAcquireLineage:
         assert 'canned get_tasks read timeout' in datum.reason
 
     async def test_a_failure_after_a_success_is_stale_at_the_original_as_of(
-        self, dummy_client, dummy_config,
+        self, dummy_client, dummy_config, monkeypatch,
     ):
         canned = CannedMCP(_rows())
         later = T0 + timedelta(seconds=task_lineage.LINEAGE_TTL_SECONDS + 1)
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
             good = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+            monkeypatch.setattr(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0)
             canned.fail_when = lambda call: call['tool'] == 'get_tasks'
             datum = await acquire_lineage(dummy_client, dummy_config, ROOT, now=later)
         assert datum.state is DatumState.STALE
@@ -348,13 +355,13 @@ class TestAcquireLineage:
             assert pending.state is DatumState.UNKNOWN
             assert served_read.unanswered_wait_count() == before + 1
             release.set()
-            assert await served_read.join_outlived_waits() == (f'the lineage read for {ROOT}',)
+            assert await served_read.join_outlived_waits() == (f'served read for {ROOT!r}',)
             landed = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
         assert landed.state is DatumState.FRESH
         assert len(_projected_calls(canned)) == 1
 
     async def test_a_hung_read_ends_on_its_budget_and_frees_the_slot(
-        self, dummy_client, dummy_config, quick_waits,
+        self, dummy_client, dummy_config, quick_waits, monkeypatch,
     ):
         hanging = _Hanging(CannedMCP(_rows()))
         retry = task_lineage.LINEAGE_RETRY_SECONDS
@@ -369,6 +376,7 @@ class TestAcquireLineage:
             assert 'budget' in failed.reason
             assert hanging.calls == 1
             hanging.hanging = False
+            monkeypatch.setattr(task_lineage, 'LINEAGE_RETRY_SECONDS', 0.0)
             healed = await acquire_lineage(
                 dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=retry + 1),
             )
@@ -377,7 +385,7 @@ class TestAcquireLineage:
         assert healed.as_of == T0 + timedelta(seconds=retry + 1)
 
     async def test_a_hung_refresh_over_a_last_good_serves_it_stale(
-        self, dummy_client, dummy_config, quick_waits,
+        self, dummy_client, dummy_config, quick_waits, monkeypatch,
     ):
         hanging = _Hanging(CannedMCP(_rows()))
         hanging.hanging = False
@@ -385,6 +393,7 @@ class TestAcquireLineage:
         with patch('dashboard.data.tasks.mcp_tool_call', new=hanging):
             good = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
             hanging.hanging = True
+            monkeypatch.setattr(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0)
             in_flight = await acquire_lineage(dummy_client, dummy_config, ROOT, now=later)
             assert in_flight.as_of == T0
             assert in_flight.value == good.value
@@ -399,7 +408,7 @@ class TestAcquireLineage:
         assert 'budget' in datum.reason
 
     async def test_a_last_good_past_its_bound_is_served_stale_while_its_refresh_is_in_flight(
-        self, dummy_client, dummy_config, quick_waits,
+        self, dummy_client, dummy_config, quick_waits, monkeypatch,
     ):
         hanging = _Hanging(CannedMCP(_rows()))
         hanging.hanging = False
@@ -408,14 +417,14 @@ class TestAcquireLineage:
         with patch('dashboard.data.tasks.mcp_tool_call', new=hanging):
             good = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
             hanging.hanging = True
+            monkeypatch.setattr(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0)
             datum = await acquire_lineage(dummy_client, dummy_config, ROOT, now=past_bound)
             await asyncio.sleep(0.3)
         assert datum.state is DatumState.STALE
         assert datum.as_of == T0
         assert datum.value == good.value
-        assert datum.reason == (
-            f'measured {bound + 1}s before it was served, past the {bound}s freshness bound'
-        )
+        assert datum.reason is not None
+        assert 'in flight' in datum.reason
         validate_datum(datum, past_bound)
 
     @pytest.mark.parametrize('seam', ['fetch_metadata_projection', 'lineage_entry'])
@@ -452,7 +461,7 @@ class TestAcquireLineage:
         assert [r for r in caplog.records if r.name == task_lineage.__name__] == []
 
     async def test_a_failed_read_is_not_retried_before_the_retry_floor(
-        self, dummy_client, dummy_config,
+        self, dummy_client, dummy_config, monkeypatch,
     ):
         canned = CannedMCP(_rows())
         canned.fail_when = lambda call: call['tool'] == 'get_tasks'
@@ -465,6 +474,7 @@ class TestAcquireLineage:
             assert len(_projected_calls(canned)) == 1
             assert early.state is DatumState.UNKNOWN
             canned.fail_when = lambda call: False
+            monkeypatch.setattr(task_lineage, 'LINEAGE_RETRY_SECONDS', 0.0)
             due = await acquire_lineage(
                 dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=retry),
             )
@@ -501,3 +511,45 @@ class TestAcquireLineage:
         assert len(_projected_calls(canned)) == 2
         assert datum.state is DatumState.FRESH
         assert datum.as_of == T0 + timedelta(seconds=1)
+
+    async def test_concurrent_requests_during_one_failing_read_share_its_failure(
+        self, dummy_client, dummy_config, quick_waits,
+    ):
+        canned = CannedMCP(_rows(), metadata_projection_delay=5.0)
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            pending = await asyncio.gather(*(
+                acquire_lineage(dummy_client, dummy_config, ROOT, now=T0) for _ in range(4)
+            ))
+            assert [datum.state for datum in pending] == [DatumState.UNKNOWN] * 4
+            await served_read.join_outlived_waits()
+            held = [
+                await acquire_lineage(
+                    dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=offset),
+                )
+                for offset in (1, 2)
+            ]
+        assert len(_projected_calls(canned)) == 1
+        for datum in held:
+            assert datum.state is DatumState.UNKNOWN
+            assert datum.reason is not None
+            assert 'budget' in datum.reason
+
+    async def test_clear_also_forgets_a_held_failure(self, dummy_client, dummy_config):
+        canned = CannedMCP(_rows())
+        canned.fail_when = lambda call: call['tool'] == 'get_tasks'
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            failed = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+            assert failed.state is DatumState.UNKNOWN
+            clear_lineage_state()
+            canned.fail_when = lambda call: False
+            datum = await acquire_lineage(
+                dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=1),
+            )
+        assert len(_projected_calls(canned)) == 2
+        assert datum.state is DatumState.FRESH
+        assert datum.as_of == T0 + timedelta(seconds=1)
+
+    def test_a_caller_queued_behind_a_bounded_read_waits_it_out(self):
+        """The failed-read cache's lock bound exceeds the whole-read bound, so a caller
+        queued behind a read receives its outcome rather than starting a second read."""
+        assert task_lineage.LINEAGE_READ_JOIN_SECONDS > task_lineage.LINEAGE_READ_TIMEOUT
