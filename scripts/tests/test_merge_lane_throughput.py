@@ -9,7 +9,6 @@ non-hermetic and would self-invalidate within hours (plan decision 3).
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,15 +18,8 @@ import merge_lane_throughput as mlt
 import pytest
 from shared.merge_outcomes import OutcomeKind
 from shared.project_layout import default_project_root, runs_db
-
-
-def test_iso_formats_the_spelling_the_events_table_stores():
-    # Window bounds are used directly as SQL string comparands against the
-    # `timestamp` TEXT column, so the spelling must match byte-for-byte.
-    assert mlt._iso(datetime(2026, 8, 20, 16, 10, tzinfo=UTC)) == (
-        '2026-08-20T16:10:00+00:00'
-    )
-
+from shared.run_events import EventType
+from shared.runs_read.query import open_runs_db, producer_timestamp
 
 # runs.db is built in tmp_path by conftest's `make_runs_db`, never checked in
 # as a binary blob, so every asserted number's input stays legible in a diff.
@@ -237,29 +229,26 @@ def corpus_roots(tmp_path, make_runs_db):
 
 
 # ---------------------------------------------------------------------------
-# The I/O rim: _connect_ro + load_events.
+# The I/O rim: shared.runs_read's open_runs_db + load_events. The opener's
+# mode=ro and never-create properties are pinned by
+# shared/src/shared/tasks_db_readonly.py::connect_ro's own tests.
 # ---------------------------------------------------------------------------
 
 
-def test_connect_ro_opens_readable_and_refuses_writes(make_runs_db):
-    db = make_runs_db([{'event_type': 'merge_verify'}])
-    conn = mlt._connect_ro(db)
-    try:
-        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
-        # The mode=ro pin. If this ever starts passing silently, the script has
-        # gained the ability to mutate a live orchestrator store.
-        with pytest.raises(sqlite3.OperationalError, match='readonly database'):
-            conn.execute(
-                "INSERT INTO events (timestamp, run_id, event_type) "
-                "VALUES ('x', 'y', 'z')"
-            )
-    finally:
-        conn.close()
+def test_collect_project_on_a_root_with_no_runs_db_creates_no_file(tmp_path):
+    root = tmp_path / 'empty_project'
+    (root / 'data' / 'orchestrator').mkdir(parents=True)
+    bundle = mlt.collect_project(root, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['error'] is not None
+    assert not runs_db(root).exists()
 
 
-def test_connect_ro_refuses_a_missing_database(tmp_path):
-    with pytest.raises(sqlite3.OperationalError):
-        mlt._connect_ro(tmp_path / 'nope.db')
+def test_the_bundle_window_is_labelled_in_the_producers_spelling(corpus_roots):
+    root_a, _ = corpus_roots
+    bundle = mlt.collect_project(root_a, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['window'] == (
+        producer_timestamp(CORPUS_LO_DT), producer_timestamp(CORPUS_HI_DT),
+    ) == (CORPUS_LO, CORPUS_HI)
 
 
 def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs_db):
@@ -282,42 +271,62 @@ def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs
         {'event_type': 'merge_finalized', 'task_id': 'other', 'timestamp': _ts(12, 4),
          'data': {'state': 'done'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
+        by_member = mlt.load_events(conn, EventType.merge_verify, CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
     assert [r['task_id'] for r in rows] == ['at_lo', 'mid']
     assert rows[0] == {'timestamp': CORPUS_LO, 'task_id': 'at_lo',
                        'data': {'runner': 'local'}}
+    assert type(rows[0]['data']) is dict
+    # An EventType member names the same rows as its value.
+    assert by_member == rows
 
 
-def test_load_events_degrades_malformed_and_null_data_to_empty_dict(make_runs_db):
+def test_load_events_loads_null_data_as_an_empty_dict(make_runs_db):
     db = make_runs_db([
-        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 1),
-         'data': '{not json'},
         {'event_type': 'merge_verify', 'task_id': 'null', 'timestamp': _ts(12, 2),
          'data': None},
-        {'event_type': 'merge_verify', 'task_id': 'scalar', 'timestamp': _ts(12, 3),
-         'data': '42'},
         {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 4),
          'data': {'runner': 'local'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
-    # emit() is fire-and-forget, so a truncated row is possible and must not
-    # abort the read of every other row in the window.
-    assert [r['data'] for r in rows] == [{}, {}, {}, {'runner': 'local'}]
+    assert [r['data'] for r in rows] == [{}, {'runner': 'local'}]
+
+
+@pytest.mark.parametrize('payload', ['{not json', '42'])
+def test_a_malformed_payload_is_a_labelled_error_naming_the_row(
+    make_runs_db, tmp_path, corpus_roots, payload
+):
+    # No producer writes such a row (EventStore.emit stores json.dumps of a
+    # dict in one INSERT), so the read model names it rather than hiding it.
+    bad_root = _make_project_root(make_runs_db, tmp_path, 'bad', [
+        {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 1),
+         'data': {'runner': 'local'}},
+        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 2),
+         'data': payload},
+    ])
+    root_a, _ = corpus_roots
+    bad, good = mlt.collect_projects([bad_root, root_a], CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bad['error'] is not None
+    assert str(runs_db(bad_root)) in bad['error']
+    assert 'events row 2' in bad['error']
+    assert bad['sections'] == {}
+    assert good['error'] is None
+    assert good['sections']['landings_per_day']['median'] == 2.0
 
 
 def test_load_events_returns_empty_list_when_nothing_matches(make_runs_db):
     db = make_runs_db([
         {'event_type': 'merge_verify', 'timestamp': _ts(12, 1), 'data': {}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         assert mlt.load_events(conn, 'verdict_voided', CORPUS_LO_DT, CORPUS_HI_DT) == []
     finally:
@@ -328,7 +337,7 @@ def test_corpus_roots_materialise_both_dbs_at_the_expected_path(corpus_roots):
     root_a, root_b = corpus_roots
     for root in (root_a, root_b):
         assert (root / 'data' / 'orchestrator' / 'runs.db').is_file()
-    conn = mlt._connect_ro(root_a / 'data' / 'orchestrator' / 'runs.db')
+    conn = open_runs_db(root_a / 'data' / 'orchestrator' / 'runs.db')
     try:
         fins = mlt.load_events(conn, 'merge_finalized', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
@@ -2527,7 +2536,7 @@ def test_main_accepts_an_hours_window_resolved_against_the_injected_clock(
     out = capsys.readouterr().out
     assert code == 0
     assert json.loads(out)['window'] == [
-        mlt._iso(now - timedelta(hours=6)), mlt._iso(now),
+        producer_timestamp(now - timedelta(hours=6)), producer_timestamp(now),
     ]
 
 

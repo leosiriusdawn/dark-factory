@@ -177,10 +177,16 @@ def last_row_at(db: Path) -> datetime:
         return datetime.fromisoformat(conn.execute('SELECT max(timestamp) FROM events').fetchone()[0])
 
 
-def scene_rows(db: Path, event_type: EventType, now: datetime, days: int = 1) -> list[Row]:
-    """The *event_type* rows of the readout's window, read as merge_lane_throughput reads them."""
-    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
-        return mlt.load_events(conn, event_type.value, now - timedelta(days=days), now)
+async def scene_rows(db: Path, event_type: EventType, now: datetime, days: int = 1) -> list[Row]:
+    """The *event_type* rows of the readout's window, read as merge_lane_throughput reads them.
+
+    The read blocks on sqlite, so it runs off the event loop, where the shared read model refuses it (INV-8).
+    """
+    def read() -> list[Row]:
+        with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+            return mlt.load_events(conn, event_type.value, now - timedelta(days=days), now)
+
+    return await asyncio.to_thread(read)
 
 
 def day_of(row: Row) -> str:
@@ -262,8 +268,11 @@ class TestRim:
         assert f'{SKIPPED_PREFIX}merge_observation 1, merge_verify_cancelled 2' in header(out)
         assert_no_rows_report(out)
 
-    def test_a_row_whose_timestamp_does_not_parse_is_counted_skipped(self, tmp_path, capsys):
-        """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds."""
+    def test_a_row_whose_timestamp_does_not_parse_is_a_read_fault_naming_the_row(self, tmp_path, capsys):
+        """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds.
+
+        No producer writes such a row, so the read model names it rather than skipping it.
+        """
         db = empty_events_db(tmp_path)
         cancel = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
         row_id = EventStore(db, run_id='rim').emit(
@@ -273,12 +282,13 @@ class TestRim:
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute('UPDATE events SET timestamp=? WHERE id=?', ('2026-12-14T12:00:00+00:00 garbled', row_id))
 
-        out = run_readout(db, capsys, now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
+        code = readout.main(['--db', str(db), '--window', '7d'], now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
 
-        assert f'{SKIPPED_PREFIX}merge_verify_cancelled 1' in header(out)
-        assert sections(out)['verify time torn down behind a red batch, by batch size'] == [
-            no_rows_line('merge_verify_cancelled'),
-        ]
+        err = capsys.readouterr().err
+        assert code == 2
+        assert str(db.resolve()) in err
+        assert f'events row {row_id}' in err
+        assert 'Traceback' not in err
 
 
 def own_count(observation: dict[str, Any]) -> int:
@@ -309,14 +319,14 @@ class TestAScannedRedBatch:
 
         db = scene.events_db
         now = last_row_at(db) + timedelta(minutes=1)
-        out = sections(run_readout(db, capsys, window='1d', now=now))
+        out = sections(await asyncio.to_thread(run_readout, db, capsys, window='1d', now=now))
 
-        observations = scene_rows(db, EventType.merge_observation, now)
-        changes = scene_rows(db, EventType.merge_batch_state, now)
-        (scan,) = scene_rows(db, EventType.merge_scan, now)
+        observations = await scene_rows(db, EventType.merge_observation, now)
+        changes = await scene_rows(db, EventType.merge_batch_state, now)
+        (scan,) = await scene_rows(db, EventType.merge_scan, now)
 
         verifies = per_day(observations, lambda data: data['facts']['no_evidence'] != 'skipped')
-        finalized_rows = scene_rows(db, EventType.merge_finalized, now)
+        finalized_rows = await scene_rows(db, EventType.merge_finalized, now)
         landings = per_day(finalized_rows, lambda data: data['state'] == 'done')
         assert sum(verifies.values()) >= 2
         assert sum(landings.values()) == 3
@@ -348,18 +358,18 @@ class TestAScannedRedBatch:
         assert out['scans that settled nothing'] == ['  0 of 1 scans']
         assert out['absent on root, present on base'] == ['  0 of 1 scans had a base tree']
 
-        heartbeats = scene_rows(db, EventType.merge_heartbeat, now)
+        heartbeats = await scene_rows(db, EventType.merge_heartbeat, now)
         assert heartbeats, 'the lane wrote no merge_heartbeat row while requests were in its pipeline'
         assert out['queue depth by day'] == [
             f'  {day}  {readout.figures(mlt.compute_queue_depth(rows), "")}'
             for day, rows in sorted(rows_by_day(heartbeats).items())
         ]
 
-        queued, dequeued, verify_rows, finalized = (
-            scene_rows(db, event_type, now) for event_type in (
+        queued, dequeued, verify_rows, finalized = [
+            await scene_rows(db, event_type, now) for event_type in (
                 EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify, EventType.merge_finalized,
             )
-        )
+        ]
         leads = {
             day: mlt.compute_lead_time(queued, dequeued, verify_rows, rows, *utc_day_bounds(day))
             for day, rows in sorted(rows_by_day(finalized).items())
@@ -382,15 +392,17 @@ class TestAScannedRedBatch:
         db = scene.events_db
         now = last_row_at(db) + timedelta(minutes=1)
         (red,) = [
-            row for row in scene_rows(db, EventType.merge_observation, now)
+            row for row in await scene_rows(db, EventType.merge_observation, now)
             if row['data']['facts']['evidence'] == 'red' and own_count(row['data']) == 4
         ]
         cut = datetime.fromisoformat(red['timestamp']) + timedelta(microseconds=1)
 
-        until_the_verdict = sections(run_readout(
-            db, capsys, window=f'{(now - timedelta(days=1)).isoformat()}..{cut.isoformat()}', now=now,
+        until_the_verdict = sections(await asyncio.to_thread(
+            run_readout, db, capsys, window=f'{(now - timedelta(days=1)).isoformat()}..{cut.isoformat()}', now=now,
         ))
-        after_the_verdict = sections(run_readout(db, capsys, window=f'{cut.isoformat()}..{now.isoformat()}', now=now))
+        after_the_verdict = sections(await asyncio.to_thread(
+            run_readout, db, capsys, window=f'{cut.isoformat()}..{now.isoformat()}', now=now,
+        ))
 
         assert until_the_verdict['red batches'] == [
             '  by scan outcome:', '    no route recorded: 1',
@@ -456,9 +468,9 @@ class TestVerifiesPerLanding:
         moved_back = re_date(db, EventType.merge_finalized, timedelta(days=-1))
         now = last_row_at(db) + timedelta(minutes=1)
 
-        out = sections(run_readout(db, capsys, window='2d', now=now))
+        out = sections(await asyncio.to_thread(run_readout, db, capsys, window='2d', now=now))
 
-        observations = scene_rows(db, EventType.merge_observation, now, days=2)
+        observations = await scene_rows(db, EventType.merge_observation, now, days=2)
         (verdict_day,) = {day_of(row) for row in observations}
         (landing_day,) = {datetime.fromisoformat(at).date().isoformat() for at in moved_back}
         assert out['verifies per landing by day'] == [
@@ -476,7 +488,7 @@ SCAN_SECTIONS = (
 async def readout_of_scene(scene: Any, capsys: pytest.CaptureFixture[str]) -> dict[str, list[str]]:
     """The readout's sections over *scene*'s events db, for the day up to a minute after its last row."""
     now = last_row_at(scene.events_db) + timedelta(minutes=1)
-    return sections(run_readout(scene.events_db, capsys, window='1d', now=now))
+    return sections(await asyncio.to_thread(run_readout, scene.events_db, capsys, window='1d', now=now))
 
 
 @pytest.mark.asyncio
@@ -530,9 +542,9 @@ class TestBatchesThatSettleNothing:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        (scan,) = await scene_rows(scene.events_db, EventType.merge_scan, now)
         (scanned,) = [
-            row['data'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)
+            row['data'] for row in await scene_rows(scene.events_db, EventType.merge_observation, now)
             if row['data']['observation_id'] == scan['data']['observation_id']
         ]
         assert (scan['data']['verdict']['outcome'], scanned['facts']['host']) == ('not_reproduced', 'local')
@@ -570,7 +582,7 @@ class TestBatchesThatSettleNothing:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        (scan,) = await scene_rows(scene.events_db, EventType.merge_scan, now)
         assert [tree['tree'] for tree in scan['data']['trees']][:3] == ['root', 'base', 'tip']
         assert out['absent on root, present on base'] == ['  1 of 1 scans had a base tree', f'    {T}: 1']
 
@@ -583,17 +595,17 @@ def tips_by_observation(rows: list[Row]) -> dict[str, dict[str, str | None]]:
     }
 
 
-def cleared_pairs(scene_db: Path, now: datetime) -> set[tuple[str, str | None]]:
+async def cleared_pairs(scene_db: Path, now: datetime) -> set[tuple[str, str | None]]:
     """(request id, tip) of every cleared verdict of a merge_scan row and every 'cleared' change row."""
-    tips = tips_by_observation(scene_rows(scene_db, EventType.merge_observation, now))
+    tips = tips_by_observation(await scene_rows(scene_db, EventType.merge_observation, now))
     scanned = {
         (request_id, tips[row['data']['observation_id']][request_id])
-        for row in scene_rows(scene_db, EventType.merge_scan, now)
+        for row in await scene_rows(scene_db, EventType.merge_scan, now)
         for request_id, verdict in row['data']['verdict']['members'].items() if verdict == 'cleared'
     }
     changed = {
         (row['data']['request_id'], row['data']['tip'])
-        for row in scene_rows(scene_db, EventType.merge_batch_state, now) if row['data']['change'] == 'cleared'
+        for row in await scene_rows(scene_db, EventType.merge_batch_state, now) if row['data']['change'] == 'cleared'
     }
     return scanned | changed
 
@@ -623,7 +635,7 @@ class TestCulpritsAndClearedLater:
         assert out['culprits returned unchanged and passed'] == ['  1 of 1 culprits: B2']
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
         assert out['cleared members later named culprit'] == [
-            f'  0 of {len(cleared_pairs(scene.events_db, now))} cleared',
+            f'  0 of {len(await cleared_pairs(scene.events_db, now))} cleared',
         ]
 
     async def test_a_cleared_member_later_named_culprit_at_the_same_tip_is_counted(self, tmp_path, capsys):
@@ -643,7 +655,7 @@ class TestCulpritsAndClearedLater:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        cleared = cleared_pairs(scene.events_db, now)
+        cleared = await cleared_pairs(scene.events_db, now)
         assert requests['B1'].request_id in {request_id for request_id, _tip in cleared}
         assert out['cleared members later named culprit'] == [
             f'  1 of {len(cleared)} cleared: {requests["B1"].request_id}',
@@ -700,7 +712,7 @@ class TestRulePlanFigures:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
         planned = [row['data'] for row in observations if row['data']['rule_plan'] is not None]
         assert len(planned) >= 3
         newest_plan = read_merge_observation(planned[-1]).rule_plan
@@ -772,9 +784,9 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        cancels = scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
+        cancels = await scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
         assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
-        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
         assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
 
     async def test_with_no_cancel_of_a_recorded_size_no_share_is_printed(self, tmp_path, capsys):
@@ -793,7 +805,7 @@ class TestTornDownAndCutShort:
             run.put(*requests)
             statuses = [(await run.run.outcome(request)).status for request in requests]
         assert statuses == ['done', 'done']
-        assert not scene_rows(scene.events_db, EventType.merge_verify_cancelled, datetime.now(UTC) + timedelta(minutes=1))
+        assert not await scene_rows(scene.events_db, EventType.merge_verify_cancelled, datetime.now(UTC) + timedelta(minutes=1))
         unsized = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
         scene.events('parked-gate').emit(
             EventType.merge_verify_cancelled, task_id=requests[0].task_id, phase='merge',
@@ -838,7 +850,7 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        builds = [row['data']['chain_build'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)]
+        builds = [row['data']['chain_build'] for row in await scene_rows(scene.events_db, EventType.merge_observation, now)]
         assert {'reserved': 2, 'built': 1, 'truncated_reason': None} in builds
         assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    no reason recorded: 1']
 

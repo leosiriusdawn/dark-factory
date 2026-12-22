@@ -47,7 +47,15 @@ from shared.runs_read.events import (
     tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
+from shared.runs_read.flake import (
+    FlakeLedgerSpan,
+    FlakeObservation,
+    FlakeTestOccurrence,
+    first_flake_observed_at,
+    flake_ledger_span,
+    flake_test_occurrences,
+    flake_verdicts,
+)
 from shared.runs_read.markers import (
     ConfigReloadRow,
     ModelIdFirstUse,
@@ -316,6 +324,23 @@ def _check_flake_verdicts(rows: list[FlakeObservation]) -> None:
     assert row.observed_at.tzinfo is not None
 
 
+_FLAKE_TEST_ID = "tests/test_a.py::test_one"
+"""The one test the real flake ledger's row names (record_flake_occurrence below)."""
+
+
+def _check_flake_test_occurrences(rows: list[FlakeTestOccurrence]) -> None:
+    (row,) = rows
+    assert row.test_id == _FLAKE_TEST_ID
+    assert isinstance(row.id, int)
+    assert row.observed_at.tzinfo is not None
+
+
+def _check_flake_ledger_span(span: FlakeLedgerSpan) -> None:
+    assert span.count == 1
+    assert span.first_at is not None and span.first_at.tzinfo is not None
+    assert span.first_at == span.last_at
+
+
 def _check_routing_decisions(rows: list[RoutingDecisionRow]) -> None:
     (row,) = rows
     assert (row.role, row.source_layer, row.model, row.rule_id) == (
@@ -476,6 +501,12 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.flake.first_flake_observed_at": _Row(
         build=first_flake_observed_at, check_real=_check_epoch,
     ),
+    "shared.runs_read.flake.flake_test_occurrences": _Row(
+        build=flake_test_occurrences, check_real=_check_flake_test_occurrences,
+    ),
+    "shared.runs_read.flake.flake_ledger_span": _Row(
+        build=flake_ledger_span, check_real=_check_flake_ledger_span,
+    ),
 }
 
 
@@ -606,7 +637,7 @@ def _write_through_the_real_producers(db: Path) -> Path:
         _PROJECT,
         FlakeSuppression(
             verdict=FlakeVerdict.passes_in_isolation,
-            test_ids=("tests/test_a.py::test_one",),
+            test_ids=(_FLAKE_TEST_ID,),
             observed_at=now,
             call_site=FlakeCallSite.merge_gate,
             runner="local",

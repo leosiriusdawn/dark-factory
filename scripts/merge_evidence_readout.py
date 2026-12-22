@@ -62,6 +62,7 @@ from orchestrator.merge_lane.verify_cancellation import (
 )
 from shared.merge_evidence import Check, Evidence, NoEvidence
 from shared.project_layout import runs_db
+from shared.runs_read.events import MalformedEventRow
 
 EXIT_FAULT = 2
 SECTION_PREFIX = '-- '
@@ -832,7 +833,7 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
     try:
         with closing(_connect_ro(db)) as conn:
             rows = load_rows(conn, window)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, MalformedEventRow) as exc:
         return _fault(f'events db read failed: {db}: {exc}')
     print(render(rows, source=f'runs.db {db}'))
     return 0

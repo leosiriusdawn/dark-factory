@@ -12,9 +12,10 @@ depth, merge_attempt/merge_finalized outcome mixes, and — behind flags — the
 speculation and merge-ahead-chain sections, plus `--policy`: the lane policy
 signals of `plans/merge-lane-policy-prd.md` D10.
 
-STRICTLY READ-ONLY.  Every connection is a `mode=ro` SQLite URI
-(:func:`_connect_ro`); this script writes nothing, files nothing, and emits no
-events.  It is safe to run against a live store while the orchestrator is
+STRICTLY READ-ONLY.  Every connection is opened by
+shared/src/shared/runs_read/query.py::open_runs_db, which never writes and
+never creates a missing store; this script writes nothing, files nothing, and
+emits no events.  It is safe to run against a live store while the orchestrator is
 merging.
 
 WHAT THIS DOES NOT DO: it asserts no numeric target.  It reproduces a *dated*
@@ -51,19 +52,10 @@ from _report_stats import (
 )
 from shared.merge_outcomes import NON_TERMINAL_OUTCOMES
 from shared.project_layout import default_project_root, runs_db
-
-
-def _iso(dt: datetime) -> str:
-    """Format *dt* in the exact ISO-8601 spelling the events table stores.
-
-    `event_store.py::EventStore.emit` writes
-    ``datetime.now(UTC).isoformat()``, which renders the offset as ``+00:00``
-    (never ``Z``).  Because that column is TEXT and the spelling is fixed, the
-    result of this function can be used directly as a SQL string comparand and
-    the comparison is a correct chronological one.
-    """
-    return dt.astimezone(UTC).isoformat()
-
+from shared.run_events import EventType
+from shared.runs_read.events import MalformedEventRow, events_of_types
+from shared.runs_read.query import open_runs_db, producer_timestamp, run_query
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 # ---------------------------------------------------------------------------
 # I/O rim — the ONLY part of this module that touches a database or a clock.
@@ -71,60 +63,37 @@ def _iso(dt: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _connect_ro(path: str | Path) -> sqlite3.Connection:
-    """Open *path* strictly read-only, via a `mode=ro` SQLite URI.
-
-    `mode=ro` (rather than a bare `sqlite3.connect`) is the house convention
-    for a script that reads a LIVE store — see
-    `scripts/audit_wiped_metadata_files.py`, `scripts/census_tagger_debris.py`
-    and `scripts/scan_task_toolcall_leaks.py`. It buys two things a bare
-    connect does not: a write attempted through this connection fails loudly
-    instead of mutating an orchestrator's event store, and a typo'd path
-    raises rather than silently creating an empty database that would then
-    report every section as "no data".
-    """
-    uri = f'file:{Path(path).resolve()}?mode=ro'
-    return sqlite3.connect(uri, uri=True)
-
-
 def load_events(
-    conn: sqlite3.Connection, event_type: str, lo: datetime, hi: datetime
+    conn: sqlite3.Connection, event_type: EventType | str, lo: datetime, hi: datetime
 ) -> list[dict[str, Any]]:
-    """Load `event_type` rows whose timestamp falls in ``[lo, hi)``.
+    """Load `event_type` rows whose timestamp falls in ``[lo, hi)``, on *conn*.
 
     Returns a list of ``{'timestamp', 'task_id', 'data'}`` dicts ordered by
-    ``id`` (insertion order), with ``data`` parsed from JSON.
+    ``id`` (insertion order): ``timestamp`` is the row's ISO-8601 text,
+    ``data`` a plain dict of the parsed payload ({} when it is NULL).
 
-    The window is half-open — ``lo`` inclusive, ``hi`` exclusive — so
-    consecutive windows tile without double-counting the boundary row.  Bounds
-    are compared as strings against the TEXT `timestamp` column using
-    :func:`_iso`; that is a correct chronological comparison because
-    `event_store.py::EventStore.emit` writes one fixed ISO-8601 spelling
-    (always UTC, always a `+00:00` offset, never `Z`), which sorts
-    lexicographically. The predicate hits `idx_events_type`.
-
-    Malformed JSON, a NULL payload, or a payload that parses to a non-object
-    all degrade to an empty dict rather than raising: `emit` is
-    fire-and-forget, so a truncated or corrupt row is possible and must not
-    abort the read of every other row in the window.
+    The read is shared/src/shared/runs_read/events.py::events_of_types, so the
+    half-open window (``lo`` inclusive, ``hi`` exclusive, so consecutive
+    windows tile without double-counting the boundary row), the producers'
+    timestamp spelling and the row decoder each have their one home there.
+    *event_type* is coerced through ``EventType(...)``, so a string that names
+    no member raises ValueError instead of answering no rows. A row whose
+    payload is not a JSON object raises MalformedEventRow naming
+    ``events row <id>``.
     """
-    rows = conn.execute(
-        'SELECT timestamp, task_id, data FROM events '
-        'WHERE event_type=? AND timestamp>=? AND timestamp<? ORDER BY id',
-        (event_type, _iso(lo), _iso(hi)),
-    ).fetchall()
-    out: list[dict[str, Any]] = []
-    for ts, task_id, data in rows:
-        parsed: Any = {}
-        if data:
-            try:
-                parsed = json.loads(data)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                parsed = {}
-        if not isinstance(parsed, dict):
-            parsed = {}
-        out.append({'timestamp': ts, 'task_id': task_id, 'data': parsed})
-    return out
+    rows = run_query(conn, events_of_types([EventType(event_type)], since=lo, until=hi))
+    return [
+        {'timestamp': row.timestamp.isoformat(), 'task_id': row.task_id, 'data': dict(row.data)}
+        for row in rows
+    ]
+
+
+_COLLECTED_TYPES = (
+    EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify,
+    EventType.merge_finalized, EventType.merge_heartbeat, EventType.merge_attempt,
+    EventType.speculative_merge, EventType.verdict_voided, EventType.merge_verify_cancelled,
+)
+"""The event types :func:`collect_project` loads, one :func:`load_events` read each."""
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +416,7 @@ def compute_lead_time(
         # Surfaced, not swallowed: a negative residual means the segments did
         # not decompose the lead for that landing.
         'n_negative_residual': sum(1 for value in columns['residual'] if value < 0),
-        'window': (_iso(lo), _iso(hi)),
+        'window': (producer_timestamp(lo), producer_timestamp(hi)),
     }
 
 
@@ -1365,7 +1334,7 @@ def collect_project(
     bundle: dict[str, Any] = {
         'project_root': str(root_path),
         'runs_db': str(db_path),
-        'window': (_iso(lo), _iso(hi)),
+        'window': (producer_timestamp(lo), producer_timestamp(hi)),
         'error': None,
         'sections': {},
     }
@@ -1378,23 +1347,19 @@ def collect_project(
         return bundle
 
     try:
-        conn = _connect_ro(db_path)
-    except sqlite3.Error as exc:
+        conn = open_runs_db(db_path)
+    except (TaskDbUnreadable, sqlite3.Error) as exc:
         bundle['error'] = f'cannot open {db_path} read-only: {exc}'
         return bundle
 
     try:
         loaded = {
-            event_type: load_events(conn, event_type, lo, hi)
-            for event_type in (
-                'merge_queued', 'merge_dequeued', 'merge_verify',
-                'merge_finalized', 'merge_heartbeat', 'merge_attempt',
-                'speculative_merge', 'verdict_voided', 'merge_verify_cancelled',
-            )
+            event_type.value: load_events(conn, event_type, lo, hi)
+            for event_type in _COLLECTED_TYPES
         }
-    except sqlite3.Error as exc:
-        # A file that is not a database, or a truncated one, fails on the
-        # first query rather than at connect time.
+    except (sqlite3.Error, MalformedEventRow) as exc:
+        # A truncated store can still fail on the first query rather than at
+        # open; a row the producer could not have written is named, not skipped.
         bundle['error'] = f'cannot read {db_path}: {exc}'
         return bundle
     finally:
@@ -1994,7 +1959,7 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
         # run (empty without --speculation) so the schema is stable for the
         # downstream decompositions that consume this.
         print(json.dumps({
-            'window': [_iso(lo), _iso(hi)],
+            'window': [producer_timestamp(lo), producer_timestamp(hi)],
             'projects': {b['project_root']: b for b in bundles},
             'void_rate_by_project': void_rate_by_project(bundles),
         }, indent=2, default=str))

@@ -8,6 +8,7 @@ from __future__ import annotations
 import itertools
 import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -326,6 +327,19 @@ class TestPooledStores:
 
         assert result.returncode == 2, f'{result.stdout=} {result.stderr=}'
         assert str(bare) in result.stderr
+
+    def test_a_row_no_writer_could_have_written_is_an_infra_fault_naming_it(self, make_runs_db):
+        """A payload that is not JSON is a corrupt store, reported as a fault and never as a health verdict."""
+        corrupt = {'timestamp': (_AS_OF - timedelta(days=1)).isoformat(), 'event_type': 'merge_verify', 'data': '{not json'}
+        store = make_runs_db([*_healthy_rounds(8), corrupt], name='reify.db')
+        with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as conn:
+            (row_id,) = conn.execute("SELECT id FROM events WHERE data = '{not json'").fetchone()
+
+        result = _run(store, *_NOW_ARGS)
+
+        assert result.returncode == 2, f'{result.stdout=} {result.stderr=}'
+        assert str(store) in result.stderr
+        assert f'events row {row_id}:' in result.stderr
 
 
 class TestMinimumSample:
