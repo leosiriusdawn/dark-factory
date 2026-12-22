@@ -359,7 +359,7 @@ def _validate_trigger_chain(
 
     The shape is delegated to :class:`shared.task_metadata.TriggerChain`; the
     carrier clauses read the rest of the metadata, as
-    :func:`_validate_recurrence`'s do, and share its submit-time-only residual.
+    :func:`_validate_recurrence`'s do.
     """
     try:
         chain = TriggerChain(**trigger_chain)
@@ -437,6 +437,17 @@ def _human_gate_carrier_error(before_done: Any, always_escalates: Any) -> dict[s
 # ---------------------------------------------------------------------------
 
 
+# Every metadata key deterministic_task_error reads. Its body reads metadata only through a
+# projection onto this set, so a key missing here is invisible to the guard rather than
+# silently unguarded at update_task, which re-runs the guard when a delta touches one of these.
+GUARDED_METADATA_KEYS: frozenset[str] = frozenset({
+    'task_kind', 'before_done', 'always_escalates', 'milestone', 'recurrence',
+    TRIGGER_CHAIN_KEY, 'x_finding_run',
+})
+# The keys whose change re-stats the before_done script.
+SCRIPT_STAT_KEYS: frozenset[str] = frozenset({'task_kind', 'before_done'})
+
+
 def deterministic_task_error(
     task_kind: str,
     metadata: str | dict[str, Any] | None,
@@ -476,12 +487,13 @@ def deterministic_task_error(
             ),
         )
 
-    meta = extract_metadata_dict(metadata, source='deterministic_task_guard')
-    if meta is None:
+    raw = extract_metadata_dict(metadata, source='deterministic_task_guard')
+    if raw is None:
         return _validation_error(
             'metadata is not a JSON object, so no task metadata invariant can be checked.',
             hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
         )
+    meta = {key: raw[key] for key in GUARDED_METADATA_KEYS if key in raw}
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
     # (e.g. always_escalates='false', always_escalates=1) do NOT satisfy the gate.

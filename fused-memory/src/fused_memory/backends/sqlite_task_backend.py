@@ -1511,13 +1511,10 @@ def carry_machine_authored_metadata(stored: Mapping[str, Any], incoming: dict) -
 def _emit_schema_warning(task_id: int, warning: SchemaWarning) -> None:
     """Emit the write-boundary census line for one :class:`SchemaWarning`.
 
-    One WARNING line per warning ``parse_metadata`` returns — this is not
-    scoped to warn-mode. In warn-mode every violation surfaces this way
-    (``parse_metadata`` never raises there). In enforce-mode, only non-fatal
-    warnings that ``parse_metadata`` returns *without* raising still reach
-    here (e.g. ``unknown_key`` on an otherwise-valid blob); violations that
-    raise (invalid fields, invariant breaches, unparseable JSON) never do,
-    because the caller's ``_write_unit`` rolls back before this is called. The
+    One WARNING line per warning ``parse_metadata`` returns, in both modes:
+    :meth:`SqliteTaskBackend._validate_metadata_on_write` logs every warning
+    first and only then, under enforcement, raises for a fatal one, so a
+    refused write still leaves its census lines. The
     literal token ``task_metadata.schema_warning`` is what the enforce-gate
     census greps for in the fused-memory journal (PRD §1/§5) — it is
     deliberately distinct from the ``_warn_malformed_metadata_once``

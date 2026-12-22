@@ -414,6 +414,21 @@ async def test_a_delta_the_guard_does_not_read_lands_on_ill_formed_stored_metada
     assert (await seam.row(task_id))['metadata']['x_note'] == 1
 
 
+@pytest.mark.asyncio
+async def test_an_x_finding_run_delta_on_a_trigger_chain_carrier_is_refused(seam: _Seam):
+    """(f) every key the guard reads triggers it: a chain task must not carry x_finding_run."""
+    stored = {
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        'trigger_chain': {'role': 'human_gate', 'skill': 'review', 'run_id': 'review-p-1'},
+    }
+    task_id = await seam.seed(stored)
+    assert deterministic_task_error('deterministic', stored, seam.root) is None
+    expected = deterministic_task_error('deterministic', {**stored, 'x_finding_run': 'run-1'}, seam.root)
+    assert expected is not None and 'x_finding_run' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata={'x_finding_run': 'run-1'}, metadata_mode='merge')
+
+
 # Planning-mode submit: one resolution of the metadata, through the shared census.
 
 

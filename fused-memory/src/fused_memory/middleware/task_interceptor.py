@@ -41,7 +41,7 @@ from shared.followup_items import (
 from shared.git_async import run_git
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.task_metadata import TRIGGER_CHAIN_KEY, DoneProvenance, ExternalDep
+from shared.task_metadata import DoneProvenance, ExternalDep
 from shared.task_metadata_wire import (
     METADATA_MODES,
     MetadataMode,
@@ -139,7 +139,11 @@ from fused_memory.middleware.curator_zot_duplicate_sweep import (
     sweep_zot_duplicate,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
-from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
+from fused_memory.middleware.deterministic_task_guard import (
+    GUARDED_METADATA_KEYS,
+    SCRIPT_STAT_KEYS,
+    deterministic_task_error,
+)
 from fused_memory.middleware.done_provenance import (
     GitProbeRunner,
     StaleEvidenceMode,
@@ -6716,12 +6720,12 @@ class TaskInterceptor:
            mode, by :func:`update_metadata_payload`, with the canonical
            ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
            from then on every gate and the backend read the one resolved dict.
-        2. ``_reject_directory_locks_in_update_metadata`` — rejects ``metadata.files``
-           entries that name a directory; returns ``lock_charter_error(...)``.
-        3. ``_backlog_gate`` — rejects when the reconciliation backlog exceeds the
-           project threshold; returns ``BacklogVerdict.to_error_dict()`` which has the
-           shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
+        2. ``_backlog_gate`` — before the write lock, rejects when the reconciliation
+           backlog exceeds the project threshold; returns ``BacklogVerdict.to_error_dict()``
+           which has the shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
            (no ``success`` key).
+        3. ``_reject_directory_locks_in_update_metadata`` — under the lock, rejects
+           ``metadata.files`` entries that name a directory; returns ``lock_charter_error(...)``.
         4. The task-text compare-and-swap (task 4650) —
            :func:`~fused_memory.middleware.task_text_write_guard.check_text_base`,
            judged against a ``before`` read under the write lock.
@@ -6739,6 +6743,11 @@ class TaskInterceptor:
         6. ``_holder_update_refusal`` — refuses a write that would ungate the follow-up
            holder, with ``FollowupHolderProtectedError.to_error_dict()``. It and step 5
            judge one ``_guarded_metadata_write``, so the stored row is read at most once.
+        7. ``_deterministic_update_refusal`` — when the delta touches a key in
+           ``deterministic_task_guard.GUARDED_METADATA_KEYS``, refuses with
+           ``deterministic_task_error``'s dict if the metadata the write leaves behind
+           breaks a deterministic-task invariant (the script is stat'ed only for a
+           ``task_kind``/``before_done`` delta).
 
         Every exception raised from the gates through the backend write is
         returned as a dict, never raised: a structured refusal's own
@@ -7954,13 +7963,6 @@ def update_metadata_payload(task_id: str, metadata: object) -> dict[str, Any] | 
     return resolved
 
 
-# The metadata keys deterministic_task_error reads, and the ones whose change re-stats the script.
-_DETERMINISTIC_GUARD_KEYS: frozenset[str] = frozenset(
-    {'task_kind', 'before_done', 'always_escalates', 'milestone', 'recurrence', TRIGGER_CHAIN_KEY}
-)
-_SCRIPT_STAT_KEYS: frozenset[str] = frozenset({'task_kind', 'before_done'})
-
-
 async def _deterministic_update_refusal(
     tm: TaskBackendProtocol,
     task_id: str,
@@ -7977,7 +7979,7 @@ async def _deterministic_update_refusal(
     """
     delta = kwargs.get('metadata')
     mode = kwargs.get('metadata_mode')
-    if not isinstance(delta, dict) or mode not in METADATA_MODES or _DETERMINISTIC_GUARD_KEYS.isdisjoint(delta):
+    if not isinstance(delta, dict) or mode not in METADATA_MODES or GUARDED_METADATA_KEYS.isdisjoint(delta):
         return None
     stored: dict[str, Any] | None = {}
     if mode != 'replace':
@@ -7987,7 +7989,7 @@ async def _deterministic_update_refusal(
             return None
     merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
     return await asyncio.to_thread(
-        _merged_metadata_refusal, merged, project_root, stat_script=not _SCRIPT_STAT_KEYS.isdisjoint(delta),
+        _merged_metadata_refusal, merged, project_root, stat_script=not SCRIPT_STAT_KEYS.isdisjoint(delta),
     )
 
 
