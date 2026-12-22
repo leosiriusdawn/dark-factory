@@ -181,6 +181,12 @@ class TestEscalationDraft:
         assert info.value.field == field_name
         assert info.value.value == raw
 
+    @pytest.mark.parametrize(
+        ('raw', 'stored'), [('sig-x', 'sig-x'), ('  sig-x \n', 'sig-x'), ('', None), (' \t\n', None)],
+    )
+    def test_the_failure_signature_is_stored_stripped_and_a_blank_one_as_absent(self, raw, stored):
+        assert _draft(failure_signature=raw).failure_signature == stored
+
     def test_draft_is_frozen(self):
         draft = _draft()
         pytest.raises(dataclasses.FrozenInstanceError, setattr, draft, 'summary', 'changed')

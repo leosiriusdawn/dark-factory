@@ -218,7 +218,8 @@ class EscalationDraft:
     Validated at construction: a registered category (stored as its member),
     a known severity, and a known filing_site and original_severity when
     given (each stored as its member), a non-empty summary and well-formed
-    evidence.  Frozen deeply: the draft holds its own copy, with
+    evidence.  A failure_signature is stored stripped, and a blank one as
+    None.  Frozen deeply: the draft holds its own copy, with
     every list or tuple stored as a tuple and every mapping as a read-only
     view at every depth, so neither the caller's references nor the draft
     itself can change what a filing writes.  The record is rebuilt mutable
@@ -276,6 +277,8 @@ class EscalationDraft:
             object.__setattr__(
                 self, 'original_severity', parse_original_severity(self.original_severity, record_id=task_id),
             )
+        if self.failure_signature is not None:
+            object.__setattr__(self, 'failure_signature', self.failure_signature.strip() or None)
         if not isinstance(self.summary, str) or not self.summary.strip():
             raise ValueError(f'EscalationDraft for {task_id!r} needs a non-empty summary')
         entries = [dict(e) if isinstance(e, Mapping) else e for e in self.evidence]

@@ -6828,6 +6828,31 @@ class TestEscalateDeclaredFacts:
         assert second['parent_id'] == first['id']
 
     @pytest.mark.asyncio
+    async def test_a_padded_signature_folds_with_the_bare_one(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature=' sig-x ')
+
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_blank_signatures_are_absent_and_do_not_fold_together(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature=' ')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='\t')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'queued', second
+        stored = queue.get(first['id'])
+        assert stored is not None
+        assert stored.failure_signature is None
+
+    @pytest.mark.asyncio
     async def test_row13_unsigned_filings_fold_on_the_summary_prefix_as_before(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
