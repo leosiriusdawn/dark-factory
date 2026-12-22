@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from _raw_records import write_raw_record
 from _scan_race_helpers import (
     concurrently_pruned_rmtree,
@@ -1852,6 +1853,31 @@ class TestBackfillRecordFacts:
         resolvers = {i: _stored(tmp_path, i).resolved_by for i in ids[:3]}
         assert resolvers == {'esc-9-2': 'l2-cascade:esc-9-1', 'esc-9-4': None, 'esc-9-5': None}
         assert counts == sweep.BackfillCounts(attributed=1, held=2, failed=0)
+
+    @pytest.mark.parametrize(
+        ('resolved_by', 'parent'),
+        [
+            ('l2-cascade:esc-9-1', 'esc-9-1'),
+            ('l2-cascade:', None),
+            ('steward', None),
+            (None, None),
+            (7, None),
+        ],
+        ids=['legacy-attribution', 'empty-id', 'a-resolver', 'none', 'not-a-string'],
+    )
+    def test_only_a_legacy_attribution_naming_an_id_gains_that_parent(
+        self, tmp_path: Path, resolved_by: object, parent: str | None,
+    ):
+        """The backfill reads the retired attribution through its own parser, its only reader (S2 β2)."""
+        path = _write_archive_esc(tmp_path, 'esc-9-2', _BACKFILL_RESOLVED_AT, 'resolved')
+        payload = json.loads(path.read_text())
+        payload['resolved_by'] = resolved_by
+        del payload['cascade_parent_id']
+        path.write_text(json.dumps(payload))
+
+        sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == parent
 
     def test_a_second_run_changes_nothing(self, tmp_path: Path):
         _legacy_scene(tmp_path)

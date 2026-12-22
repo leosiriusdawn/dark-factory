@@ -304,10 +304,10 @@ class TestRoleLatestRepeatScope:
 
 #: Resolver literals, each paired with the tier its fixture role needs.  The
 #: tiers are asserted in the tests that use them, so a fixture proves its own
-#: premise rather than assuming classify.py's membership tables.
+#: premise rather than assuming classify.py's membership tables.  A cascade is
+#: no resolver: it is the record's cascade_parent_id (S2 β2).
 _SWEEP_RESOLVER = 'auto-dismissed'
 _STEWARD_RESOLVER = 'claude-task-3902-steward'
-_CASCADE_RESOLVER = 'l2-cascade:esc-3902-9'
 _SWEPT_TEXT = 'Auto-dismissed: steward interrupted (attempt cap)'
 _LATE_TEXT = "the steward's real finding: the verify command was never run"
 
@@ -328,7 +328,6 @@ class TestIsLateResolutionWorthCapturing:
     def test_the_fixture_resolvers_have_the_tiers_their_roles_need(self):
         assert classify_resolver_tier(_SWEEP_RESOLVER) == 'reaper-sweep'
         assert classify_resolver_tier(_STEWARD_RESOLVER) == 'steward'
-        assert classify_resolver_tier(_CASCADE_RESOLVER) == 'cascade'
 
     def test_new_text_from_a_non_sweep_resolver_on_a_swept_dismissal_is_captured(self):
         assert is_late_resolution_worth_capturing(

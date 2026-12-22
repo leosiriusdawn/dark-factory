@@ -75,11 +75,20 @@ class TestClassifyResolverTierHuman:
 
 
 class TestClassifyResolverTierCascade:
-    """classify_resolver_tier() maps l2-cascade:* resolvers to tier 'cascade'."""
+    """A cascade is a record fact (``cascade_parent_id``), never a resolver string (S2 β2)."""
 
-    def test_l2_cascade_prefix_is_cascade(self):
-        """resolved_by='l2-cascade:esc-5-1' classifies as 'cascade'."""
-        assert classify_resolver_tier('l2-cascade:esc-5-1') == 'cascade'
+    def test_the_retired_l2_cascade_string_is_other_auto(self):
+        """resolved_by='l2-cascade:esc-5-1' names no tier: the string-only tier reads no prefix."""
+        assert classify_resolver_tier('l2-cascade:esc-5-1') == 'other-auto'
+
+    def test_a_close_a_cascade_makes_is_cascade_whoever_resolved_the_l2(self):
+        assert closing_seat(COORDINATOR_IDENTITY, via_cascade=True) is SeatTier.CASCADE
+
+    def test_a_stored_record_with_a_cascade_parent_is_cascade(self):
+        record = _make_escalation(
+            status='resolved', resolved_by=COORDINATOR_IDENTITY, cascade_parent_id='esc-5-1',
+        )
+        assert record_seat(record) is SeatTier.CASCADE
 
 
 class TestClassifyResolverTierAutoWatcher:
@@ -187,8 +196,6 @@ class TestResolverTier:
         [
             (COORDINATOR_IDENTITY, 'esc-9-1'),  # β2-shaped member of a ruled L2
             ('l2-cascade:esc-9-1', 'esc-9-1'),  # legacy member, backfilled
-            ('l2-cascade:esc-9-1', None),  # legacy member, not yet backfilled
-            ('l2-cascade:esc-5-1', None),
         ],
     )
     def test_a_cascade_member_is_cascade_ahead_of_a_human_ruling(self, resolved_by, parent):
@@ -196,6 +203,17 @@ class TestResolverTier:
         record = _closed(resolved_by, True)
         record.cascade_parent_id = parent
         assert resolver_tier(record) == 'cascade'
+
+    @pytest.mark.parametrize('resolved_by', ['l2-cascade:esc-9-1', 'l2-cascade:esc-5-1'])
+    def test_a_legacy_member_not_yet_backfilled_is_other_auto(self, resolved_by):
+        """Only the startup backfill reads the retired attribution (sweep.backfill_record_facts).
+
+        Until it gives the record its cascade_parent_id, the record states no
+        cascade, and its resolver string names no tier.
+        """
+        record = _closed(resolved_by, True)
+        assert record.cascade_parent_id is None
+        assert resolver_tier(record) == 'other-auto'
 
     @pytest.mark.parametrize(
         'record',
@@ -308,7 +326,7 @@ class TestDefaultResolutionClassForResolver:
         assert default_resolution_class_for_resolver('claude-task-2656-steward') is None
 
     def test_l2_cascade_defaults_none(self):
-        """resolved_by='l2-cascade:esc-1-1' (cascade tier) defaults to None — cascade inherits the parent's class instead."""
+        """resolved_by='l2-cascade:esc-1-1', a retired attribution, is other-auto, which takes no default."""
         assert default_resolution_class_for_resolver('l2-cascade:esc-1-1') is None
 
     def test_none_defaults_none(self):

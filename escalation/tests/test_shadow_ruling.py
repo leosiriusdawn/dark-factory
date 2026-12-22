@@ -610,6 +610,15 @@ class _BySeat(Enum):
     DEFAULT = 'by-seat'
 
 
+def _closed_l2(esc_id: str, *, by: str) -> Escalation:
+    """The L2 whose cascade closes a fixture member, as its own close left it."""
+    return Escalation(
+        id=esc_id, task_id='9', agent_role='escalation-watcher-auto', severity='blocking',
+        category='risk_identified', summary='the cluster', level=2, status='dismissed',
+        resolved_by=by,
+    )
+
+
 def _ruled_by_human_for(resolved_by: str, flag: bool | None | _BySeat) -> bool | None:
     """A human seat's close is a ruling; any other seat asserts nothing, as in production."""
     if flag is not _BySeat.DEFAULT:
@@ -657,10 +666,15 @@ class _Fixture:
     def resolve(
         self, record: Escalation, *, by: str, dismiss: bool = True,
         ruled_by_human: bool | None | _BySeat = _BySeat.DEFAULT,
+        cascade_parent_id: str | None = None,
     ) -> Escalation:
+        """Close *record* as *by*; with *cascade_parent_id*, as that L2's cascade closes a member."""
         resolved = self.queue.resolve(
             record.id, 'ruled', dismiss=dismiss, resolved_by=by, resolution_class='actionable',
             ruled_by_human=_ruled_by_human_for(by, ruled_by_human),
+            cascade_parent=(
+                None if cascade_parent_id is None else _closed_l2(cascade_parent_id, by=by)
+            ),
         )
         assert resolved is not None
         return resolved
@@ -670,6 +684,7 @@ class _Fixture:
         resolved_by: str = 'interactive', category: str = 'risk_identified',
         agent_role: str = 'claude-task-1-implementer',
         ruled_by_human: bool | None | _BySeat = _BySeat.DEFAULT,
+        cascade_parent_id: str | None = None,
     ) -> Escalation:
         record = self.submit(
             category=category, agent_role=agent_role, resolution_action=observed_action,
@@ -677,7 +692,7 @@ class _Fixture:
         self.stamp(record, ruling, by=stamped_by)
         return self.resolve(
             record, by=resolved_by, dismiss=observed_action == 'close_only',
-            ruled_by_human=ruled_by_human,
+            ruled_by_human=ruled_by_human, cascade_parent_id=cascade_parent_id,
         )
 
     def report(self, *, since: datetime | None = None, until: datetime | None = None):
@@ -1130,7 +1145,7 @@ class TestExclusionsAndWindow:
     ):
         fixture = _Fixture(tmp_path)
         fixture.stamped_and_resolved(
-            _ruling(), observed_action='close_only', resolved_by='l2-cascade:esc-9-1',
+            _ruling(), observed_action='close_only', cascade_parent_id='esc-9-1',
         )
 
         report = fixture.report()
@@ -1169,11 +1184,10 @@ class TestExclusionsAndWindow:
         fixture = _Fixture(tmp_path)
         fixture.stamped_and_resolved(_ruling(), observed_action='close_only')
         fixture.stamped_and_resolved(
-            _ruling(), observed_action='close_only', resolved_by='l2-cascade:esc-9-1',
+            _ruling(), observed_action='close_only', cascade_parent_id='esc-9-1',
         )
         fixture.stamped_and_resolved(
-            _ruling(_VETO_STREAK), observed_action='close_only',
-            resolved_by='l2-cascade:esc-9-2',
+            _ruling(_VETO_STREAK), observed_action='close_only', cascade_parent_id='esc-9-2',
         )
 
         report = fixture.report()
@@ -1651,8 +1665,7 @@ class TestCliTable:
         fixture = _Fixture(tmp_path)
         for i in range(2):
             fixture.stamped_and_resolved(
-                _ruling(), observed_action='close_only',
-                resolved_by=f'l2-cascade:esc-9-{i}',
+                _ruling(), observed_action='close_only', cascade_parent_id=f'esc-9-{i}',
             )
 
         assert main(['--queue-dir', str(fixture.queue.queue_dir)]) == 0
