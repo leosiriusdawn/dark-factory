@@ -70,11 +70,13 @@ def flake_row(
     verdict: FlakeVerdict = FlakeVerdict.passes_in_isolation,
     call_site: FlakeCallSite = FlakeCallSite.merge_gate,
     runner: str | None = LOCAL_RUNNER,
+    merge_sha: str | None = None,
+    task_id: str | None = None,
 ) -> FlakeOccurrenceRow:
     """One flake-ledger occurrence row as ``flake_ledger.read_occurrences`` returns it."""
     return FlakeOccurrenceRow(
         id=0, observed_at=observed_at.isoformat(), test_id=test_id, project_id='dark_factory',
-        verdict=verdict.value, call_site=call_site.value, runner=runner, merge_sha=None, task_id=None,
+        verdict=verdict.value, call_site=call_site.value, runner=runner, merge_sha=merge_sha, task_id=task_id,
         psi_cpu_some10=None, detail='',
     )
 

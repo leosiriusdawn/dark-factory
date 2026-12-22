@@ -438,7 +438,8 @@ def _helper_changed_modules(changed: frozenset[str], module_configs: Sequence[Mo
     return frozenset(module for module in (owning_module(path, prefixes) for path in helpers) if module is not None)
 
 
-def _observed_at(row: FlakeOccurrenceRow) -> datetime | None:
+def flake_observed_at(row: FlakeOccurrenceRow) -> datetime | None:
+    """When a flake-ledger row was observed, aware; a naive stamp reads as UTC, and an unreadable one is logged."""
     try:
         observed = datetime.fromisoformat(row.observed_at)
     except ValueError:
@@ -456,7 +457,7 @@ def _last_red_at(
     index = LedgerIdIndex(enumeration)
     newest: dict[str, datetime] = {}
     for row in flake_rows:
-        observed = _observed_at(row) if row.verdict == FlakeVerdict.fails_in_isolation else None
+        observed = flake_observed_at(row) if row.verdict == FlakeVerdict.fails_in_isolation else None
         if observed is None:
             continue
         for path in index.files_of(row.test_id):

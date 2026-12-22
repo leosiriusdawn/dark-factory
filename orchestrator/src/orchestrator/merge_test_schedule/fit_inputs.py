@@ -10,7 +10,7 @@ import functools
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -35,7 +35,7 @@ from orchestrator.merge_test_schedule.model import (
     joins,
     require_aware,
 )
-from orchestrator.merge_test_schedule.state import recent_red_rows
+from orchestrator.merge_test_schedule.state import flake_observed_at, recent_red_rows
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify_evidence import RAN_OUTCOMES, Leg, VerifyUnit, module_leg_of
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, FileRunTotals, Stage, file_run_totals
@@ -108,10 +108,12 @@ class RunTimeCounts:
 
 @dataclass(frozen=True)
 class FlakeCounts:
-    """The flake read: local merge-gate isolation passes in the window, and those naming no single timed file."""
+    """The flake read: local merge-gate isolation passes in the window, those naming no single timed file, and
+    those of a file already counted for the same run."""
 
     flake_rows: int
     flake_rows_unmapped: int
+    flake_rows_same_run: int
 
 
 @dataclass(frozen=True)
@@ -188,8 +190,9 @@ def read_fit_inputs(
 ) -> FitInputs | FitInputsUnavailable:
     """The four input streams of one fit at *now*, or the gap that keeps the previous fit in force."""
     require_aware('now', now)
-    window_start = now - timedelta(days=config.seconds_window_days)
-    totals = sources.outcomes.file_run_totals(since=_utc_day(window_start), until=_utc_day(now))
+    # The outcome store counts runs from 00:00 UTC on the first day, so the flake rows are read from there too.
+    window_start = datetime.combine(_utc_day(now - timedelta(days=config.seconds_window_days)), time.min, tzinfo=UTC)
+    totals = sources.outcomes.file_run_totals(since=window_start.date(), until=_utc_day(now))
     if totals is None:
         return FitInputsUnavailable(
             FitInputGap.OUTCOMES_UNREADABLE, 'the per-test outcome store could not be read; see its WARNING',
@@ -230,17 +233,40 @@ def _flaky_reds(
     window_start: datetime,
     now: datetime,
 ) -> tuple[tuple[FlakyRed, ...], FlakeCounts]:
+    """Each timed file's flaky reds, at most one per run: fit_model divides them by the file's distinct runs.
+
+    The ledger writes one row per flaky test, so two tests of one file flaking in one run are one false red.
+    """
     index = LedgerIdIndex(timed)
     kept = [row for row in rows if _is_local_merge_flake(row) and _observed_in(row, window_start, now)]
     reds: list[FlakyRed] = []
+    seen: set[tuple[str | None, ...]] = set()
+    unmapped = 0
     for row in kept:
         files = index.files_of(row.test_id)
-        if len(files) == 1:
-            reds.append(FlakyRed(next(iter(files))))
-    return tuple(reds), FlakeCounts(flake_rows=len(kept), flake_rows_unmapped=len(kept) - len(reds))
+        if len(files) != 1:
+            unmapped += 1
+            continue
+        (path,) = files
+        run = _flake_run(path, row)
+        if run not in seen:
+            seen.add(run)
+            reds.append(FlakyRed(path))
+    return tuple(reds), FlakeCounts(
+        flake_rows=len(kept), flake_rows_unmapped=unmapped, flake_rows_same_run=len(kept) - unmapped - len(reds),
+    )
+
+
+def _flake_run(path: str, row: FlakeOccurrenceRow) -> tuple[str | None, ...]:
+    """The file and the run a flaky red was seen in: the merge commit, or without one the task and the moment."""
+    if row.merge_sha is not None:
+        return (path, row.merge_sha)
+    return (path, row.task_id, row.observed_at)
 
 
 def _is_local_merge_flake(row: FlakeOccurrenceRow) -> bool:
+    """A local merge-gate isolation pass; the ledger's local host name equals the outcome store's LOCAL_RUNNER,
+    so these rows and the runs they are divided by are one population (a fit_inputs test pins the two names)."""
     return (
         row.call_site == FlakeCallSite.merge_gate
         and row.verdict == FlakeVerdict.passes_in_isolation
@@ -249,15 +275,12 @@ def _is_local_merge_flake(row: FlakeOccurrenceRow) -> bool:
 
 
 def _observed_in(row: FlakeOccurrenceRow, start: datetime, end: datetime) -> bool:
-    try:
-        observed = _as_utc(datetime.fromisoformat(row.observed_at))
-    except ValueError:
-        return False
-    return start <= observed <= end
+    observed = flake_observed_at(row)
+    return observed is not None and start <= observed <= end
 
 
 def _as_utc(moment: datetime) -> datetime:
-    """A naive stamp is read as UTC, the zone every store here writes in."""
+    """An event row's naive stamp is read as UTC, the zone the event store writes in."""
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 

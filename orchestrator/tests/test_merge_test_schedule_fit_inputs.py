@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+import logging
+from dataclasses import fields, replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -24,14 +25,16 @@ from _merge_test_schedule_gate_scene import A_FILES, B_FILES, answering, green, 
 from _merge_test_schedule_gate_scene import A as MODULE_A
 from shared.run_events import EventType
 
+from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.event_store import EventStore
-from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
+from orchestrator.flake_ledger import FlakeCallSite, FlakeOccurrenceRow, FlakeVerdict
 from orchestrator.merge_test_schedule.fit_inputs import (
     CatchCounts,
     ExposureCounts,
     FitInputGap,
     FitInputs,
     FitInputsUnavailable,
+    FitSources,
     FlakeCounts,
     OutcomeStore,
     RunTimeCounts,
@@ -130,8 +133,8 @@ class TestFlakeRate:
     def test_local_merge_gate_isolation_passes_over_the_files_runs(self):
         recent = NOW - timedelta(days=2)
         rows = [
-            flake_row('tests/test_a.py::t', recent),
-            flake_row('tests/test_a.py::u[x-1]', recent),
+            flake_row('tests/test_a.py::t', recent, merge_sha='m1'),
+            flake_row('tests/test_a.py::u[x-1]', recent, merge_sha='m2'),
             flake_row('tests/test_b.py::t', recent, verdict=FlakeVerdict.fails_in_isolation),
             flake_row('tests/test_b.py::t', recent, call_site=FlakeCallSite.main_probe),
             flake_row('tests/test_b.py::t', recent, runner='verify-trial'),
@@ -158,6 +161,64 @@ class TestFlakeRate:
         assert dict(flake_rate) == {A: pytest.approx(0.5), OTHER_A: 0.0}
         assert inputs.source_counts['flake_rows'] == 3
         assert inputs.source_counts['flake_rows_unmapped'] == 2
+
+    def test_two_flaky_tests_of_one_file_in_one_run_are_one_red(self):
+        timed = [run_totals(A, runs=2, seconds=2.0)]
+        at = NOW - timedelta(days=1)
+        rows = [flake_row('tests/test_a.py::t', at, merge_sha='m1'), flake_row('tests/test_a.py::u', at, merge_sha='m1')]
+
+        inputs = _inputs(fit_sources(FakeOutcomeTotals(timed), flake_rows=rows))
+
+        flake_rate = _fit(inputs).flake_rate
+        assert flake_rate is not None
+        assert dict(flake_rate) == {A: pytest.approx(0.5)}
+        assert inputs.source_counts['flake_rows'] == 2
+        assert inputs.source_counts['flake_rows_same_run'] == 1
+
+    def test_without_a_merge_sha_a_run_is_its_task_and_moment(self):
+        timed = [run_totals(A, runs=4, seconds=4.0)]
+        first, later = NOW - timedelta(days=2), NOW - timedelta(days=1)
+        rows = [
+            flake_row('tests/test_a.py::t', first, task_id='7'),
+            flake_row('tests/test_a.py::u', first, task_id='7'),
+            flake_row('tests/test_a.py::t', later, task_id='7'),
+            flake_row('tests/test_a.py::t', first, task_id='8'),
+        ]
+
+        flake_rate = _fit(_inputs(fit_sources(FakeOutcomeTotals(timed), flake_rows=rows))).flake_rate
+
+        assert flake_rate is not None
+        assert dict(flake_rate) == {A: pytest.approx(0.75)}
+
+    def test_the_flake_window_starts_at_the_runs_first_utc_day(self):
+        asked: list[datetime] = []
+        rows = [
+            flake_row('tests/test_a.py::t', datetime(2026, 12, 8, 5, 0, tzinfo=UTC)),
+            flake_row('tests/test_b.py::t', datetime(2026, 12, 7, 23, 0, tzinfo=UTC)),
+        ]
+
+        def flake_rows(since: datetime) -> list[FlakeOccurrenceRow]:
+            asked.append(since)
+            return list(rows)
+
+        sources = FitSources(outcomes=FakeOutcomeTotals(_TIMED), events=None, flake_rows=flake_rows)
+        flake_rate = _fit(_inputs(sources, MergeTestScheduleConfig(fit_hazards=False, seconds_window_days=14))).flake_rate
+
+        assert asked == [datetime(2026, 12, 8, tzinfo=UTC)]
+        assert flake_rate is not None
+        assert dict(flake_rate) == {A: pytest.approx(0.25), B: 0.0}
+
+    def test_an_unreadable_stamp_counts_for_no_file_and_is_logged(self, caplog):
+        row = replace(flake_row('tests/test_a.py::t', NOW - timedelta(days=1)), observed_at='not a time')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_test_schedule.state'):
+            inputs = _inputs(fit_sources(FakeOutcomeTotals(_TIMED), flake_rows=[row]))
+
+        assert inputs.source_counts['flake_rows'] == 0
+        assert any('not a time' in record.getMessage() for record in caplog.records)
+
+    def test_the_flake_rows_and_the_runs_name_one_local_runner(self):
+        assert LOCAL_VERIFY_HOST_NAME == LOCAL_RUNNER
 
 
 class TestOutcomeStore:

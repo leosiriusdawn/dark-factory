@@ -434,7 +434,9 @@ def fit_model(file_runs, flaky_reds, class_exposure, catches, start, prior_catch
 
 - Run time is the mean of a file's summed seconds over its local runs in the last 14 days. Flake rate is
   flake-ledger rows with verdict `passes_in_isolation` over executions; while task 12332's store has no
-  executions it is `None` and shown as absent, never as zero.
+  executions it is `None` and shown as absent, never as zero. 2026-12-22, leaf A3: the ledger writes one row
+  per flaky test, so a file counts at most one flaky red per run (one merge commit, or without one one task
+  and moment), over its distinct local merge runs; both windows start at 00:00 UTC on the same first day.
 - A class hazard is `(prior + catches) / (prior / start + exposure)` over 90 days: with no rows it equals the
   start value. `exposure` is file-members examined: for each merge verify that reached a test verdict, each
   request in its tree that had not landed, times each file of the class it ran. A request verified twice counts
