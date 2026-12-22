@@ -9,15 +9,19 @@ the real interceptor and SQLite store.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _submit_stack import Stack
+from _submit_stack import Stack, built_stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from pydantic import ValidationError
@@ -27,6 +31,7 @@ from shared.task_metadata_wire import WriteModeError, write_modes
 from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
 from shared.uuid_prefix import UUID_PREFIX_OVERRIDE_KEY
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import (
     AppendUnsupportedFieldError,
     DuplicateCandidateKeyError,
@@ -38,6 +43,8 @@ from fused_memory.backends.task_backend_errors import (
     TaskmasterError,
     TaskNotFoundError,
 )
+from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.recon_state.event_buffer import EventBuffer
 
@@ -239,3 +246,151 @@ async def test_a_csv_status_batch_succeeds_only_when_every_write_succeeds(
     assert [r['task_id'] for r in result['results']] == ['1', '2', '3']
     assert all(write_failure_reason(r['result']) is None for r in result['results']) is batch_ok
     assert result['success'] is batch_ok
+
+
+
+# Row 12: update_task runs the deterministic guard on the metadata the write leaves behind.
+
+
+@dataclass
+class _Seam:
+    """One way to reach update_task, with the store behind it."""
+
+    root: str
+    seed: Callable[[dict[str, Any]], Awaitable[str]]
+    update: Callable[..., Awaitable[dict[str, Any]]]
+    row: Callable[[str], Awaitable[dict[str, Any]]]
+
+
+@pytest_asyncio.fixture(params=['tool_over_enforcing_store', 'interceptor_over_warn_mode_store'])
+async def seam(request, tmp_path: Path) -> AsyncIterator[_Seam]:
+    if request.param == 'tool_over_enforcing_store':
+        async with built_stack(tmp_path) as built:
+            yield _Seam(
+                root=built.root,
+                seed=lambda metadata: built.seed('T', metadata),
+                update=lambda task_id, **args: built.call('update_task', id=task_id, **args),
+                row=built.row,
+            )
+        return
+    root = tmp_path / 'warn'
+    root.mkdir()
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(root)), task_metadata_enforce=False)
+    await backend.start()
+    buffer = EventBuffer(db_path=tmp_path / 'warn-events.db', buffer_size_threshold=100)
+    await buffer.initialize()
+    interceptor = TaskInterceptor(backend, None, buffer)
+
+    async def seed(metadata: dict[str, Any]) -> str:
+        return str((await backend.add_task(project_root=str(root), title='T', metadata=json.dumps(metadata)))['id'])
+
+    try:
+        yield _Seam(
+            root=str(root),
+            seed=seed,
+            update=lambda task_id, **args: interceptor.update_task(task_id, str(root), **args),
+            row=lambda task_id: backend.get_task(task_id, project_root=str(root)),
+        )
+    finally:
+        await interceptor.close()
+        await buffer.close()
+        await backend.close()
+
+
+def _install_script(root: str, relpath: str = 'scripts/check.sh') -> Path:
+    script = Path(root) / relpath
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('#!/bin/sh\nexit 0\n')
+    os.chmod(script, 0o755)
+    return script
+
+
+_PREDICATE = {'script': 'scripts/check.sh', 'timeout_secs': 60, 'kind': 'predicate'}
+_DATED = {'mode': 'dated', 'at': '2026-12-01T00:00:00+00:00'}
+
+
+async def _refused_unchanged(seam: _Seam, task_id: str, expected: dict[str, Any] | None, **args: Any) -> None:
+    before = await seam.row(task_id)
+    result = await seam.update(task_id, **args)
+    assert expected is not None
+    assert result == expected
+    assert await seam.row(task_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_kind_flip_to_a_deterministic_no_op_is_refused_by_the_guard(seam: _Seam):
+    """(a) the ill-formed no-op invariant, judged before the write."""
+    task_id = await seam.seed({'x_keep': 1})
+    expected = deterministic_task_error('deterministic', {'x_keep': 1, 'task_kind': 'deterministic'}, seam.root)
+    assert expected is not None and expected['error_type'] == 'ValidationError'
+    assert 'no-op' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata={'task_kind': 'deterministic'}, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_milestone_delta_is_refused_by_the_milestone_invariant(seam: _Seam):
+    """(b) the milestone invariant holds on a normal task's update."""
+    task_id = await seam.seed({'x_keep': 1})
+    bad = {'mode': 'bogus'}
+    expected = deterministic_task_error('normal', {'x_keep': 1, 'milestone': bad}, seam.root)
+    assert expected is not None and 'milestone' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata={'milestone': bad}, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_milestone_re_arm_lands_after_its_script_is_gone_but_a_before_done_delta_does_not(seam: _Seam):
+    """(c) the script is stat'ed only for a task_kind or before_done delta."""
+    script = _install_script(seam.root)
+    task_id = await seam.seed({'task_kind': 'deterministic', 'before_done': _PREDICATE, 'milestone': _DATED})
+    script.unlink()
+
+    later = {'mode': 'dated', 'at': '2027-01-01T00:00:00+00:00'}
+    landed = await seam.update(task_id, metadata={'milestone': later}, metadata_mode='merge')
+    assert write_failure_reason(landed) is None, landed
+    assert (await seam.row(task_id))['metadata']['milestone'] == later
+
+    retimed = {**_PREDICATE, 'timeout_secs': 120}
+    before = await seam.row(task_id)
+    refused = await seam.update(task_id, metadata={'before_done': retimed}, metadata_mode='merge')
+    assert refused['error_type'] == 'ValidationError'
+    assert 'scripts/check.sh' in refused['error'] and 'does not exist' in refused['error']
+    assert await seam.row(task_id) == before
+
+
+@pytest.mark.asyncio
+async def test_an_additive_delta_is_judged_merged_with_the_stored_metadata(seam: _Seam):
+    """(d) additive: the stored always_escalates meets the delta's predicate."""
+    _install_script(seam.root)
+    stored = {'task_kind': 'deterministic', 'always_escalates': True}
+    task_id = await seam.seed(stored)
+    expected = deterministic_task_error('deterministic', {**stored, 'before_done': _PREDICATE}, seam.root)
+    assert expected is not None and 'always_escalates' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata={'before_done': _PREDICATE}, metadata_mode='additive')
+
+
+@pytest.mark.asyncio
+async def test_a_replace_that_drops_before_done_from_a_deterministic_task_is_refused(seam: _Seam):
+    """(d) replace: the payload is the whole result, so dropping before_done is a no-op task."""
+    _install_script(seam.root)
+    task_id = await seam.seed({'task_kind': 'deterministic', 'before_done': _PREDICATE, 'milestone': _DATED})
+    payload = {'task_kind': 'deterministic', 'milestone': _DATED}
+    expected = deterministic_task_error('deterministic', payload, seam.root)
+    assert expected is not None and 'no-op' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=payload, metadata_mode='replace')
+
+
+@pytest.mark.asyncio
+async def test_a_delta_the_guard_does_not_read_lands_on_ill_formed_stored_metadata(seam: _Seam):
+    """(e) a recurrence on a deploy carrier with a missing script is the guard's to refuse, not this write's."""
+    stored = {
+        'task_kind': 'deterministic',
+        'before_done': {'script': 'scripts/gone.sh', 'timeout_secs': 60},
+        'recurrence': {'key': 'daily', 'interval_secs': 86400},
+    }
+    task_id = await seam.seed(stored)
+    assert deterministic_task_error('deterministic', stored, seam.root) is not None
+
+    landed = await seam.update(task_id, metadata={'x_note': 1}, metadata_mode='merge')
+
+    assert write_failure_reason(landed) is None, landed
+    assert (await seam.row(task_id))['metadata']['x_note'] == 1
