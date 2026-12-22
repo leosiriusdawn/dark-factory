@@ -1,11 +1,15 @@
 """Models for the sleep mode reconciliation system."""
 
+import traceback as _traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Final
+from typing import Final, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from fused_memory.reconciliation.sqlite_failures import sqlite_classification
 
 
 class EventType(StrEnum):
@@ -176,6 +180,52 @@ class RunStatus(StrEnum):
     circuit_breaker = 'circuit_breaker'
 
 
+class RunError(BaseModel):
+    """Why a reconciliation run ended without completing: the record the arm
+    that ended it wrote. ``fused_memory/recon_state/journal.py::_row_to_run``
+    decodes it from, and the journal encodes it back to, the stored ``_error``
+    entry."""
+
+    model_config = ConfigDict(frozen=True)
+
+    error_type: str
+    error_message: str
+    failed_stage: StageId | None
+    traceback: str = ''
+    deferred: bool = False
+    """True when the run stood down for a usage cap rather than failing."""
+    sqlite: Mapping[str, object] = Field(default_factory=dict)
+    """``reconciliation/sqlite_failures.py::sqlite_classification``'s keys
+    verbatim; empty for an error recorded without an exception."""
+    diagnostics: Mapping[str, object] = Field(default_factory=dict)
+    """Every other key recorded beside the error, for operators; no reader
+    branches on it."""
+
+    @classmethod
+    def from_exception(
+        cls,
+        exc: BaseException,
+        *,
+        failed_stage: StageId | None,
+        message: str | None = None,
+        deferred: bool = False,
+    ) -> Self:
+        """The record of a run *exc* ended while *failed_stage* was running;
+        *message* replaces ``str(exc)`` as the error text."""
+        return cls(
+            error_type=type(exc).__name__,
+            error_message=str(exc) if message is None else message,
+            failed_stage=failed_stage,
+            traceback=''.join(_traceback.format_exception(exc)),
+            deferred=deferred,
+            sqlite=dict(sqlite_classification(exc)),
+        )
+
+    def with_diagnostic(self, key: str, value: object) -> Self:
+        """This record with *key* set to *value* in its diagnostics."""
+        return self.model_copy(update={'diagnostics': {**self.diagnostics, key: value}})
+
+
 class ReconciliationRun(BaseModel):
     """Metadata for a reconciliation run."""
 
@@ -186,7 +236,11 @@ class ReconciliationRun(BaseModel):
     started_at: datetime
     completed_at: datetime | None = None
     events_processed: int = 0
-    stage_reports: dict[str, StageReport | dict] = Field(default_factory=dict)
+    stage_reports: dict[StageId, StageReport] = Field(default_factory=dict)
+    error: RunError | None = None
+    legacy_meta: Mapping[str, object] = Field(default_factory=dict)
+    """Every stored stage-reports key that is neither a StageId nor ``_error``,
+    verbatim (``_resume`` and the like); the journal writes them back unchanged."""
     status: RunStatus = RunStatus.running
     triggered_by: str | None = None  # parent run_id for remediation runs
     instance_id: str | None = None  # EventBuffer.instance_id of the harness that started the run

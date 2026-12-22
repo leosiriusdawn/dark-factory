@@ -11,18 +11,18 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Mapping
-from typing import TypeVar
+from typing import Final, TypeVar
 
 _T = TypeVar('_T')
+
+SQLITE_CLASSIFICATION_KEYS: Final = ('sqlite_errorname', 'sqlite_errorcode')
+"""The keys of :func:`sqlite_classification`'s dict, in the order it writes them."""
 
 
 def sqlite_classification(exc: BaseException) -> dict[str, object]:
     """*exc*'s sqlite3 error name and code, each None for an exception the
     sqlite3 module did not raise."""
-    return {
-        'sqlite_errorname': getattr(exc, 'sqlite_errorname', None),
-        'sqlite_errorcode': getattr(exc, 'sqlite_errorcode', None),
-    }
+    return {key: getattr(exc, key, None) for key in SQLITE_CLASSIFICATION_KEYS}
 
 
 def sqlite_log_fields(run_id: str, classified: Mapping[str, object]) -> str:
