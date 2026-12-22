@@ -109,8 +109,9 @@ Safety properties:
   ``get_statuses_fresh`` per tag), because ``get_statuses_fresh`` defaults to
   a single tag and a single-tag read would report a subject living elsewhere
   as absent — closing a possibly-still-``blocked`` record.
-- A census read failure is tallied into ``errors`` and classifies NOTHING for
-  that project.
+- A census read failure (the backend's ``StatusCensusUnavailable``, or any
+  other error) is tallied into ``errors`` and classifies NOTHING for that
+  project.
 - Only ``EscalationQueue`` methods are used (``get_pending``/``resolve``);
   raw queue files are never enumerated, moved or deleted.
 """

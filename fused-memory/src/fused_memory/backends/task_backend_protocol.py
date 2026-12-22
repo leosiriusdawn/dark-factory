@@ -12,6 +12,7 @@ curator instead.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
@@ -45,7 +46,7 @@ from fused_memory.backends.task_order import TaskOrder
 
 @runtime_checkable
 class TaskBackendProtocol(Protocol):
-    """The 12-method + lifecycle surface every task backend must implement."""
+    """The public task-store surface every task backend implements."""
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
@@ -177,6 +178,7 @@ class TaskBackendProtocol(Protocol):
     async def get_statuses_fresh(
         self,
         project_root: str,
+        *,
         ids: list[str] | None = None,
         tag: str | None = None,
     ) -> dict[str, str]:
@@ -188,6 +190,9 @@ class TaskBackendProtocol(Protocol):
         the authoritative-census read used by reconciliation's
         ``cross_verify_task_counts`` cross-check, and a stale result there
         can mask real drift instead of surfacing it.
+
+        Raises ``task_backend_errors.py::StatusCensusUnavailable`` when the
+        store is absent or unreadable, never answering an empty census.
         """
         ...
 
@@ -460,4 +465,69 @@ class TaskBackendProtocol(Protocol):
     ) -> ValidateDependenciesResult: ...
 
 
-__all__ = ['TaskBackendProtocol']
+
+class PrivilegedAuditWriter(Protocol):
+    """Writers of status-owned and audit fields that ``update_task``'s floors refuse.
+
+    Only :class:`fused_memory.middleware.task_interceptor.TaskInterceptor` may
+    call them, which is why they stay off :class:`TaskBackendProtocol`.
+    """
+
+    async def set_status_and_stamp_audit(
+        self,
+        task_id: str,
+        status: str,
+        project_root: str,
+        tag: str | None = None,
+        *,
+        audit_fields: dict,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
+        clear_keys: frozenset[str] = frozenset(),
+        claimant_run_id: str | None = None,
+        heartbeat_at: str | None = None,
+        pending_since_now: str | None = None,
+    ) -> SetTaskStatusResult | StatusWriteNotPersistedResult:
+        """See ``sqlite_task_backend.py::SqliteTaskBackend.set_status_and_stamp_audit``."""
+        ...
+
+    async def stamp_audit_metadata(
+        self,
+        task_id: str,
+        project_root: str,
+        fields: dict,
+        tag: str | None = None,
+    ) -> dict:
+        """See ``sqlite_task_backend.py::SqliteTaskBackend.stamp_audit_metadata``."""
+        ...
+
+    async def stamp_legacy_cancel_reason(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        stamped_by: str | None,
+        stamped_at: datetime,
+        tag: str | None = None,
+    ) -> dict:
+        """See ``sqlite_task_backend.py::SqliteTaskBackend.stamp_legacy_cancel_reason``."""
+        ...
+
+    async def rewrite_audit_trail(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        description: str | None,
+        metadata: dict,
+        tag: str | None = None,
+    ) -> UpdateTaskResult:
+        """See ``sqlite_task_backend.py::SqliteTaskBackend.rewrite_audit_trail``."""
+        ...
+
+
+class TaskStore(TaskBackendProtocol, PrivilegedAuditWriter, Protocol):
+    """What ``TaskInterceptor`` holds: the public surface plus the privileged writers."""
+
+
+__all__ = ['PrivilegedAuditWriter', 'TaskBackendProtocol', 'TaskStore']

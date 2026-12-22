@@ -153,6 +153,7 @@ class McpErrorType(enum.StrEnum):
     PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
     FILES_TO_MODIFY_RETIRED = 'FilesToModifyRetiredError'
     ILLEGAL_TRANSITION = 'IllegalTransitionError'
+    STATUS_CENSUS_UNAVAILABLE = 'StatusCensusUnavailable'
 
 
 def wire_error_type(exc: BaseException) -> str:

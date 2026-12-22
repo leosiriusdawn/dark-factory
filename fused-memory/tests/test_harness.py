@@ -32,11 +32,12 @@ from reconciliation.harness_fixtures import (
 from reconciliation.legacy_drains import drain_unattributed
 from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 from shared.config_dir import TaskConfigDir
-from shared.project_layout import escalation_queue_dir
+from shared.project_layout import escalation_queue_dir, tasks_db
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
 from fused_memory.config.schema import ReconciliationConfig, TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
 from fused_memory.models.invocation_ledger import LedgerRole
@@ -17649,7 +17650,7 @@ class TestHarnessFetchTaskCountCensus:
 
     @pytest.mark.asyncio
     async def test_degrades_when_taskmaster_is_none(self, journal, event_buffer, mock_memory_service):
-        """_fetch_task_count_census returns {} when taskmaster is None — no exception."""
+        """_fetch_task_count_census returns None (census skipped) when taskmaster is None — no exception."""
 
         harness = make_harness(
             journal=journal,
@@ -17660,29 +17661,26 @@ class TestHarnessFetchTaskCountCensus:
 
         result = await harness._fetch_task_count_census(ProjectRoot('/abs/project'))
 
-        assert result == {}
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_degrades_on_get_statuses_exception(self, journal, event_buffer, mock_memory_service):
-        """_fetch_task_count_census returns {} when get_statuses_fresh raises — no exception propagated."""
+        """_fetch_task_count_census returns None (census skipped) when get_statuses_fresh raises — no exception propagated."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness.taskmaster.get_statuses_fresh = AsyncMock(side_effect=RuntimeError('connection refused'))  # type: ignore[union-attr,attr-defined]
 
         result = await harness._fetch_task_count_census(ProjectRoot('/abs/project'))
 
-        assert result == {}
+        assert result is None
 
     # --- Step-3 (task 1810): non-dict get_statuses emits WARNING ---
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_return", [["list", "not", "dict"], None])
-    async def test_non_dict_statuses_returns_empty_and_warns(
+    async def test_non_dict_statuses_skips_the_census_and_warns(
         self, bad_return, journal, event_buffer, mock_memory_service, caplog
     ):
-        """get_statuses_fresh returning a non-dict (without raising) => {} + WARNING.
-
-        Currently RED: the non-dict branch returns {} silently (no logger call).
-        """
+        """get_statuses_fresh returning a non-dict (without raising) => None (census skipped) + WARNING."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness.taskmaster.get_statuses_fresh = AsyncMock(return_value=bad_return)  # type: ignore[union-attr,attr-defined]
 
@@ -17690,7 +17688,7 @@ class TestHarnessFetchTaskCountCensus:
         with caplog.at_level(logging.WARNING, logger=_HARNESS_LOGGER):
             result = await harness._fetch_task_count_census(ProjectRoot('/abs/project'))
 
-        assert result == {}
+        assert result is None
         warns = [
             r for r in caplog.records
             if r.name == _HARNESS_LOGGER and r.levelno >= logging.WARNING
@@ -17720,6 +17718,40 @@ class TestHarnessFetchTaskCountCensus:
         assert not warns, (
             f"legit-empty {{}} statuses must not emit WARNINGs; got {warns!r}"
         )
+
+    @pytest.mark.asyncio
+    async def test_unavailable_census_is_skipped_with_one_warning(
+        self, journal, event_buffer, mock_memory_service, caplog
+    ):
+        """A StatusCensusUnavailable from get_statuses_fresh skips the census (None),
+        logging exactly one structured WARNING that names the cause and project_root."""
+        project_root = '/abs/project'
+        unavailable = AsyncMock()
+        unavailable.get_statuses_fresh = AsyncMock(
+            side_effect=StatusCensusUnavailable(
+                project_root, tasks_db(project_root), 'store_absent',
+            )
+        )
+        harness = make_harness(
+            journal=journal,
+            event_buffer=event_buffer,
+            memory_service=mock_memory_service,
+            taskmaster=unavailable,
+        )
+
+        harness_logger = 'fused_memory.reconciliation.harness'
+        with caplog.at_level(logging.WARNING, logger=harness_logger):
+            result = await harness._fetch_task_count_census(ProjectRoot(project_root))
+
+        assert result is None
+        warns = [
+            r for r in caplog.records
+            if r.name == harness_logger and r.levelno >= logging.WARNING
+        ]
+        assert len(warns) == 1, f'expected exactly one WARNING, got {warns!r}'
+        assert warns[0].getMessage() == 'reconciliation.task_count_census_unavailable'
+        assert getattr(warns[0], 'cause', None) == 'store_absent'
+        assert getattr(warns[0], 'project_root', None) == project_root
 
 
 # ── Tests for task 1785: harness._check_graphiti_queue_health ──────────────────
@@ -19431,6 +19463,68 @@ class TestFullCycleWiringDiagnostics:
         )
         assert getattr(unhealthy[0], 'dead_by_operation', None) == dead_by_operation, (
             'the unhealthy warning extra must carry dead_by_operation'
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_full_cycle_skips_an_unavailable_census_with_one_warning(
+        self,
+        journal,
+        event_buffer,
+        mock_memory_service,
+        caplog,
+        monkeypatch,
+    ):
+        """An unavailable census skips the cross-check but not the cycle.
+
+        Task 9251 (D8): with get_statuses_fresh raising StatusCensusUnavailable,
+        the cycle completes, Stage 1 runs once, and the cycle logs exactly one
+        census-unavailable WARNING.  Built like the task-5478 test, through the
+        constructor with the stages stubbed at class level.
+        """
+        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+
+        project_root = '/tmp/test-project'
+        unavailable = AsyncMock()
+        unavailable.get_tasks = AsyncMock(return_value={'tasks': []})
+        unavailable.get_statuses_fresh = AsyncMock(
+            side_effect=StatusCensusUnavailable(
+                project_root, tasks_db(project_root), 'read_failed',
+            )
+        )
+        harness = make_harness(
+            journal=journal,
+            event_buffer=event_buffer,
+            memory_service=mock_memory_service,
+            taskmaster=unavailable,
+            config=make_harness_config(judge_enabled=False),
+            known_projects={'test-project': project_root},
+        )
+
+        stage1_runs: list[str] = []
+
+        async def fake_run(
+            self, events, watermark, prior_reports, run_id, model=None,
+        ):
+            if isinstance(self, MemoryConsolidator):
+                stage1_runs.append(run_id)
+            now = datetime.now(UTC)
+            return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
+
+        harness_logger = 'fused_memory.reconciliation.harness'
+        stub_stage_runs(monkeypatch, fake_run)
+        with caplog.at_level(logging.WARNING, logger=harness_logger):
+            await harness.run_full_cycle(
+                'test-project', 'census-unavailable-test', events=[_make_event()],
+            )
+
+        assert len(stage1_runs) == 1, f'expected Stage 1 to run once, saw {stage1_runs!r}'
+        unavailable_warnings = [
+            r for r in caplog.records
+            if r.name == harness_logger
+            and r.getMessage() == 'reconciliation.task_count_census_unavailable'
+        ]
+        assert len(unavailable_warnings) == 1, (
+            f'expected one census-unavailable warning per cycle, got {unavailable_warnings!r}'
         )
 
     @pytest.mark.asyncio
