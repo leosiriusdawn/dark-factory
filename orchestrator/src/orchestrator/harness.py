@@ -113,6 +113,7 @@ from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import set_backend
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
 from orchestrator.already_landed_abstain_memo import SilentAbstainMemo, silent_abstain_key
 from orchestrator.already_landed_tick_view import (
@@ -901,6 +902,9 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     # Read-only existence lookup for dependency_discovered and workflow_slot_wedged (task 10426)
     'mcp__fused-memory__search_tasks',
+    # Read-only status batch read; 9 of 295 rotations called it (PRD
+    # tool-surface-slimming D2).
+    'mcp__fused-memory__get_statuses',
     # Read-only ticket_failure probe (task 5255): the failed ticket's
     # candidate_json payload, and an exact metadata lookup that also sees
     # deferred and cancelled tasks, which search_tasks does not.
@@ -913,8 +917,9 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__submit_task',
     'mcp__fused-memory__resolve_ticket',
 ]
-# Mutating tools blocked — no code edits, no destructive git, no infra commands.
-_WATCHER_DISALLOWED_TOOLS: list[str] = [
+# Mutating tools blocked — no code edits, no destructive git, no infra commands —
+# then every catalogue tool the allow list omits (orchestrator/src/orchestrator/agents/tool_surface.py).
+_WATCHER_DISALLOWED_TOOLS: list[str] = declare_surface('watcher', visible=_WATCHER_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'Bash(git commit:*)',
@@ -925,7 +930,7 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = [
     'Bash(git clean:*)',
     'Bash(git merge:*)',
     'Bash(git rebase:*)',
-]
+])
 
 
 # _deterministic_deploy_health_verdict is now defined in systemd_inspect.py

@@ -47,6 +47,7 @@ from orchestrator.agents.sandbox_dispatch import (
     resolve_backend_or_refuse,
 )
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.completion import merge_completion_eligible
@@ -304,8 +305,9 @@ _ALLOWED_TOOLS: list[str] = [
 # With no settings file read, these denies guard against allow rules from
 # managed policy settings (not a settings source, so still applied) and against
 # a future widening of _ALLOWED_TOOLS: a deny rule beats an allow rule wherever
-# it came from.
-_DISALLOWED_TOOLS: list[str] = [
+# it came from. Every catalogue tool _ALLOWED_TOOLS omits is denied after them
+# (orchestrator/src/orchestrator/agents/tool_surface.py).
+_DISALLOWED_TOOLS: list[str] = declare_surface('investigator', visible=_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'NotebookEdit',
@@ -328,7 +330,7 @@ _DISALLOWED_TOOLS: list[str] = [
     # would falsify it.
     'mcp__fused-memory__consolidate_memories',
     'mcp__fused-memory__remove_task',
-]
+])
 
 _GRANTED_TOOLS_LINE: str = (
     f'**Granted tools:** {", ".join(_ALLOWED_TOOLS)}. '

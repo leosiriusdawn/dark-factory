@@ -34,6 +34,7 @@ from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
@@ -42,6 +43,7 @@ from shared.usage_gate import AccountVerdict, Decision
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
@@ -3479,6 +3481,24 @@ class TestInvestigationPermissionEnvelope:
         assert_uncalled_builtins_denied(argv, 'unblock_auto')
         assert 'Glob' not in _flag_values(argv, '--disallowed-tools')
         assert 'Glob' in _flag_values(argv, '--allowed-tools')
+
+    @pytest.mark.asyncio
+    async def test_every_catalogue_tool_outside_the_allow_list_is_denied(self, tmp_path):
+        """Task 14137: the investigator's allow list is its visible set."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
+        missing = sorted(expected - denied)
+        assert not missing, f'investigator spawn does not deny {missing}'
+        assert 'mcp__fused-memory__list_tickets' in denied
+        assert 'mcp__escalation__resolve_issue' in denied
+        for kept in (
+            'mcp__fused-memory__search', 'mcp__fused-memory__get_task',
+            'mcp__fused-memory__get_tasks', 'Glob',
+        ):
+            assert kept not in denied, kept
 
     @pytest.mark.asyncio
     async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):

@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.claude_argv import no_mcp_servers_config
@@ -865,6 +865,41 @@ class TestInvokeArgvDeniesTheUncalledBuiltins:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert_uncalled_builtins_denied(await invoke_agent_argv(call_kwargs), role.name)
+
+
+@pytest.mark.asyncio
+class TestInvokeArgvCarriesTheRoleToolSurface:
+    """The per-role tool-surface deny reaches the dispatched argv
+    (plans/tool-surface-slimming-prd.md §5 rows 7-8, task 14137)."""
+
+    async def test_the_implementer_argv_hides_curation_and_keeps_its_tools(
+        self, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            IMPLEMENTER, config, git_ops, task_assignment,
+        )
+        denied = flag_values(await invoke_agent_argv(call_kwargs), '--disallowed-tools')
+
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__fused-memory__consolidate_memories' in denied
+        for kept in (
+            'mcp__fused-memory__add_memory',
+            'mcp__fused-memory__search',
+            'mcp__fused-memory__submit_task',
+            'mcp__escalation__escalate_blocker',
+        ):
+            assert kept not in denied, kept
+
+    @pytest.mark.parametrize(('role', 'glob_denied'), [
+        (ARCHITECT, False), (REVIEWER_COMPREHENSIVE, True),
+    ], ids=['architect', 'reviewer_comprehensive'])
+    async def test_glob_is_denied_only_where_unused(
+        self, role, glob_denied, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+        denied = flag_values(await invoke_agent_argv(call_kwargs), '--disallowed-tools')
+
+        assert ('Glob' in denied) is glob_denied
 
 
 @pytest.mark.asyncio
