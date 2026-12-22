@@ -243,7 +243,8 @@ DISALLOW_DEFECT_RECORD_WRITES = [
 # A stage's `escalation` MCP server is wired to the RECONCILIATION escalation
 # queue, never to a project's queue: harness.py `_start_escalation_server`
 # builds it over `config.escalation_queue_dir` and publishes the resulting URL,
-# which stages/base.py injects as the stage's `escalation` server. So a stage
+# which stages/base.py injects as the `escalation` server of Stage 2 only
+# (BaseStage.CONNECTS_ESCALATION_SERVER, task 14138). So a stage
 # asking "was an escalation ever filed for task X?" gets [] CATEGORICALLY — the
 # per-task record it is looking for lives in a different store and was never in
 # this one. That is not a race, and three incidents read the empty result as
@@ -312,7 +313,8 @@ DISALLOW_ESCALATION_READS = [
 # list is the mechanical half of that clause. escalate_info rides along because
 # no recon prompt or stage references it. `--disallowed-tools` omits rather than
 # rejects (see above), and _ESCALATION_BOUNDARY_NO_ACTION already explains the
-# absence to a Stage 1/3 agent.
+# absence to a Stage 1/3 agent. Stages 1 and 3 also get no escalation server
+# (stages/base.py, task 14138); this list stays as the redundant second check.
 DISALLOW_ESCALATION_WRITES = [
     'mcp__escalation__escalate_blocker',
     'mcp__escalation__escalate_info',

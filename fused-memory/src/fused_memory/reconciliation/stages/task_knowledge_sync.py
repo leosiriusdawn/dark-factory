@@ -2562,6 +2562,9 @@ class TaskKnowledgeSync(BaseStage):
         RequiredSection('### Live-Workflow Signals', '_build_live_workflow_section'),
     )
 
+    # FIX D's escalate_blocker is the one sanctioned escalation action in any stage.
+    CONNECTS_ESCALATION_SERVER = True
+
     # Remediation support — set by harness for second pass
     remediation_mode: bool = False
 
