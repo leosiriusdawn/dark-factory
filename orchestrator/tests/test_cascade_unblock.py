@@ -28,7 +28,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _escalation_events import deliver
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import (
     LIVE_CLAIMANT as _CLAIMANT,
 )
@@ -135,7 +135,7 @@ class TestCascadeUnblockUnit:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         with caplog.at_level(logging.INFO):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
@@ -157,7 +157,7 @@ class TestCascadeUnblockUnit:
         harness.scheduler.get_status = AsyncMock(return_value='done')
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # No attempt made
@@ -175,7 +175,7 @@ class TestCascadeUnblockUnit:
         harness.scheduler.get_status = AsyncMock(return_value='deferred')
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -201,7 +201,7 @@ class TestCascadeUnblockUnit:
         )
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -227,7 +227,7 @@ class TestCascadeUnblockUnit:
             return_value=_row('in-progress', claimant=None, heartbeat=None)
         )
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
@@ -406,7 +406,7 @@ class TestDirectResolveOrphanUnblock:
         harness.scheduler.get_status = AsyncMock(return_value='merge-deferred')
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -426,7 +426,7 @@ class TestDirectResolveOrphanUnblock:
         harness.scheduler.get_status = AsyncMock(return_value='review')
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -618,7 +618,7 @@ class TestCascadeUnblockOffLoop:
         esc = _make_l1_esc(task_id='3438', cascade_parent_id='esc-4000-39')
 
         # Worker thread → no running loop in that thread (the failing condition).
-        await asyncio.to_thread(deliver, harness, esc)
+        await asyncio.to_thread(deliver, harness, esc, parent=cascade_parent(esc))
 
         # The flip is scheduled onto harness._loop; poll until it lands.
         deadline = asyncio.get_running_loop().time() + 1.0

@@ -41,7 +41,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _escalation_events import deliver
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import (
     LIVE_CLAIMANT,
     claimant_row,
@@ -499,7 +499,7 @@ class TestB2StrandedInProgressRevert:
             return_value=_liveness_row(task_id, 'in-progress', live=False)
         )
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         effect = effect_for('resume', esc.level, esc.category)
@@ -534,7 +534,7 @@ class TestB2StrandedInProgressRevert:
         )
 
         with caplog.at_level(logging.DEBUG):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]

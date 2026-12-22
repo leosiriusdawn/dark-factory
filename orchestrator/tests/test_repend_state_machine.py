@@ -27,7 +27,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _escalation_events import deliver
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import mock_lock_table, wire_scheduler_liveness_mock
 from _workflow_helpers import (
     PLAN,
@@ -873,7 +873,7 @@ class TestReblockGuardB11B12:
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
         with caplog.at_level(logging.WARNING):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # 4th flip must be WITHHELD.
@@ -943,7 +943,7 @@ class TestReblockGuardB11B12:
 
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
-        deliver(harness, new_esc)
+        deliver(harness, new_esc, parent=cascade_parent(new_esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must proceed (signature changed → reset to 1, not at threshold).
@@ -981,7 +981,7 @@ class TestReblockGuardB11B12:
         )
 
         # 1st flip.
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -991,7 +991,7 @@ class TestReblockGuardB11B12:
         task_state['status'] = 'blocked'
 
         # 2nd flip.
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')

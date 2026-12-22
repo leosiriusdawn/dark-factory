@@ -23,7 +23,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _escalation_events import deliver
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import assert_update_wire_mode, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 
@@ -233,7 +233,7 @@ class TestBelowThresholdFlips:
         # Drive three flips via _on_escalation_resolved
         for expected_count in range(1, 4):
             call_order.clear()
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
             # Counter should have been persisted
@@ -297,7 +297,7 @@ class TestSignatureReset:
 
         harness.scheduler.set_task_status = recording_set_task_status
 
-        deliver(harness, new_esc)
+        deliver(harness, new_esc, parent=cascade_parent(new_esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -391,7 +391,7 @@ class TestThresholdTrip:
         harness.scheduler.set_task_status = spy_set
 
         with caplog.at_level(logging.WARNING):
-            deliver(harness, esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -466,7 +466,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -523,7 +523,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # No new L2 submitted (dedup)
@@ -572,7 +572,7 @@ class TestDedupAndHumanReset:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # No second L2 should be submitted
@@ -614,7 +614,7 @@ class TestDedupAndHumanReset:
 
         harness.scheduler.set_task_status = recording_set
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -763,7 +763,7 @@ class TestMetadataClobberBoundary:
 
         # ── 1st flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Counter persisted
@@ -788,7 +788,7 @@ class TestMetadataClobberBoundary:
 
         # ── 2nd flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -967,7 +967,7 @@ class TestCorruptMetadataRobustness:
         harness.scheduler.set_task_status = spy_set
 
         # Must not raise; should proceed with count=1
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -1010,7 +1010,7 @@ class TestCorruptMetadataRobustness:
 
         harness.scheduler.set_task_status = spy_set
 
-        deliver(harness, esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')

@@ -140,6 +140,38 @@ class TestInvariants:
         with pytest.raises(ValueError, match=r'cascade_parent_id.*esc-9-5.*esc-L2'):
             resolution_event(record, parent=_parent())
 
+    @pytest.mark.parametrize('status', ['resolved', 'dismissed'])
+    def test_a_closed_cascade_member_without_its_parent(self, status: str):
+        """A closed member naming a cascade parent never rules on itself: the queue always hands the parent."""
+        member = _member(status=status)
+
+        with pytest.raises(ValueError, match=r'esc-7-1.*esc-L2.*no parent'):
+            resolution_event(member)
+
+    def test_a_closed_member_handed_another_parent(self):
+        """The resolve cascade writes the parent it closes the member with, so they agree."""
+        member = _member()
+        other = dataclasses.replace(_parent(), id='esc-L3')
+
+        with pytest.raises(ValueError, match=r'esc-7-1.*esc-L2.*esc-L3'):
+            resolution_event(member, parent=other)
+
+    def test_a_held_member_may_name_an_earlier_co_parent(self):
+        """A park keeps a co-parent already named, so the parking L2 rules a member naming another."""
+        l2 = _parent(status='pending', action='park', resolved_at=None)
+        member = _record('esc-7-1', status='pending', cascade_parent_id='esc-L0')
+
+        event = resolution_event(member, parent=l2)
+
+        assert event.ruling_record_id == 'esc-L2'
+        assert event.record.cascade_parent_id == 'esc-L0'
+
+    def test_a_held_member_on_its_own_rules_on_itself(self):
+        """A pending member parked in its own right is its own ruling; the hold names no ruling."""
+        member = _record('esc-7-1', status='pending', resolution_action='park', cascade_parent_id='esc-L2')
+
+        assert resolution_event(member).ruling_record_id == 'esc-7-1'
+
 
 class TestValueSemantics:
     def test_the_events_record_is_a_copy(self):

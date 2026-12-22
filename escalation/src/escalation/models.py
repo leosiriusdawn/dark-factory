@@ -1241,7 +1241,10 @@ class ResolutionEvent:
 
     *record* is a copy, so mutating it changes nothing in the queue. The
     ``ruling_*`` fields name the record whose resolution issued the action:
-    the record itself, or the cascade parent that closed or holds it.
+    the record itself, or the cascade parent that closed or holds it. A closed
+    member's ruling is the parent its ``record.cascade_parent_id`` names; a
+    held member's is the L2 parking it, which can differ, since a park keeps
+    a co-parent the member already names.
     *action_stated* says whether that ruling named its action, or
     *effective_action* is the default a bare close implies. Built only by
     ``escalation/src/escalation/resolution_events.py::resolution_event``.

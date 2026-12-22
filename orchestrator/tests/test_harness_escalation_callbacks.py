@@ -24,7 +24,7 @@ import pytest
 import pytest_asyncio
 from _orch_helpers import claimant_row, wire_scheduler_liveness_mock
 from escalation.authority import COORDINATOR_IDENTITY
-from escalation.models import Escalation, ResolutionEvent
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
@@ -198,14 +198,6 @@ class TestTheHarnessActsOnTheEventAlone:
         harness, queue = wired
         l2, members = _cluster(queue)
         reads = _never_reads(queue, monkeypatch)
-        ruled: list[ResolutionEvent] = []
-        delivered = harness._on_escalation_resolved
-
-        def spy(event: ResolutionEvent) -> None:
-            ruled.append(event)
-            delivered(event)
-
-        queue.set_resolve_callback(spy, deliver_on=asyncio.get_running_loop())
 
         stored_l2 = queue.resolve(
             l2.id, 'cluster ruled: re-cut', resolved_by=COORDINATOR_IDENTITY,
@@ -220,5 +212,4 @@ class TestTheHarnessActsOnTheEventAlone:
         for member in members:
             harness.scheduler.update_task.assert_any_await(member.task_id, patch)
             harness.scheduler.set_task_status.assert_any_await(member.task_id, 'pending')
-        assert [e.ruling_record_id for e in ruled[1:]] == [l2.id, l2.id]
         assert reads == []
