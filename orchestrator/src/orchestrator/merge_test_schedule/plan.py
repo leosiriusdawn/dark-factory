@@ -9,8 +9,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -24,7 +24,7 @@ from orchestrator.merge_test_schedule.model import (
     require_aware,
     value,
 )
-from orchestrator.verify_plan import is_collectable_test_file
+from orchestrator.verify_plan import VerifyPlan, is_collectable_test_file
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,15 @@ class MergeTestSelection:
     @property
     def complete(self) -> bool:
         return not self.excluded
+
+    @property
+    def left_out_seconds(self) -> Mapping[str, float]:
+        """Each left-out file's seconds, the order a too-long ``--ignore`` list is trimmed in."""
+        return {decision.path: decision.seconds for decision in self.decisions if decision.run is None}
+
+    def with_trimmed(self, plan: VerifyPlan) -> MergeTestSelection:
+        """This selection counting the left-out files *plan* dropped so its commands fit."""
+        return replace(self, trimmed=sum(run.trimmed_exclusions for run in plan.runs))
 
 
 def enumerate_test_files(tree_paths: Iterable[str]) -> tuple[str, ...]:
