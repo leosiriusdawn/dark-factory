@@ -1092,6 +1092,7 @@ _MARKED_TABLE_DOC = """\
 |---|---|
 |   `alpha`   |  first  |
 | `beta` + `gamma` | second |
+| plain | prose |
 
 <!-- demo-table:end -->
 
@@ -1116,11 +1117,13 @@ def test_marked_table_rows_returns_the_body_rows_as_stripped_cells() -> None:
 
     The decoy tables above and below the span, the opener's inline code, the
     header row and the separator are all excluded; outer pipes and cell padding
-    are stripped.
+    are stripped. The all-prose last row comes back too: the header is found by
+    position, so a body row with no inline code is never mistaken for it.
     """
     assert vci.marked_table_rows(_MARKED_TABLE_DOC, **_TABLE_KWARGS) == [
         ("`alpha`", "first"),
         ("`beta` + `gamma`", "second"),
+        ("plain", "prose"),
     ]
 
 
@@ -1157,6 +1160,23 @@ def test_marked_table_rows_accepts_an_aligned_separator() -> None:
             "<!-- demo-table:end -->\n",
             "pipe rows but no separator line",
         ),
+        (
+            "<!-- demo-table:begin -->\n\n| Key | Note |\n|---|---|\n| `alpha` | first |\n\n"
+            "| Key | Note |\n|---|---|\n| `beta` | second |\n\n"
+            "<!-- demo-table:end -->\n",
+            "two tables in the span",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| `stray` | above the header |\n"
+            "| Key | Note |\n|---|---|\n| `alpha` | first |\n\n"
+            "<!-- demo-table:end -->\n",
+            "a row above the header",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n|---|---|\n| `alpha` | first |\n\n"
+            "<!-- demo-table:end -->\n",
+            "a separator with no header row",
+        ),
     ],
 )
 def test_marked_table_rows_fails_loudly_and_names_the_callers_source(
@@ -1169,4 +1189,5 @@ def test_marked_table_rows_fails_loudly_and_names_the_callers_source(
     message = str(excinfo.value)
     assert "<!-- demo-table:begin" in message, case
     assert "self-test-doc.md" in message, case
+    assert "the demo table" in message, case
     assert "9244" in message, case

@@ -679,12 +679,15 @@ def marked_table_rows(
 ) -> list[tuple[str, ...]]:
     """The body rows of the markdown table in *slug*'s span, as stripped cells.
 
-    The header is found by position, the pipe row before the first separator
-    line, so it and the separator are dropped and every other row reaches the
-    caller, in document order, outer pipes removed and each cell stripped. Every
-    malformed span raises through :func:`marked_body`; a span holding no
-    separator or no body row raises here. Which cell is the key column, and what
-    it may hold, belong to the caller.
+    The header is found by position, the one pipe row before the separator line,
+    so it and the separator are dropped and every other row reaches the caller,
+    in document order, outer pipes removed and each cell stripped. A body row
+    with no inline code is still a row. Every malformed span raises through
+    :func:`marked_body`. Here, the span must hold exactly one separator line
+    with exactly one header row above it: a second table's header and separator
+    would otherwise reach the caller as body rows, and a row above the header
+    would vanish with it. A span with no body row raises too. Which cell is the
+    key column, and what it may hold, belong to the caller.
     """
     body = marked_body(text, slug=slug, source=source, label=label, task=task)
     begin, _ = _slug_markers(slug)
@@ -694,14 +697,24 @@ def marked_table_rows(
     separators = [
         index for index, line in enumerate(pipe_lines) if _TABLE_SEPARATOR.match(line)
     ]
-    assert separators, (
-        f"no markdown table separator line inside the {begin!r} span in "
-        f"{source} (task {task}). The span must hold one markdown table: "
-        f"{label}."
+    assert len(separators) == 1, (
+        f"expected exactly one markdown table separator line inside the "
+        f"{begin!r} span in {source}, found {len(separators)} (task {task}). "
+        f"The span must hold one markdown table: {label}. With none there is "
+        f"no table; with two, the second table's header and separator would "
+        f"be read as body rows of the first."
+    )
+    header_rows = separators[0]
+    assert header_rows == 1, (
+        f"expected exactly one header row above the table separator inside the "
+        f"{begin!r} span in {source}, found {header_rows} (task {task}). The "
+        f"span must hold one markdown table, {label}, whose first pipe row is "
+        f"its header. A pipe row above the header is not a table row, so it "
+        f"would be dropped with the header; move it below the separator."
     )
     rows = [
         tuple(cell.strip() for cell in line.strip("|").split("|"))
-        for line in pipe_lines[separators[0] + 1 :]
+        for line in pipe_lines[header_rows + 1 :]
     ]
     assert rows, (
         f"the table inside the {begin!r} span in {source} has no body row "

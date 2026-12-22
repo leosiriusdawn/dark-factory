@@ -173,6 +173,17 @@ _BARE_KEY_CELL_DOC = """\
 <!-- tier-a-blessed-keys-table:end -->
 """
 
+_ALL_PROSE_ROW_DOC = """\
+<!-- tier-a-blessed-keys-table:begin -->
+
+| Key | Writer | Reader | Meaning |
+|---|---|---|---|
+| `alpha` | a | b | c |
+| the delta family | a | b | c |
+
+<!-- tier-a-blessed-keys-table:end -->
+"""
+
 
 def test_documented_blessed_keys_extracts_the_marked_table():
     """(a) Only the marked table's Key cells are read, in document order.
@@ -228,14 +239,21 @@ def test_documented_blessed_keys_refuses_a_key_cell_with_two_keys():
         _documented_blessed_keys(_TWO_KEYS_IN_ONE_CELL_DOC)
 
 
-def test_documented_blessed_keys_refuses_a_key_cell_with_no_key():
+@pytest.mark.parametrize(
+    "doc",
+    [_BARE_KEY_CELL_DOC, _ALL_PROSE_ROW_DOC],
+    ids=["backticked-writer-cell", "all-prose-row"],
+)
+def test_documented_blessed_keys_refuses_a_key_cell_with_no_key(doc):
     """A prose Key cell contributes no name, so its row would pin nothing; it must raise.
 
-    Its Writer cell is backticked, so this also shows no other cell can stand in
-    for the Key cell.
+    In the first fixture the Writer cell is backticked, so no other cell can
+    stand in for the Key cell. In the second the row holds no inline code at
+    all, so it must still reach this guard rather than be mistaken for a header
+    and dropped.
     """
     with pytest.raises(AssertionError, match="exactly one backticked key"):
-        _documented_blessed_keys(_BARE_KEY_CELL_DOC)
+        _documented_blessed_keys(doc)
 
 
 def test_task_authoring_marker_pair_is_present_and_non_empty():
