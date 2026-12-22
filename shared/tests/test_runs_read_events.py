@@ -6,6 +6,8 @@ through read_runs_db.
 """
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,8 +18,12 @@ from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
     MalformedEventRow,
+    decode_event_row,
     events_of_any_type,
     events_of_types,
+    first_event_at,
+    latest_event_per_task,
+    tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.query import Read, read_runs_db
@@ -128,6 +134,16 @@ def test_an_event_row_is_typed(tmp_path):
     assert row.event_type is _END
     assert dict(row.data) == {"turns": 3, "model": "m"}
     assert not isinstance(row.data, MutableMapping)
+    assert row.duration_ms is None
+
+
+def test_an_event_row_carries_its_duration(tmp_path):
+    db = _db(tmp_path, [{"event_type": _END, "duration_ms": 1500}, {"event_type": _END}])
+
+    rows = _read(db, events_of_types([_END]))
+
+    assert [r.duration_ms for r in rows] == [1500, None]
+    assert type(rows[0].duration_ms) is int
 
 
 def test_a_retired_event_type_stays_a_plain_string(tmp_path):
@@ -334,3 +350,186 @@ def test_events_of_any_type_refuses_a_limit_below_one_naming_it(limit):
         events_of_any_type(limit=limit)
 
     assert str(limit) in str(excinfo.value)
+
+
+# --- decode_event_row ----------------------------------------------------------
+
+
+def _raw_rows(db: Path) -> list[sqlite3.Row]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT id, timestamp, run_id, task_id, event_type, phase, data, duration_ms "
+            "FROM events ORDER BY id"
+        ).fetchall()
+
+
+def test_decode_event_row_decodes_a_row_as_events_of_types_does(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _END, "run_id": "run-7", "task_id": "42", "phase": "execute",
+         "data": {"turns": 3}, "duration_ms": 250},
+        {"event_type": "retired_kind"},
+    ])
+
+    decoded = [decode_event_row(row) for row in _raw_rows(db)]
+
+    assert decoded == _read(db, events_of_any_type())
+    assert decoded[0].duration_ms == 250
+    assert decoded[1].event_type == "retired_kind"
+
+
+@pytest.mark.parametrize("payload", ["{not json", "[1, 2]", "3"])
+def test_decode_event_row_names_a_row_whose_data_is_not_an_object(tmp_path, payload):
+    db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": _STARTED, "data": payload}])
+    row = _raw_rows(db)[1]
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        decode_event_row(row)
+
+    assert "events row 2:" in str(excinfo.value)
+
+
+# --- latest_event_per_task ----------------------------------------------------
+
+
+_COMPLETED = EventType.task_completed
+
+
+def test_latest_event_per_task_maps_each_task_to_its_newest_timestamp(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _STARTED, "task_id": "1", "timestamp": "2026-03-01T10:00:00+00:00"},
+        {"event_type": _STARTED, "task_id": "1", "timestamp": "2026-03-01T12:00:00+00:00"},
+        {"event_type": _STARTED, "task_id": "2", "timestamp": "2026-03-01T11:00:00+00:00"},
+        {"event_type": _END, "task_id": "3", "timestamp": "2026-03-01T13:00:00+00:00"},
+    ])
+
+    latest = _read(db, latest_event_per_task(_STARTED))
+
+    assert dict(latest) == {
+        "1": datetime(2026, 3, 1, 12, tzinfo=UTC),
+        "2": datetime(2026, 3, 1, 11, tzinfo=UTC),
+    }
+    assert all(at.tzinfo is not None for at in latest.values())
+
+
+def test_latest_event_per_task_honours_since(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _STARTED, "task_id": "1", "timestamp": "2026-03-01T10:00:00+00:00"},
+        {"event_type": _STARTED, "task_id": "2", "timestamp": "2026-03-01T12:00:00+00:00"},
+    ])
+
+    latest = _read(db, latest_event_per_task(
+        _STARTED, since=datetime(2026, 3, 1, 12, tzinfo=UTC),
+    ))
+
+    assert dict(latest) == {"2": datetime(2026, 3, 1, 12, tzinfo=UTC)}
+
+
+def test_latest_event_per_task_refuses_a_naive_since():
+    naive = datetime(2026, 3, 1, 12, 0)
+
+    with pytest.raises(ValueError) as excinfo:
+        latest_event_per_task(_STARTED, since=naive)
+
+    assert repr(naive) in str(excinfo.value)
+
+
+def test_latest_event_per_task_with_an_outcome_keeps_only_matching_rows(tmp_path):
+    """A row whose data is not valid JSON does not match and does not raise:
+    the json_valid guard keeps one bad payload from failing the whole read."""
+    db = _db(tmp_path, [
+        {"event_type": _COMPLETED, "task_id": "1", "data": {"outcome": "done"},
+         "timestamp": "2026-03-01T10:00:00+00:00"},
+        {"event_type": _COMPLETED, "task_id": "1", "data": {"outcome": "blocked"},
+         "timestamp": "2026-03-01T12:00:00+00:00"},
+        {"event_type": _COMPLETED, "task_id": "2", "data": {"outcome": "blocked"}},
+        {"event_type": _COMPLETED, "task_id": "3", "data": "{not json"},
+        {"event_type": _COMPLETED, "task_id": "4", "data": {}},
+    ])
+
+    latest = _read(db, latest_event_per_task(_COMPLETED, outcome="done"))
+
+    assert dict(latest) == {"1": datetime(2026, 3, 1, 10, tzinfo=UTC)}
+
+
+def test_latest_event_per_task_drops_a_row_with_no_task(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _STARTED, "task_id": None},
+        {"event_type": _STARTED, "task_id": "7"},
+    ])
+
+    latest = _read(db, latest_event_per_task(_STARTED))
+
+    assert set(latest) == {"7"}
+
+
+def _untyped_latest(event_type):
+    return latest_event_per_task(event_type)
+
+
+def test_latest_event_per_task_refuses_a_plain_string_type_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_latest("task_started")
+
+    assert "'task_started'" in str(excinfo.value)
+
+
+def test_latest_event_per_task_names_a_timestamp_that_is_not_iso(tmp_path):
+    db = _db(tmp_path, [{"event_type": _STARTED, "task_id": "9", "timestamp": "yesterday"}])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, latest_event_per_task(_STARTED))
+
+    assert "'yesterday'" in str(excinfo.value)
+    assert "task 9" in str(excinfo.value)
+
+
+# --- tasks_with_event ---------------------------------------------------------
+
+
+def test_tasks_with_event_returns_the_distinct_task_ids(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _STARTED, "task_id": "1"},
+        {"event_type": _STARTED, "task_id": "1"},
+        {"event_type": _STARTED, "task_id": "2"},
+        {"event_type": _STARTED, "task_id": None},
+        {"event_type": _END, "task_id": "3"},
+    ])
+
+    tasks = _read(db, tasks_with_event(_STARTED))
+
+    assert tasks == frozenset({"1", "2"})
+    assert isinstance(tasks, frozenset)
+
+
+def _untyped_tasks_with(event_type):
+    return tasks_with_event(event_type)
+
+
+def test_tasks_with_event_refuses_a_plain_string_type_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_tasks_with("task_started")
+
+    assert "'task_started'" in str(excinfo.value)
+
+
+# --- first_event_at -----------------------------------------------------------
+
+
+def test_first_event_at_is_none_on_an_empty_table(tmp_path):
+    db = _db(tmp_path, [])
+
+    assert _read(db, first_event_at()) is None
+
+
+def test_first_event_at_is_the_aware_earliest_timestamp_of_any_type(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _STARTED, "timestamp": "2026-03-01T12:00:00+00:00"},
+        {"event_type": "retired_kind", "timestamp": "2026-02-01T08:30:00+00:00"},
+        {"event_type": _END, "timestamp": "2026-03-02T00:00:00+00:00"},
+    ])
+
+    first = _read(db, first_event_at())
+
+    assert first == datetime(2026, 2, 1, 8, 30, tzinfo=UTC)
+    assert first is not None and first.tzinfo is not None

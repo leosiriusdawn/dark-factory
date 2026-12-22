@@ -34,7 +34,14 @@ import pytest
 import shared.runs_read
 from shared.cost_store import CostStore
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
+from shared.runs_read.events import (
+    EventRow,
+    events_of_any_type,
+    events_of_types,
+    first_event_at,
+    latest_event_per_task,
+    tasks_with_event,
+)
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
 from shared.runs_read.markers import (
@@ -147,6 +154,15 @@ def _check_every_event(rows: list[EventRow]) -> None:
     assert all(r.timestamp.tzinfo is not None for r in rows)
     emitted = [r.event_type for r in rows if r.event_type in _EMITTED]
     assert emitted == list(reversed(_EMITTED))
+
+
+def _check_latest_event_per_task(latest: Mapping[str, datetime]) -> None:
+    assert list(latest) == [_TASK]
+    assert latest[_TASK].tzinfo is not None
+
+
+def _check_tasks_with_event(tasks: frozenset[str]) -> None:
+    assert tasks == frozenset({_TASK})
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
@@ -278,6 +294,19 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_any_type": _Row(
         build=lambda: events_of_any_type(newest_first=True),
         check_real=_check_every_event,
+    ),
+    "shared.runs_read.events.latest_event_per_task": _Row(
+        build=lambda: latest_event_per_task(
+            EventType.task_completed, since=_LONG_AGO, outcome="done",
+        ),
+        check_real=_check_latest_event_per_task,
+    ),
+    "shared.runs_read.events.tasks_with_event": _Row(
+        build=lambda: tasks_with_event(EventType.task_started),
+        check_real=_check_tasks_with_event,
+    ),
+    "shared.runs_read.events.first_event_at": _Row(
+        build=first_event_at, check_real=_check_epoch,
     ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
