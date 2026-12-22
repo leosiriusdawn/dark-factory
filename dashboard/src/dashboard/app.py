@@ -23,8 +23,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response
 
 from dashboard.api import burndown as api_burndown_routes
 from dashboard.api import costs as api_costs_routes
@@ -62,6 +61,7 @@ from dashboard.data import mcp_client
 from dashboard.data.db import DbPool
 from dashboard.data.ttl_cache import reap_detached_refreshes
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
+from dashboard.static_assets import RevalidatingStaticFiles, revalidating_page
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -394,7 +394,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
 
 app = FastAPI(title='Dark Factory Dashboard', lifespan=lifespan)
 app.add_middleware(AssetBuildHeaders)
-app.mount('/static', StaticFiles(directory=str(_pkg_dir / 'static')), name='static')
+app.mount('/static', RevalidatingStaticFiles(directory=str(_pkg_dir / 'static')), name='static')
 
 # Route table for the handlers extracted out of this file (task 5586). Each
 # module owns its own router and declares its own literal path, so a path
@@ -429,11 +429,11 @@ app.include_router(api_write_proxy_routes.router)
 
 
 @app.get('/')
-async def index(request: Request) -> HTMLResponse:
+async def index(request: Request) -> Response:
     """Serve the React SPA entry point, carrying the asset build it boots with."""
     build = app_asset_build(request.app)
     html = (_redux_dir / 'index.html').read_text(encoding='utf-8')
-    return HTMLResponse(inject_page_build(html, build.on_disk() if build else None))
+    return revalidating_page(inject_page_build(html, build.on_disk() if build else None), request.headers)
 
 
 @app.get('/api/health')

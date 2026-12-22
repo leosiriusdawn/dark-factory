@@ -1555,40 +1555,18 @@ def test_compose_rows_supports_project_filter_isolation():
 
 
 # ---------------------------------------------------------------------------
-# step-23: index.html references new scheduler JSX files + cache-buster floor
+# step-23: index.html references new scheduler JSX files
 # ---------------------------------------------------------------------------
 
 
 def test_index_html_references_new_scheduler_jsx_files(client):
-    """index.html must include script tags for the three new scheduler JSX files.
-
-    Also pins every ?v= cache-buster on /static/redux/* assets at or above the
-    floor the scheduler jsx registration landed at.
-
-    That pin is ANTI-REVERT, not a live bump check: index.html is far past 10
-    today, so it fails only if someone rolls the cache-busters back below what
-    scheduler jsx registration needed. Whether the versions are UNIFORM, and
-    whether the newest bump landed, are both asserted in test_index_html.py.
-    """
-    import re
-
+    """index.html must include script tags for the three new scheduler JSX files."""
     resp = client.get('/static/redux/index.html')
     assert resp.status_code == 200
     body = resp.text
 
     for jsx in ('tab_scheduler.jsx', 'scheduler_heatmap.jsx', 'scheduler_drawer.jsx'):
         assert jsx in body, f'index.html missing script tag for {jsx}'
-
-    # Extract all ?v=NNN suffixes from /static/redux/ asset URLs
-    versions = {int(v) for v in re.findall(r'/static/redux/[^"\']+\?v=(\d+)', body)}
-    assert versions, (
-        'index.html carries no /static/redux/*?v=<n> asset tags at all — the '
-        'cache-buster convention has been dropped or the URLs were rewritten.'
-    )
-    assert min(versions) >= 10, (
-        f'the oldest index.html cache-buster version is {min(versions)}, '
-        'expected >= 10 (the floor scheduler jsx registration landed at).'
-    )
 
 
 # ---------------------------------------------------------------------------
