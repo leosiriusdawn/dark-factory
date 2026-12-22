@@ -47,7 +47,7 @@ from fused_memory.backends.task_backend_errors import (
     metadata_not_an_object_error,
     status_via_update_task_error,
 )
-from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+from fused_memory.backends.task_backend_protocol import PrivilegedAuditWriter, TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.utils.stage_trace import StageTrace, stage_trace
@@ -1888,6 +1888,7 @@ def test_stamp_audit_metadata_is_privileged_non_protocol_seam():
         'stamp_audit_metadata must NOT be part of TaskBackendProtocol — '
         'it is a privileged seam reachable only from TaskInterceptor.'
     )
+    assert hasattr(PrivilegedAuditWriter, 'stamp_audit_metadata')
 
 
 # ── set_status_and_stamp_audit: atomic status+audit writer (task 2649) ──

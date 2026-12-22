@@ -86,7 +86,11 @@ from fused_memory.backends.task_backend_errors import (
     TaskmasterError,
     refuse_pinned_priority,
 )
-from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+from fused_memory.backends.task_backend_protocol import (
+    PrivilegedAuditWriter,
+    TaskBackendProtocol,
+    TaskStore,
+)
 from fused_memory.backends.task_backend_types import (
     AmendmentAdvisory,
     MetadataLookupResult,
@@ -799,7 +803,7 @@ class TaskInterceptor:
 
     def __init__(
         self,
-        taskmaster: TaskBackendProtocol | None,
+        taskmaster: TaskStore | None,
         targeted_reconciler: 'TargetedReconciler | None',
         event_buffer: EventBuffer,
         config: 'FusedMemoryConfig | None' = None,
@@ -1391,7 +1395,7 @@ class TaskInterceptor:
                 )
         return result
 
-    async def _ensure_taskmaster(self) -> TaskBackendProtocol:
+    async def _ensure_taskmaster(self) -> TaskStore:
         """Return a connected task backend, or raise with a structured error."""
         if self.taskmaster is None:
             raise RuntimeError('Taskmaster is not configured.')
@@ -2613,7 +2617,7 @@ class TaskInterceptor:
 
     async def _apply_restamp(
         self,
-        tm: TaskBackendProtocol,
+        tm: TaskStore,
         *,
         task_id: str,
         project_root: str,
@@ -3060,7 +3064,7 @@ class TaskInterceptor:
                     'stamp_legacy_cancel_reason',
                     project_root,
                     {'task_id': task_id},
-                    tm.stamp_legacy_cancel_reason(  # type: ignore[attr-defined]  # debt: task 9251
+                    tm.stamp_legacy_cancel_reason(
                         task_id, project_root,
                         stamped_by=agent_id, stamped_at=datetime.now(UTC), tag=tag,
                     ),
@@ -7030,7 +7034,7 @@ class TaskInterceptor:
                         'description': _journal_param_clip(description),
                         'metadata': _journal_param_clip(json.dumps(metadata)),
                     },
-                    tm.rewrite_audit_trail(  # type: ignore[attr-defined]
+                    tm.rewrite_audit_trail(
                         task_id, project_root, description=description, metadata=metadata,
                     ),
                 )
@@ -7577,7 +7581,7 @@ class TaskInterceptor:
 
 
 def _status_write_body(
-    tm: TaskBackendProtocol,
+    tm: TaskStore,
     task_id: str,
     status: str,
     project_root: str,
@@ -7600,7 +7604,7 @@ def _status_write_body(
     """
     if audit_fields or clear_keys:
         clear_kwargs = {'clear_keys': clear_keys} if clear_keys else {}
-        write_body = tm.set_status_and_stamp_audit(  # type: ignore[attr-defined]
+        write_body = tm.set_status_and_stamp_audit(
             task_id, status, project_root, tag,
             audit_fields=audit_fields, actor=actor, reopen_reason=reopen_reason,
             **clear_kwargs, **claimant_kwargs,
@@ -7647,7 +7651,7 @@ def _done_gate_error(task_id: str, declared: list[str], missing: list[str]) -> d
 
 
 async def _repair_done_provenance_same_status(
-    tm: Any,
+    tm: PrivilegedAuditWriter,
     task_id: str,
     done_provenance: dict,
     project_root: str,
@@ -7670,8 +7674,8 @@ async def _repair_done_provenance_same_status(
     exactly like a fresh done transition
     (:func:`validate_done_provenance`, ``require=False`` — a same-status
     repair must never itself demand provenance) and, on success, persist the
-    correction through the privileged, non-protocol ``stamp_audit_metadata``
-    seam (the sole sanctioned ``done_provenance`` writer, since ``update_task``
+    correction through ``stamp_audit_metadata``, a privileged writer
+    declared on ``task_backend_protocol.py::PrivilegedAuditWriter`` (the sole sanctioned ``done_provenance`` writer, since ``update_task``
     now unconditionally rejects ``metadata.done_provenance`` — SqliteTaskBackend
     floor, task C1), still inside the caller's write lock. The seam's own
     fresh-read read-modify-write merge preserves sibling keys.
@@ -7711,13 +7715,13 @@ async def _repair_done_provenance_same_status(
     # done_provenance is a WRITE-AUTHORITY field: update_task now
     # UNCONDITIONALLY rejects metadata.done_provenance (SqliteTaskBackend
     # floor, task C1), so this legacy done->done repair must persist through
-    # the privileged, non-protocol stamp_audit_metadata seam — the sole
+    # PrivilegedAuditWriter.stamp_audit_metadata — the sole
     # sanctioned done_provenance writer. The seam does its own fresh-read
     # read-modify-write merge under the write-lock, preserving every sibling
     # key (memory_hints / files / external_deps / reopen_*), so we pass only
     # the field being repaired rather than a pre-merged blob keyed off the
     # (possibly stale) ``before`` snapshot.
-    await tm.stamp_audit_metadata(  # type: ignore[attr-defined]
+    await tm.stamp_audit_metadata(
         task_id=task_id,
         project_root=project_root,
         fields={'done_provenance': resolved},

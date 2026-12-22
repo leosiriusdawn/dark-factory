@@ -3111,9 +3111,9 @@ class SqliteTaskBackend:
         :meth:`set_task_status` for why the interceptor's CSV branch passes
         one value for a whole batch.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol` — mirrors
-        :meth:`stamp_audit_metadata`, kept off the 12-method contract so
-        other callers do not treat it as sanctioned public surface.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`, so other callers do not treat it as
+        sanctioned public surface.
         """
         if unclearable := clear_keys - _STATUS_CLEARABLE_KEYS:
             raise ValueError(
@@ -4139,8 +4139,8 @@ class SqliteTaskBackend:
         keys, preserving every omitted sibling key (``memory_hints``, ``files``,
         ``external_deps``, ...) via ``_merge_metadata(mode='merge')``.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol` — keeping it
-        off the 12-method contract prevents other callers from treating it as
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`, so other callers do not treat it as
         sanctioned public surface.
         """
         tag = tag or DEFAULT_TAG
@@ -4205,8 +4205,8 @@ class SqliteTaskBackend:
         is answered ``stamped: False`` and nothing is written. Otherwise it merges the
         legacy record and any free text moved aside.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
-        :meth:`stamp_audit_metadata`: reachable only from :class:`TaskInterceptor`.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`: reachable only from :class:`TaskInterceptor`.
         """
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
@@ -4272,8 +4272,8 @@ class SqliteTaskBackend:
         (:func:`_assert_status_owned_keys_unchanged`),
         and refuses a corrupt stored blob rather than repairing it.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
-        :meth:`stamp_audit_metadata`.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`.
         """
         arguments_as_received = dict(
             task_id=task_id, project_root=project_root, description=description,

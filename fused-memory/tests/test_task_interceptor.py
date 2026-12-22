@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, get_args
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 import pytest_asyncio
@@ -33,7 +33,7 @@ from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import ActorClass, TransitionVerdict
 
-from fused_memory.backends.sqlite_task_backend import _merge_metadata
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend, _merge_metadata
 from fused_memory.backends.task_backend_errors import (
     DependencyCycle,
     IllegalTransitionError,
@@ -75,27 +75,27 @@ _DONE_PROVENANCE_LOGGER = 'fused_memory.middleware.done_provenance'
 
 @pytest.fixture
 def taskmaster():
-    tm = AsyncMock()
-    tm.get_task = AsyncMock(return_value={'id': '1', 'status': 'pending', 'title': 'Test Task'})
-    tm.set_task_status = AsyncMock(return_value={'success': True})
+    tm = create_autospec(SqliteTaskBackend, instance=True)
+    tm.get_task.return_value = {'id': '1', 'status': 'pending', 'title': 'Test Task'}
+    tm.set_task_status.return_value = {'success': True}
     # Task 2649: default for the atomic status+audit writer, mirroring
     # set_task_status's default above — an audit-carrying transition
     # (reopen_*/done_provenance) routes through this instead of plain
     # set_task_status. Individual tests override this when they need to
     # assert on the SetTaskStatusResult-shaped payload.
-    tm.set_status_and_stamp_audit = AsyncMock(return_value={'success': True})
-    tm.get_tasks = AsyncMock(return_value={'tasks': []})
-    tm.add_task = AsyncMock(return_value={'id': '2', 'title': 'New Task'})
-    tm.update_task = AsyncMock(return_value={'success': True})
-    tm.remove_tasks = AsyncMock(return_value={'success': True})
-    tm.add_dependency = AsyncMock(return_value={'success': True})
-    tm.remove_dependency = AsyncMock(return_value={'success': True})
+    tm.set_status_and_stamp_audit.return_value = {'success': True}
+    tm.get_tasks.return_value = {'tasks': []}
+    tm.add_task.return_value = {'id': '2', 'title': 'New Task'}
+    tm.update_task.return_value = {'success': True}
+    tm.remove_tasks.return_value = {'success': True}
+    tm.add_dependency.return_value = {'success': True}
+    tm.remove_dependency.return_value = {'success': True}
     # Every cancel enumerates the task's children through these three reads.
-    tm.find_tasks_by_metadata = AsyncMock(return_value={
+    tm.find_tasks_by_metadata.return_value = {
         'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
-    })
-    tm.get_dependency_edges = AsyncMock(return_value={})
-    tm.get_statuses_raw = AsyncMock(return_value={})
+    }
+    tm.get_dependency_edges.return_value = {}
+    tm.get_statuses_raw.return_value = {}
     return tm
 
 
