@@ -1881,13 +1881,12 @@ class TestDigestConfig:
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_escalation(task_id: str = 't1') -> object:
+def _make_fake_escalation(task_id: str = 't1') -> Escalation:
     """Build a minimal Escalation instance for callback tests.
 
     It is resolved, so the queue could deliver it to the resolve callback too
     (``_on_escalation`` takes any record).
     """
-    from escalation.models import Escalation
     return Escalation(
         id=f'esc-{task_id}-1',
         task_id=task_id,

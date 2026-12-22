@@ -8,6 +8,7 @@ plain ``Escalation`` values; no queue is needed.
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import pytest
 
@@ -19,7 +20,7 @@ _P = '2026-12-22T09:30:00+00:00'
 
 
 def _record(
-    esc_id: str = 'esc-7-1', *, status: str = 'resolved', level: int = 1, **fields: object,
+    esc_id: str = 'esc-7-1', *, status: str = 'resolved', level: int = 1, **fields: Any,
 ) -> Escalation:
     return Escalation(
         id=esc_id, task_id=esc_id.split('-')[1], agent_role='steward', severity='blocking',
@@ -37,7 +38,7 @@ def _parent(
     )
 
 
-def _member(**fields: object) -> Escalation:
+def _member(**fields: Any) -> Escalation:
     fields.setdefault('resolved_by', 'interactive:coordinator')
     fields.setdefault('resolved_at', _P)
     return _record('esc-7-1', cascade_parent_id='esc-L2', **fields)

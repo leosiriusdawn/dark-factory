@@ -1199,9 +1199,10 @@ def resolve_recovery_veto_streak_escalation(
     3. then L2 WRAPPERS, under ANY task id, judged by MEMBERSHIP alone; the
        full rule is ``sentinel_alarm_wrappers.py``'s module docstring.
 
-    Own alarms go first so they keep this detector's ``resolved_by`` rather
-    than ``l2-cascade:<id>``, and so "none still pending" already holds for
-    this task's members when a wrapper is judged.
+    Own alarms go first so this detector closes them directly (no
+    ``cascade_parent_id``) rather than the wrapper's cascade, and so "none
+    still pending" already holds for this task's members when a wrapper is
+    judged.
 
     Returns ``True`` when at least one record was resolved.
     """

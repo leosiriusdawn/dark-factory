@@ -1832,7 +1832,7 @@ pending L2 (also runnable across all queues via `scripts/member-chain-sweep.py`,
 - If the member's status is terminal, **read its `resolution` TEXT — status alone is useless**
   (both shapes below show `dismissed`):
   - substantive ruling text ⇒ this L2 is ANSWERED. Recover the ruling verbatim from the record
-    named in `resolved_by` (`l2-cascade:<id>`) rather than re-deriving it.
+    the member's `cascade_parent_id` names rather than re-deriving it.
   - `"DUPLICATE of esc-X (survivor, stays open)"` ⇒ the **opposite**: a dedup pass deliberately
     kept THIS record live; the question may be genuinely open.
 
@@ -2935,7 +2935,7 @@ its values may be passed to `resolve_issue`.
 **C1 notes:**
 - Terminal task statuses (`done`, `cancelled`) are never overwritten by any action.
 - The removed `terminate` parameter now raises a hard error naming the five actions above.
-- **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` cascades members via `resolved_by='l2-cascade:<L2-id>'`; the harness member callback reads the parent action from the queue read API. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
+- **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` closes each member with the L2's resolver in `resolved_by` and the L2's id in `cascade_parent_id`. The queue hands the harness one `ResolutionEvent` per record, L2 first, and each member's event carries the L2's action, decided in the queue, so the harness never reads the parent. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
 - **Records under a sentinel** (`task_id` starting `__`). The families whose filer sets `target_task_id` are `__progress_stall__<id>` (task 14098), `__zero_progress_requeue__<id>`, `__recovery_veto_streak__<id>` and `__queued_work_requeue_storm__:<id>` (task 14496). `restart` and `abandon` on these act on the record's `target_task_id`. A record of the last three families filed before task 14496 has no `target_task_id`, so it meets the `ruling_names_no_task` refusal below, and its `close_only` guidance applies. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
 - Legacy in-process callers with `resolution_action=None`: `dismiss=True` maps to `close_only`; `dismiss=False` maps to `resume`.
 - **`recut=True` (restart only, task 5516)**: the next dispatch parks the branch as `task/<id>-<stamp>`, quarantines the worktree and `.task-meta` (nothing is deleted), cuts fresh from current main and plans with the architect. The archived record carries `recut: true`, and the task's `metadata.recut_executed` names where everything went. With any other action, `resolve_issue` refuses `recut=True` with code `recut_requires_restart`. A `RESTART_RECUT_UNRECORDED` `infra_issue` L1 means the ruling did not persist. Its detail says which case applies: either the task is held `blocked`, or the ruling was dropped after the re-pend and the next dispatch may reuse the stale plan. In both cases, once the task store is healthy, resolve that L1 with `action='restart', recut=True`. Mechanics: `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
@@ -2966,9 +2966,9 @@ why): it is the audit record and the human-readable trail even when no agent re-
 escalations packaged by the auto-watcher), resolving the L2 here cascades to close its L1 members
 via the escalation server — this skill resolves only the L2 itself, never each member directly. The
 action applies uniformly across the cluster. The cascade is implemented in `queue.resolve()`: it
-recurses over `esc.members`, resolving each with `resolved_by='l2-cascade:<L2-id>'`, and the
-auto-watcher files clusters via `promote_to_l2`. For design details, see
-`plans/escalation-l2-tiering.md`.
+recurses over `esc.members`, closing each with the L2's resolver and `cascade_parent_id=<L2-id>`,
+and delivers each member's `ResolutionEvent` carrying the L2's action. The auto-watcher files
+clusters via `promote_to_l2`. For design details, see `plans/escalation-l2-tiering.md`.
 
 You may still occasionally see multiple *unclustered* L2s that share a root cause — the auto-watcher
 deduplicates by exact root-cause string, so near-miss hypotheses file separately. When you do, scan
@@ -3022,7 +3022,7 @@ evidence quoted in the resolution) is expected, rare, and **not** an anomaly: do
 the human as a guard regression.
 
 The anomaly worth reporting to the human is either of these on an L2 record's *own* resolution,
-as opposed to an L1 member cascade-resolved via `resolved_by='l2-cascade:<id>'`, an L1/L0 admin
+as opposed to an L1 member the L2's cascade resolved (it carries `cascade_parent_id`), an L1/L0 admin
 item, or a `promote_to_l2` call:
 
 - **Any other action by that identity** — `resume`, `restart`, `park` or `abandon`. The server
