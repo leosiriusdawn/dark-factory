@@ -266,6 +266,25 @@ class TestSeamDormancy:
         assert scroll.calls == []
 
     @pytest.mark.asyncio
+    async def test_dormant_for_a_block_carrying_task_that_is_not_a_curator_gate(
+        self, interceptor, taskmaster,
+    ):
+        """The mode and the block alone do not arm the seam: GateDeclaration.is_curator_gate does."""
+        metadata = _gate_metadata(task_kind='normal')
+        del metadata['always_escalates']
+        taskmaster.get_task.return_value = {
+            'id': '9001',
+            'status': 'pending',
+            'metadata': metadata,
+        }
+        scroll = _scroll(_MALFORMED)
+        interceptor.set_consolidation_scroll(scroll)
+        result = await _set_done(interceptor)
+        assert result.get('error') is None
+        assert taskmaster.set_task_status.await_count == 1
+        assert scroll.calls == []
+
+    @pytest.mark.asyncio
     async def test_dormant_for_a_non_done_transition(self, interceptor, taskmaster):
         scroll = _scroll(_MALFORMED)
         interceptor.set_consolidation_scroll(scroll)

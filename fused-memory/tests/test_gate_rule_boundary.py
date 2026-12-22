@@ -15,8 +15,15 @@ from shared.gate_declaration import gate_declaration
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.middleware.recurring_gate_guard import find_open_gate, is_gate_submission
+from fused_memory.reconciliation.consolidation_gate import (
+    GATE_METADATA_KEY,
+    declared_gate_topic,
+    handrolled_member_enumeration,
+)
 
 _DEPLOY_BEFORE_DONE = {'kind': 'deploy', 'services': ['fused-memory']}
+_GATE_TOPIC = 'review-issues-detail-omits-suggestions'
+_MEMORY_ID = '00000000-0000-4000-8000-000000000001'
 _SCRIPT_BEFORE_DONE = {'kind': 'script', 'script': 'scripts/check.sh'}
 
 # Row-23 shapes, plus the stored curator-gate shape the consolidation builder writes.
@@ -99,3 +106,23 @@ class TestStoredCarrier:
         hit = find_open_gate([_row({**ROW_23_SHAPES[shape_id], 'gate_subject': '5879'})], '5879')
 
         assert (hit is not None) is expected
+
+
+class TestClosureReaders:
+    """The consolidation closure readers are armed exactly by GateDeclaration.is_curator_gate."""
+
+    @_SHAPE_PARAMS
+    def test_declared_gate_topic_needs_a_curator_gate(self, shape):
+        with_block = {**shape, GATE_METADATA_KEY: {'topic': _GATE_TOPIC}}
+
+        topic = declared_gate_topic(with_block)
+
+        assert (topic is not None) is gate_declaration(shape).is_curator_gate
+
+    @_SHAPE_PARAMS
+    def test_handrolled_member_enumeration_needs_a_curator_gate(self, shape):
+        with_members = {**shape, 'memory_ids': [_MEMORY_ID]}
+
+        hit = handrolled_member_enumeration(with_members)
+
+        assert (hit is not None) is gate_declaration(shape).is_curator_gate
