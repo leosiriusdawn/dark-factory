@@ -46,9 +46,13 @@ def test_local_asset_urls_carry_no_cache_buster(index_html_body: str) -> None:
     """
     urls = _LOCAL_ASSET_URL_RE.findall(index_html_body)
     paths = [url.split('?', 1)[0] for url in urls]
-    assert '/static/redux/styles.css' in paths and any(p.endswith('.jsx') for p in paths), (
-        'the local asset URL scan found neither the styles.css <link> nor a .jsx '
-        f'<script>, so it proves nothing: {urls}'
+    assert '/static/redux/styles.css' in paths, (
+        'no styles.css <link> among the local asset URLs, so the scan misses the '
+        f'<link href> shape and proves nothing for it: {urls}'
+    )
+    assert any(p.endswith('.jsx') for p in paths), (
+        'no .jsx <script> among the local asset URLs, so the scan misses the '
+        f'text/babel shape and proves nothing for it: {urls}'
     )
     stamped = [url for url in urls if '?' in url]
     assert stamped == [], (
