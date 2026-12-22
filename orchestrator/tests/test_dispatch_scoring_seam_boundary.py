@@ -12,7 +12,8 @@ Row 7 is not here: it was dropped with θ by the 2026-12-01 ruling.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from shared.scheduler_overrides import OverrideStore
+from shared.scheduler_overrides import OverrideSource, OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_timestamp import format_task_timestamp
 
@@ -32,6 +33,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, Starvati
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import Scheduler
+from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium, pytest.mark.usefixtures('forbid_live_mcp')]
 
@@ -44,6 +46,8 @@ _MONO_AT_T0 = 1_000_000.0
 async def test_the_dispatch_scoring_seam_end_to_end(world: _SeamWorld) -> None:
     await _rows_1_and_2(world)
     await _row_8(world)
+    era_one = await _row_6_across_a_restart(world)
+    _assert_every_release_matches_an_acquire(world, era_one)
 
 
 async def _rows_1_and_2(world: _SeamWorld) -> None:
@@ -145,6 +149,118 @@ async def _an_over_age_park_lends_nothing(world: _SeamWorld) -> None:
 
     assert await world.tick() is None, "Q's park is older than backfill_max_park_age_secs"
     assert len(world.events(EventType.park_backfill_granted)) == 1
+
+
+async def _row_6_across_a_restart(world: _SeamWorld) -> _LockBooks:
+    """Row 6: the watchdog fires on a durable eligibility age across a restart, behind the operator pins and under its cap.
+
+    Returns era 1's lock books, taken as the process dies.
+    """
+    became_candidate = await _operator_pins_and_a_seed_holder(world)
+    world.advance(40 * _HOUR)
+    era_one = world.lock_books()
+    restarted_at = await _restart_holding_s(world)
+    await _w_fires_on_its_era_one_eligibility_age(world, became_candidate, restarted_at)
+    await _the_cap_turns_w2_away(world, restarted_at)
+    await world.finish('S')
+    return era_one
+
+
+async def _operator_pins_and_a_seed_holder(world: _SeamWorld) -> datetime:
+    """Two blocked operator pins, S holding hot.py, and W waiting on it; returns when W became a candidate."""
+    for name in ('OP1', 'OP2'):
+        await world.add(name, 'medium', f'{name.lower()}.py')
+        await world.block(name)
+    for name in ('OP1', 'OP2'):
+        world.pin(name)
+    await world.add('S', 'critical', 'hot.py')
+    await world.pend('S')
+    assert await world.tick() == 'S'
+    await world.add('W', 'medium', 'hot.py')
+    await world.pend('W')
+    assert await world.tick() is None, 'S holds hot.py'
+    return world.now
+
+
+async def _restart_holding_s(world: _SeamWorld) -> datetime:
+    """The process dies holding S's lock; the startup requeue puts S back and era 2 dispatches it again."""
+    anchor = await world.anchor_of('S')
+    await world.restart()
+    await world.requeue_in_flight()
+    assert await world.anchor_of('S') == anchor, 'the startup requeue keeps the anchor (row 1 at the restart)'
+    restarted_at = world.now
+    await world.add('W2', 'medium', 'hot.py')
+    await world.pend('W2')
+    assert await world.tick() == 'S'
+    return restarted_at
+
+
+async def _w_fires_on_its_era_one_eligibility_age(
+    world: _SeamWorld, became_candidate: datetime, restarted_at: datetime,
+) -> None:
+    _advance_to(world, became_candidate + timedelta(seconds=FLOOR + 1))
+    await world.add('Y', 'high', 'hot.py')
+    await world.pend('Y')
+    [event] = await _low_winner_scans_until_detected(world, 'W')
+    fired_at = world.now
+
+    assert (event['gate'], event['auto_pinned'], event['source'], event['pin_order']) == (
+        'lock_refused', True, 'starvation_watchdog', 3,
+    ), event
+    assert event['eligible_age_secs'] >= FLOOR
+    assert event['eligible_age_secs'] > (fired_at - restarted_at).total_seconds(), 'the age is older than era 2'
+    assert {'module': 'hot.py', 'owner': world.id_of('S'), 'kind': 'held'} in event['blockers']
+    queue = world.pin_queue()
+    assert [(name, order, source) for name, order, source, _ in queue] == [
+        ('OP1', 1, OverrideSource.OPERATOR),
+        ('OP2', 2, OverrideSource.OPERATOR),
+        ('W', 3, OverrideSource.STARVATION_WATCHDOG),
+    ]
+    assert queue[2][3] == fired_at + timedelta(seconds=world.config.starvation_watchdog.auto_pin_ttl_secs)
+
+
+async def _the_cap_turns_w2_away(world: _SeamWorld, restarted_at: datetime) -> None:
+    """At a cap of one W holds the only watchdog pin; S has no live claimant, so the cohort alarms."""
+    _advance_to(world, restarted_at + timedelta(seconds=FLOOR + 1))
+    [capped] = await _low_winner_scans_until_detected(world, 'W2')
+
+    assert (capped['disposition'], capped['auto_pinned']) == ('cap_reached', False), capped
+    assert [name for name, _, source, _ in world.pin_queue() if source is OverrideSource.STARVATION_WATCHDOG] == ['W']
+    [cap_l1] = world.escalations.get_by_task(AUTO_PIN_CAP_SENTINEL, status='pending', level=1)
+    assert f"task {world.id_of('W2')}" in cap_l1.detail, cap_l1.detail
+
+
+async def _low_winner_scans_until_detected(world: _SeamWorld, name: str) -> list[dict[str, Any]]:
+    """Scans a fresh low wins, until *name* has a starvation_detected event: at most skip_threshold + 1."""
+    for _ in range(world.config.starvation_watchdog.skip_threshold + 1):
+        await world.low_winner_scan()
+        if detected := _detections(world, name):
+            return detected
+    return _detections(world, name)
+
+
+def _detections(world: _SeamWorld, name: str) -> list[dict[str, Any]]:
+    return [data for task_id, data in world.events(EventType.starvation_detected) if task_id == world.id_of(name)]
+
+
+def _advance_to(world: _SeamWorld, instant: datetime) -> None:
+    world.advance((instant - world.now).total_seconds())
+
+
+def _assert_every_release_matches_an_acquire(world: _SeamWorld, era_one: _LockBooks) -> None:
+    """Per era, acquisitions minus releases is exactly what the era still held at its end; nothing is released twice."""
+    era_two = world.lock_books()
+    for era, books in (('era 1', era_one), ('era 2', era_two)):
+        over_released = books.released - books.acquired
+        assert not over_released, f'{era} released more often than it acquired: {over_released}'
+    assert dict(era_one.held) == {world.id_of('S'): ('hot.py',)}, 'era 1 died holding S'
+    assert era_one.acquired - era_one.released == _held_pairs(era_one.held)
+    assert era_two.acquired - era_two.released == Counter()
+    assert dict(era_two.held) == {}
+
+
+def _held_pairs(held: Mapping[str, tuple[str, ...]]) -> Counter[tuple[str, str]]:
+    return Counter((task_id, key) for task_id, keys in held.items() for key in keys)
 
 
 async def _drain_until_idle(world: _SeamWorld) -> list[str]:
