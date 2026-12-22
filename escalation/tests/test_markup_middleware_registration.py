@@ -75,6 +75,7 @@ from shared.toolcall_markup import (
     detect,
 )
 
+from escalation.filing import FilingFailed
 from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -1650,5 +1651,8 @@ class TestAResidueTheQueueCannotTakeSurvivesInTheLog:
         assert residue_record['error_type'] == call.error_type
         assert repr(call.raw) in line.getMessage()
         assert line.exc_info is not None
-        assert line.exc_info[0] is OSError
+        # The queue's OSError reaches the log as the cause the filing door
+        # chains under FilingFailed, so the journal's traceback still names it.
+        assert line.exc_info[0] is FilingFailed
+        assert isinstance(line.exc_info[1].__cause__, OSError)
         assert len(queue.get_by_task(REQUIRED['task_id'])) == call.caller_records_filed

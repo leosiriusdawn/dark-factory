@@ -80,12 +80,16 @@ from escalation.categories import (
 from escalation.dedupe import DedupeConfig
 from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
 from escalation.filing import (
+    Contained,
     EscalationDraft,
     EscalationFiler,
     EvalLaneScope,
+    Filed,
+    FilingFailed,
     FilingLookups,
     FilingPolicy,
     Fingerprint,
+    SentinelSubject,
     TerminalTask,
     Unpersisted,
     subject_for,
@@ -132,6 +136,7 @@ from escalation.models import (
     MainFixTaskRefusal,
     ResolutionClassRequired,
     ResolveAction,
+    Sentinel,
     is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
@@ -1064,7 +1069,8 @@ _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 
 # --- Leaked-envelope-markup residue anchors (task 3690, PRD section 4 C2) ---
 #
-# Two SYNTHETIC anchors, same reasoning as ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``
+# Two SYNTHETIC anchors (``Sentinel.MCP_MARKUP_RESIDUE`` for the residue,
+# ``Sentinel.MCP_MARKUP_STORM`` for the storm), same reasoning as ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``
 # above and as ``markup_tripwire._ANCHOR_TASK_ID``: both conditions are properties
 # of the HARNESS serialization leak, not of whichever task's call happened to
 # carry the damage.  The middleware's residue record has no ``task_id`` at all —
@@ -1076,16 +1082,15 @@ _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 # destroy one and every one must land on its own; a storm record is a rate alarm about a
 # condition, so a second one while the first is still open is noise.  One shared
 # anchor would force a single answer to both.
-_MARKUP_RESIDUE_ANCHOR_TASK_ID = 'mcp-markup-residue'
 _MARKUP_STORM_ANCHOR_TASK_ID = 'mcp-markup-storm'
 
 # The sentinel role these records are filed under.  A born-at-L2 record must
 # carry a role in ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES`` — the same contract
-# ``submit.py`` enforces at its argument boundary for the file-backed CLI, and
-# the reason the agent-role downgrade gate below exists.  The residue sink
-# writes ``level=2`` directly via ``queue.submit`` and so bypasses that gate;
-# honouring the contract here is what keeps the on-disk record legal rather than
-# merely unchecked.
+# ``submit.py`` enforces at its argument boundary for the file-backed CLI.  The
+# residue record passes the filing door (``escalation/filing.py::EscalationFiler``),
+# whose born-at-L2 rule stamps level 2 only for a critical/urgent severity filed
+# under a sentinel role and downgrades it to 'blocking' for any other role; this
+# role is what makes the door keep the residue's level 2.
 _MARKUP_GUARD_AGENT_ROLE = 'harness-markup-guard'
 
 _MARKUP_STORM_ALARM = GuardStormAlarm(
@@ -1115,11 +1120,11 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # escalation server and files as ``harness-markup-guard``, a sentinel; the
 # orchestrator-side guards file as ``plan-tools-markup-guard`` /
 # ``verdict-tools-markup-guard``, which are not, so 'blocking' is the only
-# severity those records may legally carry.  Both sites reach the queue through
-# a direct ``queue.submit`` that bypasses the gate, so each honours the rule by
-# construction rather than by being checked — which is exactly why the answer is
-# written down at both, and why neither may be "made to match" the other by
-# changing the severity alone.
+# severity those records may legally carry.  This site's record passes the
+# filing door, so the rule is enforced here, not merely honoured; the
+# orchestrator-side sites still write their records directly and honour it by
+# construction — which is why the answer is written down at both, and why
+# neither may be "made to match" the other by changing the severity alone.
 #
 # The severity is NOT the flood control, and must not be mistaken for it: an
 # actively running leak files one undeduped level=2 record per refused call, and
@@ -1212,13 +1217,14 @@ def _markup_residue_prose(record: Mapping[str, Any]) -> str:
     return f'{prose.outcome}\n\n{prose.custody}'
 
 
-def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escalation:
-    """The queue record that holds one residue *record*'s payload, verbatim.
+def _markup_residue_draft(record: Mapping[str, Any]) -> tuple[EscalationDraft, int]:
+    """The draft that holds one residue *record*'s payload, verbatim, and the record's level.
 
     ``level`` and ``category`` are read from the RECORD rather than restated,
     so the middleware stays the single source of the contract (INV-5). Their
     fallbacks fail toward L2 rather than toward a silently-L0 record nobody
-    reads.
+    reads.  Raises ``ValueError`` when the draft refuses a field (for example
+    an unregistered category).
     """
     level = int(record.get('level') or 2)
     subject_task_id = record.get('subject_task_id')
@@ -1244,13 +1250,12 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
         '',
         str(record.get('raw_value') or ''),
     ])
-    # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: filed
-    # under the synthetic _MARKUP_RESIDUE_ANCHOR_TASK_ID and bypassing
-    # escalation/filing.py::EscalationFiler entirely, so no task-workflow incarnation filed it
-    # and there is no honest identity to record.
-    return Escalation(
-        id=esc_id,
-        task_id=_MARKUP_RESIDUE_ANCHOR_TASK_ID,
+    # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: the
+    # record is about Sentinel.MCP_MARKUP_RESIDUE, not a store task, so the
+    # filing door looks up no claimant and no task-workflow incarnation filed
+    # it; there is no honest identity to record.
+    draft = EscalationDraft(
+        subject=SentinelSubject(Sentinel.MCP_MARKUP_RESIDUE),
         agent_role=_MARKUP_GUARD_AGENT_ROLE,
         # Derived from `level`, never asserted beside it: the two are one
         # decision (see _MARKUP_RESIDUE_SEVERITY).
@@ -1264,8 +1269,8 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
         ) + str(record.get('summary') or ''),
         detail=detail,
         suggested_action=str(record.get('suggested_action') or ''),
-        level=level,
     )
+    return draft, level
 
 
 # INV-4 storm escape for root-cause OVER-FOLDING (task 3998).  Canonicalising
@@ -1669,7 +1674,15 @@ def create_server(
         """
         logger.info('%s %s', FACT_MARKUP_DETECTED, json.dumps(fact, sort_keys=True))
 
-    def _file_markup_residue(record: dict[str, Any]) -> str | None:
+    # The server's own filings (the guards' residue and storm records, the
+    # storm reports, the workflowless-cancel L1, promote_to_l2's create and the
+    # project_root mismatch storm) file through this lookup-less filer: none of
+    # them is a task-workflow filing, so no claimant is stamped and no terminal
+    # task auto-resolves them (PRD D7).  ``filer`` below, wired with the task
+    # lookups, is escalate_info/escalate_blocker's.
+    system_filer = EscalationFiler(queue)
+
+    async def _file_markup_residue(record: dict[str, Any]) -> str | None:
         """Persist a residue record of either kind, or report a storm burst.
 
         The escalation channel the guard writes to (C2 L187 / INV-7).  Returns
@@ -1680,33 +1693,39 @@ def create_server(
         ``shared/src/shared/markup_residue_custody.py::log_unpreserved_residue``
         and reports no id.
 
-        THE QUEUE IS WRITTEN DIRECTLY, and both halves of that are deliberate:
+        The residue record passes the filing door (``system_filer.file``), and
+        both of the choices around that are deliberate:
 
-        * NOT through ``escalate_info``/``escalate_blocker``.  Those re-enter
-          this same middleware, and a residue payload is BY CONSTRUCTION full of
-          envelope markup — it would be detected, refused, and recursed on.
-        * NOT through ``dedupe.submit_or_dedupe_off_loop``.  Folding a residue record into a
-          pending parent destroys the raw payload the record exists to preserve.
-          (Its born-at-L2 branch would in fact bypass dedupe for this severity;
-          calling ``queue.submit`` directly is that branch's own mechanism, used
-          without depending on a severity check to keep choosing it.)
+        * NOT through the ``escalate_info``/``escalate_blocker`` TOOLS.  Those
+          re-enter this same middleware, and a residue payload is BY
+          CONSTRUCTION full of envelope markup — it would be detected, refused,
+          and recursed on.  The filer is the tools' pipeline without the MCP hop.
+        * ``NoDedup``.  Folding a residue record into a pending parent destroys
+          the raw payload the record exists to preserve, so every residue lands
+          on its own.  Its level 2 comes from the door's born-at-L2 rule: a
+          'critical' severity filed under the sentinel role
+          ``harness-markup-guard``.
 
-        Blocking file I/O inside an async caller, matching every other write on
-        this server: ``escalate_info`` reaches ``queue.submit`` the same way.
+        Async, because the sink runs on the event loop and must hand the id
+        back to the middleware, which awaits an awaitable sink; the door's
+        blocking write runs on a worker thread.
         """
         error_type = record.get('error_type')
         if error_type == MARKUP_STORM_ERROR_TYPE:
             return file_storm_once(queue, _MARKUP_STORM_ALARM, record)
         try:
-            return queue.submit(_markup_residue_escalation(
-                record, queue.make_id(_MARKUP_RESIDUE_ANCHOR_TASK_ID),
-            ))
-        except Exception:
+            draft, level = _markup_residue_draft(record)
+            outcome = await system_filer.file(draft, FilingPolicy.none(level=min(level, 1)))
+        except (ValueError, FilingFailed):
             log_unpreserved_residue(
                 logger, record,
                 why='the escalation queue could not take it', exc_info=True,
             )
-        return None
+            return None
+        if isinstance(outcome, Filed | Unpersisted | Contained):
+            return outcome.id
+        # NoDedup on a sentinel subject reaches none of the other outcomes.
+        raise AssertionError(f'markup residue filing returned {outcome!r} under NoDedup')
 
     mcp.add_middleware(MarkupGuardMiddleware(
         policy=RepairPolicy.FORWARD_REPAIR,
