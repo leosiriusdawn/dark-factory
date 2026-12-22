@@ -3619,7 +3619,7 @@ class SqliteTaskBackend:
         task_id: str,
         project_root: str,
         prompt: str | None = None,
-        metadata: str | None = None,
+        metadata: str | dict[str, Any] | None = None,
         tag: str | None = None,
         *,
         metadata_mode: MetadataMode | None = None,
@@ -4723,35 +4723,23 @@ def _merge_values(old: object, new: object) -> object:
     return old
 
 
-_JSON_TYPE_NAMES: dict[type, str] = {
-    list: 'array',
-    str: 'string',
-    bool: 'boolean',
-    int: 'number',
-    float: 'number',
-    type(None): 'null',
-}
-
-
-def _metadata_object_or_raise(metadata: str | dict, task_id: str | None) -> dict:
+def _metadata_object_or_raise(metadata: object, task_id: str | None) -> dict:
     """Parse an update_task metadata payload, refusing anything but a JSON object.
 
-    A dict is returned as-is, so a caller bypassing the documented ``str``
-    signature cannot slip a payload past the floors that read the result.
-    Anything else is ``json.loads``-ed; text that does not parse, or JSON
-    that decodes to a non-object, raises :class:`MetadataNotAnObjectError`.
-    Such a payload has no keys to merge, and treating it as last-write-wins
-    wiped the whole stored blob, done_provenance included (task 6130).
+    A dict is returned as-is; text is ``json.loads``-ed. Anything that is not
+    a JSON object raises :class:`MetadataNotAnObjectError` (its ``for_payload``
+    names what was sent): such a payload has no keys to merge, and treating it
+    as last-write-wins wiped the whole stored blob, done_provenance included
+    (task 6130).
     """
     if isinstance(metadata, dict):
         return metadata
-    try:
-        loaded = json.loads(metadata)
-    except (ValueError, TypeError):
-        raise MetadataNotAnObjectError(task_id, 'invalid_json') from None
-    if not isinstance(loaded, dict):
-        raise MetadataNotAnObjectError(task_id, _JSON_TYPE_NAMES[type(loaded)])
-    return loaded
+    if isinstance(metadata, str):
+        with contextlib.suppress(ValueError):
+            loaded = json.loads(metadata)
+            if isinstance(loaded, dict):
+                return loaded
+    raise MetadataNotAnObjectError.for_payload(metadata, task_id)
 
 
 _PASSTHROUGH_ONLY_REFUSALS: Mapping[str, Callable[[str], TaskmasterError]] = (

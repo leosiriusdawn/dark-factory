@@ -12,6 +12,7 @@ for a malformed task id, recognised by :func:`is_invalid_task_id`.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any, ClassVar
 
@@ -640,8 +641,28 @@ class MetadataNotAnObjectError(TaskmasterError):
             f'{_METADATA_NOT_AN_OBJECT_HINT}',
         )
 
+    @classmethod
+    def for_payload(cls, payload: object, task_id: str | None) -> MetadataNotAnObjectError:
+        """The refusal of *payload*: ``received`` is ``'invalid_json'`` for text that does not parse, else its JSON type."""
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                return cls(task_id, 'invalid_json')
+        return cls(task_id, _JSON_TYPE_NAMES.get(type(payload), 'invalid_json'))
+
     def to_error_dict(self) -> dict[str, Any]:
         return metadata_not_an_object_error(self.task_id, self.received)
+
+
+_JSON_TYPE_NAMES: dict[type, str] = {
+    list: 'array',
+    str: 'string',
+    bool: 'boolean',
+    int: 'number',
+    float: 'number',
+    type(None): 'null',
+}
 
 
 class MetadataTooDeepError(TaskmasterError):

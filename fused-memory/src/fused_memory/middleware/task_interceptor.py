@@ -66,6 +66,7 @@ from fused_memory.backends.task_backend_errors import (
     FollowupItemsRefusedError,
     LeakedEnvelopeMarkupError,
     LegacyCancelReasonRefusedError,
+    MetadataNotAnObjectError,
     PinnedPriorityRefusedError,
     TaskmasterError,
     refuse_pinned_priority,
@@ -6733,11 +6734,10 @@ class TaskInterceptor:
            ``metadata.defect_test_retirements`` (the same carry-verbatim rule as
            ``done_provenance``): :class:`~fused_memory.backends.task_backend_errors.DefectRecordsWriteAuthorityError`,
            ``error='defect_records_via_update_task'``, for every caller.
-           The backend also rejects a metadata payload that is not a JSON object,
-           in every mode, with
-           :class:`~fused_memory.backends.task_backend_errors.MetadataNotAnObjectError`,
-           converted the same way to the canonical
-           ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130).
+           A metadata payload that is not a JSON object is refused first, in every
+           mode, by :func:`update_metadata_payload`, with the canonical
+           ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
+           from then on every gate and the backend read the one resolved dict.
         2. ``_reject_directory_locks_in_update_metadata`` — rejects ``metadata.files``
            entries that name a directory; returns ``lock_charter_error(...)``.
         3. ``_backlog_gate`` — rejects when the reconciliation backlog exceeds the
@@ -6785,11 +6785,6 @@ class TaskInterceptor:
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
         kwargs = {**kwargs, 'metadata_mode': metadata_mode, 'text_mode': text_mode}
-        if err := _reject_directory_locks_in_update_metadata(
-            task_id,
-            kwargs.get('metadata'),
-        ):
-            return err
         if err := await self._backlog_gate(project_root):
             return err
         tm = await self._ensure_taskmaster()
@@ -6911,6 +6906,10 @@ class TaskInterceptor:
 
         Every exception raised here is the caller's to render as a refusal.
         """
+        if 'metadata' in kwargs:
+            kwargs = {**kwargs, 'metadata': update_metadata_payload(task_id, kwargs['metadata'])}
+        if err := _reject_directory_locks_in_update_metadata(task_id, kwargs.get('metadata')):
+            return err
         tag = kwargs.get('tag')
         before: dict[str, Any] | None = None
         # W5-ζ ReconWritePolicy: only consulted for recon-stage callers.
@@ -7024,7 +7023,7 @@ class TaskInterceptor:
             if err := await self._holder_update_refusal(tm, task_id, project_root, guarded):
                 return err
             if (carried := carry_hold_record(guarded.stored, guarded.payload, replace=guarded.replace)):
-                kwargs = {**kwargs, 'metadata': json.dumps(carried)}
+                kwargs = {**kwargs, 'metadata': carried}
         promotion = await judge_update(
             tm, project_root, task_id, before,
             metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
@@ -7035,7 +7034,13 @@ class TaskInterceptor:
             return await self._journal_around(
                 'update_task',
                 project_root,
-                {'task_id': task_id, **{k: _journal_param_clip(v) for k, v in kwargs.items()}},
+                {
+                    'task_id': task_id,
+                    **{
+                        k: _journal_param_clip(json.dumps(v) if isinstance(v, dict) else v)
+                        for k, v in kwargs.items()
+                    },
+                },
                 tm.update_task(
                     task_id=task_id,
                     project_root=project_root,
@@ -7949,6 +7954,21 @@ async def _repair_done_provenance_same_status(
 def _guarded_metadata_keys(markers: frozenset[str]) -> frozenset[str]:
     """The metadata keys some ``update_task`` guard judges, under the holder *markers* in force."""
     return frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *holder_gate_keys(markers)})
+
+
+def update_metadata_payload(task_id: str, metadata: object) -> dict[str, Any] | None:
+    """update_task's incoming *metadata*, resolved once: None when absent, else its dict.
+
+    Anything that is not a JSON object, ``''`` included, raises
+    :class:`MetadataNotAnObjectError` (the backend floor's rule); an unreadable
+    value also logs the one ``task_metadata.schema_warning source=update_task`` line.
+    """
+    if metadata is None:
+        return None
+    resolved = None if metadata == '' else extract_metadata_dict(metadata, source='update_task')
+    if resolved is None:
+        raise MetadataNotAnObjectError.for_payload(metadata, task_id)
+    return resolved
 
 
 @dataclasses.dataclass(frozen=True)
