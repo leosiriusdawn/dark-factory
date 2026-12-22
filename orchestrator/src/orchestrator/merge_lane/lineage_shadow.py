@@ -56,6 +56,7 @@ __all__ = [
     'LineageReads',
     'LineageShadow',
     'NotJudgedFinding',
+    'ShadowBody',
     'ShadowFinding',
     'ShadowRow',
     'ShadowSite',

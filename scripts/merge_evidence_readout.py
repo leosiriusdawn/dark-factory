@@ -2,15 +2,20 @@
 """Read-only readout of the merge lane's batch evidence (plans/merge-pool-batches-prd.md task ε, sections 8 and 9).
 
 Reads a window of an orchestrator runs.db: the merge_observation,
-merge_batch_state, merge_scan and merge_verify_cancelled rows, each through
-the decoder its writer owns, and the queue rows scripts/merge_lane_throughput.py
-reads. It prints the figures PRD section 9 names. A section with no rows of
-its kind prints ``no <kind> rows yet``, which is not a zero count.
+merge_batch_state, merge_scan, merge_verify_cancelled and merge_lineage_shadow
+rows, each through the decoder its writer owns, and the queue rows
+scripts/merge_lane_throughput.py reads. It prints the figures PRD section 9
+names, then the lineage shadow's (task 13293), which price option C of
+plans/merge-lane-verify-base-class-2026-12-08.md for gate task 11058; each
+lineage section opens with its counting rule. A section with no rows of its
+kind prints ``no <kind> rows yet``, which is not a zero count.
 
 Usage:
     merge_evidence_readout.py [--window SPEC] [--project-root ROOT] [--db PATH]
 
-SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR.
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR. One run
+reads one project's runs.db, so a per-project figure is one run per
+--project-root: gate 11058 runs it once for dark-factory and once for reify.
 
 STRICTLY READ-ONLY: the db is opened through a ``mode=ro`` URI, so a write
 fails and a wrong path raises instead of creating a db.
@@ -37,6 +42,15 @@ from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
+from orchestrator.merge_lane.lineage_shadow import (
+    CascadeDifference,
+    DeathDifference,
+    LaunchDifference,
+    NotJudgedFinding,
+    ShadowRow,
+    ShadowSite,
+    read_merge_lineage_shadow,
+)
 from orchestrator.merge_lane.observation import MergeObservationRecord, read_merge_observation
 from orchestrator.merge_lane.scan_lane import MergeScanRecord, read_merge_scan
 from orchestrator.merge_lane.tested_tree import TreeMember
@@ -53,15 +67,17 @@ SECTION_PREFIX = '-- '
 INDENT = '  '
 
 RecordT = TypeVar('RecordT')
+BodyT = TypeVar('BodyT')
 Event = dict[str, Any]
 
 
 @dataclass(frozen=True)
 class Stamped(Generic[RecordT]):
-    """A decoded row with its events-table timestamp."""
+    """A decoded row with its events-table timestamp and task id."""
 
     at: datetime
     record: RecordT
+    task_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +89,7 @@ class EvidenceRows:
     changes: tuple[Stamped[ChangeRow], ...] = ()
     scans: tuple[Stamped[MergeScanRecord], ...] = ()
     cancels: tuple[Stamped[VerifyCancelRecord], ...] = ()
+    lineage: tuple[Stamped[ShadowRow], ...] = ()
     heartbeats: tuple[Event, ...] = ()
     queued: tuple[Event, ...] = ()
     dequeued: tuple[Event, ...] = ()
@@ -129,7 +146,7 @@ def _decoded(
         except ValueError:
             continue
         if at is not None:
-            rows.append(Stamped(at, record))
+            rows.append(Stamped(at, record, event.get('task_id')))
     return tuple(rows), len(events) - len(rows)
 
 
@@ -143,9 +160,10 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
     changes, skipped_changes = _decoded(load(EventType.merge_batch_state), read_change_row)
     scans, skipped_scans = _decoded(load(EventType.merge_scan), read_merge_scan)
     cancels, skipped_cancels = _decoded(load(EventType.merge_verify_cancelled), read_merge_verify_cancelled)
+    lineage, skipped_lineage = _decoded(load(EventType.merge_lineage_shadow), read_merge_lineage_shadow)
     return EvidenceRows(
         window=window,
-        observations=observations, changes=changes, scans=scans, cancels=cancels,
+        observations=observations, changes=changes, scans=scans, cancels=cancels, lineage=lineage,
         heartbeats=tuple(load(EventType.merge_heartbeat)),
         queued=tuple(load(EventType.merge_queued)),
         dequeued=tuple(load(EventType.merge_dequeued)),
@@ -156,6 +174,7 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
             EventType.merge_batch_state.value: skipped_changes,
             EventType.merge_scan.value: skipped_scans,
             EventType.merge_verify_cancelled.value: skipped_cancels,
+            EventType.merge_lineage_shadow.value: skipped_lineage,
         },
     )
 
@@ -183,9 +202,9 @@ def series_line(values: Sequence[float], unit: str) -> str:
     return INDENT + figures(_series(values), unit)
 
 
-def tally(counts: Counter[str]) -> list[str]:
-    """One indented line per label, the most frequent first."""
-    return [f'{INDENT * 2}{label}: {count}' for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+def tally(counts: Counter[str], *, depth: int = 2) -> list[str]:
+    """One line per label, indented *depth* steps, the most frequent first."""
+    return [f'{INDENT * depth}{label}: {count}' for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def per_day(events: Iterable[Event]) -> list[tuple[date, list[Event]]]:
@@ -581,6 +600,122 @@ def queue_wait_by_day(rows: EvidenceRows) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------------------
+# The lineage shadow's sections (task 13293): each prints its counting rule first.
+# ---------------------------------------------------------------------------
+
+LINEAGE_KIND = EventType.merge_lineage_shadow.value
+
+RULE_BY_WEEK = (
+    'one row per distinct difference, not-judged judgement or failed hook (the shadow writes each '
+    '(site, key) once while it remembers it), per site and finding, by the ISO week (UTC) of the row'
+)
+RULE_AFTER_DEATH = (
+    'per death row, each running dependent: seconds from the death row to the first merge_verify or '
+    'merge_verify_cancelled row of its task at or after it, summed per cause and detail; a dependent '
+    'with no such row in the window is unmatched'
+)
+RULE_CASCADE = (
+    "per cascade row whose torn-down verify was running and held none of the failed head's commits: "
+    'its elapsed seconds, summed per ISO week (UTC) of the row; a row with no recorded start is counted apart'
+)
+RULE_LAUNCHES = (
+    'one launch row per (request, base) launched on a base the lineage judges dead, '
+    'by the cause of the nearest dead commit below that base'
+)
+RULE_NOT_JUDGED = 'one not_judged row per (site, reason, request, commit) the lineage left open, by reason'
+
+
+def iso_week(at: datetime) -> tuple[int, int]:
+    year, week = at.isocalendar()[:2]
+    return year, week
+
+
+def week_label(week: tuple[int, int]) -> str:
+    return f'{week[0]}-W{week[1]:02d}'
+
+
+def shadow_bodies(rows: EvidenceRows, kind: type[BodyT], site: ShadowSite | None = None) -> list[Stamped[BodyT]]:
+    """The lineage rows at *site* (any site when None) whose body is a *kind*, stamped as their rows are."""
+    return [
+        Stamped(row.at, row.record.body, row.task_id) for row in rows.lineage
+        if isinstance(row.record.body, kind) and (site is None or row.record.site is site)
+    ]
+
+
+def lineage_section(rule: str, figures: Callable[[EvidenceRows], list[str]]) -> Callable[[EvidenceRows], list[str]]:
+    """A section printing *rule*, then *figures*: ``no ... rows yet`` with no shadow row, ``none`` when it found none."""
+    def lines(rows: EvidenceRows) -> list[str]:
+        if not rows.lineage:
+            return [f'{INDENT}counting: {rule}', *no_rows(LINEAGE_KIND)]
+        return [f'{INDENT}counting: {rule}', *(figures(rows) or [f'{INDENT}none'])]
+    return lines
+
+
+def rows_by_week(rows: EvidenceRows) -> list[str]:
+    weeks: dict[tuple[int, int], Counter[str]] = defaultdict(Counter)
+    for row in rows.lineage:
+        weeks[iso_week(row.at)][f'{row.record.site.value} {row.record.finding.value}'] += 1
+    return [line for week, counts in sorted(weeks.items()) for line in (f'{INDENT}{week_label(week)}', *tally(counts))]
+
+
+def verify_ends(rows: EvidenceRows) -> dict[str, list[datetime]]:
+    """Each task's merge_verify and merge_verify_cancelled row times, oldest first."""
+    ends: dict[str, list[datetime]] = defaultdict(list)
+    for event in rows.verifies:
+        at, task_id = parse_instant(event.get('timestamp')), event.get('task_id')
+        if at is not None and isinstance(task_id, str):
+            ends[task_id].append(at)
+    for row in rows.cancels:
+        if row.task_id is not None:
+            ends[row.task_id].append(row.at)
+    return {task_id: sorted(times) for task_id, times in ends.items()}
+
+
+def first_at_or_after(times: Sequence[datetime], at: datetime) -> datetime | None:
+    index = bisect.bisect_left(times, at)
+    return times[index] if index < len(times) else None
+
+
+def death_label(death: DeathDifference) -> str:
+    return death.cause.value if death.detail is None else f'{death.cause.value} {death.detail}'
+
+
+def seconds_after_death(rows: EvidenceRows) -> list[str]:
+    ends = verify_ends(rows)
+    spent: dict[str, list[float]] = defaultdict(list)
+    unmatched = 0
+    for death in shadow_bodies(rows, DeathDifference, ShadowSite.DEATH):
+        for dependent in (d for d in death.record.dependents if d.running):
+            end = first_at_or_after(ends.get(dependent.task_id, ()), death.at)
+            if end is None:
+                unmatched += 1
+            else:
+                spent[death_label(death.record)].append((end - death.at).total_seconds())
+    lines = [f'{INDENT}{label}: {sum(secs):.1f}s, n {len(secs)}' for label, secs in sorted(spent.items())]
+    return lines + ([f'{INDENT}unmatched: {unmatched}'] if unmatched else [])
+
+
+def cascade_seconds(rows: EvidenceRows) -> list[str]:
+    weeks: dict[tuple[int, int], list[float]] = defaultdict(list)
+    running = [row for row in shadow_bodies(rows, CascadeDifference, ShadowSite.CASCADE) if row.record.running]
+    for row in running:
+        if row.record.elapsed_secs is not None:
+            weeks[iso_week(row.at)].append(row.record.elapsed_secs)
+    unrecorded = sum(1 for row in running if row.record.elapsed_secs is None)
+    lines = [f'{INDENT}{week_label(week)}  {sum(secs):.1f}s, n {len(secs)}' for week, secs in sorted(weeks.items())]
+    return lines + ([f'{INDENT}elapsed not recorded: {unrecorded}'] if unrecorded else [])
+
+
+def launches_on_dead_bases(rows: EvidenceRows) -> list[str]:
+    launches = shadow_bodies(rows, LaunchDifference, ShadowSite.LAUNCH)
+    return tally(Counter(row.record.cause.value for row in launches), depth=1)
+
+
+def not_judged(rows: EvidenceRows) -> list[str]:
+    return tally(Counter(row.record.reason.value for row in shadow_bodies(rows, NotJudgedFinding)), depth=1)
+
+
 @dataclass(frozen=True)
 class Section:
     title: str
@@ -604,6 +739,11 @@ SECTIONS = (
     Section('builds cut short', builds_cut_short),
     Section('queue depth by day', queue_depth_by_day),
     Section('queue wait by day', queue_wait_by_day),
+    Section('lineage shadow rows by week', lineage_section(RULE_BY_WEEK, rows_by_week)),
+    Section('verify seconds run after a base died, by cause', lineage_section(RULE_AFTER_DEATH, seconds_after_death)),
+    Section('non-dependent verify seconds the cascade cancelled', lineage_section(RULE_CASCADE, cascade_seconds)),
+    Section('launches on a lineage-dead base', lineage_section(RULE_LAUNCHES, launches_on_dead_bases)),
+    Section('not judged', lineage_section(RULE_NOT_JUDGED, not_judged)),
 )
 
 
