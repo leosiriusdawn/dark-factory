@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,29 @@ class TestTheInvocationDeliversItsOutbox:
 
         assert len(queued_residue(git_repo)) == 1
         assert outbox_entries(workflow) == []
+
+    async def test_the_delivery_runs_off_the_event_loop_thread(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        loop_thread = threading.get_ident()
+        delivered_on: list[int] = []
+
+        def _record_thread(*args: object, **kwargs: object) -> markup_outbox.OutboxDelivery:
+            delivered_on.append(threading.get_ident())
+            return markup_outbox.OutboxDelivery(0, 0, 0)
+
+        with patch(
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox', side_effect=_record_thread,
+        ), patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(success=True, output=''),
+        ):
+            await invoke_simple_task(workflow, cwd)
+
+        assert len(delivered_on) == 1
+        assert delivered_on[0] != loop_thread
 
     async def test_a_failed_delivery_does_not_mask_the_agents_result(
         self, git_repo, git_ops, task_assignment, caplog,
