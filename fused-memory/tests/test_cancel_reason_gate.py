@@ -228,6 +228,25 @@ async def test_a_refusal_is_journalled_as_a_failed_status_write(stack: Stack) ->
     assert 'unknown_kind' in rows[1]['error']
 
 
+@pytest.mark.asyncio
+async def test_a_done_row_answers_the_cancel_reason_gate_before_the_backend_verdict(
+    stack: Stack,
+) -> None:
+    # D7 (task 9248): the interceptor holds no transition gate, so the
+    # cancel-reason gate answers a reasonless done->cancelled first, and only
+    # the corrected retry meets the backend's terminal-exit refusal.
+    task_id = await stack.seed('done', 'T')
+
+    bare = await _cancel(stack, task_id)
+    _assert_required(bare, task_id)
+    await _assert_untouched(stack, task_id, 'done')
+
+    reasoned = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+    assert reasoned['success'] is False, reasoned
+    assert reasoned['error'] == 'terminal_exit_rejected', reasoned
+    await _assert_untouched(stack, task_id, 'done')
+
+
 # --- the kill switch: enforcement off --------------------------------------------
 
 

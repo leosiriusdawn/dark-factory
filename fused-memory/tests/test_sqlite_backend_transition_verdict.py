@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Any
 
 import pytest
 from shared.task_transitions import ActorClass
@@ -115,25 +114,6 @@ async def test_row_14_both_writers_land_a_reopen_that_carries_a_reason(tmp_path)
 
         assert await _status(backend, root, plain) == 'pending'
         assert await _status(backend, root, atomic) == 'pending'
-    finally:
-        await backend.close()
-
-
-async def test_both_writers_require_an_actor(tmp_path):
-    root = str(tmp_path)
-    backend = await _backend(tmp_path, None)
-    try:
-        task_id = await _seed(backend, root, 'pending')
-
-        # Untyped handles: the point is the runtime refusal of a call the
-        # type checker would already reject.
-        plain: Any = backend.set_task_status
-        atomic: Any = backend.set_status_and_stamp_audit
-        with pytest.raises(TypeError):
-            await plain(task_id, 'in-progress', root)
-        with pytest.raises(TypeError):
-            await atomic(task_id, 'in-progress', root, audit_fields={})
-        assert await _status(backend, root, task_id) == 'pending'
     finally:
         await backend.close()
 

@@ -304,7 +304,7 @@ class FakeCorrectionsBackend:
 
     async def set_status_and_stamp_audit(
         self, task_id, status, project_root, tag=None, *, audit_fields,
-        actor=None, reopen_reason=None,
+        actor, reopen_reason=None,
     ):
         if task_id in self.fail_status_and_stamp_audit_for:
             raise RuntimeError(f'simulated set_status_and_stamp_audit failure for {task_id}')

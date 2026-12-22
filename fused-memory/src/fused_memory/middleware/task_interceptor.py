@@ -2435,7 +2435,7 @@ class TaskInterceptor:
                         ),
                         claimant_kwargs=claimant_kwargs,
                         actor=identity.actor_class,
-                        reopen_reason=(reopen_reason or '').strip() or None,
+                        reopen_reason=reason or None,
                     ),
                     agent_id=_journal_agent_id,
                 )
@@ -2449,7 +2449,12 @@ class TaskInterceptor:
             # unit (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify);
             # its refusal is rendered here, and skips the event, promotion
             # and reconciliation steps. _journal_around has already logged
-            # the backend_op failure row.
+            # a write_op intent row and a success=False backend_op row whose
+            # error is the refusal's hint text. That is by design: a
+            # transition refusal is recorded as a failed backend_op, so the
+            # write journal's backend_ops.success telemetry counts it beside
+            # genuine backend faults. Tell the two apart by the row's error
+            # text, which for a refusal is IllegalTransitionError's message.
             try:
                 if is_recon_stage_write and self._lifecycle_reset_filer is not None:
                     result: dict[str, Any] = dict(
