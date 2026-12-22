@@ -393,7 +393,7 @@ class TestCheckGate2LiveWorkflow:
     # Gate 2 forwarded ONLY `status`, never `task_kind`, so no task_kind-scoped
     # detector rule was ever reachable here — including task 2067's rule 2. The
     # new `task_metadata` kwarg lets check() derive both `task_kind` and
-    # `pure_gate` (via is_pure_gate_metadata) and forward them, which is what
+    # `pure_gate` (via GateDeclaration.is_pure_human_gate) and forward them, which is what
     # makes rule 5 — and hence the fix for task 3845's 3-cycle stall — reachable
     # at the one gate where the bare orchestrator lock actually blocks a write.
 
@@ -404,7 +404,7 @@ class TestCheckGate2LiveWorkflow:
         This is dark_factory task 3845's real metadata (verified first-hand):
         `always_escalates=True` with NO `before_done`. The incidental
         `operational_mode`/`execution_class` labels are deliberately NOT what the
-        classification keys on — see is_pure_gate_metadata.
+        classification keys on — see GateDeclaration.is_pure_human_gate.
         """
         captured = _install_capturing_detector(monkeypatch)
         await _check(
@@ -437,6 +437,30 @@ class TestCheckGate2LiveWorkflow:
                 'always_escalates': True,
                 'before_done': {'kind': 'predicate'},
             },
+        )
+
+        assert captured['kwargs'].get('task_kind') == 'deterministic'
+        assert captured['kwargs'].get('pure_gate') is False
+
+    @pytest.mark.parametrize(
+        'task_metadata',
+        [
+            {'task_kind': 'deterministic', 'always_escalates': 'true'},
+            {
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
+            },
+        ],
+        ids=['always-escalates-string-true', 'act-then-ask-before-done'],
+    )
+    async def test_gate_2_forwards_pure_gate_false_unless_the_rule_holds_exactly(
+        self, monkeypatch, task_metadata,
+    ):
+        """GateDeclaration.is_pure_human_gate is value-sensitive and excludes before_done."""
+        captured = _install_capturing_detector(monkeypatch)
+        await _check(
+            'set_task_status', task_id='7', live_status='pending', task_metadata=task_metadata,
         )
 
         assert captured['kwargs'].get('task_kind') == 'deterministic'

@@ -16307,6 +16307,36 @@ class TestIntegrityGateInputParityWithRenderer:
         assert len(suppressed) >= 1
 
     @pytest.mark.asyncio
+    async def test_a_string_true_always_escalates_is_not_a_pure_gate(
+        self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
+    ):
+        """VALUE-SENSITIVE — ``always_escalates='true'`` (a string) forwards pure_gate=False.
+
+        GateDeclaration.is_pure_human_gate tests ``always_escalates is True``:
+        dispatch does not escalate such a task unconditionally, so the lock keeps
+        protecting it.
+        """
+        received: list[tuple] = []
+
+        async def _fake_is_live(_tid, _pr, **kw):
+            received.append((kw.get('task_kind'), kw.get('pure_gate')))
+            return True
+
+        await self._run_gate(
+            journal=journal, event_buffer=event_buffer,
+            mock_memory_service=mock_memory_service, tmp_path=tmp_path,
+            monkeypatch=monkeypatch, caplog=caplog,
+            cited_task=self._pure_gate_task(
+                metadata={'task_kind': 'deterministic', 'always_escalates': 'true'},
+            ),
+            fake_is_live=_fake_is_live,
+        )
+
+        assert received == [('deterministic', False)], (
+            f'Expected pure_gate=False for always_escalates="true"; got {received!r}'
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'metadata', [None, 'not-a-dict', 42, []],
         ids=['none', 'str', 'int', 'list'],
@@ -16316,9 +16346,9 @@ class TestIntegrityGateInputParityWithRenderer:
         caplog, metadata,
     ):
         """FAIL-SAFE — an absent or non-Mapping metadata blob forwards
-        pure_gate=False (toward live), relying on is_pure_gate_metadata's own
-        documented non-Mapping -> False contract rather than a guard at the call
-        site. Only POSITIVE evidence of the pure-gate shape suppresses the lock.
+        pure_gate=False (toward live), relying on gate_declaration's own
+        documented non-Mapping -> no-declaration contract rather than a guard at
+        the call site. Only POSITIVE evidence of the pure-gate shape suppresses the lock.
         """
         received: list[tuple] = []
 
