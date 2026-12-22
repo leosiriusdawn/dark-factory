@@ -3182,12 +3182,13 @@ class Harness:
         if self._escalation_queue is None:
             return
         sweep.run_pass(
-            self._escalation_queue.get_pending(),
+            self._escalation_queue,
             now=datetime.now(UTC),
             threshold_secs=self.config.stale_l0_surface_threshold_secs,
             router_enabled=self.config.info_l0_router_enabled,
             attended=self._has_live_workflow_signal,
             event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
     async def _run_terminal_status_watcher_pass(self) -> None:

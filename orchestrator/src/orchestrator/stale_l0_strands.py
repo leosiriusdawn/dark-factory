@@ -9,13 +9,21 @@ import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from escalation.models import Escalation
 from shared.timestamps import parse_timestamp_or_warn
 
 from orchestrator.escalation_router import router_owns
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.stale_l0_strand_identity import (
+    STALE_L0_SURFACE_ROLE,
+    STALE_L0_SURFACE_SENTINEL,
+)
+from orchestrator.triage_text import clip_summary
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
 
 __all__ = [
     'StaleL0Strand',
@@ -97,25 +105,43 @@ class SurfacedL0Strand:
             'threshold_secs': threshold_secs,
         }
 
+    def detail_line(self) -> str:
+        s = self.strand
+        return (
+            f'  - {s.escalation_id} (task {s.task_id}): pending {s.pending_secs}s, '
+            f'attended={self.attended}, severity={s.severity}, '
+            f'workflow_blocked={s.workflow_blocked}, category={s.category}, '
+            f'agent_role={s.agent_role}'
+        )
+
 
 class StaleL0SurfaceSweep:
-    """Surfaces each long-pending level-0 once, and never touches the record."""
+    """Surfaces each long-pending level-0 once, and never touches the record.
+
+    Each pass that surfaces new strands files ONE level-1 record listing only
+    those strands, under STALE_L0_SURFACE_SENTINEL, for the auto-watcher to
+    route.  The listed L0s themselves are never resolved, dismissed or
+    promoted.  An earlier surface record that is still open never suppresses a
+    new one: each strand is listed once per process, so a suppressed filing
+    would leave it with no reader.
+    """
 
     def __init__(self) -> None:
         self._surfaced: frozenset[str] = frozenset()
 
     def run_pass(
         self,
-        pending: Iterable[Escalation],
+        queue: EscalationQueue,
         *,
         now: datetime,
         threshold_secs: float,
         router_enabled: bool,
         attended: Callable[[str], bool],
         event_store: EventStore | None,
+        filing_claimant_run_id: str | None,
     ) -> tuple[SurfacedL0Strand, ...]:
         strands = find_stale_l0_strands(
-            pending, now=now, threshold_secs=threshold_secs,
+            queue.get_pending(), now=now, threshold_secs=threshold_secs,
             router_enabled=router_enabled,
         )
         surfaced = tuple(
@@ -125,6 +151,11 @@ class StaleL0SurfaceSweep:
         )
         for item in surfaced:
             _surface(item, threshold_secs=threshold_secs, event_store=event_store)
+        if surfaced:
+            _file_surface_record(
+                queue, surfaced, threshold_secs=threshold_secs,
+                filing_claimant_run_id=filing_claimant_run_id,
+            )
         self._surfaced = frozenset(s.escalation_id for s in strands)
         return surfaced
 
@@ -144,4 +175,50 @@ def _surface(
         f'pending {strand.pending_secs}s, past the {threshold_secs:g}s surface '
         f'threshold (attended={item.attended}); left pending because nothing '
         f'has answered it'
+    )
+
+
+def _file_surface_record(
+    queue: EscalationQueue,
+    surfaced: tuple[SurfacedL0Strand, ...],
+    *,
+    threshold_secs: float,
+    filing_claimant_run_id: str | None,
+) -> None:
+    attended_count = sum(1 for item in surfaced if item.attended)
+    max_pending = max(item.strand.pending_secs for item in surfaced)
+    summary = clip_summary(
+        f'{len(surfaced)} L0 escalation(s) pending past the {threshold_secs:g}s '
+        f'surface threshold mid-run ({attended_count} attended, max pending '
+        f'{max_pending}s)'
+    )
+    lines = '\n'.join(item.detail_line() for item in surfaced)
+    detail = (
+        'The mid-run stale-L0 surface sweep left each level-0 escalation listed '
+        'below pending and unchanged; this record only reports them.\n\n'
+        f'{lines}\n\n'
+        'attended=True: a workflow is dispatched for or holds the task, so the '
+        'orphan-L0 reaper defers on the record.  A steward resolves or '
+        're-escalates a blocking L0 it handles, so one pending this long '
+        'suggests the workflow or its steward is wedged.\n'
+        'attended=False: no workflow attends the task, yet the orphan-L0 reaper '
+        'has not promoted the record.\n\n'
+        'Re-read each listed id with get_escalation before acting.'
+    )
+    esc = Escalation(
+        id=queue.make_id(STALE_L0_SURFACE_SENTINEL),
+        task_id=STALE_L0_SURFACE_SENTINEL,
+        agent_role=STALE_L0_SURFACE_ROLE,
+        severity='blocking',
+        category='risk_identified',
+        level=1,
+        summary=summary,
+        detail=detail,
+        suggested_action='investigate_stranded_escalation',
+        filing_claimant_run_id=filing_claimant_run_id,
+    )
+    queue.submit(esc)
+    # INFO, not WARNING: each strand already logged its own WARNING in _surface.
+    logger.info(
+        'stale-l0-surface: filed L1 %s for %d strand(s)', esc.id, len(surfaced),
     )
