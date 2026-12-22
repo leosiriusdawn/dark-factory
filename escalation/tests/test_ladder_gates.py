@@ -19,20 +19,31 @@ from escalation.action_effects import effect_for
 from escalation.authority import (
     EXECUTOR_IDENTITY,
     L2_AUTO_CLOSE_ALLOWLIST,
+    PROMOTE_ALLOWED,
     WATCHER_AUTO_IDENTITY,
 )
 from escalation.ladder_gates import (
+    PROMOTE_CALLER_GATES,
+    PROMOTE_GATES,
     RESOLVE_GATES,
+    PromoteCaller,
+    PromoteGateInput,
     Refusal,
     ResolveBranch,
     ResolveGateInput,
+    already_clustered,
     automated_seat_close,
     capability_ceiling,
     declared_pin,
+    eval_lane_members,
+    eval_lane_task,
     first_refusal,
     identity_policy,
+    info_only,
     park_on_info,
+    promote_identity,
     sentinel_subject,
+    sentinel_task_id,
     table_b,
 )
 from escalation.models import Escalation
@@ -392,3 +403,170 @@ class TestResolveTable:
         ctx = _resolve_input(tmp_path)
         with pytest.raises(FrozenInstanceError):
             ctx.action = 'resume'  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# promote_to_l2 gates
+# ---------------------------------------------------------------------------
+
+# An eval fixture task id, as tests/test_server_eval_lane.py names one.
+_EVAL_FIXTURE_ID = 'df_task_2430_adv_plan'
+
+_CONTAINMENT_ADVICE = (
+    '; eval-lane escalations are contained to the eval harness '
+    'and never promoted to the human L2 queue. Close the eval-lane L1(s) '
+    "with resolve_issue(action='close_only', resolution_class='benign') "
+    'and re-promote only the production members, if any, under a '
+    'production task_id.'
+)
+
+
+def _promote_input(**kw: Any) -> PromoteGateInput:
+    member = _rec(id='esc-500-1', task_id='500', level=1)
+    kw.setdefault('task_id', '500')
+    kw.setdefault('explicit_severity', None)
+    kw.setdefault('derived_severity', 'blocking')
+    kw.setdefault('joining', {member.id: member})
+    kw.setdefault('claimed', {})
+    kw.setdefault('usable_ids', (member.id,))
+    kw.setdefault('unusable_ids', ())
+    kw.setdefault('sentinel_task_ids', frozenset())
+    kw.setdefault('eval_lane_members', {})
+    kw.setdefault('fold_target', None)
+    return PromoteGateInput(**kw)
+
+
+def _promote_refused_by(gate: Any, ctx: Any) -> Refusal:
+    refusal = gate(ctx)
+    assert refusal is not None, f'{gate.__name__} admitted {ctx!r}'
+    assert refusal.gate == gate.__name__
+    return refusal
+
+
+class TestPromoteIdentity:
+    def test_a_header_less_caller_is_admitted(self) -> None:
+        assert promote_identity(PromoteCaller(identity=None, task_id='500')) is None
+
+    @pytest.mark.parametrize('identity', sorted(PROMOTE_ALLOWED))
+    def test_every_allowed_identity_is_admitted(self, identity) -> None:
+        assert promote_identity(PromoteCaller(identity=identity, task_id='500')) is None
+
+    def test_any_other_identity_is_level_forbidden(self) -> None:
+        caller = PromoteCaller(identity='not-a-promote-identity', task_id='500')
+        refusal = _promote_refused_by(promote_identity, caller)
+        assert refusal.response() == {
+            'error': "identity 'not-a-promote-identity' is not permitted to mint L2 escalations",
+            'code': 'level_forbidden',
+            'gate': 'promote_identity',
+        }
+
+
+class TestEvalLaneTask:
+    def test_an_eval_fixture_task_id_is_contained(self) -> None:
+        refusal = _promote_refused_by(
+            eval_lane_task, PromoteCaller(identity=None, task_id=_EVAL_FIXTURE_ID),
+        )
+        assert refusal.response() == {
+            'error': (
+                f"task_id '{_EVAL_FIXTURE_ID}' is an eval-lane artifact "
+                f'(fixture-task-id:{_EVAL_FIXTURE_ID})' + _CONTAINMENT_ADVICE
+            ),
+            'code': 'eval_lane_contained',
+            'gate': 'eval_lane_task',
+        }
+
+    def test_a_production_task_id_is_admitted(self) -> None:
+        assert eval_lane_task(PromoteCaller(identity=None, task_id='3096')) is None
+
+
+class TestAlreadyClustered:
+    def test_no_joining_member_is_refused(self) -> None:
+        claimed = {'esc-500-1': ['esc-l2-9']}
+        refusal = _promote_refused_by(
+            already_clustered, _promote_input(joining={}, claimed=claimed, usable_ids=()),
+        )
+        assert refusal.response() == {
+            'status': 'refused',
+            'code': 'members_already_clustered',
+            'claimed': claimed,
+            'next_action': 'amend or fold into the named parent instead',
+            'gate': 'already_clustered',
+        }
+
+    def test_a_joining_member_is_admitted(self) -> None:
+        assert already_clustered(_promote_input()) is None
+
+
+class TestEvalLaneMembers:
+    def test_each_flagged_member_is_named_with_its_reason(self) -> None:
+        flagged = {'esc-500-1': 'fixture-task-id:x', 'esc-500-2': 'eval-worktree:/w'}
+        refusal = _promote_refused_by(eval_lane_members, _promote_input(eval_lane_members=flagged))
+        assert refusal.response() == {
+            'error': (
+                'member(s) esc-500-1 (fixture-task-id:x), esc-500-2 (eval-worktree:/w) '
+                'are eval-lane artifacts' + _CONTAINMENT_ADVICE
+            ),
+            'code': 'eval_lane_contained',
+            'gate': 'eval_lane_members',
+        }
+
+    def test_no_flagged_member_is_admitted(self) -> None:
+        assert eval_lane_members(_promote_input()) is None
+
+
+class TestInfoOnly:
+    def test_an_info_derived_cluster_is_refused(self) -> None:
+        ctx = _promote_input(
+            derived_severity='info', usable_ids=('esc-500-1',), unusable_ids=('esc-404-1',),
+        )
+        refusal = _promote_refused_by(info_only, ctx)
+        assert refusal.response() == {
+            'status': 'refused',
+            'code': 'info_only_cluster',
+            'members': ['esc-500-1'],
+            'unusable': ['esc-404-1'],
+            'derived_severity': 'info',
+            'next_action': (
+                "close the listed info members at L1 (resolve_issue action='close_only'), "
+                'or, if your analysis finds the cluster collectively blocking, re-issue '
+                'promote_to_l2 with an explicit severity'
+            ),
+            'gate': 'info_only',
+        }
+
+    def test_an_explicit_severity_is_admitted(self) -> None:
+        assert info_only(_promote_input(explicit_severity='info', derived_severity=None)) is None
+
+    def test_a_blocking_derived_cluster_is_admitted(self) -> None:
+        assert info_only(_promote_input(derived_severity='blocking')) is None
+
+
+class TestSentinelTaskId:
+    def test_a_create_under_a_real_id_for_sentinel_members_is_refused(self) -> None:
+        ctx = _promote_input(task_id='5469', sentinel_task_ids=frozenset({'s2', 's1'}))
+        refusal = _promote_refused_by(sentinel_task_id, ctx)
+        assert refusal.code == 'sentinel_task_id_required'
+        assert refusal.facts['required_task_ids'] == ['s1', 's2']
+        assert "not '5469'" in refusal.facts['error']
+
+    def test_a_fold_abstains(self) -> None:
+        ctx = _promote_input(
+            task_id='5469', sentinel_task_ids=frozenset({'s1'}), fold_target='esc-l2-1',
+        )
+        assert sentinel_task_id(ctx) is None
+
+    def test_a_create_under_a_sentinel_id_is_admitted(self) -> None:
+        ctx = _promote_input(task_id='s1', sentinel_task_ids=frozenset({'s1', 's2'}))
+        assert sentinel_task_id(ctx) is None
+
+
+class TestPromoteTables:
+    def test_the_caller_gates_order(self) -> None:
+        assert [gate.__name__ for gate in PROMOTE_CALLER_GATES] == [
+            'promote_identity', 'eval_lane_task',
+        ]
+
+    def test_the_read_gates_order(self) -> None:
+        assert [gate.__name__ for gate in PROMOTE_GATES] == [
+            'already_clustered', 'eval_lane_members', 'info_only', 'sentinel_task_id',
+        ]
