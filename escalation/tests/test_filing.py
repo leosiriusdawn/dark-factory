@@ -6,6 +6,7 @@ the filer's pipeline is tested against real queues under ``tmp_path``.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from typing import Any
 
@@ -17,8 +18,13 @@ from escalation.filing import (
     AutoResolved,
     Contained,
     EscalationDraft,
+    EscalationFiler,
     EvalLaneScope,
     Filed,
+    FilingFailed,
+    FilingLookups,
+    FilingMisuse,
+    FilingOnLoopThread,
     FilingPolicy,
     Fingerprint,
     Folded,
@@ -35,8 +41,8 @@ from escalation.filing import (
     Unpersisted,
     subject_for,
 )
-from escalation.models import Sentinel, TrainState, UnknownEscalationValue
-from escalation.queue import REFRESH_FIELDS
+from escalation.models import Escalation, Sentinel, TrainState, UnknownEscalationValue
+from escalation.queue import REFRESH_FIELDS, EscalationQueue
 
 pytestmark = pytest.mark.medium
 
@@ -307,3 +313,178 @@ class TestToolResponses:
         assert Refreshed(id='esc-1-1', level=1).tool_response() == {
             'id': 'esc-1-1', 'status': 'refreshed', 'level': 1,
         }
+
+
+# ---------------------------------------------------------------------------
+# The filer's write core (C2 step 9), on real queues
+# ---------------------------------------------------------------------------
+
+#: Every draft field at a distinct non-default value.  The fact payloads are
+#: opaque to the queue (TypedDicts, unvalidated on disk), so any dict will do.
+#: note_to_file stays False: True is the note-to-file pipeline branch, which
+#: never writes a pending record.
+_FULL_DRAFT: dict[str, Any] = {
+    'subject': TaskSubject('4242'),
+    'agent_role': 'implementer-x',
+    'severity': 'info',
+    'category': 'design_concern',
+    'summary': 'full summary',
+    'detail': 'full detail',
+    'suggested_action': 'expand_scope',
+    'worktree': '/tmp/wt-4242',
+    'workflow_state': 'executing',
+    'filing_claimant_run_id': 'run-4242',
+    'dedupe_fingerprint': 'fp-4242',
+    'root_cause': 'the root cause',
+    'options': ('A: one', 'B: two'),
+    'members': ('esc-1-1', 'esc-1-2'),
+    'evidence': ({'observation': 'red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1'},),
+    'project_id': 'dark_factory',
+    'train_state': {'id': 't-1', 'order': 1, 'parked_members': ['7'], 'failing_member': '4242'},
+    'index_health': {'kind': 'index', 'n': 1},
+    'delivered_check_owner': {'owner': '77'},
+    'verify_failure': {'unit': 'u1'},
+    'citation_sha': 'abc123',
+    'review_due': {'due': 'soon'},
+    'review_due_withheld': 'withheld because',
+    'target_task_id': '77',
+    'pin_declared_by': ('gate-a',),
+    'pin_declared_reason': 'gate reason',
+    'cancel_children': ({'id': '8', 'status': 'pending'},),
+    'ewa_rate_trip': {'rate': 0.5},
+    'park_stop_trip': {'parks': 3},
+    'retry_cap_trip': {'retries': 9},
+    'task_meta_gc_failure': {'path': '/x'},
+    'note_to_file': False,
+    'id_namespace': 'ns-4242',
+}
+
+_REQUIRED_ONLY: dict[str, Any] = {
+    'subject': TaskSubject('4242'),
+    'agent_role': 'implementer',
+    'severity': 'blocking',
+    'category': 'task_failure',
+    'summary': 'minimal',
+}
+
+
+def _as_record_value(value: object) -> object:
+    """A draft value as the persisted record carries it: tuples as lists, mappings as dicts."""
+    if isinstance(value, tuple):
+        return [_as_record_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _as_record_value(v) for k, v in value.items()}
+    return value
+
+
+def _draft_field_names() -> list[str]:
+    return [f.name for f in dataclasses.fields(EscalationDraft)]
+
+
+class TestFilerWriteCore:
+
+    def test_every_draft_field_reaches_the_record(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        policy = FilingPolicy.none(0)
+        outcome = EscalationFiler(queue).file_blocking(EscalationDraft(**_FULL_DRAFT), policy)
+        assert isinstance(outcome, Filed)
+        assert outcome.id.startswith('esc-ns-4242-')
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.task_id == '4242'
+        assert record.level == policy.level == outcome.level
+        for name in _draft_field_names():
+            if name in ('subject', 'id_namespace'):
+                continue
+            assert getattr(record, name) == _as_record_value(_FULL_DRAFT[name]), name
+
+    def test_without_id_namespace_the_id_is_minted_from_the_task_id(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = EscalationFiler(queue).file_blocking(
+            EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(1),
+        )
+        assert isinstance(outcome, Filed)
+        assert outcome.id.startswith('esc-4242-')
+
+    def test_an_all_defaults_draft_gives_escalation_defaults(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = EscalationFiler(queue).file_blocking(
+            EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(0),
+        )
+        record = queue.get(outcome.id if isinstance(outcome, Filed) else '')
+        assert record is not None
+        default = Escalation(
+            id='esc-4242-0', task_id='4242', agent_role='implementer', severity='blocking',
+            category='task_failure', summary='minimal',
+        )
+        escalation_fields = {f.name for f in dataclasses.fields(Escalation)}
+        for name in _draft_field_names():
+            if name in ('subject', 'id_namespace'):
+                continue
+            assert name in escalation_fields, name
+            assert getattr(record, name) == getattr(default, name), name
+
+    def test_file_blocking_on_a_loop_thread_is_refused(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+
+        async def on_the_loop() -> None:
+            filer.file_blocking(EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(0))
+
+        with pytest.raises(FilingOnLoopThread):
+            asyncio.run(on_the_loop())
+        assert list(tmp_path.glob('esc-*')) == []
+
+    def test_file_blocking_with_lookups_is_misuse(self, tmp_path):
+        async def status(task_id: str) -> str | None:
+            return None
+
+        filer = EscalationFiler(EscalationQueue(tmp_path), lookups=FilingLookups(task_status=status))
+        with pytest.raises(FilingMisuse):
+            filer.file_blocking(EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(0))
+
+    def test_a_raising_submit_is_filing_failed(self, tmp_path):
+        class RaisingSubmit(EscalationQueue):
+            def submit(self, escalation: Escalation) -> str:
+                raise OSError('disk gone')
+
+        with pytest.raises(FilingFailed) as info:
+            EscalationFiler(RaisingSubmit(tmp_path)).file_blocking(
+                EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(0),
+            )
+        assert info.value.subject == '4242'
+        assert info.value.category == 'task_failure'
+        assert isinstance(info.value.__cause__, OSError)
+
+    def test_an_unreadable_reread_is_unpersisted(self, tmp_path):
+        class BlindGet(EscalationQueue):
+            def get(self, escalation_id: str) -> Escalation | None:
+                return None
+
+        outcome = EscalationFiler(BlindGet(tmp_path)).file_blocking(
+            EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(1),
+        )
+        assert isinstance(outcome, Unpersisted)
+        assert (outcome.persist_check, outcome.level) == ('unreadable', 1)
+
+    def test_awaited_file_writes_the_same_record(self, tmp_path):
+        blocking_queue = EscalationQueue(tmp_path / 'blocking')
+        awaited_queue = EscalationQueue(tmp_path / 'awaited')
+        draft = EscalationDraft(**_FULL_DRAFT)
+        policy = FilingPolicy.none(1)
+        blocking = EscalationFiler(blocking_queue).file_blocking(draft, policy)
+        awaited = asyncio.run(EscalationFiler(awaited_queue).file(draft, policy))
+        assert isinstance(blocking, Filed)
+        assert isinstance(awaited, Filed)
+        assert awaited.id == blocking.id
+        a, b = awaited_queue.get(awaited.id), blocking_queue.get(blocking.id)
+        assert a is not None and b is not None
+        assert {**a.to_dict(), 'timestamp': None} == {**b.to_dict(), 'timestamp': None}
+
+    def test_for_queue_dir_files_into_that_directory(self, tmp_path):
+        queue_dir = tmp_path / 'per-project'
+        outcome = EscalationFiler.for_queue_dir(queue_dir).file_blocking(
+            EscalationDraft(**_REQUIRED_ONLY), FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, Filed)
+        assert (queue_dir / f'{outcome.id}.json').exists()
