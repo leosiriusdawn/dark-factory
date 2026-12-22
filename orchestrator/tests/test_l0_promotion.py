@@ -8,6 +8,7 @@ These tests drive it against a real ``EscalationQueue`` on disk.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _submit_callers import record_submit_callers
@@ -27,6 +28,7 @@ def _submit_l0(
     *,
     severity: str = 'blocking',
     worktree: str | None = None,
+    **facts: Any,
 ) -> Escalation:
     l0 = Escalation(
         id=queue.make_id(TASK_ID),
@@ -46,6 +48,7 @@ def _submit_l0(
         options=['A: keep', 'B: lower'],
         root_cause='r',
         worktree=worktree,
+        **facts,
     )
     queue.submit(l0)
     return l0
@@ -100,6 +103,23 @@ class TestVerbatimPromotion:
         assert l1.worktree is None
         assert l1.agent_role == 'orchestrator-workflow'
         assert l1.filing_claimant_run_id == 'run-x'
+
+    @pytest.mark.asyncio
+    async def test_l1_carries_the_filer_declared_facts(self, queue: EscalationQueue):
+        """The structured facts survive promotion, as the downgrade marker once did inside the summary.
+
+        filing_site is not carried: the L1 is filed by the promotion, not at the L0's filing site.
+        """
+        l0 = _submit_l0(
+            queue, original_severity='critical', hypothesis='H', failure_signature='sig-9',
+            filing_site='done_step_commit_orphan',
+        )
+
+        l1 = await _promote(queue, l0)
+
+        assert l1.severity == 'blocking'
+        assert (l1.original_severity, l1.hypothesis, l1.failure_signature) == ('critical', 'H', 'sig-9')
+        assert l1.filing_site is None
 
     @pytest.mark.asyncio
     async def test_only_the_l1_stays_pending(self, queue: EscalationQueue):
