@@ -133,6 +133,8 @@ _DISCARDED_MODEL_ID = "claude-opus-discarded"
 _RETURNED_MODEL_ID = "claude-opus-returned"
 _RELOAD_CHANGE = {"effort.reviewer": {"old": "high", "new": "xhigh"}}
 _MERGE_DURATION_MS = 4321
+_TASK_COMPLETED_AT = datetime(2026, 6, 1, 12, tzinfo=UTC)
+"""The contract task's completion time: fixed, so its day does not depend on the clock."""
 
 
 T = TypeVar("T")
@@ -220,7 +222,7 @@ def _check_latest_done_result_per_task(latest: Mapping[str, datetime] | None) ->
 
 
 def _check_done_results_by_day(counts: Mapping[str, int]) -> None:
-    assert dict(counts) == {datetime.now(UTC).date().isoformat(): 1}
+    assert dict(counts) == {_TASK_COMPLETED_AT.date().isoformat(): 1}
 
 
 def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
@@ -559,7 +561,10 @@ def _write_through_the_real_producers(db: Path) -> Path:
     runs.start_run(_RUN_ID, _PROJECT, now, code_sha=_CODE_SHA)
     runs.save_task_result(
         _RUN_ID,
-        TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
+        TaskReport(
+            _TASK, "contract task", WorkflowOutcome.DONE,
+            completed_at=_TASK_COMPLETED_AT.isoformat(),
+        ),
         _PROJECT,
     )
     runs.save_scheduler_pause(
