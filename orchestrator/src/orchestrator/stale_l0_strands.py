@@ -1,6 +1,8 @@
 """Detects level-0 escalations left pending past a strand threshold.
 
-Shared by the startup strand sweep and the mid-run surfacing sweep.
+Shared by the startup strand sweep and the mid-run surfacing sweep, and files
+the mid-run surface sweep's level-1 record.  StaleL0Strand.detail_line is the
+one home of the per-strand line both sweeps' level-1 records list.
 """
 
 from __future__ import annotations
@@ -58,6 +60,16 @@ class StaleL0Strand:
             'agent_role': self.agent_role,
         }
 
+    def detail_line(self, *, attended: bool | None = None) -> str:
+        """The strand's line in a level-1 record; ``attended`` only when the sweep knows it."""
+        attended_field = '' if attended is None else f'attended={attended}, '
+        return (
+            f'  - {self.escalation_id} (task {self.task_id}): pending '
+            f'{self.pending_secs}s, {attended_field}severity={self.severity}, '
+            f'workflow_blocked={self.workflow_blocked}, category={self.category}, '
+            f'agent_role={self.agent_role}'
+        )
+
 
 def find_stale_l0_strands(
     pending: Iterable[Escalation],
@@ -106,13 +118,7 @@ class SurfacedL0Strand:
         }
 
     def detail_line(self) -> str:
-        s = self.strand
-        return (
-            f'  - {s.escalation_id} (task {s.task_id}): pending {s.pending_secs}s, '
-            f'attended={self.attended}, severity={s.severity}, '
-            f'workflow_blocked={s.workflow_blocked}, category={s.category}, '
-            f'agent_role={s.agent_role}'
-        )
+        return self.strand.detail_line(attended=self.attended)
 
 
 class StaleL0SurfaceSweep:
