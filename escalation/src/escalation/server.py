@@ -1051,26 +1051,24 @@ def _compact_escalation(d: dict[str, Any], fields: tuple[str, ...]) -> dict[str,
 _AMENDMENT_TRUNCATION_STORM_THRESHOLD = 3
 _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS = 3600.0  # 1 h
 
-# A stable SYNTHETIC anchor (not a real task id), mirroring
+# The report is filed about a stable SYNTHETIC subject,
+# ``Sentinel.L2_AMENDMENT_TRUNCATION`` (not a real task id), mirroring
 # ``markup_tripwire._ANCHOR_TASK_ID`` and its siblings.  The condition this
 # report describes — cap sizing, or root-cause matching over-folding unrelated
 # clusters — is SYSTEM-scoped, and a burst routinely spans several L2s across
 # several tasks, so filing it against whichever promote happened to cross the
-# threshold would be arbitrary attribution with two real costs:
-# ``get_task_escalations(that_task)`` would surface an infra record unrelated to
-# the task, and because this helper calls ``dedupe.submit_or_dedupe_off_loop``
-# directly (it must never fail the promote) it bypasses the terminal-task gate, so the
-# report could land PENDING on an already-terminal task.
+# threshold would be arbitrary attribution: ``get_task_escalations(that_task)``
+# would surface an infra record unrelated to the task, and the server's
+# lookup-less filer would land it PENDING even on an already-terminal task.
 # The affected L2 ids stay named in the summary and detail, which is where the
 # attribution belongs.  The ids also form one greppable
 # ``esc-l2-amendment-truncation-N`` series.
-_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 
 
 # --- Leaked-envelope-markup residue anchors (task 3690, PRD section 4 C2) ---
 #
 # Two SYNTHETIC anchors (``Sentinel.MCP_MARKUP_RESIDUE`` for the residue,
-# ``Sentinel.MCP_MARKUP_STORM`` for the storm), same reasoning as ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``
+# ``Sentinel.MCP_MARKUP_STORM`` for the storm), same reasoning as ``Sentinel.L2_AMENDMENT_TRUNCATION``
 # above and as ``markup_tripwire._ANCHOR_TASK_ID``: both conditions are properties
 # of the HARNESS serialization leak, not of whichever task's call happened to
 # carry the damage.  The middleware's residue record has no ``task_id`` at all —
@@ -1288,13 +1286,13 @@ def _markup_residue_draft(record: Mapping[str, Any]) -> tuple[EscalationDraft, i
 # alarm fires.
 _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD = 5
 
-# Synthetic anchor, for the same reason as _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID:
+# The over-fold report's subject is ``Sentinel.L2_ROOT_CAUSE_OVERFOLD``, a
+# synthetic anchor for the same reason as ``Sentinel.L2_AMENDMENT_TRUNCATION``:
 # the condition is system-scoped (is the MATCHING rule too loose?) and a burst
 # spans tasks, so attributing it to whichever promote crossed the threshold
 # would surface an unrelated infra record on that task and could land PENDING on
-# an already-terminal one (this helper bypasses the terminal-task chokepoint).
+# an already-terminal one (the server's lookup-less filer does not auto-resolve).
 # The affected L2 id is named in the summary and detail instead.
-_ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID = 'l2-root-cause-overfold'
 
 
 # Task statuses from which a recovery/redispatch is still possible.  A record
@@ -1878,10 +1876,11 @@ def create_server(
         fail the write that triggered it.  A dropped report costs a
         notification; a raised one would cost the fold or the amend.
 
-        Filed under ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``, following the same
-        analogues, because the condition is system-scoped rather than a property
-        of whichever task's promote crossed the threshold.  The affected L2 ids
-        are named in the summary and detail instead.
+        Filed about ``Sentinel.L2_AMENDMENT_TRUNCATION`` through the filing
+        door (``system_filer``, ``FilingPolicy.folded`` at level 0), following
+        the same analogues, because the condition is system-scoped rather than
+        a property of whichever task's promote crossed the threshold.  The
+        affected L2 ids are named in the summary and detail instead.
         """
         try:
             storm = _amendment_truncation_storm.record(
@@ -1897,43 +1896,13 @@ def create_server(
             if storm is None:
                 return
             labels = ', '.join(storm['labels']) or l2_id
-            # Task 3550: unstamped by design — synthetic anchor task id and
+            # Task 3550: unstamped by design — a Sentinel subject and
             # severity='info' (pins Link 1 -> NON_PINNING), so the filing
             # identity is never read, and no incarnation filed it anyway.
-            # The mint runs OFF the loop, here and at the four other
-            # write-path sites.  `make_id` is scan-free in steady state, but on
-            # the ABSENT-counter branch — which its own docstring says every
-            # brand-new id-namespace key's FIRST mint takes — it reconciles via
-            # `_recover_seq_from_disk`, which globs the queue root AND rglobs
-            # the whole archive subtree.  Measured on the live root
-            # (2026-09-21): 8,421 dirents, 3,913 archived records across 30
-            # dated subdirs, ~12.6 ms per new key — the same order as the
-            # 13.12 ms pending scan task 4391 moved, and growing with lifetime
-            # count and archive retention the same way.  2,222 counters live
-            # there now, i.e. 2,222 first mints already paid it on the
-            # orchestrator's loop.
-            #
-            # No added serialisation, because none is needed: the whole
-            # read -> increment -> durable write already runs inside
-            # `escalation_id_lock(queue_dir, f'esc-{key}.seq')`, and `make_id`'s
-            # docstring already states that concurrent minters under one key
-            # serialise on that stable sidecar inode and never observe the same
-            # counter value.  `fcntl.flock` is per-open-file-description, so
-            # hopping merely adds in-process threads to a set the lock was
-            # already built to cover.  The yield point it introduces sits
-            # between validation and the `Escalation` construction and touches
-            # no other shared state.
-            #
-            # Why the WRITES beside it stay inline is a different argument, and
-            # it lives beside `dedupe.submit_or_dedupe_off_loop`.
-            esc_id = await asyncio.to_thread(
-                queue.make_id, _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
-            )
-            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
-                # Filed under the synthetic anchor, NOT the triggering promote's
-                # task_id — see _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID.
-                id=esc_id,
-                task_id=_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
+            draft = EscalationDraft(
+                # Filed about the synthetic anchor, NOT the triggering promote's
+                # task_id — see Sentinel.L2_AMENDMENT_TRUNCATION above.
+                subject=SentinelSubject(Sentinel.L2_AMENDMENT_TRUNCATION),
                 agent_role='escalation-server',
                 # A report about lost framing is a notification, not a page:
                 # 'info' keeps it off the born-at-L2 human-direct route.
@@ -1964,7 +1933,8 @@ def create_server(
                     'escalation/src/escalation/amendments.py::MAX_AMENDMENTS or tighten '
                     'root-cause matching.'
                 ),
-            ), cfg)
+            )
+            await system_filer.file(draft, FilingPolicy.folded(cfg, level=0))
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'amendment-truncation storm report failed for L2 %s (non-fatal): %s',
@@ -1998,8 +1968,8 @@ def create_server(
         at five or six distinct causes — exactly the range this one hears.
 
         Fleet-wide burst control is still present and free: ``severity='info'`` /
-        ``category='infra_issue'`` routes through ``dedupe.submit_or_dedupe_off_loop``, so a
-        hundred simultaneous crossings fold under ``summary_dedupe_key``'s
+        ``category='infra_issue'`` files through the door's ``FilingPolicy.folded``
+        (the dedupe.py matcher), so a hundred simultaneous crossings fold under ``summary_dedupe_key``'s
         first-three-token key.  That is why the summary's LEADING tokens are kept
         stable and the L2 id placed later in the string.
 
@@ -2007,14 +1977,10 @@ def create_server(
         a notification; a raised one would cost the fold.
         """
         try:
-            esc_id = await asyncio.to_thread(
-                queue.make_id, _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
-            )
-            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
+            draft = EscalationDraft(
                 # Synthetic anchor, NOT the triggering promote's task_id — see
-                # _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID.
-                id=esc_id,
-                task_id=_ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
+                # Sentinel.L2_ROOT_CAUSE_OVERFOLD above.
+                subject=SentinelSubject(Sentinel.L2_ROOT_CAUSE_OVERFOLD),
                 agent_role='escalation-server',
                 # A report about matching precision is a notification, not a
                 # page: 'info' keeps it off the born-at-L2 human-direct route.
@@ -2053,7 +2019,8 @@ def create_server(
                     'into separate L2s; if they are re-spellings of one cause, '
                     'this is working as intended and the report can be dismissed.'
                 ),
-            ), cfg)
+            )
+            await system_filer.file(draft, FilingPolicy.folded(cfg, level=0))
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'root-cause over-fold report failed for L2 %s (non-fatal): %s',
