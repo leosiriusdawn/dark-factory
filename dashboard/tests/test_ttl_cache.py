@@ -52,9 +52,8 @@ class TestCachePolicy:
     def test_a_field_that_is_not_positive_is_refused_naming_field_and_value(
         self, field, value,
     ):
-        kwargs: dict[str, Any] = {'ttl_seconds': 60.0, field: value}
         with pytest.raises(ValueError) as raised:
-            CachePolicy(**kwargs)
+            dataclasses.replace(CachePolicy(ttl_seconds=60.0), **{field: value})
         message = str(raised.value)
         assert field in message, f'the refusal must name the field {field!r}: {message!r}'
         assert repr(value) in message, (
@@ -358,13 +357,18 @@ _BOUND = 0.05
 _CACHE_LOGGER = 'dashboard.data.ttl_cache'
 
 
-def _bounded(**overrides: object) -> CachePolicy:
+def _bounded(
+    *,
+    ttl_seconds: float | Callable[[], float] = 60.0,
+    max_live_bypasses_per_key: int = CachePolicy.max_live_bypasses_per_key,
+) -> CachePolicy:
     """A policy with a short lock bound, for a test on the virtual clock."""
-    fields: dict[str, Any] = {
-        'ttl_seconds': 60.0, 'lock_acquire_timeout_seconds': _BOUND, 'rewarn_every': 3,
-    }
-    fields.update(overrides)
-    return CachePolicy(**fields)
+    return CachePolicy(
+        ttl_seconds=ttl_seconds,
+        lock_acquire_timeout_seconds=_BOUND,
+        max_live_bypasses_per_key=max_live_bypasses_per_key,
+        rewarn_every=3,
+    )
 
 
 class _PerCall:
