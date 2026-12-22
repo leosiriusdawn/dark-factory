@@ -2411,55 +2411,112 @@ grep 'task_metadata.schema_warning' | grep -v code=unknown_key
 
 ### Tier-A: blessed keys
 
-A frozenset of load-bearing conventional metadata keys — already relied on
-by real writers (orchestrator, curator, `DeterministicRunner`, escalation
-flows) — is exempted from the `unknown_key` scan even though these are not
-(yet) typed `TaskMetadata` fields. This is `_BLESSED_METADATA_KEYS` in
-`shared/src/shared/task_metadata.py`:
+A frozenset of load-bearing conventional metadata keys is exempted from the
+`unknown_key` scan even though these are not (yet) typed `TaskMetadata`
+fields. The default ground for blessing a key is that real writers
+(orchestrator, curator, `DeterministicRunner`, escalation flows) already rely
+on it; a Meaning cell names the ground only where it differs. This is
+`_BLESSED_METADATA_KEYS` in `shared/src/shared/task_metadata.py`, one row per
+key. "authors" in the Writer column means a prose convention with no code
+writer, and "none in code" means no code reads the key. The point-in-time
+census behind a blessing is in commit history, not here:
+`git log -S"'<key>'" -- shared/src/shared/task_metadata.py` finds the
+blessing commit, and task 9244's commit holds the figures the frozenset's
+comments carried until then.
 
-<!-- tier-a-blessed-keys-mirror:begin -->
-```
-source, modules, spawn_context, complexity, execution_path, force_full_path,
-branch_base_sha, _causation_id, dry_run_proposals, reblock_guard,
-agent_id, escalation_id, suggestion_hash, prd_path, prd_task_label,
-user_observable_signal, consumer_ref, substrate_confirmed,
-human_decomposed, grammar_confirmed, invariants, optimistic_path,
-capability_manifest, curator_action, curator_justification, combined_at,
-dedupe_skipped, gate_escalated_at, gate_escalated_preconditions,
-before_done_ran_at, before_done_verified_at,
-before_done_verified_pid, files_tagged_at,
-source_finding_id, stage1_finding_id, origin_finding_id,
-related_memory_ids, related_tasks, spawned_from, program, program_stream,
-stream, cross_repo, cross_repo_project, human_curator_gate,
-human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
-merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
-pending_since_backfilled, claimant_exception, audit_trail_rotation,
-plan_text_fp, plan_authored_at, premise_correction,
-main_health_signature, ptodo_fingerprints, superseded_by,
-cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
-predicate_verdict, filed_from_project, review_suggestions_not_filed,
-merge_carrier_hold
-```
-<!-- tier-a-blessed-keys-mirror:end -->
+<!-- tier-a-blessed-keys-table:begin -->
 
-This listing is **machine-checked** against the live frozenset by
-`tests/scripts/test_task_authoring_blessed_keys_drift.py` (task 3780), which
-anchors on the `tier-a-blessed-keys-mirror` markers above — so keep edits
-inside them, and expect a red suite rather than silent drift if a blessing
-lands here but not in code (or vice versa). Before that guard existed this
-copy was hand-maintained prose: task 4372 had to mirror two keys across in a
-separate follow-up commit, and the frozenset's own header comment sat stale
-across two blessings.
+| Key | Writer | Reader | Meaning |
+|---|---|---|---|
+| `_causation_id` | reconciliation stage filings, e.g. `fused-memory/src/fused_memory/reconciliation/policies/briefing_refresh.py::queue_briefing_refresh_tasks` | `fused-memory/src/fused_memory/middleware/cross_project_provenance.py`, `fused-memory/src/fused_memory/middleware/task_creation_journal.py::CreationAttribution.from_submission` | The id of the reconciliation run whose stage filed the task; it decides the origin project of a cross-project filing (§1). |
+| `agent_id` | authors and stage filers (write-tagging convention, §1) | none in code | The agent that filed the task. |
+| `audit_trail_rotation` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._with_bounded_audit_trail` | the same, through `fused-memory/src/fused_memory/recon_state/audit_trail_rotation.py` | The rotation rollup of a long-running audit-trail task (§10). |
+| `before_done_ran_at` | `DeterministicRunner` (`orchestrator/src/orchestrator/deterministic_runner.py`), `orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status` | `DeterministicRunner`, `orchestrator/src/orchestrator/harness.py::_deterministic_deploy_stranded` | Runner stamp: when the `before_done` action ran, so a crash-resume does not run it twice (§5). |
+| `before_done_verified_at` | `orchestrator/src/orchestrator/deterministic_runner.py::DeterministicRunner._writeback_deploy_success` | `DeterministicRunner`, `orchestrator/src/orchestrator/harness.py::_deterministic_deploy_stranded` | Runner stamp: when a deploy's restart was verified (§5). |
+| `before_done_verified_pid` | `orchestrator/src/orchestrator/deterministic_runner.py::DeterministicRunner._writeback_deploy_success` | `DeterministicRunner` (crash-resume) | Runner stamp: the PID the verified deploy recorded, carried into `done_provenance` on a crash-resume (§5). |
+| `branch_base_sha` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._write_branch_base_sha`, `scripts/restamp_degenerate_branch_bases.py` | the already-landed gates (`orchestrator/src/orchestrator/harness.py::Harness._already_landed_dispatch_gate`, `orchestrator/src/orchestrator/merge_lane/landing_evidence.py`), `escalation/src/escalation/git_authority.py` | The commit the task's branch was cut from. |
+| `cancel_dispositions` | the cancel gate (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py`) | the residue backstop, `get_cancel_children`, `/review` phase 3 | A child's per-parent cancel disposition records; also a `SLICES` row (below). |
+| `cancel_reason` | the status write that enters `cancelled` (`fused-memory/src/fused_memory/middleware/cancel_reason_gate.py`), `scripts/migrate_cancel_reasons.py` | the `cancel_reason_write_authority` check in `fused-memory/src/fused_memory/backends/sqlite_task_backend.py` | Why a task was cancelled (§9 "Retiring a task"); also a `SLICES` row (below). |
+| `capability_manifest` | authors (an older PRD decompose convention) | none in code | The path of a PRD's capability manifest. Current sidecars are derived from `prd_path` by `shared/src/shared/capability_manifest.py::sidecar_path`. |
+| `claimant_exception` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition` | `shared/src/shared/task_claimant.py::ledger_covers_claimant` | Ledger entry for a terminal write that honoured an explicit claimant (shape below). |
+| `combined_at` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | When the automated task curator combined another task into this one. |
+| `complexity` | authors; `fused-memory/src/fused_memory/middleware/curator_complexity_hint.py::with_complexity_hint` | `orchestrator/src/orchestrator/simple_task_gate.py::is_declared_simple_task`, `orchestrator/src/orchestrator/routing.py` | `"simple"` routes the task to the single-agent fast path (§4). |
+| `consumer_ref` | `/prd` decompose (`skills/prd/references/decompose-mode.md`) | none in code | The downstream task or user surface that consumes the leaf. |
+| `cross_repo` | the fused-memory submit path (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._attach_cross_repo_marker`), when the task's `metadata.files` are all owned by one other registered project and the filer is registered | the dispatch-time admission gate (`orchestrator/src/orchestrator/cross_repo_gate.py`), which blocks the task before any agent spins up, and the pre-merge narrowing gate (`orchestrator/src/orchestrator/merge_lane/gates.py::is_cross_repo_task`) | Marks a cross-repo deliverable (§3.2.1). |
+| `cross_repo_project` | the same as `cross_repo` | `orchestrator/src/orchestrator/cross_repo_gate.py` | The project that owns a cross-repo task's files (§3.2.1). |
+| `curator_action` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | `scripts/audit_combine_gate_marker_loss.py` | The automated task curator's verdict on the task. Not the human curator of the `human_curator_*` keys: the prefixes keep the two actors apart. |
+| `curator_justification` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | The automated task curator's stated reason for its verdict. |
+| `dedupe_skipped` | the task curator (`fused-memory/src/fused_memory/middleware/curation_deferral.py::dedupe_skipped_marker`) | the re-dedupe sweep; follow-up packing (`fused-memory/src/fused_memory/middleware/pack_sweep.py`) | `{reason, at}`: a create no curator verdict judged, or one judged over a pool every corpus stream refused to read (`corpus-refused: <streams>`). The re-dedupe sweep key. |
+| `dry_run_proposals` | `orchestrator/src/orchestrator/dry_run_unblock.py::run_dry_run_unblock` | `orchestrator/src/orchestrator/b3_gate.py`, `orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_prior_proposal` | The dry-run unblock proposals recorded for a blocked task. |
+| `escalation_id` | follow-up and suggestion filers; `submit_task` derives it for a follow-up bundle (`followup_items`, below) | `fused-memory/src/fused_memory/middleware/r4_idempotency.py::check_r4`, `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` | The escalation a filing answers; with `suggestion_hash`, the R4 idempotency key. |
+| `execution_class` | recon-stage filers and authors | the fused-memory submit-boundary guards (below) | Routes `operational` and `decision` work to a human (§4). Blessed, not typed (below). |
+| `execution_path` | authors | `shared/src/shared/execution_path.py::declared_execution_path` | `"leaf_owner"` gives the task to one leaf-owner session (§4). |
+| `filed_from_project` | follow-up filers; the `submit_task` boundary | `shared/src/shared/filing_origin.py::filed_from_project` | The project a filing came from (§1, §3.5). |
+| `files_tagged_at` | none (retired 2026-08 with the module tagger, task 4523) | `scripts/census_tagger_debris.py` | When the module tagger stamped the task. Blessed for historical carriers. |
+| `force_full_path` | authors; `orchestrator/src/orchestrator/harness.py::Harness._dispatch_auto_eval_redo` | `orchestrator/src/orchestrator/execution_path.py::_has_runtime_veto` | `true` forces the full architect path (§4). |
+| `gate_escalated_at` | `DeterministicRunner` | `DeterministicRunner` | Runner stamp: when a pure gate escalated (§5). |
+| `gate_escalated_preconditions` | `DeterministicRunner`, through `orchestrator/src/orchestrator/gate_preconditions.py` | `orchestrator/src/orchestrator/gate_preconditions.py` | Runner stamp: what a pure gate waited on when it escalated (shape below). |
+| `grammar_confirmed` | `/prd` decompose, as the reify overlay's substrate-confirmed flag (`skills/prd/references/project-overlay.md`) | none in code | The substrate the leaf builds on is confirmed to exist. |
+| `human_curator_adjudicated_at` | the human curator, through `update_task` | `DeterministicRunner`'s pure-gate resume guard | ISO-8601 proof that the content review happened (contract below). |
+| `human_curator_gate` | authors of a pure gate | `DeterministicRunner`'s pure-gate resume guard; the `shared/src/shared/task_metadata.py` cross-field validator | Marks a pure gate that only a human's content adjudication can close (contract below). |
+| `human_decomposed` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._submit_task_planning_mode`, on every planning-mode birth | `fused-memory/src/fused_memory/middleware/followup_hold.py` | The task was born in a planning-mode batch (§3.4). |
+| `invariants` | authors (prose convention) | none in code | The design invariants (`docs/legibility/design-invariants.md`) the task touches. Tier-B canonical for `inv`. |
+| `last_blocked_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mark_blocked` | `orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_prior_proposal` | When the task last blocked; the briefing's stale-briefing check. |
+| `main_health_signature` | `orchestrator/src/orchestrator/main_health_fix_owner.py` | the same, through `find_tasks_by_metadata` | The sha-independent main-break signature a fix-main task owns; its dedupe key. |
+| `merge_carrier_hold` | an operator or skill, through `update_task`; `Scheduler.mark_done` resets it | `orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task` | Literal `true` keeps the abandoned merge-deferred sweep off a hand-parked carrier (below). |
+| `merge_first_enqueued_at` | none since task 2172 moved the stamp to `RetryLedger.merge_first_enqueued_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_first_merge_enqueue`, a legacy fast path that adopts a numeric value | When the task first entered the merge queue. Blessed for historical carriers. |
+| `merge_lane` | `orchestrator/src/orchestrator/main_health_fix_owner.py::build_main_fix_task_arguments`, `orchestrator/src/orchestrator/offline_lane_filing.py`, the operator tool `escalation/src/escalation/server.py::merge_relane` | `orchestrator/src/orchestrator/merge_lane/worker.py::lane_for_task_metadata`, `escalation/src/escalation/merge_lane_resolution.py::resolve_merge_lane` | The merge-queue priority lane, `normal` or `high` (below). Blessed for being load-bearing and stable, not for corpus volume. |
+| `merge_phase_liveness` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_merge_phase_entered`, cleared by `::_clear_merge_phase_entered` | none in code | `{entered_at}`, stamped at merge entry. Stays blessed for historical carriers once task 9614 retires the writer. |
+| `modules` | none (retired 2026-08) | `orchestrator/src/orchestrator/cli.py` (task listing), `scripts/mint_hard_v2_fixtures.py` | Historical carriers only; rejected on new submissions (below). |
+| `optimistic_path` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path` | `orchestrator/src/orchestrator/auto_eval_trigger.py::optimistic_block` | Which optimistic shortcut the run took (`simple_task`, `revalidation_skip`, `leaf_owner`), for the auto-eval trigger. |
+| `origin_finding_id` | authors (LLM prose convention) | none in code | The retired alias of `source_finding_id`, kept blessed for its landed carriers. Corpus dominance, `esc-3796-1` (below). |
+| `pending_since` | `fused-memory/src/fused_memory/backends/sqlite_task_backend.py::stamp_pending_since` | `orchestrator/src/orchestrator/pending_age.py::read_pending_age` | Machine-authored: when the task last landed in `pending`. Stripped from caller writes (below). |
+| `pending_since_backfilled` | the task-store back-fills (`fused-memory/src/fused_memory/backends/sqlite_task_backend.py`) | the dashboard task views | Machine-authored: marks a row a back-fill anchored from `updated_at` (below). |
+| `plan_authored_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mirror_plan_text_fp` | `fused-memory/src/fused_memory/middleware/amendment_advisory.py::amendment_advisory`, `fused-memory/src/fused_memory/middleware/pack_sweep.py` | When the task's plan was authored. |
+| `plan_text_fp` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mirror_plan_text_fp` | `fused-memory/src/fused_memory/middleware/amendment_advisory.py::amendment_advisory` | Fingerprint of the task text the plan was authored against (§9 "Amending a planned task's text"). |
+| `prd_path` | `/prd` decompose and other PRD-bound filers | `fused-memory/src/fused_memory/server/manifest_stamping.py`, `fused-memory/src/fused_memory/server/manifest_resync.py`, `fused-memory/src/fused_memory/middleware/followup_hold.py` | The PRD the task belongs to; its capability-manifest sidecar is derived from it. Tier-B canonical. |
+| `prd_task_label` | `/prd` decompose | `fused-memory/src/fused_memory/server/manifest_stamping.py`, `fused-memory/src/fused_memory/server/manifest_resync.py` | The task's label in its PRD's decomposition plan, byte-for-byte the sidecar's `label`. Tier-B canonical. |
+| `predicate_recheck` | `orchestrator/src/orchestrator/predicate_recheck.py` | the same | Runner stamp: a predicate's re-arm streak (below, §6). |
+| `predicate_verdict` | `orchestrator/src/orchestrator/predicate_recheck.py` | `orchestrator/src/orchestrator/review_due.py` | Runner stamp: a predicate's parsed JSON payload (below, §6). |
+| `premise_correction` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._write_back_premise_corrections`, through `Scheduler.amend_task_text` | `orchestrator/src/orchestrator/premise_correction.py::amendment_for` | The plan-time premise corrections written back to the task text; the write-back's idempotency record. |
+| `program` | authors (prose convention) | none in code | The multi-task program the task belongs to. |
+| `program_stream` | authors (prose convention) | none in code | The program workstream the task belongs to. |
+| `ptodo_fingerprints` | `orchestrator/src/orchestrator/ptodo_liveness_sweep.py` | the same, through `find_tasks_by_metadata` | The PTODO findings a healing task carries; its dedupe key. |
+| `pure_gate_from` | `shared/src/shared/pure_gate_provenance.py::pure_gate_stamped` | `fused-memory/src/fused_memory/middleware/operational_routing_guard.py` | Machine-written: which conversion rewrote a submission into a pure gate (below). |
+| `reblock_guard` | `orchestrator/src/orchestrator/harness.py::Harness._check_reblock_guard` | the same | `{count, signature}` of repeated same-signature re-blocks; past the threshold the blocked-to-pending flip is withheld. |
+| `recurrence` | authors; successors by `fused-memory/src/fused_memory/middleware/recurrence_mint.py` | `DeterministicRunner`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`, `shared/src/shared/recurrence_chains.py::recurrence_key` | A recurring chain's spec (§6.1); also a `SLICES` row (below). |
+| `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
+| `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
+| `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
+| `source` | every filer (`agent-followup`, `prd-decomposition`, `review-all`, ...) | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup` | The channel the task was filed through. |
+| `source_finding_id` | authors (LLM prose convention) | none in code | The finding the task was spawned from. Tier-B canonical; corpus dominance, `esc-3796-1` (below). |
+| `spawn_context` | follow-up and sweep filers, e.g. `orchestrator/src/orchestrator/review_suggestions/curator_intake.py`, `orchestrator/src/orchestrator/flake_ledger.py` | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._build_candidate` | What spawned the filing (`agent_followup`, `review_suggestions`, ...). |
+| `spawned_from` | follow-up filers; redo and host-half successors | `fused-memory/src/fused_memory/middleware/followup_parent.py::with_unfinished_parent_edge`, `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` | The task the filing was spawned from (§3.5). |
+| `stage1_finding_id` | authors (LLM prose convention) | none in code | The Stage-1 finding specifically, not an alias (Tier-B below). Corpus dominance, `esc-3796-1`. |
+| `stream` | authors (prose convention) | none in code | The workstream the task belongs to. |
+| `substrate_confirmed` | `/prd` decompose, as the default substrate-confirmed flag | none in code | The substrate the leaf builds on is confirmed to exist. |
+| `suggestion_hash` | follow-up and suggestion filers; `submit_task` derives it for a follow-up bundle (`followup_items`, below) | `fused-memory/src/fused_memory/middleware/r4_idempotency.py::check_r4`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._check_escalation_idempotency` | The filed suggestion's identity; with `escalation_id`, the R4 idempotency key. |
+| `superseded_by` | the cancel gate (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py`) | the residue backstop, `get_cancel_children`, `/review` phase 3 | A cancelled parent's superseders (below). Tier-B canonical. |
+| `trigger_chain` | authors (`skills/_shared/filing-the-trigger-chain.md`) | the submit guards (`fused-memory/src/fused_memory/middleware/trigger_chain_guard.py`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`) | A completion-driven trigger-chain record; also a `SLICES` row (both below). |
+| `user_observable_signal` | `/prd` decompose (`skills/prd/references/gates.md`) | none in code | The leaf's user-observable signal of delivery. |
 
-`recurrence` (§6.1), `cancel_dispositions`, `cancel_reason` (§9) and
-`trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
-entries: each is *also* a registered submodel, so each is doubly exempt from
-the `unknown_key` scan (a registered key is already in `known_fields`). The
-blessing is deliberate belt-and-braces — it keeps the key suppressed if the
-registration is ever moved or made lazy, and it is what makes
+<!-- tier-a-blessed-keys-table:end -->
+
+`tests/scripts/test_task_authoring_blessed_keys_drift.py` (task 3780) pins
+this table's Key column to `_BLESSED_METADATA_KEYS`, so keep edits inside the
+`tier-a-blessed-keys-table` markers, with exactly one backticked key in each
+Key cell. The Writer, Reader and Meaning cells are not machine-checked.
+
+Blessed keys are normally disjoint from typed `TaskMetadata` fields and
+`shared/src/shared/task_metadata.py::SLICES` rows, which already suppress
+`unknown_key`. `recurrence` (§6.1), `cancel_dispositions`, `cancel_reason`
+(§9) and `trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are
+the four deliberate overlaps: each is *also* a `SLICES` row, so each is doubly
+exempt. The blessing is deliberate belt-and-braces. It keeps the key
+suppressed if its `SLICES` row is ever removed, and it is what makes
 `fused-memory/scripts/migrate_task_metadata_to_x_namespace.py` refuse to
-`x_`-namespace it, which for a submodel-backed key with live readers is the
-correct refusal. Every other key in this list is unregistered.
+`x_`-namespace it, which for a slice-backed key with live readers is the
+correct refusal.
 
 Three of the entries belong to the completion-driven trigger chain
 (`plans/completion-driven-triggers-prd.md` C1/C2;
@@ -2626,10 +2683,9 @@ and is a pure LLM prose convention. It was blessed by `esc-3796-1`
 (2026-08-17) on corpus-dominance grounds instead, because leaving the
 dominant spellings unblessed is what manufactures the census noise the scan
 exists to surface. The per-key census behind that ruling is a point-in-time
-measurement rather than an invariant, so it is transcribed in one place only
-— the comment beside the entries in `shared/src/shared/task_metadata.py` —
-and cited by id everywhere else. See Tier-B below for which spelling to use
-in new writes.
+measurement rather than an invariant, so it lives in commit history (see the
+table's preamble) and is cited by id everywhere else. See Tier-B below for
+which spelling to use in new writes.
 
 Where the id trio names **which finding** a task was spawned from,
 `related_memory_ids` is the **memory-ids half** of that same family, naming
@@ -2669,13 +2725,6 @@ dominant key manufactures the census noise the scan exists to surface.
 See `plans/metadata-modules-retirement-prd.md`; run evidence is in
 `plans/metadata-modules-migration-run.md`.
 
-`cross_repo` + `cross_repo_project` are the cross-repo deliverable marker
-(§3.2.1): auto-set by the fused-memory submit path when a task's
-`metadata.files` are all owned by one other registered project (and the
-filer is itself registered), and read by **both** the orchestrator's
-dispatch-time cross-repo admission gate (which blocks the task before any
-agent spins up) and its pre-merge narrowing gate.
-
 `execution_class` is blessed on the standard "already relied on by real
 writers" criterion — unlike the finding-provenance trio, which is the
 documented exception. It is machine-read at the fused-memory submit boundary
@@ -2687,10 +2736,8 @@ by `execution_class_guard`, `operational_routing_guard` (which coerces
 
 It is deliberately **not** a typed field, even though `EXECUTION_CLASSES` in
 `recon_self_model` looks like a closed vocabulary — a reader who assumes
-otherwise will re-litigate this. Two reasons, both recorded beside the
-frozenset entry (which also carries the point-in-time census, per the
-one-place rule): its validity rule is conditional on recon-stage **caller
-identity**, which no pydantic field validator can express, so validation
+otherwise will re-litigate this. Two reasons: its validity rule is
+conditional on recon-stage **caller identity**, which no pydantic field validator can express, so validation
 correctly lives in the boundary guard; and the vocabulary is not closed in the
 data, so a `Literal` would raise on every metadata write to the landed tasks
 carrying an out-of-vocabulary value. Note also that `EXECUTION_CLASSES` is not
@@ -2720,8 +2767,7 @@ task's *metadata* is silently normalised to `'normal'` by
 parameter rejects an unknown value loudly instead (see its docstring in
 `escalation/src/escalation/server.py::merge_request` for that contract). The
 asymmetry is deliberate; the reason for it is stated once, in
-`escalation/src/escalation/merge_lane_resolution.py`, under the same one-place
-rule this section applies to the carrier census below.
+`escalation/src/escalation/merge_lane_resolution.py`.
 
 The lane is decided once, at enqueue. Editing `metadata.merge_lane` on a task
 whose request is already queued moves nothing (task 5246). An operator moves a
@@ -2738,11 +2784,14 @@ failed one shows up and can be repeated by hand.
 (task 1689) — its three machine writers are all of that shape, and its fourth
 writer, the operator's `merge_relane`, is meant for the same class. Routine work
 declaring itself urgent starves the normal lane, which is the failure the
-reservation exists to prevent. The carrier census and the reason this key was
-blessed rather than typed are recorded beside the frozenset entry in
-`shared/src/shared/task_metadata.py`, per the one-place rule.
+reservation exists to prevent. The key is blessed rather than typed as
+`Literal['normal', 'high']`, on the `execution_class` precedent in "Promoting a
+convention" below: a `Literal` would refuse every metadata write to a carrier
+holding any other value, and the caller-intent typo it would catch is refused
+where it is made, by `merge_request`'s `lane` argument. Its carrier census is
+in commit history (see the table's preamble).
 
-`pending_since` and `pending_since_backfilled` are the list's only
+`pending_since` and `pending_since_backfilled` are the table's only
 **machine-authored** entries: blessed so the schema recognises them on
 **read**, but **silently stripped from any caller-supplied metadata on
 write**. Do not set either one when filing or updating a task — a value you
@@ -2772,15 +2821,6 @@ whole-blob writers, `update_task(metadata_mode='replace')` and
 replace left anchorless before task 13268 are re-anchored from `updated_at`
 once, by the v6 -> v7 back-fill at each store's next connection-open, and
 carry `pending_since_backfilled`.
-
-Two unrelated curators appear in this list, and the prefixes keep them
-apart: `curator_action` / `curator_justification` / `combined_at` are
-written by the **automated task curator**'s combine flow (fused-memory
-`task_interceptor`), while the `human_curator_*` keys below belong to a
-**human content curator** adjudicating a deterministic gate.
-`dedupe_skipped` `{reason, at}` marks a create no curator verdict judged, and
-also a create judged over a pool that every corpus stream refused to read
-(`corpus-refused: <streams>`); it is the re-dedupe sweep key.
 
 #### The human-curator-gate contract
 
@@ -3068,10 +3108,14 @@ restated here.
 A key only stops warning once it's added to the `_BLESSED_METADATA_KEYS`
 frozenset in `shared/src/shared/task_metadata.py` (the Tier-A load-bearing
 allowlist — an allowlist rather than typed optional fields, so
-`model_dump()` doesn't grow `None`-valued noise on every task). Add a key
-there only for a genuinely load-bearing, stable convention; Tier-B/C drift
+`model_dump()` doesn't grow `None`-valued noise on every task). Bless a key
+only for a genuinely load-bearing, stable convention; Tier-B/C drift
 should be fixed by renaming to the canonical key or moving under `x_`, not
-by blessing it.
+by blessing it. Promoting a key is three things in one commit: its entry in
+the frozenset, its row in the Tier-A table, and the census that justified it
+in the commit message, not in a code comment or this document.
+`shared/tests/test_shared_governed_lists.py::BLESSED_TASK_METADATA_KEYS`
+fails until the new key is disposed, and its message names the remedy.
 
 **Blessing is not second-best to typing.** `execution_class` (task 3780) is
 the worked example, because a closed-looking vocabulary makes typing look
@@ -3114,9 +3158,9 @@ Recorded in the same shape as the rows below so a reader arriving from an
 older revision does not re-open them: the fork was **decided, not
 deferred**. Typing was rejected because `merge_phase_liveness` has no
 reader left, and `x_`-renaming because one key has a live writer and the
-other a live reader. See the frozenset entry in
-`shared/src/shared/task_metadata.py` for the census and the writer/reader
-trail; the figures are not restated here.
+other a live reader. The writers and readers are the keys' Tier-A rows; the
+census is in commit history (see the Tier-A table's preamble) and is not
+restated here.
 
 **The two rows this table last carried are CLOSED**, recorded in the same
 shape as the `execution_class` row below so a reader arriving from an older
@@ -3139,8 +3183,8 @@ reader arriving from an older revision does not re-open it: the fork was
 decided, not deferred. Retiring was ruled out because `operational_mode` is
 documented as *orthogonal*, not a substitute, so there was nothing to
 migrate to; typing was ruled out for the reasons under "Promoting a
-convention" above. See the frozenset entry in
-`shared/src/shared/task_metadata.py` for the census and the reader list.
+convention" above. The reader list is the `execution_class` paragraph under
+Tier-A; the census is in commit history (see the Tier-A table's preamble).
 **Semantics** (what the key actually does at submit): §4's
 "`execution_class` routes to a HUMAN" subsection — blessing changed the
 key's census standing, not its dispatch consequence.
@@ -3158,10 +3202,13 @@ retirement was structurally blocked when it was decided, because ~70% of its
 carriers held `done_provenance` and were unwritable under the floor described
 below (task 3777 has since opened a passthrough route) —
 sweeping only the writable remainder is the same "fifth of the benefit"
-vocabulary fork ruled out for task 4302 just below. See the frozenset entry
-in `shared/src/shared/task_metadata.py` for the census, the value-shape
-split and the (negative) reader verdict; they are deliberately not restated
-here. **Operator consequence:**
+vocabulary fork ruled out for task 4302 just below. Blessing rather than
+typing: the corpus values are a mix of lists and bare strings, so a typed
+`list[str]` would refuse every metadata write to the string carriers, most of
+them terminal. Its Tier-A row records the (negative) reader verdict; the
+census and the value-shape split are in commit history (see the Tier-A
+table's preamble) and are deliberately not restated here. **Operator
+consequence:**
 `fused-memory/scripts/migrate_task_metadata_to_x_namespace.py` now refuses
 `related_tasks` as a Tier-A blessed key (`--force` overrides).
 
