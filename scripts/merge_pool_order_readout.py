@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 
+import _checkout as _checkout
 import merge_lane_throughput as mlt
 from _report_stats import WINDOW_GRAMMAR, parse_window
 from shared.project_layout import runs_db

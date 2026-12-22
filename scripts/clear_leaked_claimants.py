@@ -32,33 +32,28 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 from _task_db_scan import (
     UNREADABLE_STORE_ERRORS,
     decode_metadata,
     format_kv_line,
     tasks_db_path,
 )
-from shared.mcp_envelope import write_failure_reason
-from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
-from shared.tasks_db_readonly import connect_ro
-
-# Bind shared/ and fused-memory/ to THIS checkout rather than whichever copy an
-# editable install put on sys.path.
-# Bare sys.path.insert statements, which ruff's E402 exempts, so the imports below need no noqa.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'fused-memory' / 'src'))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'shared' / 'src'))
 
 # A stdlib-only module under empty package __init__s, so the scripts env can import it.
 from fused_memory.mcp_tools.scheduler_state import (
     SchedulerStateUnreadable,
     read_scheduler_state_strict,
 )
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.task_claimant import (
     DEFAULT_CLAIMANT_HEARTBEAT_TTL,
     is_stale_hygiene_tier_claimant,
     ledger_covers_claimant,
     violates_terminal_claimant_invariant,
 )
+from shared.tasks_db_readonly import connect_ro
 
 
 class Tier(StrEnum):

@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 try:
+    import _checkout as _checkout
     import check_lock_charter_drift as drift
     import mcp_servers
     from mcp_servers import ToolCall

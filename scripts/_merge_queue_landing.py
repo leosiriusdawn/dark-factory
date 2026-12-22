@@ -98,6 +98,7 @@ from _config_reload_gate import load_transport, transport_not_importable_remedy
 from git_env import scrubbed_git_env
 
 try:
+    import _checkout as _checkout
     from shared.merge_state import (
         LIVE_STATES,
         SUBMIT_NON_TERMINAL,

@@ -117,14 +117,14 @@ def _install_reload_gate_stub(repo: Path, *, raising_port: str | None = None) ->
 
 
 def _link_real_reload_gate(repo: Path) -> None:
-    """Symlink the real scripts/_config_reload_gate.py beside the copied script.
+    """Symlink the real scripts/_config_reload_gate.py and the scripts/_checkout.py
+    it binds through beside the copied script.
 
-    The gate resolves `shared` from its own resolved path, so the link binds
-    it to this checkout's transport.
+    _checkout resolves its own real path, so the link binds the gate's
+    transport to this checkout's members.
     """
-    (repo / 'scripts' / '_config_reload_gate.py').symlink_to(
-        (SCRIPT.parent / '_config_reload_gate.py').resolve(),
-    )
+    for linked in ('_config_reload_gate.py', '_checkout.py'):
+        (repo / 'scripts' / linked).symlink_to((SCRIPT.parent / linked).resolve())
 
 
 def _run_arm(

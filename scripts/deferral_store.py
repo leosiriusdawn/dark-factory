@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
+import _checkout as _checkout
 import mcp_servers
 from mcp_servers import StoreUnreachable
 from shared.project_layout import tasks_db

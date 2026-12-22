@@ -27,6 +27,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Protocol
 
+import _checkout as _checkout
 from shared.testing_timeout_markers import TimeoutSite, closest_timeout_site, timeout_marker_sites
 
 __all__ = ['CaseMarks', 'CatFileError', 'JunitRow', 'Unresolved']
