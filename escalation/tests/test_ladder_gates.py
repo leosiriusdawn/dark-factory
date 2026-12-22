@@ -7,6 +7,7 @@ queue, then each table's order (its one home).
 
 from __future__ import annotations
 
+import operator
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,16 +73,12 @@ class TestRefusal:
 
     def test_is_frozen(self) -> None:
         refusal = Refusal(gate='g', code='c', facts={'error': 'm'})
-        with pytest.raises(FrozenInstanceError):
-            frozen: Any = refusal
-            frozen.code = 'other'
+        pytest.raises(FrozenInstanceError, setattr, refusal, 'code', 'other')
 
     def test_facts_cannot_be_changed_through_it_or_its_source(self) -> None:
         source = {'error': 'm'}
         refusal = Refusal(gate='g', code='c', facts=source)
-        with pytest.raises(TypeError):
-            facts: Any = refusal.facts
-            facts['error'] = 'changed'
+        pytest.raises(TypeError, operator.setitem, refusal.facts, 'error', 'changed')
         source['error'] = 'changed'
         source['extra'] = 'added'
         assert refusal.response() == {'error': 'm', 'code': 'c', 'gate': 'g'}
@@ -403,9 +400,7 @@ class TestResolveTable:
 
     def test_the_input_is_frozen(self, tmp_path) -> None:
         ctx = _resolve_input(tmp_path)
-        with pytest.raises(FrozenInstanceError):
-            frozen: Any = ctx
-            frozen.action = 'resume'
+        pytest.raises(FrozenInstanceError, setattr, ctx, 'action', 'resume')
 
 
 # ---------------------------------------------------------------------------
