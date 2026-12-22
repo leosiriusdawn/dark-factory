@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
 from escalation.filing import (
     Contained,
     EscalationDraft,
@@ -43,7 +44,7 @@ def _l1_draft(
         subject=subject_for(l0.task_id),
         agent_role=agent_role,
         severity=l0.severity,
-        category=l0.category,
+        category=EscalationCategory(l0.category),
         summary=f'{summary_prefix}{l0.summary}',
         detail=f'{l0.detail}\n\n[promoted from {l0.id}: {why}]{detail_suffix}',
         suggested_action=l0.suggested_action or 'manual_intervention',

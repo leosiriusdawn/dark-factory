@@ -70,6 +70,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
@@ -265,7 +266,7 @@ class EscalationSpec:
             subject=subject_for(self.task_id),
             agent_role=self.agent_role,
             severity=self.severity,
-            category=self.category,
+            category=EscalationCategory(self.category),
             summary=self.summary[:200],
             detail=self.detail,
         )
