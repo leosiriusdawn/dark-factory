@@ -8,7 +8,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
-from escalation import archive
+from shared import escalation_layout
+
 from escalation.models import Escalation, UnknownEscalationValue
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
     """Yield every ``esc-*.json`` path under *escalations_dir* and its archive subtree.
 
-    The queue root is scanned first, then ``archive.ARCHIVE_SUBDIR`` recursively.
+    The queue root is scanned first, then ``shared.escalation_layout.ARCHIVE_SUBDIR``
+    recursively.
     Paths are deduplicated by stem: a root copy wins over any archive copy of
     the same id, and an id present under several dated archive subdirs is
     yielded once.  A missing or non-directory *escalations_dir* yields nothing.
@@ -32,7 +34,7 @@ def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
         seen.add(path.stem)
         yield path
 
-    archive_root = escalations_dir / archive.ARCHIVE_SUBDIR
+    archive_root = escalations_dir / escalation_layout.ARCHIVE_SUBDIR
     if archive_root.exists():
         for path in archive_root.rglob('esc-*.json'):
             if path.stem not in seen:

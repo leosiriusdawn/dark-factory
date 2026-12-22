@@ -17,10 +17,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar
 
+from shared import escalation_layout
 from shared.durability import durable_fsync
 from shared.timestamps import parse_timestamp_or_warn
 
-from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_LINE_CHARS,
     MAX_LATE_RESOLUTION_CHARS,
@@ -562,7 +562,7 @@ class EscalationQueue:
         of esc-id stems (e.g. {'esc-1-1', 'esc-1-2'}) for all files under the
         archive root.  Returns an empty dict when the archive root does not exist.
         """
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         listing: dict[str, set[str]] = {}
         if archive_root.exists():
             for path in archive_root.rglob('esc-*.json'):
@@ -587,7 +587,7 @@ class EscalationQueue:
         brand-new task_id's first mint — never while the counter is intact;
         the counter remains authoritative in steady state.
         """
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         if archive_root.exists():
             yield from archive_root.rglob(pattern)
 
@@ -668,7 +668,7 @@ class EscalationQueue:
             return path
         # Fall back to archive using the memoised per-subdir listing.
         # Reconstruct candidate paths from the listing without re-rglob-ing.
-        archive_root = self.queue_dir / archive.ARCHIVE_SUBDIR
+        archive_root = self.queue_dir / escalation_layout.ARCHIVE_SUBDIR
         listing = self._get_archive_listing()
         candidates = [
             archive_root / subdir / f'{escalation_id}.json'
@@ -2740,7 +2740,7 @@ class EscalationQueue:
         """
         path = self.queue_dir / f'{escalation_id}.json'
         try:
-            archive_dir = archive.archive_dir_for_date(self.queue_dir, resolved_at)
+            archive_dir = escalation_layout.archive_dir_for_date(self.queue_dir, resolved_at)
             archive_dir.mkdir(parents=True, exist_ok=True)
             os.replace(str(path), str(archive_dir / f'{escalation_id}.json'))
             # Incrementally update the listing cache so get() finds the newly-archived
