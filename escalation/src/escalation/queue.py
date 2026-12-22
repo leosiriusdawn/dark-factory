@@ -547,6 +547,14 @@ class EscalationQueue:
             with self._dropped_lock:
                 self._dropped_callback_deliveries += 1
 
+    def _deliver_resolution(self, record: Escalation, *, parent: Escalation | None = None) -> None:
+        """Deliver *record*'s ``ResolutionEvent``, ruled by *parent* if given; build none with no callback registered."""
+        if self._resolve_subscription is None:
+            return
+        self._deliver(
+            self._resolve_subscription, resolution_event(record, parent=parent), record_id=record.id,
+        )
+
     def _scan_archive_listing(self) -> dict[str, set[str]]:
         """Build the archive listing from a single rglob scan.
 
@@ -1344,10 +1352,7 @@ class EscalationQueue:
                 escalation_id, esc.status, ', '.join(esc.pin_declared_by), esc.pin_declared_reason,
             )
 
-        self._deliver(
-            self._resolve_subscription, resolution_event(esc, parent=cascade_parent),
-            record_id=esc.id,
-        )
+        self._deliver_resolution(esc, parent=cascade_parent)
 
         # Cascade to member L1s (L2 clusters only — L0/L1 have empty members).
         # Recursion is bounded: L1 members carry empty members[], so no deeper nesting.
@@ -1615,7 +1620,7 @@ class EscalationQueue:
         logger.info('Escalation %s parked (kept open at L2): %s', escalation_id, resolution[:100])
 
         # Fire resolve callback for the L2 itself to trigger harness teardown.
-        self._deliver(self._resolve_subscription, resolution_event(esc), record_id=esc.id)
+        self._deliver_resolution(esc)
 
         # Cluster L2: persist the parent on each pending member, then fire the
         # per-member callback with an event the L2 rules. Members are never
@@ -1626,11 +1631,7 @@ class EscalationQueue:
                     held = self.mark_held_by_parent(member_id, escalation_id)
                     match held:
                         case MutationResult(outcome='mutated' | 'unchanged', record=Escalation() as member):
-                            self._deliver(
-                                self._resolve_subscription,
-                                resolution_event(member, parent=esc),
-                                record_id=member.id,
-                            )
+                            self._deliver_resolution(member, parent=esc)
                         case MutationResult(outcome='not_pending', record=Escalation() as member):
                             # Mirror resolve()'s idempotent-member contract: a member
                             # already resolved/dismissed must not have its task
@@ -1747,9 +1748,7 @@ class EscalationQueue:
         )
 
         # Step 5: fire resolve callback only — never notify callback
-        self._deliver(
-            self._resolve_subscription, resolution_event(escalation), record_id=escalation.id,
-        )
+        self._deliver_resolution(escalation)
 
         return escalation
 

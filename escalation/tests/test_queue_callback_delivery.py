@@ -233,6 +233,26 @@ class TestNoLoop:
         on_disk = queue.get(esc.id)
         assert on_disk is not None and on_disk.resolution_turns == 1
 
+    def test_with_no_resolve_callback_no_event_is_built(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Building an event deep-copies the record, so a queue nobody subscribes to skips it."""
+        def refuse(*_args, **_kwargs):
+            raise AssertionError('no resolve callback is registered, so no event is built')
+
+        monkeypatch.setattr('escalation.queue.resolution_event', refuse)
+        queue = EscalationQueue(tmp_path / 'queue')
+        resolved_l2, _, _ = _seed_cluster(queue)
+        parked_l2, _, _ = _seed_cluster(queue)
+
+        closed = queue.resolve(resolved_l2.id, 'done', resolution_class='benign')
+        parked = queue.park(parked_l2.id, 'parked')
+        filed = queue.submit_resolved(_record(queue), 'closed at filing')
+
+        assert closed is not None and closed.status == 'resolved'
+        assert parked is not None and parked.status == 'pending'
+        assert filed.status == 'resolved'
+
     def test_a_closed_loop_drops_the_delivery_loudly_and_counts_it(
         self, tmp_path: Path, caplog,
     ):
