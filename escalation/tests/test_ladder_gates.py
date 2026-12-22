@@ -70,7 +70,7 @@ class TestRefusal:
         with pytest.raises(TypeError):
             refusal.facts['error'] = 'changed'  # type: ignore[index]
         source['error'] = 'changed'
-        source['extra'] = 1
+        source['extra'] = 'added'
         assert refusal.response() == {'error': 'm', 'code': 'c', 'gate': 'g'}
 
     def test_from_response_splits_code_off_a_wire_dict(self) -> None:
@@ -273,11 +273,13 @@ class TestIdentityPolicy:
 
 class TestTableB:
     def test_an_unknown_action_is_an_illegal_transition(self, tmp_path) -> None:
+        # The category is the record's EscalationCategory member, spelled by its repr, as
+        # resolve_issue has always spelled it.
         refusal = _refused_by(table_b, _resolve_input(tmp_path, action='bogus'))
         assert refusal.code == 'illegal_transition'
         assert refusal.facts['error'] == (
             "illegal resolution: no TaskEffect for (action='bogus', level=0, "
-            "category='scope_violation'); expected action in "
+            "category=<EscalationCategory.SCOPE_VIOLATION: 'scope_violation'>); expected action in "
             "['resume', 'restart', 'park', 'abandon', 'close_only']"
         )
 

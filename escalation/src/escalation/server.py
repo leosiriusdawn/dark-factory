@@ -131,6 +131,7 @@ from escalation.policy_gate import (
     identity_resolve_refusal,
     perform_claim,
     queue_kind_of,
+    read_class_states,
 )
 from escalation.project_root_guard import ProjectRootGuard, project_root_mismatch
 from escalation.queue import (
@@ -2953,7 +2954,8 @@ def create_server(
         if (refusal := identity_resolve_refusal(
             identity, rec, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
-            queue_dir=queue.queue_dir, queue_kind=queue_kind, now=datetime.now(UTC),
+            class_states=read_class_states(queue.queue_dir), queue_kind=queue_kind,
+            now=datetime.now(UTC),
         )) is not None:
             return _level_forbidden_audit.observe(
                 refusal, tool='resolve_issue', identity=identity, escalation_id=escalation_id,

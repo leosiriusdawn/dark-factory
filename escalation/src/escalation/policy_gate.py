@@ -16,7 +16,7 @@ file at most.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +26,7 @@ from escalation.authority import (
     COORDINATOR_IDENTITY,
     EXECUTOR_IDENTITY,
     RULED_BY_HUMAN_FORBIDDEN,
+    ClassSwitch,
     PolicyRefusal,
     RefusalCode,
     claim_refusal,
@@ -56,6 +57,14 @@ def _level_forbidden(detail: str) -> dict[str, Any]:
     return {'error': detail, 'code': 'level_forbidden'}
 
 
+def read_class_states(queue_dir: Path) -> Mapping[str, ClassSwitch] | PolicyStateUnreadable:
+    """*queue_dir*'s class switches, or the PolicyStateUnreadable reading them raised."""
+    try:
+        return load_class_states(queue_dir)
+    except PolicyStateUnreadable as exc:
+        return exc
+
+
 def identity_resolve_refusal(
     identity: str | None,
     rec: Escalation,
@@ -64,7 +73,7 @@ def identity_resolve_refusal(
     resolution: str,
     resolution_class: str | None,
     ruled_by_human: bool | None,
-    queue_dir: Path,
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
     queue_kind: QueueKind,
     now: datetime,
 ) -> dict[str, Any] | None:
@@ -75,7 +84,8 @@ def identity_resolve_refusal(
     and the coordinator are gated here. The executor needs a
     ``resolution_class`` and a verdict of ``None`` from
     :func:`~escalation.authority.executor_refusal`. The coordinator is refused
-    while *rec* carries a fresh executor claim.
+    while *rec* carries a fresh executor claim. *class_states* is
+    :func:`read_class_states`' answer; only the executor branch reads it.
     """
     if ruled_by_human is True and identity in RULED_BY_HUMAN_FORBIDDEN:
         return {
@@ -91,12 +101,10 @@ def identity_resolve_refusal(
                 'error': 'an executor resolve must state its resolution_class',
                 'code': RESOLUTION_CLASS_REQUIRED_CODE,
             }
-        try:
-            state = load_class_states(queue_dir)
-        except PolicyStateUnreadable as exc:
-            return _state_unreadable(exc)
+        if isinstance(class_states, PolicyStateUnreadable):
+            return _state_unreadable(class_states)
         refusal = executor_refusal(
-            rec, action, resolution, state, now=now, queue_kind=queue_kind,
+            rec, action, resolution, class_states, now=now, queue_kind=queue_kind,
         )
         if refusal is None:
             return None
