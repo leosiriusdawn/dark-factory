@@ -644,6 +644,7 @@ class EscalationFiler:
     def __init__(self, queue: EscalationQueue, *, lookups: FilingLookups | None = None) -> None:
         self._queue = queue
         self._lookups = lookups or FilingLookups()
+        self._scheduled: set[asyncio.Task[FilingOutcome]] = set()
 
     @classmethod
     def for_queue_dir(cls, queue_dir: Path) -> EscalationFiler:
@@ -656,9 +657,67 @@ class EscalationFiler:
 
     async def file(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
         """File *draft* from a coroutine; the blocking body runs on a worker thread."""
-        resolved = self._resolve(draft, policy)
+        return await self._file_resolved(draft, policy, self._resolve(draft, policy))
+
+    async def _file_resolved(
+        self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved,
+    ) -> FilingOutcome:
         resolved = await self._looked_up(draft, policy, resolved)
         return await asyncio.to_thread(self._write, draft, policy, resolved)
+
+    def file_soon(self, draft: EscalationDraft, policy: FilingPolicy) -> None:
+        """Schedule *draft* from synchronous code on the loop thread; a failure is logged, never raised.
+
+        Raises only before scheduling: ``FilingMisuse`` with no running loop on
+        this thread, ``ValueError`` from the pure steps' refusals.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise FilingMisuse(
+                f'file_soon({draft.subject.task_id!r}) needs a running event loop on this '
+                'thread; call file_blocking() from a thread without one'
+            ) from None
+        resolved = self._resolve(draft, policy)
+        task = loop.create_task(self._file_resolved(draft, policy, resolved))
+        self._scheduled.add(task)
+        task.add_done_callback(lambda done: self._scheduled_done(done, draft))
+
+    def _scheduled_done(self, task: asyncio.Task[FilingOutcome], draft: EscalationDraft) -> None:
+        self._scheduled.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                'scheduled filing about task_id=%r (category %s, agent_role=%r) failed: %s',
+                draft.subject.task_id, draft.category, draft.agent_role, exc,
+                exc_info=exc,
+            )
+
+    async def drain(self, timeout_secs: float) -> int:
+        """Await the filings ``file_soon`` scheduled, up to *timeout_secs*; return how many are still running."""
+        pending = set(self._scheduled)
+        if not pending:
+            return 0
+        _, still_running = await asyncio.wait(pending, timeout=timeout_secs)
+        return len(still_running)
+
+    async def resolve_filed(
+        self, outcome: FilingOutcome, resolution: str, *, resolution_class: str, resolved_by: str,
+    ) -> bool:
+        """Resolve the record this filing wrote (Filed or Unpersisted only), off the loop.
+
+        Every other outcome names a record that carries other filings' history,
+        so it is left alone and this returns False.
+        """
+        if not isinstance(outcome, Filed | Unpersisted):
+            return False
+        record = await asyncio.to_thread(
+            self._queue.resolve, outcome.id, resolution,
+            resolved_by=resolved_by, resolution_class=resolution_class,
+        )
+        return record is not None
 
     def file_blocking(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
         """File *draft* synchronously, from a thread that runs no event loop, on a lookup-less filer."""
