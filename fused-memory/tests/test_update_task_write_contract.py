@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _out_of_band_task_writes import write_task_out_of_band
 from _submit_stack import Stack, built_stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
@@ -44,7 +45,10 @@ from fused_memory.backends.task_backend_errors import (
     TaskNotFoundError,
 )
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
+from fused_memory.middleware.deterministic_task_guard import (
+    deterministic_task_error,
+    deterministic_task_violations,
+)
 from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.recon_state.event_buffer import EventBuffer
 
@@ -448,6 +452,81 @@ async def test_a_refusal_the_stored_row_already_draws_does_not_lock_it(seam: _Se
     expected = deterministic_task_error('deterministic', {**stored, 'milestone': bad}, seam.root)
     assert expected is not None and expected != legacy
     await _refused_unchanged(seam, task_id, expected, metadata={'milestone': bad}, metadata_mode='merge')
+
+
+def _introduced(stored: dict[str, Any], delta: dict[str, Any], root: str) -> dict[str, Any]:
+    """The guard's error for the first violation of the merged result that reads a key of *delta*."""
+    for violation in deterministic_task_violations(
+        {**stored, **delta}.get('task_kind', 'normal'), {**stored, **delta}, root,
+    ):
+        if not violation.reads.isdisjoint(delta):
+            return violation.error
+    raise AssertionError('the delta introduces no violation')
+
+
+# (i) A legacy JSON-bool milestone (esc-4528-2) breaks the first clause the guard checks, so a
+# violation the delta introduces behind it is invisible to the guard's first-refusal answer.
+_LEGACY_MILESTONE = True
+
+
+async def _seed_legacy(seam: _Seam, stored: dict[str, Any]) -> str:
+    """A row holding *stored* as written before today's rules: seeded without, then set out of band."""
+    task_id = await seam.seed({key: value for key, value in stored.items() if key != 'milestone'})
+    write_task_out_of_band(seam.root, task_id, metadata=json.dumps(stored))
+    assert (await seam.row(task_id))['metadata'] == stored
+    return task_id
+
+
+@pytest.mark.asyncio
+async def test_a_recurrence_on_a_normal_task_is_refused_behind_a_legacy_milestone(seam: _Seam):
+    """(i) recurrence attached to a normal task whose stored milestone is a legacy bool."""
+    stored = {'milestone': _LEGACY_MILESTONE, 'x_keep': 1}
+    task_id = await _seed_legacy(seam, stored)
+    delta = {'recurrence': {'key': 'daily', 'interval_secs': 86400}}
+    expected = _introduced(stored, delta, seam.root)
+    assert "requires task_kind='deterministic'" in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=delta, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_before_done_naming_a_missing_script_is_refused_behind_a_legacy_milestone(seam: _Seam):
+    """(i) the script stat still runs when an earlier clause is already broken."""
+    stored = {'milestone': _LEGACY_MILESTONE, 'x_keep': 1}
+    task_id = await _seed_legacy(seam, stored)
+    delta = {
+        'task_kind': 'deterministic',
+        'before_done': {'script': 'scripts/missing.sh', 'timeout_secs': 60, 'kind': 'predicate'},
+    }
+    expected = _introduced(stored, delta, seam.root)
+    assert 'scripts/missing.sh' in expected['error'] and 'does not exist' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=delta, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:9195:b536874e0204')
+async def test_an_x_finding_run_delta_on_a_carrier_is_refused_behind_a_legacy_milestone(seam: _Seam):
+    """(i) case (f) on a human_gate carrier whose stored milestone is a legacy bool."""
+    stored = {
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        'milestone': _LEGACY_MILESTONE,
+        'trigger_chain': {'role': 'human_gate', 'skill': 'review', 'run_id': 'review-p-1'},
+    }
+    task_id = await _seed_legacy(seam, stored)
+    delta = {'x_finding_run': 'run-1'}
+    expected = _introduced(stored, delta, seam.root)
+    assert 'x_finding_run' in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=delta, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_delta_leaving_the_legacy_milestone_alone_still_lands(seam: _Seam):
+    """(i) a well-formed delta on a row whose only violation reads keys it does not touch."""
+    stored = {'milestone': _LEGACY_MILESTONE, 'x_keep': 1}
+    task_id = await _seed_legacy(seam, stored)
+    landed = await seam.update(task_id, metadata={'always_escalates': False}, metadata_mode='merge')
+    assert write_failure_reason(landed) is None, landed
+    assert (await seam.row(task_id))['metadata']['always_escalates'] is False
 
 
 @pytest.mark.asyncio

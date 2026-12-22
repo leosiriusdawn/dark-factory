@@ -2,9 +2,10 @@
 
 Validates and injects ``task_kind`` at the fused-memory ``submit_task``
 boundary, blocking ill-formed deterministic task submissions with a clear
-diagnostic before any persistence happens. ``update_task`` runs the same
-validation on the metadata a write would leave behind whenever its delta
-touches a key this guard reads; there the script is stat'ed only when the
+diagnostic before any persistence happens. ``update_task`` judges the
+metadata a write would leave behind with :func:`deterministic_task_violations`
+whenever its delta touches a key this guard reads, and refuses every violation
+one of whose keys the delta touches; there the script is stat'ed only when the
 delta touches ``task_kind`` or ``before_done``.
 
 ## Contract (PRD §4 decisions 1-3, §11.1; §5 decisions 1,7,8; boundary
@@ -72,6 +73,7 @@ these invariants is violated:
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, assert_never, get_args
@@ -105,7 +107,11 @@ from fused_memory.middleware.metadata_dict import extract_metadata_dict, raw_met
 
 __all__ = [
     'DETERMINISTIC_ROUTING_HINT',
+    'GUARDED_METADATA_KEYS',
+    'SCRIPT_STAT_KEYS',
+    'GuardViolation',
     'deterministic_task_error',
+    'deterministic_task_violations',
     'inject_task_kind',
 ]
 
@@ -246,11 +252,12 @@ def _validate_recurrence(
     clauses are guard-only, because they read ``task_kind``, ``before_done``
     and ``milestone`` TOGETHER — a relation ``Recurrence`` alone cannot see.
 
-    The carrier clauses hold at both boundaries: ``update_task`` runs this
-    guard on the metadata a write leaves behind whenever the write touches a
-    key in :data:`GUARDED_METADATA_KEYS`, so an update cannot flip
-    ``before_done.kind`` to ``'deploy'``, delete the milestone, or attach
-    ``recurrence`` to a normal task.
+    The carrier clauses hold at both boundaries: ``update_task`` refuses a
+    write whose delta touches a key this clause reads (``recurrence``,
+    ``task_kind``, ``before_done``, ``milestone``) when the result breaks it,
+    so an update cannot flip ``before_done.kind`` to ``'deploy'``, delete the
+    milestone, or attach ``recurrence`` to a normal task, whatever other
+    invariant the stored row already breaks.
 
     ``TypeError`` is caught alongside ``ValidationError`` for the same reason
     as milestone's: a bare string or list value cannot be splatted into the
@@ -453,6 +460,19 @@ def _guarded_projection(metadata: str | dict[str, Any] | None) -> dict[str, Any]
     return None if raw is None else {key: raw[key] for key in GUARDED_METADATA_KEYS if key in raw}
 
 
+@dataclasses.dataclass(frozen=True)
+class GuardViolation:
+    """One deterministic-task invariant a metadata blob breaks.
+
+    *clause* names the invariant; *reads* is every metadata key its verdict depends on, so a
+    write that changes none of them cannot have changed this verdict.
+    """
+
+    clause: str
+    reads: frozenset[str]
+    error: dict[str, Any]
+
+
 def deterministic_task_error(
     task_kind: str,
     metadata: str | dict[str, Any] | None,
@@ -466,7 +486,7 @@ def deterministic_task_error(
     Returns a structured error dict (``{'error': ..., 'error_type':
     'ValidationError', ...}``, or ``'UnsupportedTaskMetadata'`` for invariant
     4b) when any invariant is violated, or ``None`` when the submission is
-    valid.
+    valid. The dict is the first of :func:`deterministic_task_violations`.
 
     Args:
         task_kind: The caller-supplied kind string ('normal' or 'deterministic').
@@ -480,24 +500,54 @@ def deterministic_task_error(
 
     Unreadable metadata (not a JSON object) is refused, never discarded.
     """
+    violations = deterministic_task_violations(
+        task_kind, metadata, project_root,
+        factory_root_resolver=factory_root_resolver, stat_script=stat_script,
+    )
+    return violations[0].error if violations else None
+
+
+def deterministic_task_violations(
+    task_kind: str,
+    metadata: str | dict[str, Any] | None,
+    project_root: str,
+    *,
+    factory_root_resolver: Callable[[], Path | None] = resolve_dark_factory_root,
+    stat_script: bool = True,
+) -> list[GuardViolation]:
+    """Every invariant :func:`deterministic_task_error` checks that *metadata* breaks, in its order.
+
+    Each clause is judged on its own, so a violation behind an earlier one is still reported.
+    Two dependencies stay: an invalid ``task_kind`` or unreadable metadata is the only
+    violation reported, and the recheck clause runs only on a ``before_done`` that passed
+    invariant 4, since it splats that payload into ``BeforeDone``. Arguments as
+    :func:`deterministic_task_error`.
+    """
     # Invariant 1: enum
     if task_kind not in _VALID_KINDS:
         valid_list = ', '.join(repr(k) for k in sorted(_VALID_KINDS))
-        return _validation_error(
+        return [GuardViolation('task_kind', frozenset({'task_kind'}), _validation_error(
             f"task_kind={task_kind!r} is not valid; must be one of {valid_list}.",
             hint=(
                 "Use task_kind='normal' (default) for ordinary tasks or "
                 "task_kind='deterministic' for tasks with a pre-done action "
                 "(before_done) or a mandatory escalation gate (always_escalates)."
             ),
-        )
+        ))]
 
     meta = _guarded_projection(metadata)
     if meta is None:
-        return _validation_error(
+        return [GuardViolation('not_an_object', GUARDED_METADATA_KEYS, _validation_error(
             'metadata is not a JSON object, so no task metadata invariant can be checked.',
             hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
-        )
+        ))]
+    violations: list[GuardViolation] = []
+
+    def note(clause: str, reads: set[str], err: dict[str, Any] | None) -> bool:
+        if err is not None:
+            violations.append(GuardViolation(clause, frozenset(reads), err))
+        return err is None
+
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
     # (e.g. always_escalates='false', always_escalates=1) do NOT satisfy the gate.
@@ -509,92 +559,84 @@ def deterministic_task_error(
     # task_kind branches below (PRD §5 dec 1).
     milestone = meta.get('milestone')
     if milestone is not None:
-        err = _validate_milestone(milestone)
-        if err is not None:
-            return err
+        note('milestone', {'milestone'}, _validate_milestone(milestone))
 
     # Invariant 2: deterministic no-op
     if task_kind == 'deterministic' and before_done is None and always_escalates is not True:
-        return _validation_error(
+        note('no_op', {'task_kind', 'before_done', 'always_escalates'}, _validation_error(
             "ill-formed no-op: a deterministic task must run an action "
             "(before_done) or always escalate (always_escalates=True).",
             hint=(
                 "Supply 'before_done': {'script': '<path>', 'timeout_secs': <n>} "
                 "and/or set 'always_escalates': True in metadata."
             ),
-        )
+        ))
 
     # Invariant 3: before_done on a normal task
     if task_kind == 'normal' and before_done is not None:
-        return _validation_error(
+        note('before_done_on_normal', {'task_kind', 'before_done'}, _validation_error(
             "before_done is only valid on deterministic tasks "
             "(task_kind='deterministic').",
             hint=(
                 "Either set task_kind='deterministic' to enable the before_done "
                 "action, or remove before_done from metadata."
             ),
-        )
+        ))
 
     # Invariant 3b: always_escalates on a normal task (mirrors the before_done rule)
     if task_kind == 'normal' and always_escalates is True:
-        return _validation_error(
+        note('always_escalates_on_normal', {'task_kind', 'always_escalates'}, _validation_error(
             "always_escalates is only valid on deterministic tasks "
             "(task_kind='deterministic').",
             hint=(
                 "Either set task_kind='deterministic' to enable the always_escalates "
                 "gate, or remove always_escalates from metadata."
             ),
-        )
+        ))
 
-    # Invariant 4: before_done structural + filesystem checks (only when present)
+    # Invariant 4: before_done structural + filesystem checks (only when present).
+    # task_kind is among its reads because a task_kind change re-stats the script.
     if before_done is not None:
-        err = _validate_before_done(
+        well_formed = note('before_done', {'task_kind', 'before_done', 'always_escalates'}, _validate_before_done(
             before_done,
             project_root,
             always_escalates=always_escalates,
             factory_root_resolver=factory_root_resolver,
             stat_script=stat_script,
-        )
-        if err is not None:
-            return err
-        err = _validate_recheck_secs(before_done, milestone)
-        if err is not None:
-            return err
+        ))
+        if well_formed:
+            note('recheck_secs', {'before_done', 'milestone'}, _validate_recheck_secs(before_done, milestone))
 
     # Invariant 5 (PRD recurring-deterministic-tasks C-1, task 4676):
-    # metadata.recurrence carrier contract. Deliberately LAST — the carrier
-    # clauses read before_done.kind, and invariant 4 above is what guarantees
-    # before_done is a dict carrying a valid kind enum, so running earlier
-    # would either crash on a non-dict before_done or emit a confusing
-    # "must be predicate" complaint about a fundamentally malformed action.
-    # First-violation-wins ordering is preserved: a bad script path is still
-    # reported first.
+    # metadata.recurrence carrier contract. Deliberately after invariant 4, so a bad
+    # script path is still reported first; its carrier clauses check before_done is a
+    # dict before reading its kind.
     recurrence = meta.get('recurrence')
     if recurrence is not None:
-        err = _validate_recurrence(
+        note('recurrence', {'recurrence', 'task_kind', 'before_done', 'milestone'}, _validate_recurrence(
             recurrence,
             task_kind=task_kind,
             before_done=before_done,
             milestone=milestone,
-        )
-        if err is not None:
-            return err
+        ))
 
     # Invariant 9 (PRD completion-driven-triggers C2): last, for the reason
     # given for recurrence above.
     trigger_chain = meta.get(TRIGGER_CHAIN_KEY)
     if trigger_chain is not None:
-        err = _validate_trigger_chain(
-            trigger_chain,
-            task_kind=task_kind,
-            before_done=before_done,
-            always_escalates=always_escalates,
-            carries_finding_run='x_finding_run' in meta,
+        note(
+            'trigger_chain',
+            {TRIGGER_CHAIN_KEY, 'task_kind', 'before_done', 'always_escalates', 'x_finding_run'},
+            _validate_trigger_chain(
+                trigger_chain,
+                task_kind=task_kind,
+                before_done=before_done,
+                always_escalates=always_escalates,
+                carries_finding_run='x_finding_run' in meta,
+            ),
         )
-        if err is not None:
-            return err
 
-    return None
+    return violations
 
 
 def _validate_before_done(
