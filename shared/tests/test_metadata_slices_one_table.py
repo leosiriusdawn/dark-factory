@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import re
+import sys
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,7 @@ import pytest
 
 from shared.task_metadata import SliceSpec, registered_slices
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -279,9 +282,46 @@ def fingerprint(slices: Mapping[str, SliceSpec]) -> list[list[str]]:
     )
 
 
+#: The child's own-time budget: a cold import of the heaviest entry module, with headroom.
+_PROBE_BUDGET_S = 120.0
+#: The child, run as ``python -I -c _PROBE <scripts dir> <entry> [extra sys.path entry...]``.
+#: ``import _checkout`` puts this checkout's member src dirs first (S25 C1), the entry module is
+#: imported FIRST, and only then is the table read, with the fingerprint helper's arithmetic
+#: inline: the child cannot import this test module.
+_PROBE = '''
+import importlib
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import _checkout
+
+sys.path.extend(sys.argv[3:])
+entry = importlib.import_module(sys.argv[2])
+
+import shared.task_metadata as task_metadata
+
+slices = sorted(
+    [key, f'{spec.model.__module__}.{spec.model.__qualname__}', spec.cardinality]
+    for key, spec in task_metadata.registered_slices().items()
+)
+print(json.dumps({'entry_file': entry.__file__, 'table_file': task_metadata.__file__, 'slices': slices}))
+'''
+
+
 def probe_slice_table(entry: str, *, extra_sys_path: Iterable[Path] = ()) -> ProbeResult:
-    """The table a fresh ``python -I`` reads after importing *entry* first, bound to this checkout."""
-    raise NotImplementedError
+    """The table a fresh ``python -I`` reads after importing *entry* first, bound to this checkout.
+
+    A child that fails, such as a lane interpreter missing a member's dependency, fails the
+    test naming *entry* and the child's stderr; it is never a skip.
+    """
+    command = [sys.executable, '-I', '-c', _PROBE, str(REPO_ROOT / 'scripts'), entry, *map(str, extra_sys_path)]
+    result = run_on_own_time(command, budget=_PROBE_BUDGET_S)
+    assert result.returncode == 0, (
+        f'a fresh interpreter could not enter through {entry} (exit {result.returncode}):\n{result.stderr}'
+    )
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    return ProbeResult(report['entry_file'], report['table_file'], report['slices'])
 
 
 def src_trees() -> list[Path]:
