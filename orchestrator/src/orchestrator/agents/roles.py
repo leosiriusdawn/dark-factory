@@ -46,6 +46,15 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.role_tool_surfaces import (
+    ARCHITECT_UNGRANTED_VISIBLE,
+    DEBUGGER_UNGRANTED_VISIBLE,
+    DEEP_REVIEWER_UNGRANTED_VISIBLE,
+    IMPLEMENTER_UNGRANTED_VISIBLE,
+    MERGER_UNGRANTED_VISIBLE,
+    SIMPLE_TASK_UNGRANTED_VISIBLE,
+    STEWARD_UNGRANTED_VISIBLE,
+)
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
 from orchestrator.agents.tool_surface import role_denies
 from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
@@ -224,7 +233,8 @@ class AgentRole:
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---
-_ANALYSIS_TOOLS = ['Read', 'Glob', 'Grep', 'Bash(git:*)']
+# No Glob: the reviewers never call it (PRD tool-surface-slimming D2); JUDGE adds it back.
+_ANALYSIS_TOOLS = ['Read', 'Grep', 'Bash(git:*)']
 
 # --- Escalation tools available to roles that can escalate ---
 ESCALATE_INFO_TOOL = 'mcp__escalation__escalate_info'
@@ -1244,6 +1254,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
 ARCHITECT = AgentRole(
     name='architect',
+    ungranted_visible_tools=ARCHITECT_UNGRANTED_VISIBLE,
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
@@ -1305,6 +1316,7 @@ The workflow for each step is:
 
 IMPLEMENTER = AgentRole(
     name='implementer',
+    ungranted_visible_tools=IMPLEMENTER_UNGRANTED_VISIBLE,
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1353,6 +1365,7 @@ git add -- .
 
 DEBUGGER = AgentRole(
     name='debugger',
+    ungranted_visible_tools=DEBUGGER_UNGRANTED_VISIBLE,
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1717,7 +1730,9 @@ Submit your verdict by calling submit_completion_verdict(complete,
 reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
-    allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
+    # Glob kept: this prompt says 'Use Read/Glob/Grep only' and carries the
+    # path-not-found and file-lookup guidance.
+    allowed_tools=[*_ANALYSIS_TOOLS, 'Glob', *_VERDICT_TOOLS],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
@@ -1731,6 +1746,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
 
 MERGER = AgentRole(
     name='merger',
+    ungranted_visible_tools=MERGER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are a merge conflict resolver. You resolve git merge conflicts precisely and conservatively.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
@@ -2316,6 +2332,7 @@ convert it into a task candidate and then close it:
 
 STEWARD = AgentRole(
     name='steward',
+    ungranted_visible_tools=STEWARD_UNGRANTED_VISIBLE,
     system_prompt=_steward_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
@@ -2377,6 +2394,7 @@ _DEEP_REVIEW_TOOLS = [
 
 DEEP_REVIEWER = AgentRole(
     name='deep_reviewer',
+    ungranted_visible_tools=DEEP_REVIEWER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are an integration reviewer. Your job is to find issues that per-task reviews miss: \
 broken wiring between modules, stubbed pipelines, missing integration points, and \
@@ -2558,6 +2576,7 @@ single explore-then-plan-then-implement session.
 
 SIMPLE_TASK = AgentRole(
     name='simple_task',
+    ungranted_visible_tools=SIMPLE_TASK_UNGRANTED_VISIBLE,
     system_prompt=_simple_task_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
