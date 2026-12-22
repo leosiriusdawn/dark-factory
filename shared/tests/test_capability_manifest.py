@@ -16,12 +16,12 @@ convention (see plans/capability-delivered-checks-prd.md §Contract):
     carry, and metadata_check_entry, the one sidecar → metadata copy (task 4700).
   - TestCanonicalCheckEntries / TestChecksDigest: the order- and
     default-insensitive equality the manifest re-sync compares with.
+  - TestResolveRefCommit / TestTrackedSidecarBlobs / TestReadBlobText: the git
+    reads the re-sync takes at one committed ref, in throwaway repos (task 5489).
 
 The metadata.delivered_checks entry model, the MECHANICAL_CHECK_KINDS
 vocabulary and the metadata.delivered_checks_stamp record are tested beside
 their module, in shared/tests/test_delivered_check.py.
-  - TestResolveRefCommit / TestTrackedSidecarBlobs / TestReadBlobText: the git
-    reads the re-sync takes at one committed ref, in throwaway repos (task 5489).
 
 Every test that reads the committed tree or the git index — the exemplar
 sidecar, the checked-in corpus sweeps, the real-index modes — lives in the

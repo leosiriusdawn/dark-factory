@@ -28,12 +28,12 @@ _WELL_FORMED_SLICE = {
 
 
 class TestMergeRetryPendingParse:
-    """parse_metadata behaviour for the registered merge_retry_pending slice."""
+    """parse_metadata behaviour for the merge_retry_pending slice."""
 
     def test_read_well_formed_slice_typed_and_no_unknown_key_warning(self):
         blob = {'merge_retry_pending': dict(_WELL_FORMED_SLICE)}
         model, warnings = parse_metadata(blob, direction='read')
-        # (a) typed slice attached (registered sub-model → __pydantic_extra__).
+        # (a) typed slice attached (a SLICES row → __pydantic_extra__).
         assert isinstance(model.merge_retry_pending, MergeRetryPending)  # type: ignore[attr-defined]
         assert model.merge_retry_pending.branch_head == 'a' * 40  # type: ignore[attr-defined]
         # (a) NO unknown_key warning for this key (it is in known_fields).
@@ -54,7 +54,7 @@ class TestMergeRetryPendingParse:
         assert not isinstance(dumped, BaseModel)
 
     def test_absent_slice_not_emitted_in_model_dump(self):
-        # (c) no None-noise: an unset registered sub-model is simply absent
+        # (c) no None-noise: an unset slice is simply absent
         # from model_dump(), unlike a `field | None = None` typed field.
         assert 'merge_retry_pending' not in TaskMetadata().model_dump()
         model, warnings = parse_metadata({'task_kind': 'normal'}, direction='read')

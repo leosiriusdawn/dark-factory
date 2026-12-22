@@ -1,4 +1,4 @@
-"""``metadata.trigger_chain``: the chain record's shape, registration, blessing and capabilities.
+"""``metadata.trigger_chain``: the chain record's shape, SLICES row, blessing and capabilities.
 
 PRD plans/completion-driven-triggers-prd.md C2. The model owns the shape (the
 role and skill vocabularies, the bare skill spelling, the run_id prefix); the
@@ -113,7 +113,7 @@ class TestTriggerChainModel:
             TriggerChain.model_validate(raw)
 
 
-class TestTriggerChainRegistration:
+class TestTriggerChainSlice:
     def test_key_spelling(self) -> None:
         assert TRIGGER_CHAIN_KEY == 'trigger_chain'
 

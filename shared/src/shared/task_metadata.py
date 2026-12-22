@@ -101,6 +101,7 @@ __all__ = [
     'recheck_secs_milestone_conflict',
     'registered_slices',
     'script_root_kind_conflict',
+    'slice_table',
     'validate_model_overrides',
 ]
 
@@ -1106,8 +1107,11 @@ class SliceSpec:
             )
 
 
-def _slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
-    """A read-only key -> spec table; raises ``ValueError`` naming every key two specs share."""
+def slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
+    """A read-only key -> spec table; raises ``ValueError`` naming every key two specs share.
+
+    It builds :data:`SLICES`, and a test builds an injected ``slices=`` table with it.
+    """
     duplicated = sorted(key for key, count in Counter(spec.key for spec in specs).items() if count > 1)
     if duplicated:
         raise ValueError(f'metadata slice keys declared more than once: {duplicated}')
@@ -1126,7 +1130,7 @@ def _slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
 # early_start (plans/early-start-on-predecessor-branch-prd.md §5.3);
 # deploy_state (plans/harness-supervision-prd.md §5.2); delivered_checks and
 # delivered_checks_stamp (plans/capability-delivered-checks-prd.md).
-SLICES: Mapping[str, SliceSpec] = _slice_table(
+SLICES: Mapping[str, SliceSpec] = slice_table(
     SliceSpec('milestone', Milestone, 'dict'),
     SliceSpec('routing', RoutingState, 'dict'),
     SliceSpec(MERGE_RETRY_PENDING_KEY, MergeRetryPending, 'dict'),

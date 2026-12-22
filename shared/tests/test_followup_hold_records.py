@@ -1,4 +1,4 @@
-"""The ``metadata.followup_holder``, ``metadata.followup_hold`` and ``metadata.finding_set_hold`` records and their registration."""
+"""The ``metadata.followup_holder``, ``metadata.followup_hold`` and ``metadata.finding_set_hold`` records and their SLICES rows."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def test_a_promoted_hold_round_trips() -> None:
         ('finding_set_hold', FindingSetHold),
     ],
 )
-def test_every_hold_key_is_a_registered_submodel(key: str, model: type[BaseModel]) -> None:
+def test_every_hold_key_is_a_slice_of_its_model(key: str, model: type[BaseModel]) -> None:
     assert registered_slices()[key].model is model
 
 
