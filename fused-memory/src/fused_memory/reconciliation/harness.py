@@ -1566,7 +1566,10 @@ class ReconciliationHarness:
         naming its cause), any other exception and a non-dict result all skip
         the cross-check for this cycle. A read-only diagnostic must never fail
         the cycle it diagnoses, hence the generic handler. A real dict,
-        including {}, is a census.
+        including {}, is returned as read. The distinction stops here: both
+        consumers still treat {} as no census. task_filter.py::
+        cross_verify_task_counts reports an empty map as available=False, and
+        :meth:`_reconcile_status_correction` returns None for it.
 
         Args:
             project_root: Absolute path to the project root for taskmaster.

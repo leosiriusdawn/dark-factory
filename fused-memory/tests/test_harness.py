@@ -17677,7 +17677,7 @@ class TestHarnessFetchTaskCountCensus:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_return", [["list", "not", "dict"], None])
-    async def test_non_dict_statuses_returns_empty_and_warns(
+    async def test_non_dict_statuses_skips_the_census_and_warns(
         self, bad_return, journal, event_buffer, mock_memory_service, caplog
     ):
         """get_statuses_fresh returning a non-dict (without raising) => None (census skipped) + WARNING."""

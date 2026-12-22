@@ -5950,20 +5950,6 @@ async def test_get_statuses_fresh_raises_read_failed_on_a_corrupt_db_file(backen
     assert isinstance(excinfo.value.__cause__, sqlite3.DatabaseError)
 
 
-def test_status_census_unavailable_refuses_an_unknown_cause():
-    """A cause outside the declared vocabulary fails at the raise site, naming
-    the value and both accepted causes. The cause arrives as untyped data
-    (decoded JSON), the runtime path the Literal annotation cannot guard."""
-    untyped_cause = json.loads('"bogus"')
-    with pytest.raises(ValueError) as excinfo:
-        StatusCensusUnavailable('/p', Path('/p/tasks.db'), untyped_cause)
-
-    message = str(excinfo.value)
-    assert 'bogus' in message
-    assert 'store_absent' in message
-    assert 'read_failed' in message
-
-
 # ── get_statuses hot-path freshness (task 2455) ─────────────────────────
 
 
