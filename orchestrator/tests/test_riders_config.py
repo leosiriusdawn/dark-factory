@@ -66,6 +66,7 @@ def test_a_max_offers_edit_reloads_live(code_default_config: object) -> None:
     assert live.riders.max_offers == 3
 
 
+@pytest.mark.medium
 def test_the_shipped_config_observes(monkeypatch: pytest.MonkeyPatch) -> None:
     riders = shipped_config(monkeypatch).riders
 

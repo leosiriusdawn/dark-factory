@@ -2254,3 +2254,9 @@ landing_test_probe:
   enabled: true
   provision_command: "uv sync --all-packages --frozen --quiet"
   pytest_command: [uv, run, --no-sync, python, -m, pytest, -n, "0", --timeout=300]
+
+# Follow-up riders in observe mode (plans/followup-riders-prd.md, task 8438): offers are recorded only.
+# The shadow and offer flips are Leo's after the observation report of task 8441 (PRD leaf δ).
+riders:
+  enabled: true
+  mode: observe
