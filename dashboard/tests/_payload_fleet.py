@@ -62,12 +62,12 @@ from _payload_fleet_seed import (
 )
 from _quality_rows import NO_COST, NO_OUTCOMES, history, write_quality_db
 from _quality_snapshots import placed_point, snapshot_doc, write_snapshot
-from _runs_db_fixture import runs_db_path
 from _served_reads import forget_served_reads
 from _tasks_db_fixture import task_row, write_tasks_db
 from fastapi.testclient import TestClient
 from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
+from shared.project_layout import runs_db
 from shared.quality_series.git_lines import LandedLines, ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import ReviewRoundsSource
@@ -79,12 +79,12 @@ from dashboard.config import DashboardConfig
 from dashboard.data import task_lookup
 from dashboard.data.datum import DatumState
 from dashboard.data.escalation_corpus import corpus_queues, reconciliation_queue
-from dashboard.data.memory import mcp_tool_call
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.data.scheduler import _scheduler_cache_clear
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 from dashboard.payload_budgets import EndpointBudget
 
 
@@ -451,14 +451,11 @@ _ESCALATION_BASE_PORT = 47000
 _TASK_TOOLS = frozenset({'get_tasks', 'get_status_counts', 'get_statuses', 'get_task'})
 
 _KNOWN_MCP_IMPORTERS = frozenset({
+    'dashboard.data.mcp_client',
     'dashboard.data.memory',
     'dashboard.data.tasks',
     'dashboard.data.scheduler',
-    'dashboard.data.merge_queue',
-    'dashboard.data.escalations',
-    'dashboard.data.task_runtime',
     'dashboard.data.metrics',
-    'dashboard.data.merge_halt',
 })
 _KNOWN_PS_IMPORTERS = frozenset({
     'dashboard.data.orchestrator',
@@ -978,15 +975,15 @@ def _seed_ledgers_and_stores(
     paths = [config.project_root, *config.known_project_roots]
     for index, (root, path) in enumerate(zip(fleet.roots, paths, strict=True)):
         rows = substrate.tree(root.label).rows
-        runs_db = runs_db_path(path)
+        store = runs_db(path)
         project_id = normalize_project_id(root.label)
-        seed_task_results(runs_db, project_id, root.completed_hours, now=now)
+        seed_task_results(store, project_id, root.completed_hours, now=now)
         if root.orchestrator_running:
-            seed_invocations(runs_db, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
-            seed_account_events(runs_db, project_id, fleet.costs, offset=index, now=now)
+            seed_invocations(store, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
+            seed_account_events(store, project_id, fleet.costs, offset=index, now=now)
         if rows:
             seed_merge_events(
-                runs_db, [row['id'] for row in rows], root.merges, root.trains,
+                store, [row['id'] for row in rows], root.merges, root.trains,
                 history_days=fleet.merge_history_days, now=now,
             )
         finished = [row for row in rows if row['status'] in TERMINAL]
@@ -1094,7 +1091,7 @@ def _snapshot_scan(
 async def _write_snapshot_scan(
     config: DashboardConfig, project_id: str, scan: RootScan, *, now: datetime,
 ) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await write_snapshot_scan(store.connection, project_id, scan, now)
         await store.connection.commit()
 

@@ -18,12 +18,15 @@ from uuid import uuid4
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _codex_login_fixture import CountingLoginProbe
+from _eval_refusal import codex_launch_failure
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult, CliSubtype
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
+from shared.testing import make_gate_mock
+from shared.usage_gate import UsageGate
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.token_pricing import TokenUsage
@@ -38,7 +41,7 @@ from orchestrator.evals.configs import (
 )
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
-from orchestrator.evals.measurement import Scored
+from orchestrator.evals.measurement import Scored, UnmeasuredCause
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import (
@@ -162,11 +165,11 @@ class _Rig:
 
     def runner(
         self, architect: _Architect, *, clock: Callable[[], datetime] | None = None,
-        chatgpt_login: Callable[[], bool] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None, usage_gate: UsageGate | None = None,
     ) -> ArchitectShadowRunner:
         return ArchitectShadowRunner(
             self.base,
-            usage_gate=None,
+            usage_gate=usage_gate,
             results=self.results,
             verify_commands=lambda _project: dict(_GATES),
             invoke=architect,
@@ -234,6 +237,23 @@ async def test_run_asks_the_architect_once_in_the_prepared_worktree_and_carries_
     assert outcome.served_model == _SERVED_MODEL
     assert consequence_leg_warranted(outcome.metrics)
     assert worktree.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_the_runners_gate_is_the_plan_judges_gate(rig: _Rig) -> None:
+    """The architect and the plan judge ride the runner's one borrowed gate (task 14765)."""
+    gate = make_gate_mock()
+    architect = _Architect(plan=_planned())
+    shadow = rig.runner(architect, usage_gate=gate)
+    request = rig.request()
+    worktree = await shadow.prepare(request)
+
+    await shadow.run(request, worktree)
+
+    rig.judge.assert_awaited_once()
+    assert rig.judge.call_args.kwargs['usage_gate'] is gate
+    assert [call['oauth_token'] for call in architect.calls] == ['tok']
+    gate.shutdown.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -308,15 +328,14 @@ async def test_a_never_asked_architect_is_not_scored_as_the_candidate(rig: _Rig)
 
 @pytest.mark.asyncio
 async def test_a_vendor_architect_that_runs_out_its_wall_clock_is_measured_not_refused(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    rig: _Rig,
 ) -> None:
     """Zero turns and zero cost is what shared/cli_result.py::is_zero_output_timeout reads as a wedge."""
-    monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
-    zcode = get_config_by_name('architect-glm-5.4-zcode')
-    assert zcode is not None and zcode.backend == 'zcode'
+    vendor = get_config_by_name('architect-gemini-4-neon-high-antigravity')
+    assert vendor is not None and vendor.backend == 'gemini'
     timed_out = AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.0)
     shadow = rig.runner(_Architect(answer=timed_out))
-    request = rig.request(candidate=zcode, cost_basis=CostBasis.SUBSCRIPTION)
+    request = rig.request(candidate=vendor, cost_basis=CostBasis.SUBSCRIPTION)
     worktree = await shadow.prepare(request)
 
     outcome = await shadow.run(request, worktree)
@@ -381,6 +400,18 @@ async def test_a_codex_architect_that_fails_with_its_login_present_is_a_scored_f
     outcome = await shadow.run(request, worktree)
 
     assert outcome.end is RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_whose_child_died_at_init_is_not_scored_as_the_candidate(rig: _Rig) -> None:
+    shadow = rig.runner(_Architect(answer=codex_launch_failure()), chatgpt_login=CountingLoginProbe(present=True))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    with pytest.raises(ArchitectNotMeasured, match='launch_failed') as raised:
+        await shadow.run(request, worktree)
+
+    assert raised.value.cause is UnmeasuredCause.LAUNCH_FAILED
 
 
 @pytest.mark.asyncio

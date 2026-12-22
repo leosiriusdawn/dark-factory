@@ -25,6 +25,7 @@ load_dotenv()
 from functools import partial  # noqa: E402
 
 from shared.cost_store import CostStore  # noqa: E402  # debt: task 10130
+from shared.mcp_envelope import error_envelope  # noqa: E402  # debt: task 10130
 from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
 from shared.usage_gate import UsageGate  # noqa: E402  # debt: task 10130
 
@@ -1723,7 +1724,7 @@ def _install_safe_tool_wrapper(mcp: Any) -> None:
                 'Tool handler escaped exception (defence-in-depth wrapper caught it)',
                 extra={'tool_name': name, 'exc_class': type(exc).__name__},
             )
-            return {'error': str(exc), 'error_type': type(exc).__name__}
+            return error_envelope(exc)
 
     tool_manager.call_tool = _safe_call_tool
     tool_manager._fused_memory_safe_wrapped = True

@@ -144,6 +144,18 @@ class _ContentionEscalations(RecordingEscalations):
         return []
 
 
+class _PruneRecordingGitOps(GitOps):
+    """The scene's GitOps, recording each stale merge-worktree prune the dispatcher asks for."""
+
+    def __init__(self, config: GitConfig, project_root: Path) -> None:
+        super().__init__(config, project_root)
+        self.prunes: list[Any] = []
+
+    async def prune_stale_merge_worktrees(self, keep: Any = None) -> list[str]:
+        self.prunes.append(keep)
+        return await super().prune_stale_merge_worktrees(keep=keep)
+
+
 def _enospc() -> VerifyScript:
     return VerifyScript(result=VerifyResult(
         passed=False, test_output='E   OSError: [Errno 28] No space left on device',
@@ -210,6 +222,24 @@ class TestRunPostMergeVerify:
         assert outcome is not None
         assert outcome.reason.startswith('Transient infrastructure failure (disk pressure): ')
         assert verifier.verified == [TASK_ID]
+
+    async def test_a_remote_enospc_red_benches_the_host_instead_of_retrying_it(
+        self, scene: _Scene,
+    ) -> None:
+        """Task 7038 test (e): a remote out of disk is unavailable, not pruned-and-retried."""
+        git_ops = _PruneRecordingGitOps(_git_config(), scene.git_ops.project_root)
+        scene.git_ops = git_ops
+        remote = _ScriptedRemote(_enospc().result)
+        budget: dict[str, int] = {}
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await scene.verify(FakeVerifier(), runner=remote, enospc_retries=budget)
+
+        assert excinfo.value.kind == 'host_disk_pressure'
+        assert repr(remote.name) in str(excinfo.value)
+        assert remote.calls == [scene.merge_sha]
+        assert budget == {}
+        assert git_ops.prunes == []
 
     async def test_a_flock_contention_red_keeps_its_own_arm(self, scene: _Scene) -> None:
         remote = _ScriptedRemote(make_flock_contention_result('laptop', 111, 222))

@@ -23,6 +23,7 @@ from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.account_reserve import ReserveConfig, WorkClass, WorkKind, resolve_work_class
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
+from shared.scheduler_overrides import OverrideStore
 from shared.testing import make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
@@ -36,7 +37,6 @@ from shared.usage_gate import UsageGate
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.config import OrchestratorConfig, SandboxConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import admit_tiers_problem, task_work_class
 from orchestrator.review_checkpoint import ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment

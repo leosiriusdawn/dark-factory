@@ -339,7 +339,7 @@ def test_enumeration_refuses_rather_than_returning_an_empty_corpus(tmp_path: Pat
 
     Only one of them is good news, so a failed ``git ls-files`` raises instead
     of degrading to ``[]`` — the argument
-    ``scripts/audit_manifest_descriptor_drift.py::ManifestDiscoveryUnavailable``
+    ``shared/src/shared/capability_manifest.py::ManifestDiscoveryUnavailable``
     makes, and it is sharper here because an empty scan would seed or tighten a
     baseline to nothing and silently open the gate.
     """

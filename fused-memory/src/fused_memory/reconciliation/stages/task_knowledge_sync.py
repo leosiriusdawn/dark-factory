@@ -3437,7 +3437,7 @@ class TaskKnowledgeSync(BaseStage):
         )
 
         # Step 5 in the Your Task block below prescribes a PLAIN ADDITIVE
-        # attach (append=True, metadata_mode OMITTED) for every task in the
+        # attach (metadata_mode='additive') for every task in the
         # hint-attention section, legacy-list rows included.  That is
         # sufficient because the additive branch of _merge_metadata
         # (sqlite_task_backend.py) runs apply_migrations over memory_hints on
@@ -3456,11 +3456,9 @@ class TaskKnowledgeSync(BaseStage):
         # 197893d5-90ad-4c9d-8da9-9706d85d5921, which supersedes the earlier
         # record that grounded the obsolete instruction.
         #
-        # Two guards remain, and item 5 / item 4 still carry them: a bare
-        # append=False is rejected by the task-2180 metadata-wipe guard in
-        # _resolve_metadata_mode, and metadata_mode='merge' alongside
-        # append=True is rejected too (task 3581) because honouring 'merge'
-        # shallow-overwrote a task's whole memory_hints key.  The memory
+        # Items 4 and 5 say metadata_mode='additive', never 'merge', because
+        # 'merge' shallow-overwrites a task's whole memory_hints key (task
+        # 3581); every metadata write states its mode.  The memory
         # id is kept here rather than in the prompt string so the LLM is not
         # burdened with an opaque reference it cannot look up, and the
         # traceability survives prompt rewording.
@@ -3489,16 +3487,15 @@ then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
-passing `append=True` ALONE or the equivalent `metadata_mode='additive'` — never `append=True` \
-together with `metadata_mode='merge'`, which is a contradiction the backend now rejects.
+passing `metadata_mode='additive'` — never `metadata_mode='merge'`, which would overwrite the \
+task's whole `memory_hints` key.
 5. For tasks listed in **Tasks Needing Memory Hint Attention**: attach hints with the plain \
 additive call from step 4 — \
-`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, append=True)` \
-with `metadata_mode` OMITTED. That one call serves every task in the section, whether it has no \
+`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, metadata_mode='additive')`. \
+That one call serves every task in the section, whether it has no \
 hints yet or stores them in the LEGACY list format: the backend unions your entries with any \
 hints already on the row, preserves all sibling metadata keys, and auto-converts a legacy \
-list-format row to the canonical `{{entities, queries}}` dict shape. Do NOT use a bare \
-`append=False` (the task-2180 metadata-wipe guard rejects it).
+list-format row to the canonical `{{entities, queries}}` dict shape.
 6. Proactively review the **Proactive Task Sample** regardless of Stage 1 findings: check \
 in-progress tasks for completion knowledge to capture, blocked tasks for unblock conditions \
 that may now be met, and done tasks for missing knowledge capture. **For each done task, \
@@ -3909,17 +3906,16 @@ def _needs_hint_attention(task: dict) -> bool:
        already-converted — narrowing to dict is a separable robustness change.
 
     ONE action serves BOTH True branches: a plain additive attach —
-    ``update_task(metadata={'memory_hints': ...}, append=True)`` with
-    ``metadata_mode`` OMITTED. No reshape read-modify-write is required, because
+    ``update_task(metadata={'memory_hints': ...}, metadata_mode='additive')``.
+    No reshape read-modify-write is required, because
     the additive branch runs ``apply_migrations`` over ``memory_hints`` on BOTH
     sides before merging (``sqlite_task_backend.py::_merge_metadata``), so a legacy
     list-format row is normalised to the canonical dict shape and unioned with the
     incoming hints automatically, siblings intact. ``metadata_mode='replace'`` is
     deliberately NOT prescribed here: it returns the incoming blob verbatim and
-    bypasses the corrupt-blob guard that 'merge'/'additive' enforce. (A bare
-    ``append=False`` is rejected by the task-2180 metadata-wipe guard, and
-    ``metadata_mode='merge'`` alongside ``append=True`` by the task-3581
-    nested-clobber guard.) Canonical norm: Mem0 memory
+    bypasses the corrupt-blob guard that 'merge'/'additive' enforce, and
+    'merge' would shallow-overwrite the whole ``memory_hints`` key (task 3581).
+    Canonical norm: Mem0 memory
     ``197893d5-90ad-4c9d-8da9-9706d85d5921``, which supersedes the earlier record
     whose discard premise this docstring used to carry and which the migration
     above falsifies.

@@ -74,6 +74,8 @@ from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
+from shared.route_rejection import RouteRejection
+from shared.session.records import build_session_slug
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
@@ -95,10 +97,10 @@ from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import premise_correction
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
-from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import (
@@ -133,20 +135,30 @@ from orchestrator.architect_phase_verdict import (
 )
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
+    Amendment,
+    CommitProvenance,
+    DebuggerAttempt,
+    ExecuteSkipped,
+    ImplementerIteration,
+    InterIterationRebase,
+    IterationEntry,
+    JudgeEarlyExit,
     Plan,
     PlanNotConfirmed,
     PlanState,
+    PlanStepRederive,
     ReviewAggregation,
     ReviewsRootMissing,
+    StaleBaseReverify,
     TaskArtifacts,
     TaskRootArtifacts,
     ZeroOutputEvidencePhase,
-    iteration_entry_written_by_orchestrator,
     meta_root_for_worktree,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
 from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
+from orchestrator.blocker_severity_check import check_blocker_severity
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
@@ -338,6 +350,7 @@ from orchestrator.queued_work_settle import (
     SettleVerifyRed,
     VerifyRed,
     classify_settle_entry,
+    halted_lane_port_for,
     read_settle_entry,
     wait_for_change_or_timeout,
 )
@@ -428,9 +441,14 @@ from orchestrator.routing import (
     RoleDefaults,
     RouteInputs,
     _config_key,
+    model_rejection_reason,
     resolve_route,
 )
-from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
+from orchestrator.routing_dispatch import (
+    ceiling_spend_by_model,
+    plan_shape_fields,
+    routing_decision_event_data,
+)
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -457,7 +475,6 @@ from orchestrator.session_mcp_registration import (
     required_session_servers,
     session_mcp_loss,
 )
-from orchestrator.session_records import build_session_slug
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -1053,7 +1070,7 @@ class _BriefingLike(Protocol):
         rulings: Sequence[Ruling] = ...,
     ) -> str: ...
     async def build_completion_judge_prompt(
-        self, plan: dict, iteration_log: list[dict], diff: str,
+        self, plan: dict, iteration_log: Sequence[IterationEntry], diff: str,
         task_id: str | None = ..., context: str | None = ...,
     ) -> str: ...
 
@@ -1357,13 +1374,15 @@ def evaluate_infra_resume(
     """Pure decision core for the infra-resume-thrash anti-thrash guard.
 
     Mirrors the counter arithmetic formerly inlined in
-    ``TaskWorkflow._check_infra_resume_thrash``. When the most recently
-    resolved L0 was classified ``'infra_issue'``: no iteration-log growth
-    since the previous resume increments the counter (thrash observed);
-    growth resets it to 1 (a steward fix-commit is forward progress). Any
-    other category — including ``None``, meaning no classifiable resolved
-    L0 — resets the counter to 0, since the thrash signal does not apply.
-    ``last_infra_resume_iteration_count`` is always refreshed to
+    ``TaskWorkflow._check_infra_resume_thrash``. ``current_iter_count`` is
+    the iteration log's work-entry count, so bookkeeping lines and commits
+    that write no work entry never count as growth. When the most recently
+    resolved L0 was classified ``'infra_issue'``: no growth in the
+    work-entry count since the previous resume increments the counter
+    (thrash observed); growth resets it to 1 (an agent round did real work
+    since). Any other category — including ``None``, meaning no classifiable
+    resolved L0 — resets the counter to 0, since the thrash signal does not
+    apply. ``last_infra_resume_iteration_count`` is always refreshed to
     ``current_iter_count`` regardless of category.
 
     Escalates when the (possibly just-incremented) counter reaches
@@ -1529,8 +1548,8 @@ class _PriorImplStatus(NamedTuple):
     has_work: bool
     """True iff the worktree has implementation commits beyond the base."""
 
-    entries: list[dict]
-    """Full parsed iteration-log entries (may be empty)."""
+    entries: list[IterationEntry]
+    """Every parsed iteration-log entry, agent-authored ones included (may be empty)."""
 
     base_commit: str | None
     """SHA read from metadata.json, or None if the file is absent."""
@@ -1645,67 +1664,6 @@ async def _cited_commit_mismatch(
             resolved=resolved,
         )
     return None
-
-
-def _iteration_entry_is_work(entry: dict) -> bool:
-    """Classify a single iterations.jsonl entry as genuine prior-implementation
-    work (task 2372, Layer A).
-
-    Excludes ONLY the narrow zero-work signature: an ``'implementer'`` entry
-    that is not an amendment pass and recorded no completed steps — the exact
-    shape behind the task 2125/2315/2340 false-DONE recurrences. Everything
-    else that represents real agent output still counts:
-
-    - ``'debugger'`` entries always count, even though they hard-code
-      ``steps_completed: []`` (workflow.py ~5222) — a debug pass is real work
-      regardless of plan-step bookkeeping.
-    - Amendment ``'implementer'`` entries (``source == 'amendment'``) always
-      count — they omit ``steps_completed`` entirely (workflow.py ~5443).
-    - ``'judge'`` ``early_exit`` entries count only when ``substantive_work``
-      is True (workflow.py ~4559) — a judge can legitimately declare a task
-      complete with zero plan-steps marked done.
-    - ``'architect'`` ``execute_skipped`` entries count only when
-      ``steps_completed`` is non-empty (task 3033 / PRD §A1) — the entry
-      ``_execute_iterations`` writes when every plan step was pre-satisfied at
-      authoring time via ``mark_step_committed`` and EXECUTE ran zero
-      iterations. It IS real work, but NOT because of the authoring-time
-      guard: ``plan_tools._sha_exists_on_branch`` is ``git merge-base
-      --is-ancestor <sha> HEAD``, which accepts ``base_commit`` ITSELF and
-      arbitrary main ancestors below base, so it does NOT establish
-      beyond-base work (and ``update_step_status`` permits ``commit=None``
-      outright). The real basis is at the WRITER: ``_execute_iterations``
-      only ever emits this entry after confirming that every id it names
-      carries a commit that is a member of ``base_commit..HEAD`` at write
-      time, so a non-empty ``steps_completed`` is itself the evidence.
-      Deliberately narrow — BOTH the exact ``event`` name AND a non-empty
-      ``steps_completed`` are required, so a zero-work architect entry (or an
-      architect entry with any other event) can never resolve
-      ``has_work=True``. The ``judge`` clause is the direct precedent: an
-      agent legitimately declaring the plan satisfied without an implementer
-      turn.
-
-    An entry that explicitly recorded no durable commit (``committed is False``,
-    task 2759) is not prior-implementation work regardless of agent type — the
-    round ended before HEAD advanced (implementer died mid-background-wait,
-    amendment left uncommitted, …). Discriminates on the explicit ``False``
-    flag only: legacy entries lacking the key (``entry.get('committed') is
-    None``) fall through to today's classification unchanged.
-    """
-    if entry.get('committed') is False:
-        return False
-    agent = entry.get('agent')
-    if agent == 'debugger':
-        return True
-    if agent == 'implementer':
-        return entry.get('source') == 'amendment' or bool(entry.get('steps_completed'))
-    if agent == 'judge':
-        return entry.get('event') == 'early_exit' and bool(entry.get('substantive_work'))
-    if agent == 'architect':
-        return (
-            entry.get('event') == 'execute_skipped'
-            and bool(entry.get('steps_completed'))
-        )
-    return False
 
 
 def _routing_inputs_digest(
@@ -4188,7 +4146,6 @@ class TaskWorkflow:
                 outcome=outcome, reason='', phase=self.machine.state,
                 detail='', category=None,
             ),
-            merge_sha=self._merge_sha,
             hard_cancelled=cancel_kind == 'hard',
         )
         status_row, write_failure = await self._exit_status_facts(cancel_kind)
@@ -5341,6 +5298,7 @@ class TaskWorkflow:
                 verify=self._post_rebase_reverify_passed, merger=self._settle_merger,
                 wait=self._settle_wait, leave_pre_enqueue_window=self._leave_pre_enqueue_window,
                 monotonic=time.monotonic,
+                halted_lane_waiter=halted_lane_port_for(self.task, self.merge_worker),
             )
         verdict = await self._settle.run()
         match verdict:
@@ -6167,15 +6125,14 @@ class TaskWorkflow:
             boundary=ScopeBoundary.FOLLOWUP, iteration=self.metrics.execute_iterations,
         )
         assert self.artifacts is not None
-        self.artifacts.append_iteration_log({
-            'iteration': self.metrics.execute_iterations,
-            'agent': 'implementer',
-            'steps_attempted': [],
-            'steps_completed': [],
-            **await self._iteration_commit_provenance(pre_head),
-            'summary': f'Scope request follow-up for {contested}',
-            'source': 'orchestrator',
-        })
+        provenance = await self._iteration_commit_provenance(pre_head)
+        self.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=self.metrics.execute_iterations,
+            commit=provenance.commit,
+            committed=provenance.committed,
+            dirty=provenance.dirty,
+            summary=f'Scope request follow-up for {contested}',
+        ))
         return True
 
     async def _finish_execute(self) -> WorkflowOutcome:
@@ -8487,8 +8444,9 @@ class TaskWorkflow:
         Called from the ESCALATED branch of :meth:`run` after the steward
         has resolved the L0 and Fix 1 confirmed the task status is still
         non-terminal (pending / in-progress).  If the most recent resolved
-        L0 was an ``infra_issue`` and the iteration log has not grown since
-        the previous resume, increment ``consecutive_infra_resume_failures``
+        L0 was an ``infra_issue`` and the iteration log's work-entry count
+        has not grown since the previous resume, increment
+        ``consecutive_infra_resume_failures``
         inside the typed ``metadata.retry_ledger`` blob (see
         :func:`evaluate_infra_resume`).  At ``max_consecutive_infra_resumes``,
         route to ``_mark_blocked(escalate_to_human=True)`` instead of
@@ -8498,10 +8456,15 @@ class TaskWorkflow:
             ``WorkflowOutcome.BLOCKED`` when the threshold is hit; ``None``
             to fall through to the existing implementer-resume path.
 
-        The iteration-log growth signal (rather than HEAD SHA) is canonical:
+        The work-entry growth signal (rather than HEAD SHA) is canonical:
         steward fix-commits and ``--allow-empty`` commits both advance HEAD
-        without representing real agent progress.  The iteration log is the
-        signal already used by ``_has_prior_implementation``.
+        without representing real agent progress.  Only entries whose
+        ``is_work`` is True count (``artifacts.py::IterationEntry``), the same
+        signal ``_has_prior_implementation`` reads: the orchestrator's own
+        bookkeeping lines (inter-iteration rebases, plan-step re-derives,
+        stale-base re-verifies) and agent-appended lines grow the log without
+        any agent having progressed, so a raw line count would reset the
+        counter on every rebase and the guard would never trip.
 
         Mirrors :meth:`_handle_no_plan_failure` style — same per-task
         concurrency assumption as the existing
@@ -8517,6 +8480,11 @@ class TaskWorkflow:
         infra-resume cycle before the counter re-accumulates. Self-healing
         and benign, same precedent as :meth:`_handle_no_plan_failure` and
         the signature-format migration note on ``_merge_outcome_signature``.
+        Likewise, a ledger stored before task 9178 holds a raw line count in
+        ``last_infra_resume_iteration_count`` rather than a work-entry count;
+        the first comparison after deploy can read it wrongly once, costing
+        at most one extra non-progress cycle before the stored count is a
+        work-entry count again.
         """
         assert self.artifacts is not None
 
@@ -8552,9 +8520,9 @@ class TaskWorkflow:
                 )
                 recent_category = resolved[0].category
 
-        # Iteration-log entry count is the progress signal.
-        iter_entries, _ = self.artifacts.read_iteration_log()
-        current_iter_count = len(iter_entries)
+        # The iteration log's work-entry count is the progress signal.
+        iter_entries, _ = self.artifacts.read_iteration_entries()
+        current_iter_count = sum(1 for e in iter_entries if e.is_work)
 
         ledger = _build_retry_ledger(metadata)
 
@@ -8599,8 +8567,8 @@ class TaskWorkflow:
                 f'Repeated infra-issue resume thrash (counter={counter})',
                 detail=(
                     f'category={recent_category!r}, '
-                    f'iteration_log_entries={current_iter_count}, '
-                    f'last_iteration_log_entries='
+                    f'iteration_log_work_entries={current_iter_count}, '
+                    f'last_iteration_log_work_entries='
                     f'{ledger.last_infra_resume_iteration_count}'
                 ),
                 escalate_to_human=True,
@@ -10663,6 +10631,7 @@ class TaskWorkflow:
                         requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
+            reviews = await self._check_blocker_severity(reviews)
             self.metrics.review_rounds += (ReviewRoundCounts.of(reviews, review_tree_hash),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
@@ -11100,17 +11069,14 @@ class TaskWorkflow:
                 self.task_id, self.metrics.execute_iterations,
                 len(done_step_ids), len(items),
             )
-            # Durable honest signal, mirroring the judge early_exit entry shape
-            # below. REQUIRED, not cosmetic: _has_prior_implementation needs at
-            # least one _iteration_entry_is_work entry, and the merge-phase
+            # Durable signal, an ExecuteSkipped entry. REQUIRED, not cosmetic:
+            # _has_prior_implementation needs at least one work entry
+            # (``is_work``, artifacts.py::IterationEntry), and the merge-phase
             # guard _recover_before_merge uses the iteration-log-only fallback
             # (wt_head=None). An all-committed plan writes zero
             # implementer/debugger/judge entries, so without this the guard
             # would resolve has_work=False on a branch that already landed and
-            # REFUSE to recover-DONE — re-planning merged work. The label is
-            # honest ('architect', not a forged 'implementer') so the log the
-            # reconciler and future architects read never claims an implementer
-            # turn that did not happen.
+            # REFUSE to recover-DONE — re-planning merged work.
             #
             # FAILS CLOSED ON PROVENANCE, not on `status`: the entry is written
             # only when at least one done item's recorded commit is a genuine
@@ -11120,12 +11086,11 @@ class TaskWorkflow:
             # arbitrary main ancestor below base — all of which pass the
             # authoring-time reachability guard while representing zero work on
             # this branch. Without this filter an architect who pre-satisfied
-            # every step against base-reachable shas would produce a
-            # `committed: True` entry that _iteration_entry_is_work classifies
-            # as work, letting _recover_before_merge recovery-DONE a branch
-            # that implemented nothing. `committed: True` is therefore
-            # evidence-backed by the non-empty committed_step_ids set below
-            # rather than asserted.
+            # every step against base-reachable shas would produce an entry
+            # whose ExecuteSkipped kind derives is_work=True, letting
+            # _recover_before_merge recovery-DONE a branch that implemented
+            # nothing. The non-empty committed_step_ids set below is therefore
+            # the evidence the entry's is_work stands on.
             if done_step_ids and len(committed_step_ids) < len(done_step_ids):
                 unbacked = sorted(set(done_step_ids) - set(committed_step_ids))
                 # Loud over silent: a plan asserting done steps the branch does
@@ -11143,25 +11108,20 @@ class TaskWorkflow:
             # ATTRIBUTION MUST MATCH WHAT HAPPENED. This branch is ALSO reached
             # on a review/amendment RE-ENTRY (execute_iterations > 0), where the
             # steps were completed by an IMPLEMENTER in an earlier EXECUTE pass
-            # — not pre-satisfied by an architect at authoring time. Writing the
-            # authoring-time claim there would put a false statement in the
-            # durable record the reconciler and future architects read (exactly
-            # the harm the honest 'architect' label avoids on the authoring
-            # path), re-list step ids the implementer entries already attribute,
-            # and repeat once per review cycle. On re-entry the merge-recovery
-            # motivation is already satisfied by those earlier work entries, so
-            # write nothing — unless the log carries no work entry at all, in
-            # which case fall through to an entry whose summary says only what
-            # is true of the re-entry rather than dropping the has_work signal.
-            # That fallback keeps agent='architect' deliberately: it is the only
-            # agent value _iteration_entry_is_work's execute_skipped clause
-            # recognises, so any other label would write an entry that cannot
-            # restore the very has_work signal it exists for.
+            # — not pre-satisfied at authoring time. Writing the authoring-time
+            # claim there would put a false statement in the durable record the
+            # reconciler and future architects read, re-list step ids the
+            # implementer entries already attribute, and repeat once per review
+            # cycle. On re-entry the merge-recovery motivation is already
+            # satisfied by those earlier work entries, so write nothing — unless
+            # the log carries no work entry at all, in which case fall through
+            # to an entry whose summary says only what is true of the re-entry
+            # rather than dropping the has_work signal.
             reentry = self.metrics.execute_iterations > 0
             prior_work = False
             if reentry:
-                prior_entries, _corrupted = self.artifacts.read_iteration_log()
-                prior_work = any(_iteration_entry_is_work(e) for e in prior_entries)
+                prior_entries, _corrupted = self.artifacts.read_iteration_entries()
+                prior_work = any(e.is_work for e in prior_entries)
                 if prior_work:
                     logger.info(
                         'Task %s: EXECUTE skip at re-entry (iteration %s) — '
@@ -11170,21 +11130,17 @@ class TaskWorkflow:
                         self.task_id, self.metrics.execute_iterations,
                     )
             if committed_step_ids and not prior_work:
-                self.artifacts.append_iteration_log({
-                    'iteration': self.metrics.execute_iterations,
-                    'agent': 'architect',
-                    'event': 'execute_skipped',
-                    'steps_completed': committed_step_ids,
-                    'committed': True,
-                    'summary': (
+                self.artifacts.append_iteration_entry(ExecuteSkipped(
+                    iteration=self.metrics.execute_iterations,
+                    steps_completed=tuple(committed_step_ids),
+                    summary=(
                         'EXECUTE skipped — no pending steps at re-entry; the '
                         'named steps carry commits on this branch'
                         if reentry else
                         'EXECUTE skipped — every plan step pre-satisfied at '
                         'authoring time via mark_step_committed'
                     ),
-                    'source': 'orchestrator',
-                })
+                ))
             return WorkflowOutcome.DONE
 
         # The `pending` probe above IS this loop's first "is there work?"
@@ -11269,7 +11225,7 @@ class TaskWorkflow:
                 return WorkflowOutcome.BLOCKED
 
             self.plan = self.artifacts.read_plan()
-            iteration_log, corrupted = self.artifacts.read_iteration_log()
+            iteration_log, corrupted = self.artifacts.read_iteration_entries()
             if corrupted:
                 self._escalate_corruption(corrupted)
 
@@ -11339,15 +11295,16 @@ class TaskWorkflow:
             else:
                 summary = 'No new steps completed'
 
-            self.artifacts.append_iteration_log({
-                'iteration': self.metrics.execute_iterations,
-                'agent': 'implementer',
-                'steps_attempted': newly_completed,
-                'steps_completed': newly_completed,
-                **await self._iteration_commit_provenance(pre_head),
-                'summary': summary,
-                'source': 'orchestrator',
-            })
+            provenance = await self._iteration_commit_provenance(pre_head)
+            self.artifacts.append_iteration_entry(ImplementerIteration(
+                iteration=self.metrics.execute_iterations,
+                steps_attempted=tuple(newly_completed),
+                steps_completed=tuple(newly_completed),
+                commit=provenance.commit,
+                committed=provenance.committed,
+                dirty=provenance.dirty,
+                summary=summary,
+            ))
 
             # Defense-in-depth: re-stamp after each implementer iteration.
             # The plan-tools MCP server preserves the lifecycle, but a model
@@ -11536,16 +11493,16 @@ class TaskWorkflow:
                             f'iteration {self.metrics.execute_iterations} — '
                             f'reasoning: {judge_verdict.get("reasoning", "")[:200]}'
                         )
-                        self.artifacts.append_iteration_log({
-                            'iteration': self.metrics.execute_iterations,
-                            'agent': 'judge',
-                            'event': 'early_exit',
-                            'complete': True,
-                            'substantive_work': True,
-                            'uncovered_plan_steps': judge_verdict.get('uncovered_plan_steps', []),
-                            'summary': clip_passage(judge_verdict.get('reasoning', '')),
-                            'source': 'orchestrator',
-                        })
+                        self.artifacts.append_iteration_entry(JudgeEarlyExit(
+                            iteration=self.metrics.execute_iterations,
+                            complete=True,
+                            substantive_work=True,
+                            uncovered_plan_steps=tuple(
+                                str(step_id)
+                                for step_id in judge_verdict.get('uncovered_plan_steps') or ()
+                            ),
+                            summary=clip_passage(judge_verdict.get('reasoning', '')),
+                        ))
                         return await self._finish_execute()
 
         return await self._finish_execute()
@@ -11791,7 +11748,7 @@ class TaskWorkflow:
             )
 
     async def _run_completion_judge(
-        self, iteration_log: list[dict]
+        self, iteration_log: Sequence[IterationEntry]
     ) -> dict | None:
         """Invoke the completion judge. Returns parsed verdict dict or None on failure.
 
@@ -12419,22 +12376,24 @@ class TaskWorkflow:
         GUARD: only reconciles when :meth:`_has_prior_implementation`
         (called with the current branch HEAD, i.e. SHA-primary mode) reports
         ``has_work=True`` — branch-SHA divergence from base AND at least one
-        genuine implementer/debugger log entry. This is the same
+        work entry in the iteration log. This is the same
         battle-tested false-DONE protection used elsewhere in this class; it
         prevents re-deriving a step to "done" from an inherited/contaminated
         ``iterations.jsonl`` on a branch that has no real commits beyond
         base. Reuses ``status.entries`` from the guard call rather than
         re-reading the iteration log.
 
-        **Which entries count as evidence.** Only entries the orchestrator
-        itself wrote (``artifacts.py::iteration_entry_written_by_orchestrator``)
-        feed the union and the per-step commit map: agents also append to
-        this file by hand (task 5726). Of those, an entry recording no
-        durable commit (``committed is False``, task 2759) is skipped too,
-        since its step never landed; legacy entries lacking the key count.
-        Within the remaining entries the trust is the implementer ledger's
-        per-round done-diff, not independent per-step verification — the
-        guard above is branch-level — and VERIFY remains the semantic gate.
+        **Which entries count as evidence.** Only work entries
+        (``is_work``, ``artifacts.py::IterationEntry``) of the two kinds that
+        name completed steps, ``ImplementerIteration`` and ``ExecuteSkipped``,
+        feed the union, and only ``ImplementerIteration`` entries feed the
+        per-step commit map. A line agents appended by hand (task 5726) parses
+        as ``AgentAuthored`` and a round recording no durable commit
+        (``committed is False``, task 2759) derives ``is_work=False``, so
+        neither is evidence; legacy lines lacking the flag count. Within the
+        remaining entries the trust is the implementer ledger's per-round
+        done-diff, not independent per-step verification — the guard above is
+        branch-level — and VERIFY remains the semantic gate.
 
         Emits a single ``event='plan_step_rederive'`` iteration-log entry
         (naming every re-derived step id) when at least one step is
@@ -12475,15 +12434,16 @@ class TaskWorkflow:
             step_commit: dict[str, str] = {}
             for entry in status.entries:
                 # Agent-appended lines (task 5726) and rounds that recorded no
-                # durable commit (task 2759) are evidence of neither a step's
-                # completion nor its commit.
-                if not iteration_entry_written_by_orchestrator(entry):
-                    continue
-                if entry.get('committed') is False:
-                    continue
-                entry_steps = entry.get('steps_completed') or []
+                # durable commit (task 2759) are not work entries, so they are
+                # evidence of neither a step's completion nor its commit.
+                match entry:
+                    case ImplementerIteration(is_work=True):
+                        entry_steps, entry_commit = entry.steps_completed, entry.commit
+                    case ExecuteSkipped(is_work=True):
+                        entry_steps, entry_commit = entry.steps_completed, None
+                    case _:
+                        continue
                 completed_ids.update(entry_steps)
-                entry_commit = entry.get('commit')
                 # SINGLE-STEP ROUNDS ONLY. An entry's `commit` is the
                 # POST-ITERATION HEAD stamped by
                 # ``workflow.py::_iteration_commit_provenance``, and
@@ -12531,17 +12491,14 @@ class TaskWorkflow:
                         rederived.append(step_id)
 
             if rederived:
-                self.artifacts.append_iteration_log({
-                    'iteration': self.metrics.execute_iterations,
-                    'agent': 'orchestrator',
-                    'event': 'plan_step_rederive',
-                    'rederived_steps': rederived,
-                    'source': 'orchestrator',
-                    'summary': (
+                self.artifacts.append_iteration_entry(PlanStepRederive(
+                    iteration=self.metrics.execute_iterations,
+                    rederived_steps=tuple(rederived),
+                    summary=(
                         f'Re-derived {len(rederived)} plan step(s) from branch '
                         f'state after rebase: {rederived}'
                     ),
-                })
+                ))
                 logger.info(
                     'Task %s: re-derived plan step status from branch state: %s',
                     self.task_id, rederived,
@@ -12555,7 +12512,7 @@ class TaskWorkflow:
             return []
 
     async def _inter_iteration_rebase(
-        self, *, event_label: str = 'rebase',
+        self, *, event_label: Literal['rebase', 'verify_phase_rebase'] = 'rebase',
     ) -> dict | None:
         """Check if main advanced past our base; if so, rebase.
 
@@ -12618,21 +12575,19 @@ class TaskWorkflow:
             distance, is_first, self.config.rebase_reseed_distance_threshold,
         )
 
-        self.artifacts.append_iteration_log({
-            'iteration': self.metrics.execute_iterations,
-            'agent': 'orchestrator',
-            'event': event_label,
-            'old_base': old_base,
-            'new_base': current_main,
-            'files_changed_on_main': changed_files[:50],
-            'distance_commits': distance,
-            'cohort': cohort,
-            'source': 'orchestrator',
-            'summary': (
+        self.artifacts.append_iteration_entry(InterIterationRebase(
+            iteration=self.metrics.execute_iterations,
+            event_label=event_label,
+            old_base=old_base,
+            new_base=current_main,
+            files_changed_on_main=tuple(changed_files[:50]),
+            distance_commits=distance,
+            cohort=cohort,
+            summary=(
                 f'Rebased onto main ({old_base[:8]} -> {current_main[:8]}), '
                 f'{len(changed_files)} files changed'
             ),
-        })
+        ))
 
         logger.info(
             f'Task {self.task_id}: rebased onto main '
@@ -12708,23 +12663,20 @@ class TaskWorkflow:
 
     def _log_stale_base_reverify(self, staleness: BaseStaleness, verify_attempt: int) -> None:
         assert self.artifacts is not None
-        harness_files = list(staleness.harness_files_rebase_delivers)
+        harness_files = tuple(staleness.harness_files_rebase_delivers)
         summary = (
             f'Main changed {", ".join(harness_files)} since the verify base '
             f'({staleness.base[:8]} -> {staleness.main[:8]}); verify re-runs on a '
             'rebased base before any debugger'
         )
-        self.artifacts.append_iteration_log({
-            'iteration': verify_attempt,
-            'agent': 'orchestrator',
-            'event': 'stale_base_reverify',
-            'old_base': staleness.base,
-            'main': staleness.main,
-            'distance_commits': staleness.distance_commits,
-            'harness_files': harness_files,
-            'source': 'orchestrator',
-            'summary': summary,
-        })
+        self.artifacts.append_iteration_entry(StaleBaseReverify(
+            verify_attempt=verify_attempt,
+            old_base=staleness.base,
+            main=staleness.main,
+            distance_commits=staleness.distance_commits,
+            harness_files=harness_files,
+            summary=summary,
+        ))
         logger.info('Task %s: %s', self.task_id, summary)
 
     async def _run_scoped_verification_with_infra_retry(
@@ -13130,15 +13082,14 @@ class TaskWorkflow:
             )
 
             # Write debugger iteration log entry
-            self.artifacts.append_iteration_log({
-                'iteration': verify_attempt,
-                'agent': 'debugger',
-                'steps_attempted': [],
-                'steps_completed': [],
-                **await self._iteration_commit_provenance(pre_head),
-                'summary': f'Debug fix for: {result.summary[:100]}',
-                'source': 'orchestrator',
-            })
+            provenance = await self._iteration_commit_provenance(pre_head)
+            self.artifacts.append_iteration_entry(DebuggerAttempt(
+                verify_attempt=verify_attempt,
+                commit=provenance.commit,
+                committed=provenance.committed,
+                dirty=provenance.dirty,
+                summary=f'Debug fix for: {result.summary[:100]}',
+            ))
 
             # Check for escalations from debugger.  Same filter as the post-implementer
             # check — a stale plain blocking L1 from a prior run must not sink a
@@ -13161,6 +13112,72 @@ class TaskWorkflow:
 
             if not debug_result.success:
                 logger.warning(f'Task {self.task_id}: debugger failed')
+
+    async def _check_blocker_severity(self, reviews: ReviewAggregation) -> ReviewAggregation:
+        """The blocker severity check (task 12182), while review_blocker_severity_check is on.
+
+        The ONE review post-processor that moves blocking findings: one
+        BLOCKER_SEVERITY_CHECKER call demotes the blockers it judges needless
+        to suggestions and never drops one; every other post-processor keeps
+        blocking findings unfiltered. The policy and its fail-safe flow live in
+        orchestrator/blocker_severity_check.py::check_blocker_severity; this
+        step wires it, emits one review_severity_check event and logs.
+        """
+        if not self.config.review_blocker_severity_check:
+            return reviews
+        assert self.worktree is not None
+        worktree = self.worktree
+
+        async def admission() -> str | None:
+            return model_rejection_reason(
+                str(BLOCKER_SEVERITY_CHECKER.default_model),
+                self.config,
+                await ceiling_spend_by_model(self.config, self.cost_store),
+                self._scope_capacity_snapshot(),
+            )
+
+        async def invoke(prompt: str, schema: dict) -> AgentResult:
+            async def build_prompt() -> str:
+                return prompt
+            return await self._invoke(
+                BLOCKER_SEVERITY_CHECKER, build_prompt, worktree, output_schema=schema,
+            )
+
+        outcome = await check_blocker_severity(
+            reviews,
+            task=self.task,
+            plan=(self.artifacts.read_plan() if self.artifacts is not None else None) or None,
+            own_work_base=self._own_work_base,
+            admission=admission,
+            invoke=invoke,
+        )
+        data = outcome.event_data()
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.review_severity_check,
+                task_id=self.task_id,
+                phase='review',
+                role=BLOCKER_SEVERITY_CHECKER.name,
+                data=data,
+                cost_usd=outcome.cost_usd,
+            )
+        # A failed check keeps every blocker but still spends: say so loudly.
+        failed = outcome.skip_reason is not None and outcome.skip_reason.failed
+        logger.log(
+            logging.WARNING if failed else logging.INFO,
+            'Task %s: blocker severity check checked=%s skip=%s (%s) blocking %d->%d, '
+            'suggestions %d->%d, demoted %d',
+            self.task_id, outcome.checked, data['skip_reason'], data['skip_detail'],
+            data['blocking_in'], data['blocking_out'],
+            data['suggestions_in'], data['suggestions_out'], data['demoted'],
+        )
+        for demotion in data['demotions']:
+            logger.info(
+                'Task %s: severity check demoted %s finding at %s (%s/%s): %s',
+                self.task_id, demotion['reviewer'], demotion['location'],
+                demotion['verdict'], demotion['severity_opinion'], demotion['evidence'],
+            )
+        return outcome.reviews_out
 
     async def _scope_review_suggestions(
         self,
@@ -14001,7 +14018,7 @@ class TaskWorkflow:
         # Read for the corruption signal alone — the amender prompt no longer
         # renders iteration history (task 5744), and this is the only place
         # that would notice a corrupt log before the pass runs.
-        _entries, corrupted = self.artifacts.read_iteration_log()
+        _entries, corrupted = self.artifacts.read_iteration_entries()
         if corrupted:
             self._escalate_corruption(corrupted)
 
@@ -14027,19 +14044,20 @@ class TaskWorkflow:
             boundary=ScopeBoundary.AMENDMENT, iteration=self.metrics.execute_iterations,
         )
 
-        self.artifacts.append_iteration_log({
-            'iteration': self.metrics.execute_iterations,
-            'agent': 'implementer',
-            'source': 'amendment',
-            'amendment_round': amendment_round,
-            'findings': findings.value,
-            'suggestions_count': len(issues),
-            **await self._iteration_commit_provenance(pre_head),
-            'summary': (
+        provenance = await self._iteration_commit_provenance(pre_head)
+        self.artifacts.append_iteration_entry(Amendment(
+            iteration=self.metrics.execute_iterations,
+            amendment_round=amendment_round,
+            findings=findings.value,
+            suggestions_count=len(issues),
+            commit=provenance.commit,
+            committed=provenance.committed,
+            dirty=provenance.dirty,
+            summary=(
                 f'Amendment round {amendment_round} '
                 f'({len(issues)} {findings.noun}s)'
             ),
-        })
+        ))
 
         # Validate plan ownership after the pass — amendment must NOT
         # overwrite plan.json. If it did, the session_id stamp will mismatch.
@@ -17573,7 +17591,7 @@ class TaskWorkflow:
             max_turns=max_turns_val,
             source_layer=source_layer,
             rule_id=rule_id,
-            rejected=list(decision.rejected),
+            rejections=decision.rejections,
             plan_shape=plan_shape,
             system_prompt=system_prompt,
         )
@@ -17618,7 +17636,7 @@ class TaskWorkflow:
         max_turns: int,
         source_layer: str,
         rule_id: str | None,
-        rejected: list[str] | None = None,
+        rejections: tuple[RouteRejection, ...] = (),
         plan_shape: PlanShape | None,
         system_prompt: str,
     ) -> None:
@@ -17662,10 +17680,17 @@ class TaskWorkflow:
                 max_turns=max_turns,
                 source_layer=source_layer,
                 rule_id=rule_id,
-                rejected=rejected or [],
+                rejected=[rejection.render() for rejection in rejections],
                 routing_tier=state.routing_tier,
                 decided_at=datetime.now(UTC).isoformat(),
                 **plan_shape_fields(plan_shape),
+            )
+            # Built from `decision` by routing_dispatch's one payload builder,
+            # so the event payload and the metadata.routing mirror below are
+            # two serializations of the one record, plus the event-only
+            # `rejections`, `inputs_digest` and `prompt_digest`.
+            event_data = routing_decision_event_data(
+                decision, rejections, inputs_digest=digest, system_prompt=system_prompt,
             )
         except Exception:
             logger.warning(
@@ -17675,21 +17700,12 @@ class TaskWorkflow:
             return
 
         if self.event_store:
-            # Derived from `decision` (rather than hand-duplicating each
-            # field) so the event payload and the metadata.routing mirror
-            # below can never drift as fields are added in task ε — both
-            # are two serializations of the one `decision` record, plus the
-            # event-only `inputs_digest` and `prompt_digest`.
             self.event_store.emit(
                 EventType.routing_decision,
                 task_id=self.task_id,
                 phase=self.state.value,
                 role=role.name,
-                data={
-                    **decision.model_dump(),
-                    'inputs_digest': digest,
-                    'prompt_digest': digest_for_role_or_none(role.name, system_prompt),
-                },
+                data=event_data,
             )
 
         # Per-invocation write cost (task 2533 review): this adds one
@@ -18104,26 +18120,27 @@ class TaskWorkflow:
         )
         return TipUnresolved.HEAD_UNREADABLE
 
-    async def _iteration_commit_provenance(self, pre_head: str) -> dict:
+    async def _iteration_commit_provenance(self, pre_head: str) -> CommitProvenance:
         """Compare pre/post HEAD and report truthful commit provenance for an
         iteration-ledger entry (task 2759).
 
-        Every iteration-ledger writer (implementer / debugger / amender)
-        captures ``pre_head = await self._get_head_commit()`` immediately
-        before invoking its agent, then merges this helper's result into the
-        entry dict after the agent returns. This is the single source of truth
-        for the pre/post comparison so the three writers cannot drift.
+        Every agent-round writer (implementer, contested-scope follow-up,
+        debugger, amender) captures ``pre_head = await self._get_head_commit()``
+        immediately before invoking its agent, then passes this helper's
+        fields to its entry kind after the agent returns. This is the single
+        source of truth for the pre/post comparison so the writers cannot
+        drift.
 
         - HEAD advanced (``post`` is truthy and ``!= pre_head``) ⇒ the agent
-          committed: return ``{'commit': post, 'committed': True}``. No
-          ``dirty`` read is performed on this happy path (avoids an extra
+          committed: ``commit=post, committed=True, dirty=False``. No dirty
+          read is performed on this happy path (avoids an extra
           ``git status`` on the common case).
         - HEAD unchanged ⇒ the agent's session ended before committing (died
           mid-background-wait, amendment left uncommitted, …). Recording the
           stale ``pre_head`` here is the reify-5164 false-provenance bug;
-          instead return ``{'commit': None, 'committed': False,
-          'dirty': <porcelain-nonempty>}`` so recovery guards can treat the
-          round as no durable work.
+          instead report ``commit=None, committed=False,
+          dirty=<porcelain-nonempty>`` so the entry's kind derives
+          ``is_work=False``.
 
         The ``dirty`` read reuses :meth:`GitOps.has_uncommitted_work` and is
         fail-soft (observability-only): guarded on ``git_ops``/``worktree``
@@ -18132,7 +18149,7 @@ class TaskWorkflow:
         """
         post = await self._get_head_commit()
         if post and post != pre_head:
-            return {'commit': post, 'committed': True}
+            return CommitProvenance(commit=post, committed=True)
         dirty = False
         if self.git_ops is not None and self.worktree is not None:
             try:
@@ -18146,7 +18163,7 @@ class TaskWorkflow:
                     self.task_id, exc_info=True,
                 )
                 dirty = False
-        return {'commit': None, 'committed': False, 'dirty': dirty}
+        return CommitProvenance(commit=None, committed=False, dirty=dirty)
 
     async def _check_branch_on_main(self) -> tuple[str, str] | None:
         """Probe whether the worktree HEAD is reachable from main.
@@ -18193,7 +18210,7 @@ class TaskWorkflow:
         a stale iteration entry triggers the guard on a branch with no commits.
 
         When *wt_head* is not provided, falls back to scanning
-        .task/iterations.jsonl for implementer/debugger entries.
+        .task/iterations.jsonl for work entries.
         Planning-only runs don't write these, so absence means stale branch
         point rather than a legitimately merged prior run.  This fallback is
         also used by the ghost-loop guard and the merge-phase guard, where a
@@ -18210,7 +18227,8 @@ class TaskWorkflow:
 
         Returns a :class:`_PriorImplStatus` NamedTuple with ``has_work``,
         ``entries`` (full iteration-log list — callers can use ``len(entries)``
-        in warning breadcrumbs without a second ``read_iteration_log()`` call),
+        in warning breadcrumbs without a second ``read_iteration_entries()``
+        call),
         and ``base_commit`` (may be ``None`` if metadata.json is absent).
 
         Correctness invariants: the iteration-log fallback relies on
@@ -18233,27 +18251,28 @@ class TaskWorkflow:
         .task/iterations.jsonl contamination — see the comment there for
         the full trade-off analysis.
 
-        Per-entry classification (task 2372, Layer A): both the SHA-primary
-        and bare-fallback iteration-log scans use
-        :func:`_iteration_entry_is_work` rather than a bare ``agent in
+        Per-entry classification (task 2372, Layer A; task 9178): both the
+        SHA-primary and bare-fallback iteration-log scans read each entry's
+        ``is_work``, which its kind derives from its own fields
+        (``artifacts.py::IterationEntry``), rather than a bare ``agent in
         ('implementer', 'debugger')`` check. That bare check false-positived
         on a *zero-work* implementer entry (``steps_completed: []``) left
         over from a prior dispatch onto the same worktree — the exact
         signature behind the task 2125/2315/2340 false-DONE recurrences,
         where a fresh/re-dispatched worktree (wt_head == base_commit) still
-        resolved has_work=True from a stale poison entry. The classifier
-        excludes that narrow signature while still counting debugger entries
-        (hard-code ``steps_completed: []``), amendment-implementer entries
-        (omit ``steps_completed`` entirely), and judge ``early_exit`` entries
-        with ``substantive_work=True`` — see that function's docstring.
+        resolved has_work=True from a stale poison entry. A zero-step
+        ``ImplementerIteration`` is not work, while ``DebuggerAttempt``,
+        ``Amendment`` and a ``JudgeEarlyExit`` with ``substantive_work`` are.
+        A line an agent appended by hand parses as ``AgentAuthored`` and is
+        never work, whatever labels it carries.
         """
         if self.artifacts is None:
             return _PriorImplStatus(has_work=False, entries=[], base_commit=None)
         base_commit = self.artifacts.read_base_commit()
-        entries, _ = self.artifacts.read_iteration_log()
+        entries, _ = self.artifacts.read_iteration_entries()
         if wt_head is not None and base_commit is not None:
             sha_diverges = wt_head.strip() != base_commit
-            has_iter_log_work = any(_iteration_entry_is_work(e) for e in entries)
+            has_iter_log_work = any(e.is_work for e in entries)
             # Defense in depth: SHA divergence alone is racy under
             # fused-memory's tasks.json auto-commit to main (the
             # pre-positioning rev-parse in create_worktree could lag
@@ -18279,7 +18298,7 @@ class TaskWorkflow:
             return _PriorImplStatus(has_work=False, entries=entries, base_commit=None)
         # Fallback (no wt_head): iteration-log scan for pre-EXECUTE / merge-phase guards
         return _PriorImplStatus(
-            has_work=any(_iteration_entry_is_work(e) for e in entries),
+            has_work=any(e.is_work for e in entries),
             entries=entries,
             base_commit=base_commit,
         )

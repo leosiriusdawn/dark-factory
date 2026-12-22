@@ -193,10 +193,10 @@ def test_canonical_flag_types_stringifies_sorts_and_deduplicates():
 
 
 class TestReconStageRefusal:
-    def test_suppression_from_recon_stage_is_refused(self):
-        refusal = recon_stage_flag_kind_refusal(
-            'recon-stage-memory_consolidator', {'kind': STAGE1_FLAG_SUPPRESSION_KIND}
-        )
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    def test_suppression_from_recon_stage_is_refused(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
+        refusal = recon_stage_flag_kind_refusal(agent_id, {'kind': STAGE1_FLAG_SUPPRESSION_KIND})
 
         assert refusal is not None
         assert refusal.error_type == 'ReconFlagSuppressionWriteRejected'
@@ -214,7 +214,9 @@ class TestReconStageRefusal:
         assert refusal.hint
 
     @pytest.mark.parametrize(
-        'agent_id', [None, 'claude-interactive', 42], ids=['none', 'interactive', 'non-str']
+        'agent_id',
+        [None, 'claude-interactive', 'claude-task-9', 42],
+        ids=['none', 'interactive', 'task-agent', 'non-str'],
     )
     def test_non_recon_agents_are_not_refused(self, agent_id):
         assert (
@@ -242,6 +244,24 @@ class TestEnforceWriteContract:
         assert 'recon-stage-x' in message
         assert excinfo.value.agent_id == 'recon-stage-x'
         assert excinfo.value.refusal.error_type == 'ReconFlagSuppressionWriteRejected'
+
+    def test_alias_recon_spelling_suppression_write_raises(self):
+        with pytest.raises(ReconStageFlagRecordWriteRefused) as excinfo:
+            enforce_flag_record_write_contract(
+                {'kind': STAGE1_FLAG_SUPPRESSION_KIND, 'task_id': '6107'},
+                agent_id='reconciliation-stage-2',
+            )
+
+        assert excinfo.value.agent_id == 'reconciliation-stage-2'
+        assert excinfo.value.refusal.error_type == 'ReconFlagSuppressionWriteRejected'
+
+    @pytest.mark.parametrize('agent_id', ['claude-task-9', None])
+    def test_non_recon_suppression_write_is_not_refused(self, agent_id):
+        result = enforce_flag_record_write_contract(
+            {'kind': STAGE1_FLAG_SUPPRESSION_KIND, 'task_id': '6107'}, agent_id=agent_id,
+        )
+
+        assert result['kind'] == STAGE1_FLAG_SUPPRESSION_KIND
 
     def test_operator_write_returns_normalized_copy(self):
         metadata = {'kind': STAGE1_FLAG_SUPPRESSION_KIND, 'task_id': '6107', 'flag_type': 'x'}

@@ -1126,6 +1126,13 @@ landings and observed chain lengths — see
 for the mechanism those numbers measure). `--json` emits the same numbers
 keyed by project root and nothing else on stdout.
 
+A merge worker stop emits `merge_suspended` and no `merge_finalized`: the
+request stays journaled and the next start re-enqueues it under the same
+request_id (task 6310). So in windows before task 6310, the
+`merge_finalized` mix counts each restart-suspended request as `blocked`
+with reason 'Merge worker shutting down', and that request_id may finalize
+more than once.
+
 `--chains` reads three event fields, and naming them is how you get from
 the report back to the raw `runs.db` rows: `merge_finalized.state`, which
 defines a landing (`state == 'done'` — every other row is skipped outright)
@@ -1754,7 +1761,7 @@ selector starts at the first configured project and remembers the last one chose
 localStorage (`df.quality.project`). Every figure comes from `data/burndown/quality.db`, which the
 dashboard's 600 s quality loop fills from each project's runs.db and git, its quality-metrics
 snapshot files and `dashboard/regime-markers.yaml`
-(`dashboard/src/dashboard/loops.py::_quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
+(`dashboard/src/dashboard/loops.py::quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
 its β Correction).
 
 Each section and where its rules live (decisions are in `plans/quality-dashboard-prd.md`):
@@ -2132,6 +2139,7 @@ session:
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
 | `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`) or `unowned` (the orphan) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
+| `mcp__escalation__get_warm_lane_status` | The task-dispatch warm-lane pool: its census (`size` / `n_free` / `n_assigned_dispatched` / `n_pinned_non_dispatched` / `n_unknown_dispatch` / `n_quarantined`) plus one row per lane, giving the in-memory `state`, the assigned `task_id`, whether that task is `dispatched`, and the durable `.lane-state` record (`record_state`, `record_task_id`). For PINNED triage, read the rows whose `dispatched` is `false`; `null` there means unknown or not assigned. A row with `state` null is a record-only lane. A set `records_error` means the durable records were unreadable: every `record_*` and `census.n_quarantined` is then null. `enabled: false` with `unavailable_reason` means the pool is off |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
 | `mcp__fused-memory__get_statuses` | Compact `{id: status}` map — cheap when you only need status, not full records |
 | `mcp__fused-memory__get_status_counts` | Per-status task counts plus total in one request — use for a census instead of paging get_statuses |
@@ -2412,9 +2420,18 @@ The payload is `{task_id, priority, episode_secs, blockers, park_owners}`:
 The lever is to pin the waiting task B:
 
 1. `set_task_priority_override(project_root, task_id=<B>, pinned=True, ttl_secs=<a few hours>)`.
-2. If other pins exist, `reorder_pin_queue` with B first. Only the first
-   `pin_reservation_max_active` (default 1) eligible lock-blocked pins
-   reserve; `get_pin_queue` shows the order.
+2. If other pins exist, `reorder_pin_queue` with B first. A pin reaches every
+   unfinished prerequisite of the pinned task, so the pinned tier holds the
+   pinned tasks and their unfinished prerequisites, each at its pin order (its
+   own, or the smallest among its pinned dependents'). Only the first
+   `pin_reservation_max_active` (default 1) eligible lock-blocked pinned-tier
+   candidates reserve, in pin order, whether a pinned task or an unfinished
+   prerequisite of one; inside one pin order the candidate already holding
+   the reservation keeps it. `get_pin_queue`, and `pin_queue` in
+   `get_scheduler_state()`, list stored pins only. In `get_scheduler_state()`,
+   `effective_priorities` shows inherited prerequisites at `pinned`, too;
+   `pin_orders` gives each pinned-tier task's order, and `base_tiers` its tier
+   with pins ignored.
 3. On the next tick B's pin reservation shadows the peer's park on the shared
    keys and B dispatches.
 
@@ -3304,8 +3321,10 @@ payload):
   lists them all.
 - `early_start_waiting`: the task reached merge entry and is sealed, waiting
   for the attempts it names to land.
-- `early_start_settled`: its own commits were replayed onto main and its
-  ledger record dropped; it now submits like any task.
+- `early_start_settled`: its own work was moved onto main and its ledger
+  record dropped; it now submits like any task. `own_work` says how:
+  `replayed` (its own commits), or `carried` (see "A branch that merged main"
+  below), with `carried_from` naming the original tip.
 - `early_start_returned`: a dependency it was built on dropped out, so it went
   back to `pending` with its branch and record.
 - `early_start_paused`: the self-pause below.
@@ -3335,12 +3354,51 @@ its owners are the live attempts it waits on. After
 orchestrator orchestrator describe-config-key
 early_start.merge_entry_alert_secs`) one L1 escalation, category
 `merge_request_stuck`, agent role `harness-queued-work-settle`, names them; it
-stays open while the wait lasts and is resolved when the wait ends. After
+stays open while the wait lasts and is resolved when the wait ends. For a
+main-health fix (`metadata.main_health_signature`) the same escalation is
+filed at once when a task it waits on has its merge request waiting,
+undecided, in a halted merge lane, and it names that request and lane. If
+that lane was halted for the fix's heal, it is unhalted only when the fix
+lands, so cancel or requeue the named request; the fix then cuts that lock
+edge and replays onto main. After
 `early_start.unknown_streak_alert` unknown answers in a row to "where is that
 work?" (git failed), one escalation of category `landing_detector_git_error`.
 Neither gates the task; it keeps asking every `early_start.settle_poll_secs`.
 To unstick a long wait, unstick the attempt it names: the waiting task moves
 when that one lands, is submitted again or drops out.
+
+**A branch that merged main** (PRD §5.6 step 3, task 14699). A task's agent
+may merge main into its stacked branch. The settle cannot replay such a
+branch onto main without losing the merge resolutions, so it carries the
+resolved tree instead: one commit holding the tip's tree, whose only parent is
+the main the branch merged, so the stack base never lands. The carry runs only
+on the evidence the PRD lists. Otherwise the task is blocked, and the reason
+starts "The settle at merge entry stopped: task/<id> merged main, ..." and
+names the condition that failed; that reason appears only when the settle
+found a merge of main above the base. A reason "... the own work of
+task/<id> above its recorded base could not be read ..." means the settle
+could not tell whether the branch merged main, and its tail names the read
+that failed (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+A branch that never merged main keeps the replay's own reasons ("the replay
+of task/<id> onto main ended ..."). When the evidence held but the carry
+itself failed, the reason is "... the carry of task/<id> onto main ended
+refused: ..." (nothing moved) or "... ended check_failed: ..." (the branch
+moved, then a read-back or the record drop failed): read the tail of a
+check_failed detail, which says whether the branch was put back on its old tip
+or that putting it back FAILED; in the FAILED case the branch may still sit on
+the carried commit and needs a look before the task is resumed. Nothing
+switches it on: it arrives with the
+normal merge-landed fleet redeploy. To check that it ran:
+
+- the task has an `early_start_settled` row with `own_work` `carried`;
+- `git for-each-ref refs/dark-factory/settle-carried/` lists
+  `refs/dark-factory/settle-carried/task/<id>/<tip>`, which keeps the original
+  tip. That ref lives only as long as its branch: a later carry prunes the
+  refs of branches that no longer exist, so once the task branch is deleted
+  after landing it may already be gone;
+- after the task lands, `git merge-base --is-ancestor <recorded base> main`
+  exits 1, because the base did not land. The recorded base is the `base` of
+  the task's `early_start_dispatched` row.
 
 **The switch.** `early_start.enabled` gates new starts on queued work only; a
 task that already has edges finishes its settle whatever it says. Check its
@@ -3586,9 +3644,26 @@ but the host's roster entry records a ruled exception for it (SETUP.md §12);
 it prints the reason and does not fail the check. A `not observed` row is
 never waived. Re-read the reason when its `observed` value changes.
 
+**The disk floor** (task 7038). `min_free_disk_gib` on a roster project
+entry, or on an inline `verify_runners` entry, is the free space a host must
+keep for that project's verifies. `0`, the default, turns the refusal off:
+the verify command line is unchanged and no verify is refused. A host benched
+`disk` for a disk-full red is still re-probed with `host-disk`, but against
+a floor of 0 that reading measures nothing and readmits it at the next sweep;
+so its next disk bench on the same deployed code is sticky (see the `disk`
+bullet below). Task 13252 sets the real floors. It is restart-tier. The
+host measures its own `worktree_base` volume as the verify user, which gives
+the non-root figure. The ext4 reserve makes that smaller than root's `df`.
+It is distinct from `disk_footprint_gib`, the provision-time check that sums
+every project's footprint. Below the floor a host refuses each verify before
+building and is benched in the `disk` class (see "Reading a verify-host
+bench" below). While it is benched, every verify runs on the workstation.
+Example values: reify on leo-laptop at least one `Cargo.lock` generation of
+test binaries, about 66 GiB; DF about 10 GiB.
+
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
-A remote verify host leaves the pool in one of four classes, shown per host
+A remote verify host leaves the pool in one of five classes, shown per host
 as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 `sticky` and `identity`):
 
@@ -3617,8 +3692,8 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   (default 40), checked on every reprobe sweep. It takes no new task or merge
   verify, and work falls back to local; a verify already running there is
   not cancelled. It is readmitted at `readmit_percent` (default 60), or once
-  Charging/Full at the floor or above. Every automatic readmission, `ru` and
-  `skew` included, passes the same check, so a host back on ssh but still low
+  Charging/Full at the floor or above. Every automatic readmission, `ru`,
+  `skew` and `disk` included, passes the same check, so a host back on ssh but still low
   stays out as `power` with its current reading in `reason`. It files no L1,
   even when the host then goes dark: a draining laptop that stops answering
   is the expected end of the 9051 guard's poweroff. Its `reason` then reads
@@ -3630,6 +3705,26 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   whose battery cannot be read, is unaffected. `0`/`0` turns the gate off;
   both knobs are restart-only. The hard floor is the laptop's own low-battery
   guard (task 9051, below).
+- **`disk`** (task 7038): below its disk floor (`kind` `host_disk_pressure`).
+  Raised when the host's verify CLI refuses to start below its runner's
+  `min_free_disk_gib` floor, when a remote merge verify's red bears a
+  disk-full OS error, or when a remote task verify's red is classed
+  `disk_full`. It takes no new verify, and work falls back to local. Re-probed
+  by `orchestrator host-disk` through the gate; it is readmitted once free
+  space is at least the runner's floor, then through the battery check like
+  every automatic readmission. A skew bench is never downgraded to it. A disk
+  bench is sticky when the host was last readmitted on a floor-0 reading on
+  the same deployed sha: that probe measured nothing, so a host that really
+  is full would otherwise come back every sweep, fail one more remote verify
+  and never alarm. A sticky disk bench is not re-probed and files its L1 at
+  once, like a second skew bench. With a floor a repeat bench is not sticky.
+  If the reprobe gets no reading and `ssh true` fails too, the bench stays
+  `disk` (the host must still read its floor to come back), but its `reason`
+  says since when the host is unreachable, and so does its L1. Its L1 is
+  category `verify_host_low_disk`, sentinel `__verify_host_low_disk__<host>`,
+  filed only after the host has been below its floor for
+  `verify_host_low_disk_escalate_after_secs` (default 1800 s, `0` = never),
+  or at once when sticky, and resolved on re-admission or at a restart.
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). Its `reason`
   names the cross-check that benched it (merge commit, task, and both arms'
@@ -3640,12 +3735,14 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   earlier merge worker of the same process. Only an operator clears it.
 
 A restart clears every bench. So when a restarted orchestrator's merge worker
-starts, it resolves the unreachability and skew L1s, and any L2 promoted from
-them, that its predecessor left open for every host in its `verify_runners`
+starts, it resolves the unreachability, skew and low-disk L1s, and any L2
+promoted from them, that its predecessor left open for every host in its `verify_runners`
 config (task 7275). The resolution names the restart, and no
 `verify_host_recovered` event is emitted, since nothing observed the host
-recover. If the host is still unreachable or skewed, this process benches it
-again and files a fresh L1 on the usual ladder. A host no longer in this
+recover. If the host is still unreachable, skewed or below its disk floor,
+this process benches it again and files a fresh L1 on that class's own
+timing: the ladder for unreachability and skew, the low-disk knob for a disk
+bench. A host no longer in this
 project's runner list is not covered, whether the host was dropped from the
 roster or only this project's entry under it was removed.
 
@@ -3657,8 +3754,8 @@ makes a bench sticky and never downgrades a skew bench.
 
 The operator clear is the escalation MCP tool
 `clear_verify_host_quarantine(host)`. It frees the host without probing it
-(use it once the cause is fixed), resolves the open unreachability and skew
-L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
+(use it once the cause is fixed), resolves the open unreachability, skew and
+low-disk L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
 benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
 and `benched_since` describe the bench the clear found, even when it did not
 clear it (None when the host was not benched), and a clear drops a divergence bench's stored reason. A PARKED
@@ -5454,22 +5551,36 @@ command exit 1.
 
 **Antigravity (agy) sign-in.** The `gemini-4-neon-high-antigravity` arm runs
 Gemini 4 Neon through the Antigravity CLI on the Antigravity plan (task 14533).
-It signs in from ONE provisioned token file, which each run copies into its own
-home: `$ORCH_ANTIGRAVITY_HOME`, else `<operator config dir>/antigravity`
-(`~/.config/orchestrator/antigravity` unless `XDG_CONFIG_HOME` is set), at
+It signs in from ONE provisioned token file in ONE provisioned home, and each
+run copies that file into its own home. The home is `$ORCH_ANTIGRAVITY_HOME`,
+else `<operator config dir>/antigravity` (`~/.config/orchestrator/antigravity`
+unless `XDG_CONFIG_HOME` is set). Which file in it is the sign-in follows agy's
+own rule: `.gemini/antigravity-cli/antigravity-oauth-token-unified` while the
+0-byte marker `.gemini/antigravity-unified-session` exists, else
 `.gemini/antigravity-cli/antigravity-oauth-token`
-(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`).
-Until that file exists the arm skips as `no_credentials`. The evidence is in
-[plans/antigravity-harness-probe-2026-12.md](plans/antigravity-harness-probe-2026-12.md).
+(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin`). Until the
+file that rule names exists the arm skips as `no_credentials`; a marker alone is
+not a sign-in. The evidence is in
+[plans/antigravity-harness-probe-2026-12.md](plans/antigravity-harness-probe-2026-12.md)
+(a) and (a2).
 
 - **Provision** (browser OAuth, so only Leo can do it):
-  `HOME=~/.config/orchestrator/antigravity env -u DBUS_SESSION_BUS_ADDRESS agy login --no-browser`.
-  D-Bus must be unset. With it set, agy copies the token into the desktop
-  keyring, and from then on every `agy` on the host is signed in, whatever its
-  `HOME` (probe note (a)). The arm's own child env drops it for the same reason.
-- **Check**: the same env with `agy login --status` (rc 0 means signed in) and
-  `agy usage`, which reads the plan's `gemini-weekly` and `gemini-5h` quota
-  without a model call.
+  `HOME=~/.config/orchestrator/antigravity DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser`.
+  The session bus must be unreachable. Unsetting the variable is NOT enough:
+  agy 1.6.1 then dials `/run/user/<uid>/bus`, copies the token into the
+  desktop keyring, and from then on every `agy` on the host is signed in,
+  whatever its `HOME` (probe note (a2)). The arm's own child env pins the same
+  unreachable address for the same reason.
+- **Check**, in the same env: `agy login --status` exits 0 (signed in), agy
+  logs `Failed to load stored token from keyring, falling back to file`, and
+  the token file the marker rule names is present. `agy usage` reads the plan's
+  `gemini-weekly` and `gemini-5h` quota without a model call.
+- **A token that leaked into the keyring** (a login with the bus reachable)
+  signs in every `agy` on the host. Remove the item ("Password for
+  'antigravity-unified' on 'gemini'" on 1.6.1, `'antigravity'` on 1.6.0) by
+  its D-Bus object path:
+  `busctl --user call org.freedesktop.secrets <item path> org.freedesktop.Secret.Item Delete`.
+  Never use `agy logout` for this: it may revoke the token server-side.
 - **Renewal**: re-run the login when `agy login --status` turns rc 1. No
   orchestrator restart is needed: the arm reads the file at every run, and agy
   refreshes an expired access token from the copy itself.
@@ -7143,11 +7254,10 @@ went red), and why reify's 2026-11-23 `sccache` addition reddened unchanged
 main on one host and a correct mirror fix on another.
 
 **The merge gate no longer reads any reify checkout.** The lock-charter suites
-pin committed data only: each vector copy against the literals in its own test
-file (`shared/tests/test_locking.py`,
-`fused-memory/tests/test_lock_charter_guard.py`), fused-memory's copy against
-`shared.locking` (`test_gamma_vectors_match_shared_locking`), and this
-checkout's own tracked corpus
+pin committed data only: dark-factory's one Python copy of the vectors,
+`shared/src/shared/locking.py`, against the literals in
+`shared/tests/test_locking.py` (`fused_memory.middleware.lock_charter_guard`
+holds no copy, task 9204), and this checkout's own tracked corpus
 (`tests/repo_guards/test_lock_charter_tracked_corpus.py`). A reify-side change
 to its extension or extension-less list no longer reds any dark-factory merge,
 on any host.
@@ -7160,8 +7270,8 @@ wrapper, `scripts/lock-charter-drift-check.sh`, runs
 
 - **`drift`** files **one** heal task, deduped on metadata
   `x_lock_charter_drift`. It names every drifted name, split into
-  only-in-reify and only-in-dark-factory, and the four files a mirror edit
-  touches (`HEAL_SITES`: both vector copies and both test vectors). While that
+  only-in-reify and only-in-dark-factory, and the three files a mirror edit
+  touches (`HEAL_SITES`: the one vector copy and both test vectors). While that
   task is open, a persisting drift adopts it instead of filing again; once it
   is done or cancelled, renewed drift files a fresh one.
 - **`unavailable`** files one `escalate_info` (category `infra_issue`) in slot
@@ -7349,8 +7459,8 @@ listed too (ruling 2026-10-06: never disabled or commented out).
   `admit_tiers`. To stop admitting reconciliation only, remove `reconciliation`
   from `admit_background_roles` and restart fused-memory: reconciliation then
   steps aside again while the reserve refuses it (PRD D13).
-- **What is admitted.** A task with an operator pin and, once task 9939 lands,
-  the unfinished prerequisites of one. A pin set by the starvation watchdog
+- **What is admitted.** A task with an operator pin, and the unfinished
+  prerequisites of one (task 9939). A pin set by the starvation watchdog
   does not admit a task, because that pin is dropped the moment the task
   starts; such a task is judged by its own tier. Reconciliation, through
   `admit_background_roles: [reconciliation]` (Leo's ruling 2026-12-17, task

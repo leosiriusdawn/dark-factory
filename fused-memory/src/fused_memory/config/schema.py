@@ -14,7 +14,11 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
+from shared.project_layout import (
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+)
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
@@ -30,6 +34,7 @@ from fused_memory.config.overlay import (
 from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
@@ -2351,7 +2356,7 @@ class ReconciliationConfig(BaseModel):
     # Escalation
     escalation_port: int = Field(default=8103)
     escalation_host: str = Field(default='127.0.0.1')
-    escalation_queue_dir: str = Field(default='./data/reconciliation/escalations')
+    escalation_queue_dir: str = Field(default=RECONCILIATION_ESCALATION_QUEUE_RELPATH)
 
     # Aggregate storm alarm for dead_owner_shielded suppression bursts (task 1755 / PRD β).
     # When >=threshold suppressions occur within a rolling window_seconds, a single loud
@@ -4640,6 +4645,8 @@ class FusedMemoryConfig(BaseSettings):
     # reload.py descends only into required submodels, so nullability here would
     # cost the section its per-leaf hot-reload.
     write_triage: WriteTriageConfig = Field(default_factory=WriteTriageConfig)
+    # Restart-only, read afresh by each audit run (config/triage_audit.py).
+    triage_audit: TriageAuditConfig = Field(default_factory=TriageAuditConfig)
     # Top-level, NOT inside write_triage: calibrate_write_triage.py's pooled
     # writer owns that block's span, so a nested key would be re-emitted among
     # the hand-set knobs or dropped by a reify --write-config.

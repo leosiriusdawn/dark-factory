@@ -1084,9 +1084,7 @@ class TargetedReconciler:
                 # replaced the whole authored memory_hints key with the stub built
                 # above — the DF-3260 clobber. 'additive' is the mode built for exactly
                 # this collision: it recursively unions the nested entities/queries
-                # lists. Stated explicitly rather than as a bare append=True so the
-                # intent is legible and it can never collide with the backend's
-                # merge+append=True contradiction guard.
+                # lists.
                 resp: Any
                 if self.task_interceptor is not None:
                     resp = await self.task_interceptor.update_task(
@@ -1399,7 +1397,7 @@ class TargetedReconciler:
         The ``blocked -> pending`` transition performed here is legal per
         ``shared/task_transitions.py::_UNION`` — no FSM change is required.
         The write deliberately carries no ``agent_id``, so
-        ``shared/task_transitions.py::derive_actor_class`` classifies it
+        ``shared/agent_identity.py::AgentIdentity.actor_class`` classifies it
         ``ActorClass.HUMAN`` (the header-less default) and the FULL union is
         consulted: the narrower ``ActorClass.RECONCILIATION`` restriction,
         which subtracts every ``(in-progress, *)`` pair, is NOT applied here.
@@ -1771,9 +1769,8 @@ class TargetedReconciler:
             # update_task -- so this mirrors the two-write split of the
             # block route in cancel_backstop.py::CancelBackstop.
             #
-            # metadata_mode='merge' (never append=True, whose additive
-            # semantics keep the OLD value on scalar collision -- see
-            # sqlite_task_backend.py::_resolve_metadata_mode) so a second
+            # metadata_mode='merge' (never 'additive', which keeps the OLD
+            # value on scalar collision) so a second
             # unblock refreshes unblocked_by/unblocked_at instead of freezing
             # the first forever; pinned by
             # test_unblock_dependent_stamps_task_metadata.

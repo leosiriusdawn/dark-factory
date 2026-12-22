@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -40,7 +41,7 @@ from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.git_ops import GitOps, _run
@@ -627,7 +628,7 @@ class FakeBriefing:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list,
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
@@ -1426,7 +1427,7 @@ def _build_workflow(
     """Wire up a TaskWorkflow with all fakes injected."""
     scheduler = FakeScheduler()
     merge_queue: asyncio.Queue = asyncio.Queue()
-    worker = MergeLane(git_ops, merge_queue)
+    worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
     # Start merge worker — cleaned up when event loop tears down after test
     asyncio.create_task(worker.run(), name='test-merge-worker')
     workflow = TaskWorkflow(
@@ -1468,7 +1469,7 @@ def _build_workflow_with_escalation(
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
     merge_queue: asyncio.Queue = asyncio.Queue()
     if spawn_merge_worker:
-        worker = MergeLane(git_ops, merge_queue)
+        worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
         asyncio.create_task(worker.run(), name='test-merge-worker')
     else:
         worker = None

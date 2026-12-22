@@ -31,9 +31,11 @@ from _process_identity_variants import own_identity
 from _reap_report_wait import await_reap_report
 from _session_record_fixtures import make_record, set_mtime, write_t3_record
 from shared.project_id import PROJECT_ID_ALIASES, fold_project_token
+from shared.session import decisions as dr
+from shared.session import leases as session_leases
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import decision_registry as dr
-from orchestrator import session_leases, session_reaper, session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium
@@ -1788,16 +1790,30 @@ def _non_venv_interpreter() -> str | None:
 # `test_tier1_is_strictly_stronger_than_tier2` below.
 
 #: The directory that plays the role of ``orchestrator/src`` — i.e. the PARENT
-#: of the ``orchestrator`` package.  A mutation run substitutes a sandbox for
-#: it (see ``_inject_import_sandbox``), which is why every path below is
-#: expressed relative to this rather than hardcoded.
+#: of the ``orchestrator`` package — for the orchestrator rows.  A mutation run
+#: substitutes a sandbox for a row's ``src_root`` (see
+#: ``_inject_import_sandbox``), which is why every row path is expressed
+#: relative to it rather than hardcoded.
 _SR_PKG_ROOT = _SR_REPO_ROOT / 'orchestrator' / 'src'
 
 #: The one repo-relative ``PYTHONPATH`` entry the hook shells export.  Any row
-#: entry that RESOLVES to the same directory (``_row_env`` compares resolved
+#: entry that RESOLVES to the row's ``src_root`` (``_row_env`` compares resolved
 #: paths, not strings) is rewritten to the sandbox root during a mutation run,
 #: so the row measures the MUTATED copy rather than the real tree.
 _SR_PKG_ROOT_ENTRY = 'orchestrator/src'
+
+#: The directory that plays the role of ``shared/src`` for the
+#: ``shared.session`` rows, and its spelled ``PYTHONPATH`` entry.
+_SHARED_SRC_ROOT = _SR_REPO_ROOT / 'shared' / 'src'
+_SHARED_SRC_ENTRY = 'shared/src'
+
+#: Every module of the ``shared.session`` package, one IMPORT row and two
+#: mutation pairs each.  Explicit rather than globbed, so an absent package
+#: yields failing rows rather than none;
+#: ``test_every_session_package_module_is_registered`` keeps it complete.
+_SESSION_PACKAGE_MODULES = (
+    'decisions', 'fleet_files', 'identity', 'leases', 'liveness', 'reaper', 'records', 'windows',
+)
 
 
 class _EntrypointShape(StrEnum):
@@ -1817,11 +1833,15 @@ class _EntrypointShape(StrEnum):
 
 @dataclasses.dataclass(frozen=True)
 class _BareShellEntrypoint:
-    """One production invocation of an orchestrator module without a venv.
+    """One production invocation of an orchestrator or ``shared.session`` module without a venv.
 
     Attributes:
         name: human label, used verbatim as the pytest parametrization id.
-        path: absolute path of the entrypoint, under ``_SR_PKG_ROOT``.
+        path: absolute path of the entrypoint, under ``src_root``.
+        src_root: the directory that plays the ``PYTHONPATH`` root for
+            ``path``: ``_SR_PKG_ROOT`` for an orchestrator module,
+            ``_SHARED_SRC_ROOT`` for a ``shared.session`` one.  A mutation run
+            substitutes a sandbox for it.
         pythonpath: repo-relative ``PYTHONPATH`` entries.  ``()`` means the key
             is ABSENT from the env — NOT set to ``''``.  CPython reads an empty
             entry as "the current directory", which would silently put the
@@ -1846,6 +1866,7 @@ class _BareShellEntrypoint:
 
     name: str
     path: Path
+    src_root: Path
     pythonpath: tuple[str, ...]
     shape: _EntrypointShape
     argv: tuple[str, ...]
@@ -1857,6 +1878,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='session_registry.py (tier-2: import with PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'session_registry.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(_SR_PKG_ROOT_ENTRY,),
         shape=_EntrypointShape.IMPORT,
         argv=(),
@@ -1874,6 +1896,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='session_registry.py (tier-1: bare shell, NO PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'session_registry.py',
+        src_root=_SR_PKG_ROOT,
         # THE POINT OF THIS ROW: running a script by absolute path puts only
         # the script's OWN directory on sys.path. Nothing else is reachable
         # from the env — not `shared`, not `orchestrator.<sibling>` — so the
@@ -1895,42 +1918,9 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
         ),
     ),
     _BareShellEntrypoint(
-        name='fleet_files.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'fleet_files.py',
-        # An import-only module: running it by path executes its module scope
-        # and exits 0, which is exactly what a bad module-scope import breaks.
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_registry.py (and decision_registry.py) import this module at '
-            'module scope as a bare sibling when skills/spawn/spawn-claude.sh, the '
-            'watcher SKILL.md verb lines and scripts/sitting/payloads.py run '
-            'session_registry.py by absolute path with no venv, no install and no '
-            'PYTHONPATH. A non-stdlib import here breaks every one of those verbs.'
-        ),
-    ),
-    _BareShellEntrypoint(
-        name='decision_registry.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'decision_registry.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'decision_cli.py imports this module at module scope as a bare sibling, '
-            'and session_registry.py imports decision_cli the same way, when '
-            'skills/spawn/spawn-claude.sh, the watcher SKILL.md verb lines '
-            '(write-decision, reap-decisions, close-decision, file-and-close-decision, '
-            'reopen-decision, migrate-decision-projects) and scripts/sitting/payloads.py run '
-            'session_registry.py by absolute path with no venv, no install and no '
-            'PYTHONPATH. A non-stdlib import here breaks every decision verb.'
-        ),
-    ),
-    _BareShellEntrypoint(
         name='decision_cli.py (tier-1: bare shell, NO PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'decision_cli.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(),
         shape=_EntrypointShape.SCRIPT,
         argv=(),
@@ -1947,91 +1937,9 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
         ),
     ),
     _BareShellEntrypoint(
-        name='session_identity.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'session_identity.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_registry.py imports this module at module scope as a bare '
-            'sibling when skills/spawn/spawn-claude.sh and the SKILL.md verb lines '
-            'run session_registry.py by absolute path with no venv, no install and '
-            'no PYTHONPATH. A non-stdlib import here breaks every registry verb, '
-            'the lease verbs that resolve the session identity included.'
-        ),
-    ),
-    _BareShellEntrypoint(
-        name='session_records.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'session_records.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_registry.py imports this module at module scope as a bare '
-            'sibling when skills/spawn/spawn-claude.sh and the SKILL.md verb lines '
-            'run session_registry.py by absolute path with no venv, no install and '
-            'no PYTHONPATH; tests/scripts/review_all_program_fixture.py::'
-            'load_session_records loads it by path under a foreign module name; and '
-            'session_hooks, spawn_t3_lane, the cockpit and the scripts import '
-            'orchestrator.session_records. A non-stdlib import here breaks every '
-            'registry verb, and with it every record write a spawn makes.'
-        ),
-    ),
-    _BareShellEntrypoint(
-        name='session_leases.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'session_leases.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_registry.py imports this module at module scope as a bare '
-            'sibling and runs the lease verbs (lease-claim, lease-heartbeat, '
-            'lease-release, lease-show, lease-reap) through it when the watcher '
-            'SKILL.md verb lines run session_registry.py by absolute path with no '
-            'venv, no install and no PYTHONPATH. A non-stdlib import here breaks '
-            'every registry verb, and with it every watcher rotation.'
-        ),
-    ),
-    _BareShellEntrypoint(
-        name='session_windows.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'session_windows.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_reaper.py imports this module at module scope as a bare '
-            'sibling when skills/spawn/spawn-claude.sh and the SKILL.md verb lines '
-            'run session_registry.py by absolute path with no venv, no install and '
-            'no PYTHONPATH, so a non-stdlib import here breaks the reap verb and '
-            'every verb that loads the reaper; and session_hooks.py imports '
-            'orchestrator.session_windows for the SessionStart display, so it also '
-            'breaks every hook.'
-        ),
-    ),
-    _BareShellEntrypoint(
-        name='session_reaper.py (tier-1: bare shell, NO PYTHONPATH)',
-        path=_SR_PKG_ROOT / 'orchestrator' / 'session_reaper.py',
-        pythonpath=(),
-        shape=_EntrypointShape.SCRIPT,
-        argv=(),
-        probe='from orchestrator import stop_instruction',
-        callers=(
-            'session_registry.py imports this module at module scope as a bare '
-            'sibling and runs the reap verb, and the detached reap every launching '
-            'starts, through it when skills/spawn/spawn-claude.sh and the SKILL.md '
-            'verb lines run session_registry.py by absolute path with no venv, no '
-            'install and no PYTHONPATH. A non-stdlib import here breaks every '
-            'registry verb, and with it every spawn; spawn_t3_lane imports '
-            'orchestrator.session_reaper for its thread sweeps too.'
-        ),
-    ),
-    _BareShellEntrypoint(
         name='session_hooks.py (tier-2: bare shell + PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'session_hooks.py',
+        src_root=_SR_PKG_ROOT,
         # A THIRD distinct shape: script-by-absolute-path WITH PYTHONPATH. Not
         # reducible to either row above — the tier-1 row has no PYTHONPATH, and
         # the tier-2 IMPORT row does not put the script's own directory on
@@ -2051,6 +1959,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='session_ownership_probes.py (tier-2: import with PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'session_ownership_probes.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(_SR_PKG_ROOT_ENTRY,),
         shape=_EntrypointShape.IMPORT,
         argv=(),
@@ -2066,6 +1975,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='spawn_t3_lane.py (tier-2: bare shell + PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'spawn_t3_lane.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(_SR_PKG_ROOT_ENTRY,),
         shape=_EntrypointShape.SCRIPT,
         argv=('--help',),
@@ -2080,6 +1990,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='t3_mcp_client.py (tier-2: import with PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 't3_mcp_client.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(_SR_PKG_ROOT_ENTRY,),
         shape=_EntrypointShape.IMPORT,
         argv=(),
@@ -2095,6 +2006,7 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
     _BareShellEntrypoint(
         name='session_self_exit.py (tier-2: import with PYTHONPATH)',
         path=_SR_PKG_ROOT / 'orchestrator' / 'session_self_exit.py',
+        src_root=_SR_PKG_ROOT,
         pythonpath=(_SR_PKG_ROOT_ENTRY,),
         shape=_EntrypointShape.IMPORT,
         argv=(),
@@ -2107,7 +2019,31 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
             'session_hooks.py unimportable, which silently disables every hook.'
         ),
     ),
+    # One IMPORT row per ``shared.session`` module: its production context is
+    # ``import shared.session.<module>`` with only ``shared/src`` reachable, under
+    # the bare interpreter.  Nothing runs these modules by path.
+    *(
+        _BareShellEntrypoint(
+            name=f'shared.session.{module} (import with PYTHONPATH=shared/src)',
+            path=_SHARED_SRC_ROOT / 'shared' / 'session' / f'{module}.py',
+            src_root=_SHARED_SRC_ROOT,
+            pythonpath=(_SHARED_SRC_ENTRY,),
+            shape=_EntrypointShape.IMPORT,
+            argv=(),
+            probe='from orchestrator import stop_instruction',
+            callers=(
+                'session_registry.py and decision_cli.py import it through their '
+                'shared/src bootstrap when skills/spawn/spawn-claude.sh and the SKILL.md '
+                'verb lines run them by absolute path with no venv, no install and no '
+                'PYTHONPATH; the cockpit, scripts/sitting, scripts/legibility and the '
+                f'hooks import it as shared.session.{module}. A non-stdlib or orchestrator '
+                'import here breaks every registry verb and every one of those readers.'
+            ),
+        )
+        for module in _SESSION_PACKAGE_MODULES
+    ),
 )
+
 
 #: Mutation matrix: ``(entrypoint filename, import injected at module scope)``.
 #: Each pair MUST be rejected by at least one registry row covering that
@@ -2153,22 +2089,14 @@ _MUST_BE_REJECTED: tuple[tuple[str, str], ...] = (
     # session_registry import, whose bootstrap is what makes `shared` reachable.
     ('t3_mcp_client.py', 'from shared import safe_io'),
     ('t3_mcp_client.py', 'import pydantic'),
-    ('fleet_files.py', 'import pydantic'),
-    ('fleet_files.py', 'from orchestrator import stop_instruction'),
-    ('decision_registry.py', 'import pydantic'),
-    ('decision_registry.py', 'from orchestrator import stop_instruction'),
     ('decision_cli.py', 'import pydantic'),
     ('decision_cli.py', 'from orchestrator import stop_instruction'),
-    ('session_identity.py', 'import pydantic'),
-    ('session_identity.py', 'from orchestrator import stop_instruction'),
-    ('session_records.py', 'import pydantic'),
-    ('session_records.py', 'from orchestrator import stop_instruction'),
-    ('session_leases.py', 'import pydantic'),
-    ('session_leases.py', 'from orchestrator import stop_instruction'),
-    ('session_windows.py', 'import pydantic'),
-    ('session_windows.py', 'from orchestrator import stop_instruction'),
-    ('session_reaper.py', 'import pydantic'),
-    ('session_reaper.py', 'from orchestrator import stop_instruction'),
+    # Every shared.session module: no third-party and no orchestrator import.
+    *(
+        (f'{module}.py', payload)
+        for module in _SESSION_PACKAGE_MODULES
+        for payload in ('import pydantic', 'from orchestrator import stop_instruction')
+    ),
 )
 
 
@@ -2194,9 +2122,9 @@ def _registry_row(filename: str, shape: _EntrypointShape) -> _BareShellEntrypoin
 
 
 def _row_env(row: _BareShellEntrypoint, *, pkg_root: Path) -> dict[str, str]:
-    """Build ``row``'s scrubbed env, with ``pkg_root`` standing in for src.
+    """Build ``row``'s scrubbed env, with ``pkg_root`` standing in for ``row.src_root``.
 
-    ``pkg_root`` is the real ``orchestrator/src`` for a positive run and a
+    ``pkg_root`` is the real ``row.src_root`` for a positive run and a
     mutation sandbox for a rejection run.
     """
     env = {
@@ -2220,7 +2148,7 @@ def _row_env(row: _BareShellEntrypoint, *, pkg_root: Path) -> dict[str, str]:
     if not row.pythonpath:
         return env
 
-    real_pkg_root = _SR_PKG_ROOT.resolve()
+    real_pkg_root = row.src_root.resolve()
     is_mutation_run = pkg_root.resolve() != real_pkg_root
     entries: list[str] = []
     for entry in row.pythonpath:
@@ -2229,8 +2157,8 @@ def _row_env(row: _BareShellEntrypoint, *, pkg_root: Path) -> dict[str, str]:
             # THE substitution that makes a mutation run measure the sandbox.
             entries.append(str(pkg_root))
             continue
-        # Resolve-and-compare rather than string-equality against
-        # ``_SR_PKG_ROOT_ENTRY``: a row spelled 'orchestrator/src/',
+        # Resolve-and-compare rather than string-equality against the row's
+        # spelled entry: a row spelled 'orchestrator/src/',
         # './orchestrator/src', or carrying a second entry that also reaches the
         # package, would otherwise miss the substitution and point a MUTATION run
         # at the real, UNMUTATED tree.  That row would then always exit 0 and
@@ -2240,8 +2168,8 @@ def _row_env(row: _BareShellEntrypoint, *, pkg_root: Path) -> dict[str, str]:
             f'{row.name}: PYTHONPATH entry {entry!r} resolves inside the real '
             f'{real_pkg_root} but was not substituted for the mutation sandbox '
             f'{pkg_root}, so this run would import the UNMUTATED module and the '
-            f'mutation test would measure nothing. Spell it exactly '
-            f'{_SR_PKG_ROOT_ENTRY!r} so it is substituted.'
+            f'mutation test would measure nothing. Spell it as the entry that '
+            f'resolves to {real_pkg_root} so it is substituted.'
         )
         entries.append(str(resolved))
     env['PYTHONPATH'] = os.pathsep.join(entries)
@@ -2251,11 +2179,11 @@ def _row_env(row: _BareShellEntrypoint, *, pkg_root: Path) -> dict[str, str]:
 def _run_row(
     row: _BareShellEntrypoint, *, pkg_root: Path, tmp_path: Path
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``row``'s production invocation shape against ``pkg_root``."""
+    """Run ``row``'s production invocation shape, with ``pkg_root`` standing in for ``row.src_root``."""
     interpreter = _non_venv_interpreter()
     assert interpreter is not None, 'callers skip when no non-venv interpreter exists'
 
-    target = pkg_root / row.path.relative_to(_SR_PKG_ROOT)
+    target = pkg_root / row.path.relative_to(row.src_root)
     if row.shape is _EntrypointShape.SCRIPT:
         argv = [interpreter, str(target), *row.argv]
     else:
@@ -2295,8 +2223,8 @@ class _BareShellProbes:
       discriminating when this is True; if the interpreter reaches the package
       anyway, the row would accept a violating module too and its green is
       unearned.
-    - ``control_run(row, entrypoint)`` — does ``row`` run CLEAN against a
-      sandbox with NOTHING injected?
+    - ``control_run(row)`` — does ``row`` run CLEAN against a sandbox of its
+      own entrypoint with NOTHING injected?
 
     Memoised because the mutation matrix asks the same questions repeatedly:
     unmemoised, every (matrix entry x covering row) pair spawns its own
@@ -2311,7 +2239,7 @@ class _BareShellProbes:
         self._cwd = cwd
         self._rejects: dict[tuple[str, str], bool] = {}
         self._control_sandboxes: dict[str, Path] = {}
-        self._control_runs: dict[tuple[str, str], subprocess.CompletedProcess[str]] = {}
+        self._control_runs: dict[str, subprocess.CompletedProcess[str]] = {}
 
     def rejects(self, row: _BareShellEntrypoint, statement: str) -> bool:
         """True when ``statement`` FAILS as a bare import under ``row``'s env."""
@@ -2323,7 +2251,7 @@ class _BareShellProbes:
             )
             probe = subprocess.run(
                 [interpreter, '-c', statement],
-                env=_row_env(row, pkg_root=_SR_PKG_ROOT),
+                env=_row_env(row, pkg_root=row.src_root),
                 cwd=self._cwd,
                 capture_output=True,
                 text=True,
@@ -2332,10 +2260,8 @@ class _BareShellProbes:
             self._rejects[key] = probe.returncode != 0
         return self._rejects[key]
 
-    def control_run(
-        self, row: _BareShellEntrypoint, entrypoint: str
-    ) -> subprocess.CompletedProcess[str]:
-        """Run ``row`` against a sandbox of ``entrypoint`` with NOTHING injected.
+    def control_run(self, row: _BareShellEntrypoint) -> subprocess.CompletedProcess[str]:
+        """Run ``row`` against a sandbox of its entrypoint with NOTHING injected.
 
         The control for every rejection.  It proves the symlink farm and the
         source rewrite still produce a RUNNABLE module, so a non-zero exit on a
@@ -2345,18 +2271,15 @@ class _BareShellProbes:
         non-zero and every mutation test PASS while measuring nothing, which is
         the same silent-pass mode this registry exists to close.
         """
-        if entrypoint not in self._control_sandboxes:
+        if row.name not in self._control_sandboxes:
             # Empty payload: same code path, same symlink farm, same rewrite —
             # only the injected line differs from a mutation run.
-            self._control_sandboxes[entrypoint] = _inject_import_sandbox(
-                self._cwd, entrypoint, ''
+            self._control_sandboxes[row.name] = _inject_import_sandbox(self._cwd, row, '')
+        if row.name not in self._control_runs:
+            self._control_runs[row.name] = _run_row(
+                row, pkg_root=self._control_sandboxes[row.name], tmp_path=self._cwd
             )
-        key = (row.name, entrypoint)
-        if key not in self._control_runs:
-            self._control_runs[key] = _run_row(
-                row, pkg_root=self._control_sandboxes[entrypoint], tmp_path=self._cwd
-            )
-        return self._control_runs[key]
+        return self._control_runs[row.name]
 
 
 @pytest.fixture(scope='session')
@@ -2402,17 +2325,13 @@ def _first_bare_importable_sibling(probes: _BareShellProbes) -> str | None:
 
 
 #: The line a payload is injected after, per entrypoint; any other entrypoint
-#: uses ``from __future__ import annotations``.  session_registry's,
-#: session_records', session_leases', session_reaper's, decision_registry's and
-#: decision_cli's payloads go after their last shared import, so each is judged
-#: with the module's own shared/src bootstrap already applied: that is the
-#: environment a later module-scope import in that file really runs in.
+#: uses ``from __future__ import annotations``.  session_registry's and
+#: decision_cli's payloads go after a shared import, so the module's own
+#: shared/src bootstrap has already run when each is judged: that is the
+#: environment a later module-scope import in that file really runs in.  The
+#: shared.session modules carry no bootstrap, so the default anchor serves.
 _INJECTION_ANCHORS: dict[str, str] = {
-    'session_registry.py': 'from shared.session_liveness import ',
-    'session_records.py': 'from shared.process_identity import ',
-    'session_leases.py': 'from shared.proc_liveness import ',
-    'session_reaper.py': 'from shared.session_liveness import ',
-    'decision_registry.py': 'from shared.project_id import ',
+    'session_registry.py': 'from shared.project_layout import ',
     'decision_cli.py': 'from shared.project_id import ',
 }
 _DEFAULT_INJECTION_ANCHOR = 'from __future__ import annotations'
@@ -2430,42 +2349,48 @@ def _inject_after_anchor(source: str, entrypoint_filename: str, payload: str) ->
     return ''.join([*lines[:insert_at], f'{payload}\n', *lines[insert_at:]])
 
 
-def _inject_import_sandbox(tmp_path: Path, entrypoint_filename: str, payload: str) -> Path:
-    """Mirror the checkout layout, with ``payload`` injected into one file.
+def _inject_import_sandbox(tmp_path: Path, row: _BareShellEntrypoint, payload: str) -> Path:
+    """Mirror the checkout layout, with ``payload`` injected into ``row``'s entrypoint.
 
-    Returns the directory that stands in for ``orchestrator/src``.
+    Returns the directory that stands in for ``row.src_root``.
 
-    The sandbox is laid out like a checkout: the package sits at
-    ``<sandbox>/orchestrator/src/orchestrator`` and ``<sandbox>/shared/src``
+    The sandbox is laid out like a checkout: ``row.src_root`` sits at the same
+    repo-relative place under it (``<sandbox>/orchestrator/src`` or
+    ``<sandbox>/shared/src``).  For an orchestrator row ``<sandbox>/shared/src``
     links the real ``shared/src``, so a mutated session_registry.py resolves its
     ``__file__``-relative shared bootstrap exactly as the real file does.
 
-    Every entry of the real package is mirrored as a SYMLINK (``__pycache__``
-    excepted) and only the mutated entrypoint is a real file.  Faithfulness and
-    cost: in production a ``SCRIPT`` row's own directory holds all ~90 sibling
-    modules, so a lone-file temp copy would be over-strict and could manufacture
-    false rejections; a full ``cp -r`` would copy 11M per mutation.  The symlink
-    farm is both faithful and one inode.
+    Each directory level from ``row.src_root`` down to the entrypoint's own
+    directory is a real directory whose entries are SYMLINKS to the real ones
+    (``__pycache__`` excepted), and only the mutated entrypoint is a real file.
+    Faithfulness and cost: in production a ``SCRIPT`` row's own directory holds
+    all ~90 sibling modules, so a lone-file temp copy would be over-strict and
+    could manufacture false rejections; a full ``cp -r`` would copy 11M per
+    mutation.  The symlink farm is both faithful and one inode.
     """
-    slug = re.sub(r'\W+', '-', f'{entrypoint_filename}-{payload}').strip('-')
+    slug = re.sub(r'\W+', '-', f'{row.name}-{payload}').strip('-')
     sandbox = tmp_path / f'sandbox-{slug}'
-    pkg_root = sandbox / 'orchestrator' / 'src'
-    pkg = pkg_root / 'orchestrator'
-    pkg.mkdir(parents=True)
-    (sandbox / 'shared').mkdir()
-    (sandbox / 'shared' / 'src').symlink_to(_SR_REPO_ROOT / 'shared' / 'src')
+    pkg_root = sandbox / row.src_root.relative_to(_SR_REPO_ROOT)
 
-    real_pkg = _SR_PKG_ROOT / 'orchestrator'
-    for entry in real_pkg.iterdir():
-        if entry.name == '__pycache__':
-            continue
-        (pkg / entry.name).symlink_to(entry)
+    real_dir = row.src_root
+    mirror = pkg_root
+    for part in ('', *row.path.parent.relative_to(row.src_root).parts):
+        real_dir, mirror = real_dir / part, mirror / part
+        mirror.mkdir(parents=True)
+        descend = row.path.relative_to(real_dir).parts[0]
+        for entry in real_dir.iterdir():
+            if entry.name == '__pycache__' or (entry.name == descend and entry.is_dir()):
+                continue
+            (mirror / entry.name).symlink_to(entry)
 
-    source = (real_pkg / entrypoint_filename).read_text()
-    (pkg / entrypoint_filename).unlink()
-    (pkg / entrypoint_filename).write_text(
-        _inject_after_anchor(source, entrypoint_filename, payload)
-    )
+    shared_src = sandbox / _SHARED_SRC_ROOT.relative_to(_SR_REPO_ROOT)
+    if not shared_src.exists():
+        shared_src.parent.mkdir(parents=True, exist_ok=True)
+        shared_src.symlink_to(_SHARED_SRC_ROOT)
+
+    entrypoint = mirror / row.path.name
+    entrypoint.unlink()
+    entrypoint.write_text(_inject_after_anchor(row.path.read_text(), row.path.name, payload))
     return pkg_root
 
 
@@ -2491,6 +2416,11 @@ class TestStdlibOnlySelfContainment:
       import ``orchestrator.session_registry``.  Intra-orchestrator siblings are
       reachable here; third-party is still not, and ``shared`` only through the
       same bootstrap.
+    - **the shared.session package — import with PYTHONPATH=shared/src.**  The
+      fleet session library session_registry and decision_cli reach through
+      their bootstrap, and the cockpit and scripts import directly.  Nothing
+      runs it by path, so each module has one IMPORT row: only ``shared`` is
+      reachable, and neither third-party nor ``orchestrator`` may be imported.
 
     Tier-1 is STRICTLY STRONGER, so the rows are not interchangeable and neither
     may be deleted as a duplicate of the other — pinned by
@@ -2516,11 +2446,10 @@ class TestStdlibOnlySelfContainment:
     DO NOT WIDEN THIS INTO A REPO-WIDE RULE.  "stdlib-only" names at least three
     different contracts in this repo, and only the first is what these rows pin:
 
-    (a) bare-shell executability — ``session_registry``, ``fleet_files``,
-        ``decision_registry``, ``decision_cli``, ``session_identity``,
-        ``session_records``, ``session_leases``, ``session_windows``,
-        ``session_reaper``, ``session_hooks``, ``session_ownership_probes``,
-        ``session_self_exit``;
+    (a) bare-shell executability — ``session_registry``, ``decision_cli``,
+        ``session_hooks``, ``session_ownership_probes``, ``session_self_exit``,
+        ``spawn_t3_lane``, ``t3_mcp_client``, and every ``shared.session.*``
+        module (``_SESSION_PACKAGE_MODULES``);
     (b) layering / cycle avoidance — ``routing``, ``stop_instruction``,
         ``fm_retry``, ``fused_memory/config``/``schema``,
         where importing an intra-package sibling is perfectly fine;
@@ -2556,7 +2485,7 @@ class TestStdlibOnlySelfContainment:
         if _non_venv_interpreter() is None:
             pytest.skip('no non-venv interpreter available on this host')
 
-        result = _run_row(row, pkg_root=_SR_PKG_ROOT, tmp_path=tmp_path)
+        result = _run_row(row, pkg_root=row.src_root, tmp_path=tmp_path)
 
         assert result.returncode == 0, (
             f'{row.name} must run with no venv/install. Its callers:\n'
@@ -2738,35 +2667,80 @@ class TestStdlibOnlySelfContainment:
         # A live holder's lease survives the sweep.
         assert (fleet / 'leases' / 'watcher-df.lease').is_file()
 
-    def test_the_extracted_modules_import_only_downward(self):
-        """Each module extracted from session_registry imports only below it, never session_registry.
+    def test_every_session_package_module_is_registered(self):
+        """Every module of shared/src/shared/session has its row and mutation pairs.
 
-        fleet_files <- decision_registry <- decision_cli; session_identity and
-        session_windows are leaves; fleet_files, session_identity <-
-        session_records; fleet_files, session_identity, session_records <-
-        session_leases; and fleet_files, session_records, session_windows <-
-        session_reaper.
-
-        Under tier-1 session_registry is ``__main__``, so a module below it
-        that imported it back would silently load a second copy rather than
-        fail. Read off every import statement, function-local ones included,
-        in each of the relative, ``orchestrator.``-qualified and bare spellings.
+        The rows and pairs are generated from ``_SESSION_PACKAGE_MODULES``, so
+        a module added to the package without being named there would run
+        under no row at all.
         """
-        package = _SR_PKG_ROOT / 'orchestrator'
+        package = _SHARED_SRC_ROOT / 'shared' / 'session'
 
-        def is_sibling(name: str) -> bool:
-            return (package / f'{name}.py').is_file() or (package / name / '__init__.py').is_file()
+        # A one-directory listing, not a tree sweep: nothing here is parsed.
+        listed = {path.stem for path in package.iterdir() if path.suffix == '.py'}
+        assert listed - {'__init__'} == set(_SESSION_PACKAGE_MODULES)
 
-        def sibling_imports(module: str) -> set[str]:
+    def test_the_extracted_modules_import_only_downward(self):
+        """Each shared.session module imports only the package modules below it, and never orchestrator.
+
+        fleet_files, identity, windows and liveness are leaves; fleet_files <-
+        decisions; fleet_files, identity <- records; fleet_files, identity,
+        records <- leases; and fleet_files, liveness, records, windows <-
+        reaper.  On the orchestrator side decision_cli imports no orchestrator
+        sibling: under tier-1 session_registry is ``__main__``, so a module
+        below it that imported it back would silently load a second copy
+        rather than fail.
+
+        Read off every import statement, function-local ones included, in the
+        ``shared.session.``-qualified, ``from shared.session import`` and
+        relative spellings (and, for decision_cli, the relative,
+        ``orchestrator.``-qualified and bare ones).
+        """
+        session_package = _SHARED_SRC_ROOT / 'shared' / 'session'
+        orchestrator_package = _SR_PKG_ROOT / 'orchestrator'
+
+        def session_imports(module: str) -> tuple[set[str], set[str]]:
+            """The package modules ``module`` imports, and any orchestrator import it makes."""
             found: set[str] = set()
-            for node in ast.walk(ast.parse((package / f'{module}.py').read_text(encoding='utf-8'))):
+            orchestrator: set[str] = set()
+            tree = ast.parse((session_package / f'{module}.py').read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    head = (node.module or '').split('.') if node.module else []
+                    names = [alias.name for alias in node.names]
+                    if node.level == 1:
+                        found.update(head[:1] or names)
+                    elif node.level == 2 and head[:1] == ['session']:
+                        found.update(head[1:2] or names)
+                    elif node.level == 0 and head[:2] == ['shared', 'session']:
+                        found.update(head[2:3] or names)
+                    elif node.level == 0 and head[:1] == ['orchestrator']:
+                        orchestrator.add(node.module or '')
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        head = alias.name.split('.')
+                        if head[:2] == ['shared', 'session'] and len(head) > 2:
+                            found.add(head[2])
+                        elif head[0] == 'orchestrator':
+                            orchestrator.add(alias.name)
+            return found, orchestrator
+
+        def orchestrator_sibling_imports(module: str) -> set[str]:
+            def is_sibling(name: str) -> bool:
+                return (orchestrator_package / f'{name}.py').is_file() or (
+                    orchestrator_package / name / '__init__.py'
+                ).is_file()
+
+            found: set[str] = set()
+            tree = ast.parse((orchestrator_package / f'{module}.py').read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     head = (node.module or '').split('.')
                     if node.level == 1:
                         found.update([head[0]] if node.module else [alias.name for alias in node.names])
                     elif head[0] == 'orchestrator':
                         found.update([head[1]] if len(head) > 1 else [alias.name for alias in node.names])
-                    elif is_sibling(head[0]):
+                    elif node.level == 0 and is_sibling(head[0]):
                         found.add(head[0])
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
@@ -2779,30 +2753,32 @@ class TestStdlibOnlySelfContainment:
 
         expected = {
             'fleet_files': set(),
-            'decision_registry': {'fleet_files'},
-            'decision_cli': {'decision_registry'},
-            'session_identity': set(),
-            'session_records': {'fleet_files', 'session_identity'},
-            'session_leases': {'fleet_files', 'session_identity', 'session_records'},
-            'session_windows': set(),
-            'session_reaper': {'fleet_files', 'session_records', 'session_windows'},
+            'decisions': {'fleet_files'},
+            'identity': set(),
+            'windows': set(),
+            'liveness': set(),
+            'records': {'fleet_files', 'identity'},
+            'leases': {'fleet_files', 'identity', 'records'},
+            'reaper': {'fleet_files', 'liveness', 'records', 'windows'},
         }
+        assert set(expected) == set(_SESSION_PACKAGE_MODULES)
+        measured = {module: session_imports(module) for module in expected}
 
-        assert {module: sibling_imports(module) for module in expected} == expected
+        assert {module: found for module, (found, _orch) in measured.items()} == expected
+        assert {module: orch for module, (_found, orch) in measured.items() if orch} == {}
+        assert orchestrator_sibling_imports('decision_cli') == set()
 
-    @pytest.mark.parametrize(
-        'extracted', ['session_identity', 'session_leases', 'session_reaper', 'session_records', 'session_windows']
-    )
+    @pytest.mark.parametrize('extracted', ['identity', 'leases', 'reaper', 'records', 'windows'])
     def test_no_extracted_name_is_re_exported_from_session_registry(self, extracted):
         """A name moved out of session_registry no longer resolves through it.
 
-        session_registry imports each extracted module AS A MODULE, so a
+        session_registry imports each shared.session module AS A MODULE, so a
         consumer left pointing at ``session_registry.<moved name>`` fails
         loudly instead of reaching the moved object through a silent shim.
         Compared by identity, so session_registry's own same-named ``logger``
         is not a leak.
         """
-        module = importlib.import_module(f'orchestrator.{extracted}')
+        module = importlib.import_module(f'shared.session.{extracted}')
         tree = ast.parse(Path(module.__file__ or '').read_text(encoding='utf-8'))
         bound: set[str] = set()
         for node in tree.body:
@@ -2817,48 +2793,21 @@ class TestStdlibOnlySelfContainment:
         assert bound
         assert sorted(name for name in bound if getattr(sr, name, absent) is getattr(module, name)) == []
 
-    @pytest.mark.parametrize(
-        ('filename', 'siblings', 'module_siblings'),
-        [
-            pytest.param(
-                'session_registry.py',
-                (
-                    'decision_cli', 'decision_registry', 'fleet_files', 'session_identity',
-                    'session_leases', 'session_reaper', 'session_records', 'session_windows',
-                ),
-                (
-                    'decision_cli', 'session_identity', 'session_leases', 'session_reaper', 'session_records',
-                    'session_windows',
-                ),
-                id='session_registry',
-            ),
-            pytest.param(
-                'session_records.py',
-                ('fleet_files', 'session_identity'),
-                ('session_identity',),
-                id='session_records',
-            ),
-        ],
-    )
-    def test_loads_by_path_under_a_foreign_dotless_module_name(
-        self, monkeypatch, filename, siblings, module_siblings
-    ):
-        """The third load mode: by path, under a module name outside the package.
+    def test_loads_by_path_under_a_foreign_dotless_module_name(self, monkeypatch):
+        """The third load mode: session_registry.py by path, under a module name outside the package.
 
-        tests/scripts/review_all_program_fixture.py::load_session_records loads
-        this checkout's session_records.py with ``spec_from_file_location``
-        under a dotless name, without putting its directory on ``sys.path``, so
-        that a suite takes the record schema from this checkout rather than from
-        whichever ``orchestrator`` the venv resolves; session_registry.py must
-        load the same way. There ``__package__`` is ``''``, so no relative
-        sibling import resolves. The siblings must come from the file's own
-        directory too, and that directory must not be left on the importer's
-        ``sys.path``.
+        Beside the script run and the package import, session_registry.py must
+        load with ``spec_from_file_location`` under a dotless name. There
+        ``__package__`` is ``''``, so no relative sibling import resolves. Its
+        one bare orchestrator sibling, decision_cli, must come from the file's
+        own directory, that directory must not be left on the importer's
+        ``sys.path``, and the shared.session modules must be the ones the
+        package import binds.
         """
         name = 'sr_foreign_dotless_load_probe'
-        path = _SR_PKG_ROOT / 'orchestrator' / filename
+        path = _SR_PKG_ROOT / 'orchestrator' / 'session_registry.py'
         assert str(path.parent) not in sys.path
-        assert not any(sibling in sys.modules for sibling in siblings)
+        assert 'decision_cli' not in sys.modules
         spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
@@ -2870,16 +2819,11 @@ class TestStdlibOnlySelfContainment:
 
             assert module.__package__ == ''
             assert sys.path == path_before
-            assert {sibling: Path(sys.modules[sibling].__file__ or '') for sibling in siblings} == {
-                sibling: path.parent / f'{sibling}.py' for sibling in siblings
-            }
-            assert {sibling: getattr(module, sibling) for sibling in module_siblings} == {
-                sibling: sys.modules[sibling] for sibling in module_siblings
-            }
-            assert module.fleet_root is sys.modules['fleet_files'].fleet_root
+            assert Path(sys.modules['decision_cli'].__file__ or '') == path.parent / 'decision_cli.py'
+            assert module.decision_cli is sys.modules['decision_cli']
+            assert module.fleet_root is sys.modules['shared.session.fleet_files'].fleet_root
         finally:
-            for sibling in siblings:
-                sys.modules.pop(sibling, None)
+            sys.modules.pop('decision_cli', None)
 
     def test_tier1_is_strictly_stronger_than_tier2(self, tmp_path, bare_shell_probes):
         """The two session_registry rows encode DIFFERENT contracts, not one twice.
@@ -2912,11 +2856,11 @@ class TestStdlibOnlySelfContainment:
             f'what Python consumers do). Present: {sorted(rows)}'
         )
 
-        sandbox = _inject_import_sandbox(
-            tmp_path, 'session_registry.py', f'from orchestrator import {sibling}'
+        payload = f'from orchestrator import {sibling}'
+        tier2, tier1 = (
+            _run_row(row, pkg_root=_inject_import_sandbox(tmp_path, row, payload), tmp_path=tmp_path)
+            for row in (rows[_EntrypointShape.IMPORT], rows[_EntrypointShape.SCRIPT])
         )
-        tier2 = _run_row(rows[_EntrypointShape.IMPORT], pkg_root=sandbox, tmp_path=tmp_path)
-        tier1 = _run_row(rows[_EntrypointShape.SCRIPT], pkg_root=sandbox, tmp_path=tmp_path)
 
         both_encode_different_contracts = (
             'The two session_registry rows are NOT duplicates and neither may be '
@@ -2990,7 +2934,7 @@ class TestStdlibOnlySelfContainment:
         # must run clean, or a non-zero exit on the mutated copy says nothing
         # about the payload.
         for row in discriminating:
-            control = bare_shell_probes.control_run(row, entrypoint)
+            control = bare_shell_probes.control_run(row)
             assert control.returncode == 0, (
                 f'the UNMUTATED sandbox of {entrypoint} already fails under '
                 f'{row.name} (rc={control.returncode}), so any rejection below would '
@@ -3000,9 +2944,8 @@ class TestStdlibOnlySelfContainment:
                 f'stderr:\n{control.stderr}'
             )
 
-        sandbox = _inject_import_sandbox(tmp_path, entrypoint, payload)
         outcomes = [
-            (row, _run_row(row, pkg_root=sandbox, tmp_path=tmp_path))
+            (row, _run_row(row, pkg_root=_inject_import_sandbox(tmp_path, row, payload), tmp_path=tmp_path))
             for row in discriminating
         ]
 

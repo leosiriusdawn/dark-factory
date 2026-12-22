@@ -19,9 +19,9 @@ import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 
-from orchestrator.decision_registry import DecisionRecord
-from orchestrator.session_records import SessionRecord
 from shared.project_id import fold_project_token
+from shared.session.decisions import DecisionRecord
+from shared.session.records import SessionRecord
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical

@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 
 import pytest
+from shared.session import records as session_records
 
-from orchestrator import session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium

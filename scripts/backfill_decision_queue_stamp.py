@@ -60,17 +60,8 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-# --- self-locating import bootstrap -----------------------------------------
-# scripts/ is not on sys.path when run standalone; bind `orchestrator` to the
-# SAME checkout as this script via a __file__-relative path, never a hardcoded
-# absolute. An editable install puts the MAIN checkout's orchestrator/src on
-# sys.path for a bare `python3`, so without this a copy running from a worktree
-# would silently use the main checkout's decision_registry (tasks 2881/2882).
-# Idempotent — a no-op under pytest, where conftest already inserted scripts/.
-if (_ORCH_SRC := str(Path(__file__).resolve().parent.parent / 'orchestrator' / 'src')) not in sys.path:
-    sys.path.insert(0, _ORCH_SRC)
-
-from orchestrator import decision_registry as dr
+import _checkout as _checkout
+from shared.session import decisions as dr
 
 # The measured provenance discriminator (see resolve_queue_for_decision).
 _WATCHER_SESSION_PREFIX = 'watcher-'

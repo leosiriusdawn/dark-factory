@@ -22,22 +22,28 @@ every test below fails at import.
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _scripts_loader import load_script
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
+from shared.task_metadata import RoutingDecisionMirror
 
-from orchestrator.agents.prompt_digest import digest_for_role
+from orchestrator.agents.prompt_digest import digest_for_role, digest_for_role_or_none
 from orchestrator.agents.roles import STEWARD
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, RoutingDecision
 from orchestrator.routing_dispatch import (
     ceiling_spend_by_model,
+    plan_shape_fields,
     resolve_and_record_route,
     route_inputs_for,
+    routing_decision_event_data,
 )
 from orchestrator.workflow_types import WorkflowState
 
@@ -74,7 +80,6 @@ def _fake_decision(*, model: str = 'haiku') -> RoutingDecision:
         max_turns=17,
         source_layer='config',
         rule_id=None,
-        rejected=(),
     )
 
 
@@ -549,6 +554,114 @@ class TestCeilingSpendQuery:
         assert 'config:model-ceiling-unevaluated' in decision.rejected
         (entry,) = _routing_entries(rec)
         assert 'config:model-ceiling-unevaluated' in entry['data']['rejected']
+        assert entry['data']['rejections'] == [
+            {'layer': 'config', 'reason': 'model-ceiling-unevaluated', 'model': 'sonnet'},
+        ]
+
+
+_CEILING = RouteRejection(RejectionLayer.CONFIG, RejectionReason.CEILING_EXHAUSTED, 'sonnet')
+_OVERRIDE = RouteRejection(
+    RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, 'claude-fable-5',
+)
+
+
+def _mirror(rejected: list[str]) -> RoutingDecisionMirror:
+    return RoutingDecisionMirror(
+        role='steward', model='opus', effort='high', budget_usd=5.0, max_turns=100,
+        source_layer='role_default', rule_id=None, rejected=rejected, routing_tier=0,
+        decided_at='2026-12-21T00:00:00+00:00', **plan_shape_fields(None),
+    )
+
+
+class TestRoutingDecisionEventData:
+    """The one routing_decision payload builder both emitters call: the mirror's
+    fields plus the event-only rejections and digests (S25 λ D7), refusing a
+    mirror whose rendered rejections disagree with the values (C4)."""
+
+    def test_the_payload_is_the_mirror_plus_the_event_only_fields(self) -> None:
+        rejections = (_CEILING, _OVERRIDE)
+        mirror = _mirror([r.render() for r in rejections])
+
+        data = routing_decision_event_data(
+            mirror, rejections, inputs_digest='abc123', system_prompt=_SYSTEM_PROMPT,
+        )
+
+        assert data == {
+            **mirror.model_dump(),
+            'rejections': [r.to_dict() for r in rejections],
+            'inputs_digest': 'abc123',
+            'prompt_digest': digest_for_role_or_none('steward', _SYSTEM_PROMPT),
+        }
+
+    @pytest.mark.parametrize(
+        'rejected',
+        [
+            pytest.param(['config:model-ceiling-exhausted'], id='count'),
+            pytest.param(
+                ['metadata_override:model-not-in-allowlist', 'config:model-ceiling-exhausted'],
+                id='order',
+            ),
+        ],
+    )
+    def test_a_mirror_that_disagrees_with_the_values_is_refused(
+        self, rejected: list[str],
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            routing_decision_event_data(
+                _mirror(rejected), (_CEILING, _OVERRIDE),
+                inputs_digest='abc123', system_prompt=_SYSTEM_PROMPT,
+            )
+
+        message = str(refused.value)
+        assert repr(rejected) in message
+        assert repr([_CEILING.render(), _OVERRIDE.render()]) in message
+
+
+@pytest.mark.asyncio
+class TestStructuredRejectionEndToEnd:
+    """B8 (plans/review-all-s25-scripts-instruments-prd.md): a real config-layer
+    ceiling rejection travels resolver -> event row -> audit, and the audit
+    attributes it to the model the resolver refused."""
+
+    async def test_a_ceiling_rejection_is_attributed_to_the_refused_model(
+        self, tmp_path: Path,
+    ) -> None:
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(return_value=60.0)
+        db = tmp_path / 'runs.db'
+        store = EventStore(db, 'run-b8')
+        since = datetime.now(UTC) - timedelta(minutes=1)
+
+        decision = await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=_mk_cfg(ceilings={'sonnet': 50.0}),
+            task_id='6766',
+            task_metadata={},
+            event_store=store,
+            cost_store=cost_store,
+        )
+
+        assert decision.model == 'opus'
+        (row,) = store.fetch_events_by_type(EventType.routing_decision)
+        assert row['data']['rejections'] == [
+            {'layer': 'config', 'reason': 'model-ceiling-exhausted', 'model': 'sonnet'},
+        ]
+        assert row['data']['rejected'] == ['config:model-ceiling-exhausted']
+
+        audit = load_script('audit_model_admission.py', '_audit_model_admission_b8')
+        conn = audit.connect_ro(db)
+        try:
+            refused = audit.scan_routing_decisions(conn, model='sonnet', since=since)
+            served = audit.scan_routing_decisions(conn, model='opus', since=since)
+        finally:
+            conn.close()
+        (rejection,) = refused.rejections
+        assert rejection.rejections[0].model == 'sonnet'
+        assert rejection.legacy is False
+        assert refused.legacy_rows == 0
+        assert served.rejections == ()
 
 
 @pytest.mark.asyncio

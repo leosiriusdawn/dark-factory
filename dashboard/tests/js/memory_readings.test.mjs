@@ -203,6 +203,43 @@ test('queueHint: a parked backlog explains the climbing oldest age', () => {
   assert.equal(queueHint(writeQueue(memoryData(queueStats('fresh', served)))), '111 parked · 86400s oldest');
 });
 
+test('queueHint: a failover reading names the path that failed before the answering one', () => {
+  const served = counts({ oldest_pending_age_seconds: 12, failed_paths: ['http://localhost:9000'] });
+  assert.equal(
+    queueHint(writeQueue(memoryData(queueStats('fresh', served)))),
+    '12s oldest · failed path: http://localhost:9000',
+  );
+});
+
+test('queueHint: several failed paths are joined', () => {
+  const served = counts({
+    oldest_pending_age_seconds: 12,
+    failed_paths: ['http://localhost:9000', 'http://localhost:9001'],
+  });
+  assert.equal(
+    queueHint(writeQueue(memoryData(queueStats('fresh', served)))),
+    '12s oldest · failed path: http://localhost:9000, http://localhost:9001',
+  );
+});
+
+test('queueHint: no failed path, or a value predating failed_paths, reads as before', () => {
+  const hint = c => queueHint(writeQueue(memoryData(queueStats('fresh', counts(c)))));
+  assert.equal(hint({ oldest_pending_age_seconds: 12, failed_paths: [] }), '12s oldest');
+  assert.equal(hint({ failed_paths: [] }), 'idle');
+  assert.equal(hint({ parked: 111, oldest_pending_age_seconds: 86400, failed_paths: [] }), '111 parked · 86400s oldest');
+  assert.equal(hint({ oldest_pending_age_seconds: 12 }), '12s oldest');
+  assert.equal(queueHint(writeQueue(memoryData(queueStats('unknown')))), null);
+});
+
+test('queueHealth: a failed path does not colour the queue; the reading is a whole measurement', () => {
+  const health = c => queueHealth(writeQueue(memoryData(queueStats('fresh', counts(c)))));
+  assert.deepEqual(health({ failed_paths: ['http://localhost:9000'] }), health({}));
+  assert.deepEqual(
+    health({ pending: 6, failed_paths: ['http://localhost:9000'] }),
+    health({ pending: 6 }),
+  );
+});
+
 test('queueHealth: an unmeasured queue is amber, never green-ok and never red', () => {
   assert.deepEqual(queueHealth(writeQueue(memoryData(queueStats('unknown')))), { ok: true, warn: true });
 });

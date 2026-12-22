@@ -20,9 +20,7 @@ const { datumView } = window.DF_DATUM;
 // deferring to a TypeError inside a render or silently degrading into charts
 // that draw nothing. Matches the DF_GRAPH_LAYOUT / DF_RUNTIME_FMT precedent.
 // index.html loads that classic script before this file; test_index_html.py
-// pins both the load order and that it is actually served — and the shared
-// `?v=` cache-buster is bumped whenever this destructure reaches for a name a
-// cached copy of spark_path.js would not have.
+// pins both the load order and that it is actually served.
 const {
   sparkPaths: sparkSmoothPaths,
   stepPaths: sparkStepPaths,
@@ -529,8 +527,7 @@ function HBarChart({ rows, valueKey = 'total', labelKey = 'label', segments, for
   // `plottableMax(values, 1)`, always finite and >= 1, so barFractions'
   // degenerate-max path is unreachable from here and `fraction === null` is
   // precisely `!isPlottable(r[valueKey])`. That is why the decision needs no
-  // `isPlottable` — a name the DF_SPARK_PATH destructure above does not bind,
-  // and binding it would force an index.html cache-buster bump.
+  // `isPlottable` — a name the DF_SPARK_PATH destructure above does not bind.
   //
   // Closes over `formatVal` rather than taking it as an argument: it is in
   // lexical scope at both call sites, and one formatter per component is part

@@ -20,12 +20,12 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.queue import EscalationQueue
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.resume_record import ResumeRecord, ResumeRow
 from orchestrator.resume_row_faults import RESUME_ROW_FAULT_SENTINEL, RESUME_ROW_FAULT_STREAK_LIMIT

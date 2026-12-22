@@ -17,17 +17,18 @@ _DISMISS_ACTIONS convention in ``escalation.server`` and
 
 Layer direction: ``escalation`` is the lower fleet-wide package and must NOT
 module-level import ``orchestrator`` (the existing orchestrator imports in
-``escalation.server`` are deliberately lazy/in-function, optional). So the
-canonical watcher identity string below is DUPLICATED — not imported — from
-``orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']``,
-and pinned in lockstep by a cross-layer TEST import in
-``tests/test_authority.py``. If either string changes, update both sides
-together.
+``escalation.server`` are deliberately lazy/in-function, optional). A string
+both layers need and that only the orchestrator defines is therefore
+duplicated here and pinned by a cross-layer TEST import in
+``tests/test_authority.py``. The supervised watcher's identity is not one of
+them: it lives in ``escalation/src/escalation/models.py::WATCHER_AUTO_IDENTITY``,
+which the orchestrator imports, and :func:`watcher_connection_headers` builds
+the headers the harness sends from it and the watcher's ceiling below.
 
 Task 2630 adds a second, narrower policy on top of the above: an
 above-ceiling ``close_only`` carve-out for the auto-watcher at L2 (see
 :func:`l2_auto_close_class` below). The ceiling above remains the PRIMARY
-gate — ``escalation.server.resolve_issue`` only consults the carve-out when
+gate — ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults the carve-out when
 the ceiling would otherwise deny the call (``rec.level not in effective``),
 so a non-``close_only`` action, a non-watcher identity, or a level other
 than 2 never reaches it. The carve-out enforces STRUCTURAL evidence
@@ -91,14 +92,14 @@ from types import MappingProxyType
 
 from escalation.action_effects import ACTION_EFFECTS
 from escalation.categories import EscalationCategory, require_registered_category
-from escalation.models import Escalation
+from escalation.models import (
+    IDENTITY_HEADER,
+    LEVELS_HEADER,
+    WATCHER_AUTO_IDENTITY,
+    Escalation,
+)
 from escalation.store_identity import QueueKind
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
-
-# Must equal orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity'].
-# Duplicated (not imported) to preserve the escalation -> orchestrator layer
-# direction; pinned in lockstep by tests/test_authority.py.
-_WATCHER_AUTO_IDENTITY = 'orchestrator-escalation-watcher-auto'
 
 # The escalation executor rotation (PRD plans/decision-stream-prd.md §3
 # decision 3): levels {0,1,2}, every act class-gated by executor_refusal below.
@@ -110,16 +111,26 @@ COORDINATOR_IDENTITY = 'interactive:coordinator'
 
 # Identity -> the set of escalation levels that identity may resolve/park.
 # A present X-Escalation-Levels header may only NARROW within this ceiling,
-# never widen it (see escalation.server resolve_issue). Identities absent
+# never widen it (see escalation/src/escalation/ladder_gates.py::capability_ceiling). Identities absent
 # from this mapping fall back to the 2041 header-opt-in behaviour.
 ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
-    _WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
+    WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
+
+def watcher_connection_headers() -> Mapping[str, str]:
+    """The supervised escalation watcher's connection headers, derived from its ceiling."""
+    return MappingProxyType({
+        LEVELS_HEADER: ','.join(
+            str(level) for level in sorted(ROLE_LEVEL_ALLOWLIST[WATCHER_AUTO_IDENTITY])
+        ),
+        IDENTITY_HEADER: WATCHER_AUTO_IDENTITY,
+    })
+
 # The identified automated seats. The policies below that refuse them are
 # denylists and fail open, so a new rotation identity must join this set.
-AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+AUTOMATED_SEATS: frozenset[str] = frozenset({WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
 
 # Identities refused when they assert ruled_by_human=True: no automated seat is
 # a human (plans/instruments-honesty-prd.md decision 9).
@@ -172,7 +183,7 @@ def halt_close_blockers(identity: str | None, records: Iterable[Escalation]) -> 
 # decision 3 gives it full levels, denied only on a fresh executor claim;
 # refusing it promote_to_l2 would be a second, unstated denial.
 PROMOTE_ALLOWED: frozenset[str] = frozenset({
-    _WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY, COORDINATOR_IDENTITY,
+    WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY, COORDINATOR_IDENTITY,
 })
 
 # MEMBER agent_roles (not caller identities — disjoint from PROMOTE_ALLOWED)
@@ -756,8 +767,8 @@ def l2_auto_close_class(
     """Return the allowlisted auto-close class name matched by this call, or ``None``.
 
     Re-gates on ``identity``/``level``/``action`` even though
-    ``escalation.server.resolve_issue`` only consults this function inside
-    its existing ceiling-forbidden branch: a header-less human connection
+    ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults this
+    function when the ceiling would deny: a header-less human connection
     (``identity is None``) or any identity/level/action combination outside
     the narrow watcher/L2/close_only triple returns ``None`` immediately, so
     such callers are unaffected byte-for-byte by this carve-out.
@@ -771,9 +782,9 @@ def l2_auto_close_class(
 
     Returns the matched row's ``policy_class`` (for the caller's audit trail /
     rotation-digest line) or ``None`` when no class matches — the caller
-    (``resolve_issue``) treats ``None`` as "stay forbidden".
+    (``ladder_gates.py::capability_ceiling``) treats ``None`` as "stay forbidden".
     """
-    if identity != _WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
+    if identity != WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
         return None
     if category in L2_AUTO_CLOSE_DENY_CATEGORIES or agent_role in L2_AUTO_CLOSE_DENY_ROLES:
         return None

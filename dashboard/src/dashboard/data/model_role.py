@@ -10,7 +10,7 @@ different DB drivers, so the query is written twice rather than shared — see
 plan.json's design_decisions for task 2534.
 
 It reads every invocation ledger the cost view hands it
-(``dashboard/src/dashboard/project_dbs.py::_cost_sources``): each project's
+(``dashboard/src/dashboard/project_dbs.py::cost_sources``): each project's
 runs.db, plus the curator's CostStore ledger. That ledger has no
 task_results or events table, so it contributes invocation-only cells: zero
 outcomes and no turn-cap saturation.

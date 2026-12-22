@@ -441,6 +441,43 @@ class TrialEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class EvaluatedCursor:
+    """Where a page of :meth:`TriageStore.evaluated_trials` ended: the last row's settle order key."""
+
+    settled_at: datetime
+    write_key: str
+    lifetime: int
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluatedTrial:
+    """One settled trial of an epoch for the audit: its evidence, and its frozen pair while the text is kept.
+
+    ``evidence.verdict`` is ``None`` while the evaluation is pending; ``pair``
+    is ``None`` once retention purged, or an erasure dropped, the pair text,
+    and ``pair_erased`` says which.
+    """
+
+    evidence: TrialEvidence
+    pair: TrialPair | None
+    #: An erasure dropped this trial's pair text, at offer, at settle or after; never set for a purge.
+    pair_erased: bool = False
+
+    def __post_init__(self) -> None:
+        if self.pair_erased and self.pair is not None:
+            raise ValueError(
+                f'trial {self.evidence.record.key} has pair_erased set, so it carries no pair text',
+            )
+
+    @property
+    def cursor(self) -> EvaluatedCursor:
+        record = self.evidence.record
+        if record.settled_at is None:
+            raise ValueError('an evaluated trial is always settled')
+        return EvaluatedCursor(record.settled_at, record.key.write_key, record.key.lifetime)
+
+
+@dataclass(frozen=True, slots=True)
 class OfferResult:
     outcome: OfferOutcome
     trial: TrialRecord | None

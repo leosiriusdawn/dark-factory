@@ -90,9 +90,9 @@ from shared.memory_eval_metrics import render_report as render_series_report
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+from fused_memory.memory_metadata import child_parent_id
 from fused_memory.models.enums import MEM0_PRIMARY, MemoryCategory
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import child_parent_id
 from fused_memory.server.near_duplicate_guard import (
     cosine_of,
     find_near_duplicate_memory,

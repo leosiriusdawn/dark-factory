@@ -363,8 +363,10 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    - *a live edge in order:* wait for it to land. With every edge in order the task is **sealed**, and others may
      be built on it. The first time, it emits `early_start_waiting` naming the attempts it waits on.
    The wait holds the slot and the files. Its owners are the live attempts it waits on, named in the runtime state.
-   After `early_start.merge_entry_alert_secs` one escalation names them; it stays open while the wait lasts and is
-   closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers in a row, one escalation.
+   After `early_start.merge_entry_alert_secs` one escalation names them (at once for a main-health fix waiting on
+   a request in a halted merge lane: task 14732, `docs/main-health-fix-run-slot-reserve.md` §6); it stays open
+   while the wait lasts and is closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers
+   in a row, one escalation.
    Neither is a gating escalation.
 3. **When no edge is live or unknown:** commit any uncommitted work; replay the task's own commits onto main
    (always: the base is a commit made for the purpose and is never on main). A conflict leaves the replay paused
@@ -374,6 +376,40 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    starts at main and that no replay is in progress, and only then drops the ledger record. If the agent cannot
    resolve the conflict, or the check fails, the replay is aborted and the task is blocked with an escalation that
    names the conflict.
+
+   **A branch that merged main** (ruling: Leo, 2026-12-20, esc-14423-5; task 14699). The replay above stays the rule
+   for a branch that has not merged main. A branch that has merged main above its base carries main's commits, and
+   its resolutions of them, above the base, so a replay would linearise main's commits and lose those resolutions.
+   Such a branch is instead moved onto main by carrying its resolved tree: one new commit whose tree is the tip's
+   tree and whose only parent is M, the main it merged, so the base never lands. It is carried only when all of these
+   hold, each checked with git
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`):
+   - The branch and main have exactly one merge base, M, and M is not below the base.
+   - The main the base was built on is on M. Every edge tip the base borrowed is on M, or its task landed rebased
+     (task 14988). For a rebased edge, its task's recorded landing commit (the merge_finalized row's merge_sha,
+     carried by the edge's answer from `orchestrator/src/orchestrator/queued_work_settle.py::answer_edges`) is on M, and
+     `git cherry M <tip>` lists at least one commit and no '+'. An empty list refuses, because git cherry skips
+     merges.
+   - Apart from the commits of such rebased edge tips, the base's own build commits are its only commits not on M.
+   - Every other commit of the branch that is not on M lies on the task's own first-parent line, from its tip down
+     to the base.
+   - Every edge answered "landed as built on" in this round.
+   - The worktree has no uncommitted tracked change and no git operation in progress, and HEAD is on the branch.
+
+   Whether the branch merged main is read first, from its record, its branch ref and main alone, before any worktree
+   condition. A branch that never merged main is replayed as above whatever its worktree, so the replay's own reason
+   names any refusal. When that first read fails, the task is blocked with a reason saying its own work could not be
+   read, not that it merged main. The read fails on a record that is absent or unreadable, a recorded base that is
+   not below the tip and is no carried tip, or a failed git read
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+
+   Otherwise, for a branch found to have merged main, the task is blocked, with an escalation naming the condition
+   that failed; it does not fall back to the replay. The carry (`orchestrator/src/orchestrator/own_work_replay.py::carry_resolved_tree_onto_main`) first keeps
+   the original tip under `refs/dark-factory/settle-carried/<branch>/<tip>`. It moves the branch, and then drops the
+   record, each by compare-and-swap with a read-back, and it puts the branch back if either fails. A carry interrupted
+   after the branch moved is completed at the next settle: the carried commit names the kept tip, so the settle only
+   drops the record. Step 4's rule is unchanged. The tree is byte-identical to the one verified and reviewed, so the
+   review stays valid.
 4. **Verify once more, unless** every edge landed as built on, none was cut, and no conflict was resolved. No
    second review.
 5. **A red verify** (here, or after a re-stack in step 2). The task does not submit. Its workflow goes back from
@@ -757,6 +793,10 @@ task picture, the narrowed tier condition.
    on it. Suggested: no in this plan (the escalation of 5.6 names it); gate 2 reports how often it happened.
 5. Whether the remote verify hosts and the verify-result cache need anything for a branch whose base is not on
    main. Suggested: check in T5's harness test; the base commit is an ordinary commit in the object store.
+6. The re-stacks still replay `<recorded base>..HEAD` for a branch that merged main: the settle's re-stack in step 2
+   of 5.6 (`orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle._restack`) and the later start's
+   trial. For such a branch that range also holds main's commits, so the re-stack loses the merge resolutions and
+   conflicts. Section 5.6 step 3's carry covers only the move onto main. Follow-up: task 14702.
 
 ## 15. What changed from the first draft (critic, 2026-12-03)
 

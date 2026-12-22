@@ -2,9 +2,11 @@
 
 S20 η (task 9846): the slot classifies each attempt once (B6), every attempt
 writes its own invocations row linked by one ``invocation_id``, with
-``returned`` set only on the attempt whose result the caller got (B9), and an
-exact cap whose token resolves to no account is returned after one dispatch
-with ``capped_reason='account'`` (D4).
+``returned`` set only on the attempt whose result the caller got (B9). An
+exact cap whose token resolves to no account, and a cap on an ungated call,
+are waited out and re-dispatched like any other cap, the capped attempt's row
+recording ``capped_reason='account'``: Leo's rule (2026-12-20) that an
+invocation never ends on a cap supersedes S20 D4 and C7's ungated clause.
 """
 
 from __future__ import annotations
@@ -34,15 +36,15 @@ def _forged_lease() -> AccountLease:
     return AccountLease(name='gone', token='fake-token-gone', generation=0)
 
 
-async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
-    """D4: an exact cap the gate cannot attribute is returned, not waited out.
+async def test_an_unattributed_cap_is_waited_out_and_redispatched():
+    """An exact cap the gate cannot attribute is waited out, not returned.
 
-    Rewritten for S20 η.  The old shape drove the zero-cost instant-exit
-    heuristic net (deleted by D3) with an empty-output failure on a stale
-    lease.  The subject now is an EXACT cap whose token resolves to no
-    account: UNATTRIBUTED_CAP, row 10, returned after one dispatch with no
-    sleep, the row recording the account cap, and the attempt's cost added to
-    the session tally like every other verdict's.
+    Leo's rule (2026-12-20) supersedes S20 D4: the token resolves to no
+    account (UNATTRIBUTED_CAP), so no account state changes; the loop cools
+    down a pool cycle, as for a capped account, and re-dispatches through a
+    fresh lease that can fail over. The capped attempt's row records
+    the account cap and is not the returned one; both rows share one
+    invocation_id, and both attempts' cost reaches the session tally.
     """
     gate = make_gate(['a', 'b'])
     cost_store = make_mock_cost_store()
@@ -50,7 +52,6 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
         AgentResult(success=False, output=_CAP_TEXT, session_id='sess-2', cost_usd=0.25, turns=1),
         AgentResult(success=True, output='done', cost_usd=1.23),
     )
-    build_prompt = AsyncMock(return_value='rebuilt')
     try:
         with (
             patch.object(gate, 'before_invoke', AsyncMock(return_value=_forged_lease())),
@@ -63,22 +64,21 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
                 cost_store=cost_store,
                 prompt='real task',
                 resume_session_id='sess-crashed',
-                build_prompt=build_prompt,
             )
-        assert len(cli.calls) == 1
+        assert len(cli.calls) == 2
         assert cli.calls[0]['resume_session_id'] == 'sess-crashed'
-        assert (result.success, result.resume_fallbacks, result.retry_aborted) == (False, 0, False)
-        build_prompt.assert_not_awaited()
-        sleep.assert_not_awaited()
+        assert result.success is True
+        sleep.assert_awaited_once()
 
-        assert gate.cumulative_cost == pytest.approx(0.25)
+        assert gate.cumulative_cost == pytest.approx(1.48)
         assert {a.name: a.phase for a in gate._accounts} == {
             'a': AccountPhase.AVAILABLE, 'b': AccountPhase.AVAILABLE,
         }
-        cost_store.save_invocation.assert_awaited_once()
-        row = cost_store.save_invocation.await_args.kwargs
-        assert (row['capped'], row['capped_reason']) == (True, 'account')
-        assert (row['attempt'], row['returned']) == (1, True)
+        first, second = (c.kwargs for c in cost_store.save_invocation.await_args_list)
+        assert (first['capped'], first['capped_reason']) == (True, 'account')
+        assert (first['attempt'], first['returned']) == (1, False)
+        assert (second['attempt'], second['returned']) == (2, True)
+        assert first['invocation_id'] == second['invocation_id']
     finally:
         await gate.shutdown()
 
@@ -304,7 +304,8 @@ async def test_b6b_ungated_rejected_resume_retries_fresh():
     assert result.resume_fallback_session_ids == ('sess-crashed',)
 
 
-async def test_b6b_an_ungated_cap_is_returned_with_an_account_row():
+async def test_b6b_an_ungated_cap_is_waited_out_with_an_account_row():
+    """Ungated, a cap is waited out and re-dispatched (Leo's rule 2026-12-20, superseding C7)."""
     cost_store = make_mock_cost_store()
     cli = scripted_invoke(
         AgentResult(success=False, output=_CAP_TEXT, cost_usd=0.2, turns=1),
@@ -315,9 +316,11 @@ async def test_b6b_an_ungated_cap_is_returned_with_an_account_row():
             None, 'b6b-cap', invoke_fn=cli, prompt='the task', cost_store=cost_store,
         )
 
-    assert result.success is False
-    assert len(cli.calls) == 1
-    sleep.assert_not_awaited()
-    row = cost_store.save_invocation.await_args.kwargs
-    assert (row['capped'], row['capped_reason'], row['returned']) == (True, 'account', True)
-    assert row['attempt'] == 1
+    assert result.success is True
+    assert len(cli.calls) == 2
+    sleep.assert_awaited_once()
+    first, second = (c.kwargs for c in cost_store.save_invocation.await_args_list)
+    assert (first['capped'], first['capped_reason']) == (True, 'account')
+    assert (first['attempt'], first['returned']) == (1, False)
+    assert (second['attempt'], second['returned']) == (2, True)
+    assert first['invocation_id'] == second['invocation_id']

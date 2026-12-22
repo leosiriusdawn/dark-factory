@@ -127,10 +127,12 @@ class AgentRole:
     def strict_mcp_scope(self) -> bool:
         """Whether this role's whole MCP surface is its declared families.
 
-        True when it declares a family, none is 'orchestrator', and it has no
-        mcp__ grant outside its declared families.
+        The role's whole MCP surface is its declared families, which may be
+        none: True when no declared family is 'orchestrator' and it has no
+        mcp__ grant outside its declared families. A role with no family and
+        no mcp__ grant is therefore strictly scoped to zero servers.
         """
-        if not self.mcp_families or 'orchestrator' in self.mcp_families:
+        if 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
 
@@ -2346,6 +2348,9 @@ _DEEP_REVIEW_TOOLS = [
     # any curator failures as a follow-up ticket_failure escalation.
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__update_task',
+    # Amend-before-file: the reviewer looks a finding's suggestion_hash up
+    # before every submit_task (review_checkpoint.py::ReviewCheckpoint._build_prompt).
+    'mcp__fused-memory__find_tasks_by_metadata',
 ]
 
 DEEP_REVIEWER = AgentRole(

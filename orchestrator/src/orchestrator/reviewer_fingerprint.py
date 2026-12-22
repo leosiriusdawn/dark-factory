@@ -8,6 +8,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.routing import _config_key
 
@@ -27,7 +28,9 @@ def reviewer_config_fingerprint(
     role, its configured model, effort and turn cap (read at the ``_config_key``
     collapsed key ``resolve_route``'s config layer reads), its role-default model,
     its prompt harness version, and the task's ``metadata.model_overrides`` pin
-    (keyed by the full role name, as the resolver's override layer is).
+    (keyed by the full role name, as the resolver's override layer is). While the
+    blocker severity check is on, its identity (role default model and per-task
+    pin) is part of the digest too.
 
     Excludes per-dispatch inputs: dispatch count, routing tier, plan shape,
     spend / ceilings, and ``routing.rules`` outputs (rules match on those inputs,
@@ -55,6 +58,8 @@ def reviewer_config_fingerprint(
                 _configured(config.effort, key),
                 _configured(config.max_turns, key),
             ])
+        if config.review_blocker_severity_check:
+            roster.append(_severity_checker_entry(overrides))
         payload = json.dumps(sorted(roster), sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
     except Exception as exc:
@@ -64,6 +69,21 @@ def reviewer_config_fingerprint(
             task_id, exc,
         )
         return None
+
+
+def _severity_checker_entry(overrides: Mapping[str, Any]) -> list[str | None]:
+    # The None slots keep the reviewer entries' shape: the checker has no
+    # ModelsConfig, effort or max_turns seat and no prompt harness version.
+    override = overrides.get(BLOCKER_SEVERITY_CHECKER.name)
+    return [
+        BLOCKER_SEVERITY_CHECKER.name,
+        None,
+        str(BLOCKER_SEVERITY_CHECKER.default_model),
+        None if override is None else str(override),
+        None,
+        None,
+        None,
+    ]
 
 
 def _configured(role_config: object, key: str) -> str | None:

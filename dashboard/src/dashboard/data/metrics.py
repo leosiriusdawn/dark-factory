@@ -29,24 +29,24 @@ from dashboard.data.cap_history import (
     compute_overlap_ms,
     read_cap_intervals,
 )
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import (
+    FANOUT_FAILURE_EXCEPTIONS,
     PreformattedFanoutError,
     describe_exc,
     fanout_label,
     first_success,
 )
 from dashboard.data.memory import (
-    enclosing_deadline,
     get_curator_state,
     get_memory_status,
     get_queue_stats,
-    mcp_tool_call,
 )
 from dashboard.data.merge_queue import fetch_live_merge_queues
 from dashboard.data.orchestrator import (
-    _read_project_root_from_config,
-    _resolve_project_root,
     find_running_orchestrators,
+    read_project_root_from_config,
+    resolve_project_root,
 )
 from dashboard.data.reconciliation import get_buffer_stats, get_burst_state, partition_burst_state
 from dashboard.data.retention import apply_retention
@@ -81,21 +81,19 @@ async def fan_out_list_tickets(
       count can ignore this list.
     * ``pending_total`` — sum of the per-root ``count`` fields.
 
-    Roots are queried concurrently via ``asyncio.gather``; within each root the
-    URL list is tried sequentially (first-success wins via ``break``-equivalent
-    early return) so URLs remain a fallback chain without double-counting.
+    Roots are queried concurrently via ``asyncio.gather``; within each root
+    ``mcp_fanout.first_success`` fails over across the URLs, so one answer is
+    counted once. Each URL's attempt is bounded by
+    ``first_success(per_url_timeout=enclosing_deadline(timeout))``.
 
     If any per-root count saturates at *limit* the server may have clipped the
     real depth — a WARNING is logged so it surfaces in operator logs.
 
-    Per-(url, root) failures — network, decode, and timeout alike — are
-    reported ONCE, by ``first_success``, under its transition-only WARNING
-    policy (first failure of a streak at WARNING, repeats at DEBUG). Each is
-    normalized to a ``ValueError`` whose message carries the real cause plus
-    the project root, so that single line is diagnostic. The DEBUG ``exc_info``
-    logs here are the traceback detail behind it, not a second report; only the
-    unexpected-exception branch still logs at WARNING itself, because it fires
-    only on a programming bug.
+    A per-(url, root) failure is a member of
+    ``mcp_fanout.FANOUT_FAILURE_EXCEPTIONS``, reported ONCE by
+    ``first_success`` under its transition-only WARNING policy; a failure
+    raised by the call carries the project root in its message. Any other
+    exception is a bug, contained per root by ``safe_gather_result``.
     """
     # Resolve limit at call time so monkeypatching _LIST_TICKETS_LIMIT in tests
     # takes effect without needing to pass an explicit kwarg.
@@ -105,100 +103,53 @@ async def fan_out_list_tickets(
     labels = config.project_labels
 
     async def _fan_out_one_root(root_str: str) -> tuple[int, list[dict]]:
-        """Query list_tickets for *root_str* across all configured URLs.
-
-        Delegates the per-URL failover to ``mcp_fanout.first_success``: URLs
-        are tried sequentially and the first success wins (avoiding double-
-        counting); on any failure the failing URL's cached MCP session is
-        invalidated and the next URL is tried.  Returns ``(count,
-        tickets_with_project_id)`` or ``(0, [])`` if every URL fails.
-        """
+        """``(count, tickets_with_project_id)`` for *root_str*, or ``(0, [])`` if every URL fails."""
 
         async def _call(url: str) -> tuple[int, list[dict]]:
+            """One URL's ``list_tickets`` answer; a fan-out failure names *root_str*."""
             try:
-                result = await asyncio.wait_for(
-                    mcp_tool_call(
-                        http_client,
-                        url,
-                        'list_tickets',
-                        {'project_root': root_str, 'status': 'pending', 'limit': effective_limit},
-                        # Per-HTTP-request budget: bounds connect/read/write AND
-                        # pool acquisition on the shared client, which otherwise
-                        # ran to mcp_tool_call's 10s default regardless of the
-                        # sampler's own deadline. The enclosing wait_for stays,
-                        # at a larger bound — see memory.py::enclosing_deadline.
-                        timeout=timeout,
-                    ),
-                    timeout=per_url_deadline,
-                )
-                count = result.get('count', 0) or 0
-                if count >= effective_limit:
-                    logger.warning(
-                        'list_tickets returned count=%d at-or-above the requested '
-                        'limit of %d for %s / %s — '
-                        'pending_total may be clipped at the server limit',
-                        count,
-                        effective_limit,
-                        url,
-                        root_str,
-                    )
-                project_id = result.get('project_id', '')
-                root_tickets = [
-                    {**r, 'project_id': project_id} for r in result.get('tickets', [])
-                ]
-                return count, root_tickets
-            # The sentinel ValueErrors below carry the REAL cause in their
-            # message (task 3871): first_success logs one WARNING per failing
-            # URL from that message, so a bare ValueError('http') produced a
-            # content-free "list_tickets failed for <url>: http" line naming no
-            # cause at all. Reporting is left to first_success — logging a
-            # WARNING here too gave one failure two identical-level lines.
-            except TimeoutError:
-                # Plain ValueError, deliberately: this message carries no
-                # pre-rendered type, so first_success's single 'ValueError: '
-                # prefix is correct rather than doubled. The two branches
-                # below DO pre-render, hence PreformattedFanoutError there.
-                raise ValueError(
-                    f'timed out after {per_url_deadline:.1f}s (project_root={root_str})'
-                ) from None
-            except (httpx.HTTPError, ValueError) as exc:
-                # DEBUG (not WARNING) and exc_info: this is the traceback
-                # detail behind first_success's operator-facing line, not a
-                # second report of the same failure.
-                logger.debug(
-                    'list_tickets failed for %s / %s',
+                result = await mcp_tool_call(
+                    http_client,
                     url,
-                    root_str,
-                    exc_info=True,
+                    'list_tickets',
+                    {'project_root': root_str, 'status': 'pending', 'limit': effective_limit},
+                    # Per-HTTP-request budget: bounds connect/read/write AND
+                    # pool acquisition on the shared client. The whole
+                    # attempt is bounded by first_success's per_url_timeout.
+                    timeout=timeout,
                 )
+            except FANOUT_FAILURE_EXCEPTIONS as exc:
                 raise PreformattedFanoutError(
                     f'{describe_exc(exc)} (project_root={root_str})'
-                ) from None
-            except Exception as exc:
-                # Also catches a buggy/older MCP server returning a non-dict
-                # (list/None) for list_tickets: result.get(...) above raises
-                # AttributeError, which must be caught HERE (inside the try)
-                # so it is normalized to ValueError and first_success falls
-                # through to the next URL instead of the whole root aborting.
-                #
-                # This branch KEEPS its WARNING (unlike the two above) because
-                # it only fires on a programming bug, where the traceback is
-                # the point and must not be demoted to DEBUG.
+                ) from exc
+            if not isinstance(result, dict):
+                raise ValueError(
+                    f'list_tickets answered {type(result).__name__}, not an object '
+                    f'(project_root={root_str})'
+                )
+            count = result.get('count', 0) or 0
+            if count >= effective_limit:
                 logger.warning(
-                    'list_tickets unexpected error for %s / %s',
+                    'list_tickets returned count=%d at-or-above the requested '
+                    'limit of %d for %s / %s — '
+                    'pending_total may be clipped at the server limit',
+                    count,
+                    effective_limit,
                     url,
                     root_str,
-                    exc_info=True,
                 )
-                raise PreformattedFanoutError(
-                    f'unexpected {describe_exc(exc)} (project_root={root_str})'
-                ) from None
+            project_id = result.get('project_id', '')
+            root_tickets = [
+                {**r, 'project_id': project_id} for r in result.get('tickets', [])
+            ]
+            return count, root_tickets
 
         return await first_success(
             config.fused_memory_urls,
             _call,
             log_label=fanout_label('list_tickets', root_str, labels),
             offline_result=lambda errs: (0, []),
+            per_url_timeout=per_url_deadline,
         )
 
     raw_results = await asyncio.gather(
@@ -303,9 +254,9 @@ def _sample_orchestrators(config: DashboardConfig) -> list[tuple[str, int]]:
     for proc in procs:
         try:
             if proc.get('prd'):
-                root = _resolve_project_root(proc['prd'], config.project_root)
+                root = resolve_project_root(proc['prd'], config.project_root)
             elif proc.get('config_path'):
-                resolved = _read_project_root_from_config(proc['config_path'])
+                resolved = read_project_root_from_config(proc['config_path'])
                 if resolved is None:
                     continue
                 root = resolved
@@ -594,10 +545,9 @@ async def collect_metrics_snapshot(
             await conn.rollback()
 
     # Write queue (HTTP, separate call; tolerate either source failing).
-    # Same two-layer bound as the memory sampler above, and here the outer
-    # wait_for matters even more: get_queue_stats visits ALL N
-    # fused_memory_urls (it sums across them rather than short-circuiting),
-    # so the per-call budget alone would scale with N.
+    # Same two-layer bound as the memory sampler above: get_queue_stats fails
+    # over across the N fused_memory_urls, so the per-call budget alone would
+    # scale with N.
     try:
         qstats = await asyncio.wait_for(
             get_queue_stats(

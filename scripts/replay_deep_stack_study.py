@@ -39,7 +39,6 @@ import datetime as dt
 import json
 import os
 import resource
-import sqlite3
 import subprocess
 import sys
 import time
@@ -47,6 +46,9 @@ from pathlib import Path
 
 import _checkout as _checkout
 from shared.merge_subject import parse_merge_subject
+from shared.run_events import EventType
+from shared.runs_read.events import events_of_types
+from shared.runs_read.query import Absent, Read, read_runs_db
 
 CLONE_MARKER = '.replay-study-clone'
 STACK_CAP = 6          # max items in a phase-A stack (queue rarely offers more)
@@ -111,20 +113,25 @@ def load_spans(db_path: Path, since_days: int) -> list[tuple[str, dt.datetime, d
     Pairing per queued event — not first-queued -> first-done — because blocked ->
     requeue churn otherwise inflates residency ~10x (median 65 min vs true ~15 min)
     and collapses the whole window into one mega-episode.
+
+    The snapshot is read through shared.runs_read with no time bound: the
+    cutoff is a filter on a span's START, so a task first queued before it
+    and re-queued after it gains no span. A missing or unreadable snapshot
+    raises SystemExit naming it.
     """
-    con = sqlite3.connect(str(db_path))
+    result = read_runs_db(db_path, events_of_types([EventType.merge_queued, EventType.merge_finalized]))
+    if not isinstance(result, Read):
+        reason = 'no such file' if isinstance(result, Absent) else result.reason
+        raise SystemExit(f'cannot read runs.db snapshot {db_path}: {reason}')
     cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=since_days)
     open_q: dict[str, dt.datetime] = {}
     spans: list[tuple[str, dt.datetime, dt.datetime]] = []
-    rows = con.execute(
-        "SELECT event_type, timestamp, task_id FROM events "
-        "WHERE event_type IN ('merge_queued','merge_finalized') ORDER BY id")
-    for etype, ts, task_id in rows:
-        if task_id is None:
+    for row in result.value:
+        if row.task_id is None:
             continue
-        t = dt.datetime.fromisoformat(ts)
-        tid = str(task_id)
-        if etype == 'merge_queued':
+        t = row.timestamp
+        tid = row.task_id
+        if row.event_type is EventType.merge_queued:
             open_q.setdefault(tid, t)
         elif tid in open_q:
             start = open_q.pop(tid)

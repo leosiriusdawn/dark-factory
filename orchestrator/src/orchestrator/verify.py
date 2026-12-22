@@ -116,6 +116,7 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.isolated_rerun_reach import (
     is_root_pytest_run,
     isolation_scope,
@@ -6106,6 +6107,9 @@ class VerifyResult:
     # on; None when the gate failed, did not run (narrow or trivial verdict) or did
     # not report. Plain JSON-native, so the generic codec round-trips it.
     typecheck_gate_passed_tree: str | None = None
+    # Task 7038: a verify host's refusal below its disk floor (host_disk.py); RemoteRunner._dispatch
+    # raises it as RunnerUnavailable('host_disk_pressure'), so it never reaches a caller as a red.
+    host_disk_pressure: HostDiskReading | None = None
     # Task 12427: a merge runner's answer to the schedule's selection (plans/rotating-merge-test-schedule-prd.md
     # §6.4), on the wire; None when the dispatcher sent none (mode off, or a task verify).
     schedule_report: ScheduleReport | None = field(default=None, compare=False)

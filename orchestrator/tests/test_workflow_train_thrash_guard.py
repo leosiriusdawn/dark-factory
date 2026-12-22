@@ -20,9 +20,11 @@ from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from escalation.models import Escalation
 
+from orchestrator.artifacts import IterationEntry
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -64,7 +66,7 @@ def _make(
     *,
     task_id: str = '99',
     metadata: dict | None = None,
-    iteration_log: list[dict] | None = None,
+    iteration_log: list[IterationEntry] | None = None,
     resolved_l0s: list[Escalation] | None = None,
     max_consecutive_infra_resumes: int = 3,
     max_consecutive_merge_thrash: int = 3,
@@ -111,10 +113,10 @@ def _make(
         escalation_queue=queue,  # type: ignore[arg-type]
     )
 
-    # Stub artifacts.read_iteration_log()
+    # Stub artifacts.read_iteration_entries()
     iter_log = list(iteration_log or [])
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=(iter_log, []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=(iter_log, []))
 
     # Stub _mark_blocked
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
@@ -143,7 +145,7 @@ async def test_infra_resume_thrash_skips_train_member():
         metadata={'train': {'id': 'T1', 'order': 1}},
         # resolved L0 with category='infra_issue' — would normally trigger counter
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=work_entries(5),
     )
 
     outcome = await f.wf._check_infra_resume_thrash()
@@ -171,7 +173,7 @@ async def test_infra_resume_thrash_fires_for_non_train():
             },
         },
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged → counter increments
+        iteration_log=work_entries(5),  # unchanged → counter increments
         max_consecutive_infra_resumes=3,
     )
 

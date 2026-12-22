@@ -24,8 +24,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+import _checkout as _checkout
 from _task_db_scan import tasks_db_path
-from orchestrator.session_records import (
+from shared.project_id import fold_project_token
+from shared.session.records import (
     OWNING_OUTCOMES,
     RESULT_FILENAME,
     TERMINAL_STATUSES,
@@ -33,7 +35,6 @@ from orchestrator.session_records import (
     SessionRecord,
     parse_result_outcome,
 )
-from shared.project_id import fold_project_token
 from shared.task_deferral import CarriedByDeferral, InvalidRecord, parse_record
 from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
 from shared.task_statuses import TaskStatus

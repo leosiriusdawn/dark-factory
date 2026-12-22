@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result
+from _eval_refusal import REFUSAL_COST_USD, answered, server_refused_agent_result
 from shared.cli_result import AgentResult
 
 from orchestrator.evals import compare, judge
@@ -41,7 +41,7 @@ _GROUND_TRUTH = GroundTruthIssue(
 
 
 async def _refuse(**_kwargs: Any) -> AgentResult:
-    return refused_agent_result()
+    return server_refused_agent_result()
 
 
 def _refused_panel_cell() -> tuple[PanelRunResult, CorpusDiff]:
@@ -114,7 +114,7 @@ async def _synthesizer(monkeypatch: pytest.MonkeyPatch) -> object:
     async def assessor_answers(**kwargs: Any) -> AgentResult:
         if kwargs['output_schema'] is ASSESSOR_SCHEMA:
             return answered(_A_WINS_ASSESSMENT)
-        return refused_agent_result()
+        return server_refused_agent_result()
 
     report = await _compare(monkeypatch, ['t1'], assessor_answers)
     return report.synthesis
@@ -140,7 +140,7 @@ async def test_every_scoring_site_answers_the_refusal_unmeasured(
 
     assert isinstance(unmeasured, Unmeasured)
     assert unmeasured.stage is stage
-    assert unmeasured.cause is UnmeasuredCause.CAP_HIT
+    assert unmeasured.cause is UnmeasuredCause.SERVER_ERROR
     assert unmeasured.cost_usd == REFUSAL_COST_USD
 
 
@@ -154,7 +154,7 @@ async def test_score_panel_run_carries_the_matchers_refusal(
 
     assert isinstance(score.unmeasured, Unmeasured)
     assert score.unmeasured.stage is MeasurementStage.MATCHER
-    assert score.unmeasured.cause is UnmeasuredCause.CAP_HIT
+    assert score.unmeasured.cause is UnmeasuredCause.SERVER_ERROR
     assert score.matches == []
     assert score.false_positives == []
     assert score.unmatched_gt == []
@@ -261,11 +261,11 @@ async def test_compare_models_counts_the_refusal_and_keeps_every_mean(
 
         return invoke
 
-    refused = await _compare(monkeypatch, ['t1', 't2'], t2_answers(refused_agent_result()))
+    refused = await _compare(monkeypatch, ['t1', 't2'], t2_answers(server_refused_agent_result()))
     tied = await _compare(
         monkeypatch, ['t1', 't2'], t2_answers(answered(_A_WINS_ASSESSMENT | {'winner': 'tie'})),
     )
-    absent = await _compare(monkeypatch, ['t1'], t2_answers(refused_agent_result()))
+    absent = await _compare(monkeypatch, ['t1'], t2_answers(server_refused_agent_result()))
 
     assert refused.unmeasured == 1
     assert (refused.wins_a, refused.wins_b, refused.ties) == (absent.wins_a, absent.wins_b, absent.ties)

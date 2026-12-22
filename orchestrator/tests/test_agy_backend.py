@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -22,14 +23,16 @@ from shared.invocation_outcome import CapHit, classify_invocation
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agy_backend import (
+    AgyBucket,
     AgyQuota,
     AgyRunHome,
+    AgySignin,
     AgySigninMissing,
     agy_agent_result,
     agy_argv,
     agy_run_home,
+    agy_signin,
     agy_signin_present,
-    agy_signin_token_path,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
@@ -38,7 +41,10 @@ from orchestrator.agents.agy_backend import (
     refuse_workspace_mcp,
 )
 
-TOKEN_RELPATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
+# agy 1.6.1's read rule, measured in plans/antigravity-harness-probe-2026-12.md (a2).
+LEGACY_TOKEN_RELPATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
+UNIFIED_TOKEN_RELPATH = Path('.gemini/antigravity-cli/antigravity-oauth-token-unified')
+MARKER_RELPATH = Path('.gemini/antigravity-unified-session')
 TOKEN_BYTES = b'{"token": {"access_token": "ya29.secret", "refresh_token": "1//refresh"}}'
 OPERATOR_HOME = Path('/home/operator')
 
@@ -47,63 +53,123 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+def _lay_out(home: Path, *relpaths: Path) -> None:
+    """Write each relpath under *home*: the marker empty, a token file holding TOKEN_BYTES."""
+    for relpath in relpaths:
+        path = home / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'' if relpath == MARKER_RELPATH else TOKEN_BYTES)
+        path.chmod(0o600)
+
+
+def _provision(home: Path, *, unified: bool) -> AgySignin:
+    """Lay out the sign-in agy reads in *home*: marker and unified token, or the legacy token alone."""
+    if unified:
+        _lay_out(home, MARKER_RELPATH, UNIFIED_TOKEN_RELPATH)
+    else:
+        _lay_out(home, LEGACY_TOKEN_RELPATH)
+    return AgySignin(home=home, unified=unified)
+
+
+@pytest.fixture(params=['legacy', 'unified'])
+def signin(request, tmp_path: Path) -> AgySignin:
+    """Each sign-in layout in turn, for the tests whose subject is the layout."""
+    return _provision(tmp_path / 'provisioned', unified=request.param == 'unified')
+
+
 @pytest.fixture
-def signin_token(tmp_path: Path) -> Path:
-    token = tmp_path / 'provisioned' / TOKEN_RELPATH
-    token.parent.mkdir(parents=True)
-    token.write_bytes(TOKEN_BYTES)
-    token.chmod(0o600)
-    return token
+def unified_signin(tmp_path: Path) -> AgySignin:
+    """One sign-in layout, for the tests whose subject does not depend on which one it is."""
+    return _provision(tmp_path / 'provisioned', unified=True)
 
 
-def _run_home(signin_token: Path | None, *, system_prompt: str = 'SYS PROMPT', mcp_config=None):
+def _run_home(signin: AgySignin | None, *, system_prompt: str = 'SYS PROMPT', mcp_config=None):
     return agy_run_home(
         system_prompt=system_prompt,
         mcp_config=plan_tools_mcp() if mcp_config is None else mcp_config,
-        signin_token=signin_token,
+        signin=signin,
         operator_home=OPERATOR_HOME,
     )
 
 
-class TestAgySigninTokenPath:
+def _files_under(root: Path) -> set[Path]:
+    return {path.relative_to(root) for path in root.rglob('*') if path.is_file()}
 
-    def test_the_override_home_holds_the_token(self):
+
+def _signin(env: dict[str, str]) -> AgySignin:
+    signin = agy_signin(env)
+    assert signin is not None
+    return signin
+
+
+class TestAgySignin:
+
+    def test_the_override_names_the_home(self):
         env = {'ORCH_ANTIGRAVITY_HOME': '/srv/agy', 'HOME': '/home/operator'}
-        assert agy_signin_token_path(env) == Path('/srv/agy') / TOKEN_RELPATH
+        assert _signin(env).home == Path('/srv/agy')
 
     def test_without_the_override_the_operator_config_dir_holds_it(self):
         env = {'XDG_CONFIG_HOME': '/home/operator/.xdg', 'HOME': '/home/operator'}
-        assert agy_signin_token_path(env) == (
-            Path('/home/operator/.xdg/orchestrator/antigravity') / TOKEN_RELPATH
-        )
+        assert _signin(env).home == Path('/home/operator/.xdg/orchestrator/antigravity')
 
     def test_the_operator_config_dir_falls_back_to_home(self):
-        assert agy_signin_token_path({'HOME': '/home/operator'}) == (
-            Path('/home/operator/.config/orchestrator/antigravity') / TOKEN_RELPATH
+        assert _signin({'HOME': '/home/operator'}).home == (
+            Path('/home/operator/.config/orchestrator/antigravity')
         )
 
     @pytest.mark.parametrize('override', ['', '   '])
     def test_a_blank_override_is_unset(self, override):
         env = {'ORCH_ANTIGRAVITY_HOME': override, 'HOME': '/home/operator'}
-        assert agy_signin_token_path(env) == (
-            Path('/home/operator/.config/orchestrator/antigravity') / TOKEN_RELPATH
-        )
+        assert _signin(env).home == Path('/home/operator/.config/orchestrator/antigravity')
+
+    def test_a_home_that_does_not_exist_reads_the_legacy_token(self):
+        signin = _signin({'ORCH_ANTIGRAVITY_HOME': '/srv/agy'})
+        assert signin.unified is False
+        assert signin.token == Path('/srv/agy') / LEGACY_TOKEN_RELPATH
 
     def test_none_when_nothing_names_a_home(self):
-        assert agy_signin_token_path({}) is None
+        assert agy_signin({}) is None
+
+    def test_a_home_holding_the_marker_reads_the_unified_token(self, tmp_path):
+        _lay_out(tmp_path, MARKER_RELPATH)
+        signin = _signin({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)})
+        assert signin.unified is True
+        assert signin.token == tmp_path / UNIFIED_TOKEN_RELPATH
+
+    def test_a_home_without_the_marker_reads_the_legacy_token(self, tmp_path):
+        _lay_out(tmp_path, UNIFIED_TOKEN_RELPATH)
+        signin = _signin({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)})
+        assert signin.unified is False
+        assert signin.token == tmp_path / LEGACY_TOKEN_RELPATH
+
+    def test_the_signin_value_is_frozen(self, tmp_path):
+        signin = _signin({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)})
+        for field in dataclasses.fields(AgySignin):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(signin, field.name, None)
 
 
 class TestAgySigninPresent:
 
-    def test_a_provisioned_file_is_present(self, signin_token):
-        home = signin_token.parents[len(TOKEN_RELPATH.parts) - 1]
-        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(home)}) is True
+    @pytest.mark.parametrize(('relpaths', 'present'), [
+        pytest.param((MARKER_RELPATH, UNIFIED_TOKEN_RELPATH), True, id='marker-and-unified'),
+        pytest.param((LEGACY_TOKEN_RELPATH,), True, id='legacy-without-marker'),
+        pytest.param((MARKER_RELPATH, LEGACY_TOKEN_RELPATH), False, id='marker-and-legacy-only'),
+        pytest.param((UNIFIED_TOKEN_RELPATH,), False, id='unified-without-marker'),
+        pytest.param((MARKER_RELPATH,), False, id='marker-alone'),
+        pytest.param((), False, id='empty-home'),
+    ])
+    def test_present_only_where_agy_would_read_a_token(self, tmp_path, relpaths, present):
+        _lay_out(tmp_path, *relpaths)
+        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)}) is present
 
-    def test_an_unprovisioned_home_is_absent(self, tmp_path):
-        assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)}) is False
-
-    def test_a_directory_at_the_token_path_is_absent(self, tmp_path):
-        (tmp_path / TOKEN_RELPATH).mkdir(parents=True)
+    @pytest.mark.parametrize(('relpaths', 'token'), [
+        pytest.param((MARKER_RELPATH,), UNIFIED_TOKEN_RELPATH, id='unified'),
+        pytest.param((), LEGACY_TOKEN_RELPATH, id='legacy'),
+    ])
+    def test_a_directory_at_the_token_path_is_absent(self, tmp_path, relpaths, token):
+        _lay_out(tmp_path, *relpaths)
+        (tmp_path / token).mkdir(parents=True)
         assert agy_signin_present({'ORCH_ANTIGRAVITY_HOME': str(tmp_path)}) is False
 
     def test_no_home_at_all_is_absent(self):
@@ -112,92 +178,110 @@ class TestAgySigninPresent:
 
 class TestAgyRunHome:
 
-    def test_the_home_holds_a_private_copy_of_the_signin(self, signin_token):
-        with _run_home(signin_token) as home:
-            copy = home.root / TOKEN_RELPATH
+    def test_the_home_holds_a_private_copy_of_the_signin(self, signin):
+        with _run_home(signin) as home:
+            copy = home.root / signin.token.relative_to(signin.home)
             assert copy.read_bytes() == TOKEN_BYTES
             assert _mode(copy) == 0o600
-            assert copy != signin_token
-        assert signin_token.read_bytes() == TOKEN_BYTES
+            assert copy != signin.token
+        assert signin.token.read_bytes() == TOKEN_BYTES
 
-    def test_the_home_root_is_private_and_carries_tmp(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_a_unified_signin_yields_the_marker_and_the_unified_copy_only(self, tmp_path):
+        _lay_out(tmp_path, MARKER_RELPATH, UNIFIED_TOKEN_RELPATH)
+        with _run_home(AgySignin(home=tmp_path, unified=True)) as home:
+            files = _files_under(home.root)
+            assert (home.root / MARKER_RELPATH).read_bytes() == b''
+            assert _mode(home.root / MARKER_RELPATH) == 0o600
+            assert (home.root / UNIFIED_TOKEN_RELPATH).read_bytes() == TOKEN_BYTES
+        assert {MARKER_RELPATH, UNIFIED_TOKEN_RELPATH} <= files
+        assert LEGACY_TOKEN_RELPATH not in files
+
+    def test_a_legacy_signin_yields_the_legacy_copy_and_no_marker(self, tmp_path):
+        _lay_out(tmp_path, LEGACY_TOKEN_RELPATH)
+        with _run_home(AgySignin(home=tmp_path, unified=False)) as home:
+            files = _files_under(home.root)
+            assert (home.root / LEGACY_TOKEN_RELPATH).read_bytes() == TOKEN_BYTES
+        assert LEGACY_TOKEN_RELPATH in files
+        assert not {MARKER_RELPATH, UNIFIED_TOKEN_RELPATH} & files
+
+    def test_the_home_root_is_private_and_carries_tmp(self, unified_signin):
+        with _run_home(unified_signin) as home:
             assert home.root.name.startswith('agy-home-')
             assert _mode(home.root) == 0o700
             assert (home.root / 'tmp').is_dir()
             assert home.operator_home == OPERATOR_HOME
 
-    def test_a_stdio_server_is_carried_with_its_command_args_and_env(self, signin_token):
+    def test_a_stdio_server_is_carried_with_its_command_args_and_env(self, unified_signin):
         mcp = {'mcpServers': {'plan-tools': {
             'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'], 'env': {'A': 'b'},
         }}}
-        with _run_home(signin_token, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {'plan-tools': {
             'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'], 'env': {'A': 'b'},
         }}}
 
-    def test_a_stdio_server_without_env_or_args_gets_empty_ones(self, signin_token):
+    def test_a_stdio_server_without_env_or_args_gets_empty_ones(self, unified_signin):
         mcp = {'mcpServers': {'bare': {'command': 'serve'}}}
-        with _run_home(signin_token, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {'bare': {'command': 'serve', 'args': [], 'env': {}}}}
 
-    def test_an_http_server_is_carried_with_its_url_and_headers(self, signin_token):
+    def test_an_http_server_is_carried_with_its_url_and_headers(self, unified_signin):
         mcp = {'mcpServers': {
             'remote': {'type': 'http', 'url': 'http://127.0.0.1:9/mcp', 'headers': {'X': 'y'}},
             'plain': {'url': 'http://127.0.0.1:8/mcp'},
         }}
-        with _run_home(signin_token, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {
             'remote': {'url': 'http://127.0.0.1:9/mcp', 'headers': {'X': 'y'}},
             'plain': {'url': 'http://127.0.0.1:8/mcp'},
         }}
 
-    def test_the_mcp_config_is_owner_only(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_the_mcp_config_is_owner_only(self, unified_signin):
+        with _run_home(unified_signin) as home:
             assert _mode(home.root / '.gemini/config/mcp_config.json') == 0o600
 
-    def test_no_mcp_config_configures_no_servers(self, signin_token):
+    def test_no_mcp_config_configures_no_servers(self, unified_signin):
         with agy_run_home(
-            system_prompt='S', mcp_config=None, signin_token=signin_token,
+            system_prompt='S', mcp_config=None, signin=unified_signin,
             operator_home=OPERATOR_HOME,
         ) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {}}
 
-    def test_a_server_with_neither_shape_is_refused_by_name(self, signin_token):
+    def test_a_server_with_neither_shape_is_refused_by_name(self, unified_signin):
         mcp = {'mcpServers': {'odd-one': {'transport': 'pigeon'}}}
-        with pytest.raises(ValueError, match='odd-one'), _run_home(signin_token, mcp_config=mcp):
+        with pytest.raises(ValueError, match='odd-one'), _run_home(unified_signin, mcp_config=mcp):
             pass
 
-    def test_the_system_prompt_is_the_home_gemini_md(self, signin_token):
-        with _run_home(signin_token, system_prompt='ROLE PROMPT') as home:
+    def test_the_system_prompt_is_the_home_gemini_md(self, unified_signin):
+        with _run_home(unified_signin, system_prompt='ROLE PROMPT') as home:
             assert (home.root / '.gemini/GEMINI.md').read_text() == 'ROLE PROMPT'
 
-    def test_the_home_value_is_frozen(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_the_home_value_is_frozen(self, unified_signin):
+        with _run_home(unified_signin) as home:
             for field in dataclasses.fields(AgyRunHome):
                 with pytest.raises(dataclasses.FrozenInstanceError):
                     setattr(home, field.name, Path('/elsewhere'))
 
-    def test_the_home_is_removed_after_the_block(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_the_home_is_removed_after_the_block(self, unified_signin):
+        with _run_home(unified_signin) as home:
             root = home.root
         assert not root.exists()
 
-    def test_the_home_is_removed_when_the_block_raises(self, signin_token):
-        with pytest.raises(RuntimeError, match='body failed'), _run_home(signin_token) as home:
+    def test_the_home_is_removed_when_the_block_raises(self, unified_signin):
+        with pytest.raises(RuntimeError, match='body failed'), _run_home(unified_signin) as home:
             root = home.root
             raise RuntimeError('body failed')
         assert not root.exists()
 
-    def test_a_missing_signin_is_refused_naming_its_path(self, tmp_path):
-        absent = tmp_path / 'nowhere' / TOKEN_RELPATH
-        with pytest.raises(AgySigninMissing) as excinfo, _run_home(absent):
+    def test_a_missing_signin_is_refused_naming_its_path(self, signin):
+        signin.token.unlink()
+        with pytest.raises(AgySigninMissing) as excinfo, _run_home(signin):
             pass
-        assert str(absent) in str(excinfo.value)
+        assert str(signin.token) in str(excinfo.value)
         assert isinstance(excinfo.value, ValueError)
 
     def test_no_signin_path_at_all_is_refused(self):
@@ -207,18 +291,17 @@ class TestAgyRunHome:
 
 class TestAgySpawnEnv:
 
-    def test_home_and_tmp_point_into_the_run_home(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_home_and_tmp_point_into_the_run_home(self, unified_signin):
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env({'HOME': '/home/operator', 'PATH': '/usr/bin'}, home)
             assert env['HOME'] == str(home.root)
             assert env['USERPROFILE'] == str(home.root)
             assert env['TMPDIR'] == str(home.root / 'tmp')
         assert env['PATH'] == '/usr/bin'
 
-    def test_dbus_and_every_google_variable_are_dropped(self, signin_token):
+    def test_every_gemini_google_and_agy_variable_is_dropped(self, unified_signin):
         base_env = {
             'HOME': '/home/operator',
-            'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
             'GEMINI_API_KEY': 'gem-secret',
             'GEMINI_HOME': '/home/operator/.t3/agy',
             'GEMINI_MODEL': 'gemini-4-neon',
@@ -227,27 +310,57 @@ class TestAgySpawnEnv:
             'GOOGLE_APPLICATION_CREDENTIALS': '/home/operator/sa.json',
             'AGY_ACP_FORCE_FILE_STORAGE': '1',
         }
-        with _run_home(signin_token) as home:
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(base_env, home)
         for name in base_env:
             if name != 'HOME':
                 assert name not in env, name
 
-    def test_every_secret_named_variable_is_dropped(self, signin_token):
+    @pytest.mark.parametrize('parent', ['operator-address', 'runtime-dir-bus', 'neither'])
+    def test_the_session_bus_is_unreachable(self, unified_signin, tmp_path, parent):
+        """An absent address is reachable: agy 1.6.1 then dials /run/user/<uid>/bus (probe note (a2))."""
+        base_env = {'HOME': '/home/operator'}
+        if parent == 'operator-address':
+            operator_bus = tmp_path / 'operator-bus'
+            operator_bus.touch()
+            base_env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={operator_bus}'
+        elif parent == 'runtime-dir-bus':
+            runtime_dir = tmp_path / 'run'
+            runtime_dir.mkdir()
+            (runtime_dir / 'bus').touch()
+            base_env['XDG_RUNTIME_DIR'] = str(runtime_dir)
+        with _run_home(unified_signin) as home:
+            env = agy_spawn_env(base_env, home)
+        address = env['DBUS_SESSION_BUS_ADDRESS']
+        assert address.startswith('unix:path=')
+        assert not Path(address.removeprefix('unix:path=')).exists()
+        assert address != base_env.get('DBUS_SESSION_BUS_ADDRESS')
+
+    def test_the_session_bus_address_is_the_same_whatever_the_parent_had(self, unified_signin):
+        with _run_home(unified_signin) as home:
+            bare = agy_spawn_env({'HOME': '/home/operator'}, home)
+            with_bus = agy_spawn_env({
+                'HOME': '/home/operator',
+                'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+                'XDG_RUNTIME_DIR': '/run/user/1000',
+            }, home)
+        assert bare['DBUS_SESSION_BUS_ADDRESS'] == with_bus['DBUS_SESSION_BUS_ADDRESS']
+
+    def test_every_secret_named_variable_is_dropped(self, unified_signin):
         base_env = {
             'HOME': '/home/operator',
             'SOME_TOKEN': 'some-secret',
             'OPENAI_API_KEY': 'oa-secret',
             'CLAUDE_CODE_OAUTH_TOKEN': 'claude-secret',
         }
-        with _run_home(signin_token) as home:
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(base_env, home)
         for name in ('SOME_TOKEN', 'OPENAI_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'):
             assert name not in env
         assert not {'some-secret', 'oa-secret', 'claude-secret'} & set(env.values())
 
-    def test_the_operator_tool_homes_are_kept(self, signin_token):
-        with _run_home(signin_token) as home:
+    def test_the_operator_tool_homes_are_kept(self, unified_signin):
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(
                 {'HOME': '/home/operator', 'XDG_CONFIG_HOME': '/home/operator/.xdg'}, home,
             )
@@ -317,6 +430,9 @@ RESULT_USAGE = {
     'cache_read_tokens': 7059, 'total_tokens': 2387,
 }
 RESET = '2026-12-18T21:41:08Z'
+RESET_AT = datetime(2026, 12, 18, 21, 41, 8, tzinfo=UTC)
+WEEKLY_RESET = '2026-12-22T00:00:00Z'
+WEEKLY_RESET_AT = datetime(2026, 12, 22, tzinfo=UTC)
 
 
 def _cost_of(uncached_input: int, output: int, cached_input: int) -> float:
@@ -398,21 +514,24 @@ def _parsed_usage(document: dict) -> AgyQuota:
     return quota
 
 
-def _bucket(bucket_id: str, window: str, remaining: float | None) -> dict:
-    bucket: dict[str, object] = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window,
-              'reset_time': RESET}
+def _bucket(bucket_id: str, window: str, remaining: float | None, reset: str | None = RESET) -> dict:
+    """One usage bucket; *reset* None leaves its reset_time out."""
+    bucket: dict[str, object] = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window}
+    if reset is not None:
+        bucket['reset_time'] = reset
     if remaining is not None:
         bucket['remaining_fraction'] = remaining
     return bucket
 
 
 def _usage_document(*, gemini_5h: float | None = 0.66, gemini_weekly: float | None = 0.66,
-                    third_party_5h: float | None = 1.0) -> dict:
+                    third_party_5h: float | None = 1.0, gemini_5h_reset: str | None = RESET,
+                    gemini_weekly_reset: str | None = RESET) -> dict:
     return {'command': {'data': {'groups': [
         {'name': 'Gemini Models',
          'description': 'Quota is consumed proportionally to the cost of the tokens.',
-         'buckets': [_bucket('gemini-weekly', 'weekly', gemini_weekly),
-                     _bucket('gemini-5h', '5h', gemini_5h)]},
+         'buckets': [_bucket('gemini-weekly', 'weekly', gemini_weekly, gemini_weekly_reset),
+                     _bucket('gemini-5h', '5h', gemini_5h, gemini_5h_reset)]},
         {'name': 'Claude and GPT models', 'description': '',
          'buckets': [_bucket('3p-weekly', 'weekly', 1.0),
                      _bucket('3p-5h', '5h', third_party_5h)]},
@@ -577,7 +696,28 @@ class TestParseAgyStreamQuota:
         assert 'gemini-5h' in result.output
         assert RESET in result.output
         assert 'model request failed' in result.output
-        assert isinstance(classify_invocation(result, strict_confirm=True, backend='gemini'), CapHit)
+        assert result.provider_retry_at == RESET_AT
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at == RESET_AT
+
+    def test_a_marker_only_refusal_names_no_reset(self):
+        result = _parse(self._failed_run(error='request failed: RESOURCE_EXHAUSTED'), quota=None)
+        assert result.api_error_status == 429
+        assert result.provider_retry_at is None
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is None
+
+    def test_a_failure_with_headroom_names_no_reset(self):
+        assert _parse(self._failed_run(), quota=_quota()).provider_retry_at is None
+
+    def test_a_success_names_no_reset(self):
+        result = _parse(
+            _run(_stream(_init_event(), *_steps(), _result_event())), quota=_quota(gemini_5h=0),
+        )
+        assert result.success is True
+        assert result.provider_retry_at is None
 
     def test_an_exhausted_third_party_bucket_is_not_a_gemini_refusal(self):
         result = _parse(self._failed_run(), quota=_quota(third_party_5h=0))
@@ -652,6 +792,50 @@ class TestParseAgyUsage:
         quota = _parsed_usage(_usage_document(gemini_5h=0.0, third_party_5h=0.0))
         assert [(bucket.id, bucket.remaining_fraction, bucket.reset_time)
                 for bucket in quota.exhausted_buckets()] == [('gemini-5h', 0.0, RESET)]
+
+    def test_an_exhausted_bucket_s_reset_is_its_resets_at(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0))
+        assert quota.exhausted_buckets()[0].resets_at == RESET_AT
+
+    @pytest.mark.parametrize('reset_time', ['2026-12-18T21:41:08', 'soon', None])
+    def test_a_naive_unparseable_or_absent_reset_is_unknown(self, reset_time):
+        bucket = AgyBucket(
+            group='Gemini Models', id='gemini-5h', window='5h', remaining_fraction=0.0,
+            reset_time=reset_time,
+        )
+        assert bucket.resets_at is None
+
+    def test_an_absent_reset_in_the_document_is_unknown(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_5h_reset=None))
+        assert quota.exhausted_buckets()[0].resets_at is None
+
+    def test_every_exhausted_bucket_resets_by_the_latest_reset(self):
+        quota = _parsed_usage(_usage_document(
+            gemini_5h=0.0, gemini_weekly=0.0, gemini_weekly_reset=WEEKLY_RESET,
+        ))
+        assert quota.exhausted_until() == WEEKLY_RESET_AT
+
+    def test_only_the_exhausted_buckets_count(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_weekly_reset=WEEKLY_RESET))
+        assert quota.exhausted_until() == RESET_AT
+
+    @pytest.mark.parametrize('unknown', [None, 'soon'])
+    def test_an_unknown_reset_beside_a_known_one_yields_the_known_one(self, unknown):
+        quota = _parsed_usage(_usage_document(
+            gemini_5h=0.0, gemini_weekly=0.0, gemini_weekly_reset=unknown,
+        ))
+        assert quota.exhausted_until() == RESET_AT
+
+    def test_no_exhausted_bucket_names_no_reset(self):
+        assert _parsed_usage(_usage_document()).exhausted_until() is None
+
+    def test_no_known_reset_names_none(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_5h_reset='soon'))
+        assert quota.exhausted_until() is None
+
+    def test_an_exhausted_third_party_bucket_is_ignored(self):
+        quota = _parsed_usage(_usage_document(third_party_5h=0.0))
+        assert quota.exhausted_until() is None
 
     def test_a_bucket_without_a_remaining_fraction_is_not_exhausted(self):
         quota = _parsed_usage(_usage_document(gemini_5h=None))

@@ -21,12 +21,12 @@ from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.starvation_state import StarvationStateStore
 
@@ -221,6 +221,7 @@ async def test_a_top_dropped_at_confirmation_frees_its_claim_and_is_not_passed_o
     assert result is not None and result.task_id == 'B'
     assert _unclaimed(rig, 'A')
     assert not _skipped(rig, 'A')
+    assert 'A' not in rig.scheduler.get_state_snapshot().passed_over_counts
 
 
 async def test_a_winner_the_store_no_longer_holds_yields_to_the_next_candidate(schedulers: Schedulers, tmp_path):
@@ -258,6 +259,9 @@ async def test_a_pin_the_store_has_blocked_yields_to_an_unpinned_candidate(sched
     assert result is not None and result.task_id == 'C'
     assert _unclaimed(rig, 'P')
     assert not _skipped(rig, 'P')
+    assert 'P' not in rig.scheduler.get_state_snapshot().passed_over_counts, (
+        'a pin dropped at confirmation is not passed over'
+    )
     assert _reads(board, 'P') == 1, 'a pin dropped at confirmation is not re-read by the scored phase'
 
 
@@ -325,6 +329,7 @@ def _acquired(rig: _Rig, task_id: str) -> int:
 def _assert_not_passed_over(rig: _Rig, task_id: str) -> None:
     snapshot = rig.scheduler.get_state_snapshot()
     assert task_id not in snapshot.skip_counts
+    assert task_id not in snapshot.passed_over_counts
     assert task_id not in snapshot.parks
     assert all(event['task_id'] != task_id for event in rig.store.fetch_events_by_type(EventType.park_refused))
 
@@ -365,6 +370,22 @@ async def test_a_top_started_while_the_scan_was_confirming_is_not_passed_over(sc
     assert (b, a) == ('X', 'W')
     assert _acquired(rig, 'X') == 1
     _assert_not_passed_over(rig, 'X')
+
+
+async def test_an_unreadable_confirmation_records_no_pass_over(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
+    holder = make_task('H', 'critical', ['m1.py'])
+    top, confirming = make_task('X', 'high', ['m1.py']), make_task('T', 'medium', ['m2.py'])
+    board = _Board(rig.scheduler, snapshot=[holder], rows=[holder, top, confirming])
+    held = await rig.scheduler.acquire_next()
+    assert held is not None and held.task_id == 'H', 'premise: H holds m1.py'
+    board.snapshot = [_with(holder, status='in-progress'), top, confirming]
+    board.unreadable = True
+
+    assert await rig.scheduler.acquire_next() is None, 'X is lock-refused; T is claimed, then its re-read fails'
+    assert rig.scheduler.get_state_snapshot().passed_over_counts == {}, (
+        'a scan the unreadable store ended has no winner, so it passes nobody over'
+    )
 
 
 async def test_a_pin_started_while_an_earlier_pin_was_confirming_is_not_lock_blocked(schedulers: Schedulers, tmp_path):

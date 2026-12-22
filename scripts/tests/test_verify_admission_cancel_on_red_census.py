@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import sqlite3
 from datetime import datetime
 
 import pytest
 import verify_admission_cancel_on_red_census as mod
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 
 def _leg(module, granted_at, held_secs, *, rc=0, timed_out=False, arrived_at=0.0):
@@ -209,16 +209,18 @@ def test_loader_window_spans_the_first_and_last_kept_rows(mixed_runs_db):
 def test_loader_opens_read_only_so_a_missing_db_is_an_error_not_a_new_file(tmp_path):
     missing = tmp_path / 'absent.db'
 
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(TaskDbUnreadable) as refused:
         mod.load_arrival_plans(missing)
+    assert refused.value.reason is TaskDbProblem.ABSENT
     assert not missing.exists()
 
 
 def test_loader_never_creates_a_file_when_the_path_holds_a_uri_fragment_mark(tmp_path):
     missing = tmp_path / 'runs#1.db'
 
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(TaskDbUnreadable) as refused:
         mod.load_arrival_plans(missing)
+    assert refused.value.reason is TaskDbProblem.ABSENT
     assert list(tmp_path.iterdir()) == []
 
 

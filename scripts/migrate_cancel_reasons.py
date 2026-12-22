@@ -29,6 +29,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
+import _checkout as _checkout
 import mcp_servers
 import orchestrator_projects
 import project_report

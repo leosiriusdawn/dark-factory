@@ -48,7 +48,7 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, report_pick
 from orchestrator.verify_cache.remote_view import RemoteCache
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
     NO_SCREEN,
@@ -446,10 +446,16 @@ def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
 
 
 def _infra_transient_unavailability(host: str, result: VerifyResult) -> RunnerUnavailable:
+    """The unavailability an infra-transient remote red reports, by its classified category.
+
+    A ``disk_full`` red is 'host_disk_pressure', so the merge lane benches the
+    host in the 'disk' class, re-probed by its disk reading, rather than the
+    'skew' class, whose ensure-gate would re-admit a full host (task 7038).
+    """
     return RunnerUnavailable(
         f'{host!r} returned an infra-transient verify (category {result.category!r}): '
         f'{result.summary}',
-        kind='no_verdict',
+        kind='host_disk_pressure' if result.category == FailureCategory.DISK_FULL else 'no_verdict',
     )
 
 

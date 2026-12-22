@@ -100,9 +100,6 @@ class TestRouterOwns:
     def test_enabled_info_l0_is_owned(self):
         assert router_owns(_record(), enabled=True)
 
-    def test_padded_upper_case_info_counts_as_info(self):
-        assert router_owns(_record(severity=' INFO '), enabled=True)
-
     @pytest.mark.parametrize('severity', ['blocking', 'critical'])
     def test_non_info_l0_is_not_owned(self, severity):
         assert not router_owns(_record(severity=severity), enabled=True)

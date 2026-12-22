@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
 from escalation.classify import resolver_tier
-from escalation.models import Escalation
-from orchestrator.decision_registry import (
+from escalation.models import IDENTITY_HEADER, Escalation
+from shared.mcp_session import SyncMcpSession
+from shared.session.decisions import (
     AuditOutcome,
     AuditVerdict,
     DecisionRecord,
@@ -31,7 +32,6 @@ from orchestrator.decision_registry import (
     reopen_decision,
     write_decision,
 )
-from shared.mcp_session import SyncMcpSession
 from sitting import apply as mod
 from sitting import audits, payloads, prepare_sitting
 from sitting import ledger as ledger_mod
@@ -874,7 +874,7 @@ def bench(tmp_path, monkeypatch) -> AuditBench:
 
 def _executor_session(served: ServedQueue) -> SyncMcpSession:
     return SyncMcpSession(served.base_url, client_name='sitting-test-executor',
-                          headers={mod.IDENTITY_HEADER: EXECUTOR_IDENTITY})
+                          headers={IDENTITY_HEADER: EXECUTOR_IDENTITY})
 
 
 def _executor_resolve(served: ServedQueue, esc_id: str) -> dict:

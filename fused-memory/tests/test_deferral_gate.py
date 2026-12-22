@@ -24,6 +24,7 @@ from _fm_git_repos import _init_git_repo, git_stdout
 from shared import task_deferral
 from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DeferralWriteAuthorityError
@@ -1046,7 +1047,7 @@ async def test_update_task_echo_of_stored_record_is_accepted(stack: Stack, mode:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', _MODES)
-async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: str) -> None:
+async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: MetadataMode) -> None:
     carrier = await stack.seed('pending', f'row 8 retype carrier {mode}')
     task_id = await stack.seed('pending', f'row 8 retype {mode}')
     await _enter(stack, task_id, {'kind': 'carried_by', 'carrier_task_id': int(carrier)})

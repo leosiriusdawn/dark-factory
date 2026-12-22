@@ -61,12 +61,28 @@ does NOT import ``shared`` — the
 parity with ``shared.task_statuses.TaskStatus`` by test (see
 ``tests/test_action_effects.py``), not by import, so this module adds no new
 production dependency.
+
+Each row also declares the RECORD side of its action (PRD C2): the
+:class:`RecordDisposition` the escalation record ends in, and the
+:class:`ActionPrecondition` set the record must satisfy for the action to be
+legal. :func:`default_action` names the action a bare close implies for a
+terminal status. ``resolve_issue`` consumes these columns in a later leaf
+(S2 δ); declaring them here keeps the table the one copy of the mapping.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
+
+from escalation.models import (
+    EscalationStatus,
+    ResolveAction,
+    UnknownEscalationValue,
+    parse_action,
+    parse_status,
+)
 
 
 class _Wildcard:
@@ -109,33 +125,84 @@ WORKFLOW_DISPOSITIONS: frozenset[str] = frozenset(
 TEARDOWN_DISPOSITIONS: frozenset[str] = frozenset({WORKFLOW_RESTART, WORKFLOW_PARK, WORKFLOW_ABANDON})
 
 
+class RecordDisposition(StrEnum):
+    """Where a resolve_issue action leaves the escalation record."""
+
+    KEEP_OPEN_AT_L2 = 'keep_open_at_l2'
+    ARCHIVE_RESOLVED = 'archive_resolved'
+    ARCHIVE_DISMISSED = 'archive_dismissed'
+
+
+class ActionPrecondition(StrEnum):
+    """A condition the record must meet for a resolve_issue action to be legal."""
+
+    # park keeps the record open at L2 as a gate; an info record never gates.
+    NOT_INFO_SEVERITY = 'not_info_severity'
+
+
 @dataclass(frozen=True)
 class TaskEffect:
-    """The task-status effect and workflow disposition of a resolve_issue action.
+    """The task and record effects of a resolve_issue action.
 
     ``target_status`` is a plain lowercase status string (kept in parity
     with ``shared.task_statuses.TaskStatus`` by test, not by import) or
     ``None`` when the action has no task-status effect (``close_only``).
+    ``record_disposition`` is required: every row states its record side.
     """
 
     target_status: str | None
     workflow_disposition: str
+    record_disposition: RecordDisposition
+    preconditions: frozenset[ActionPrecondition] = frozenset()
 
 
 # ---------------------------------------------------------------------------
 # Table B. Keyed on (action, level_class, category) per contract C5's
 # declared shape, but every entry today is wildcarded on level_class and
 # category (see module docstring / G6 verification) — current semantics are
-# action-only. Exactly the 5 actions resolve_issue's RESOLVE_ACTIONS enum
-# accepts; any other action is illegal (effect_for returns None).
+# action-only. Exactly the members of escalation.models.ResolveAction; any
+# other action is illegal (effect_for returns None).
 # ---------------------------------------------------------------------------
-ACTION_EFFECTS: dict[tuple[str, object, object], TaskEffect] = {
-    ('resume', ANY, ANY): TaskEffect('pending', WORKFLOW_RESUME),
-    ('restart', ANY, ANY): TaskEffect('pending', WORKFLOW_RESTART),
-    ('park', ANY, ANY): TaskEffect('blocked', WORKFLOW_PARK),
-    ('abandon', ANY, ANY): TaskEffect('cancelled', WORKFLOW_ABANDON),
-    ('close_only', ANY, ANY): TaskEffect(None, WORKFLOW_NONE),
+ACTION_EFFECTS: dict[tuple[ResolveAction, object, object], TaskEffect] = {
+    (ResolveAction.RESUME, ANY, ANY): TaskEffect(
+        'pending', WORKFLOW_RESUME, RecordDisposition.ARCHIVE_RESOLVED,
+    ),
+    (ResolveAction.RESTART, ANY, ANY): TaskEffect(
+        'pending', WORKFLOW_RESTART, RecordDisposition.ARCHIVE_RESOLVED,
+    ),
+    (ResolveAction.PARK, ANY, ANY): TaskEffect(
+        'blocked', WORKFLOW_PARK, RecordDisposition.KEEP_OPEN_AT_L2,
+        frozenset({ActionPrecondition.NOT_INFO_SEVERITY}),
+    ),
+    (ResolveAction.ABANDON, ANY, ANY): TaskEffect(
+        'cancelled', WORKFLOW_ABANDON, RecordDisposition.ARCHIVE_DISMISSED,
+    ),
+    (ResolveAction.CLOSE_ONLY, ANY, ANY): TaskEffect(
+        None, WORKFLOW_NONE, RecordDisposition.ARCHIVE_DISMISSED,
+    ),
 }
+
+# The legal resolve_issue actions, in declaration order.
+RESOLVE_ACTIONS: tuple[ResolveAction, ...] = tuple(ResolveAction)
+
+# The action a bare close implies, keyed over models.TERMINAL_STATUSES.
+_DEFAULT_ACTION_BY_TERMINAL_STATUS: dict[EscalationStatus, ResolveAction] = {
+    EscalationStatus.RESOLVED: ResolveAction.RESUME,
+    EscalationStatus.DISMISSED: ResolveAction.CLOSE_ONLY,
+}
+
+
+def default_action(status: str) -> ResolveAction:
+    """The action a close to terminal *status* implies when none is named.
+
+    Raises ``ValueError`` for a status outside the vocabulary
+    (``UnknownEscalationValue``) or an open one, which has no close action.
+    """
+    parsed = parse_status(status)
+    action = _DEFAULT_ACTION_BY_TERMINAL_STATUS.get(parsed)
+    if action is None:
+        raise ValueError(f'default_action: status {status!r} is not terminal; no close action')
+    return action
 
 
 def level_class(level: int) -> int:
@@ -159,9 +226,14 @@ def effect_for(action: str, level: int, category: str) -> TaskEffect | None:
     itself is not a recognised resolve_issue action — today, level and
     category never narrow legality (see the G6 verification in the module
     docstring), so ``None`` is returned if and only if *action* is illegal.
+    An *action* outside ResolveAction answers ``None`` rather than raising.
     """
+    try:
+        parsed = parse_action(action)
+    except UnknownEscalationValue:
+        return None
     lc = level_class(level)
-    specific = ACTION_EFFECTS.get((action, lc, category))
+    specific = ACTION_EFFECTS.get((parsed, lc, category))
     if specific is not None:
         return specific
-    return ACTION_EFFECTS.get((action, ANY, ANY))
+    return ACTION_EFFECTS.get((parsed, ANY, ANY))

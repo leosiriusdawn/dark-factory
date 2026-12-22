@@ -27,7 +27,9 @@ from typing import Literal
 # Why a remote host produced no usable verdict.  The single vocabulary of
 # ``verify_runner.RunnerUnavailable.kind``; the design's D6 table gives each
 # kind its quarantine class, reprobe and escalation.
-RunnerUnavailableKind = Literal['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape']
+RunnerUnavailableKind = Literal[
+    'transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape', 'host_disk_pressure',
+]
 
 # How a remote command reached the host: run over ``ssh``, or a ``git push``
 # whose own transport is ssh.  The two report a connect failure differently.
@@ -209,6 +211,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.attempt_summary import AttemptSummary
     from orchestrator.build_cache_facts import BuildCacheFacts
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
+    from orchestrator.host_disk import HostDiskReading
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
     from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
@@ -255,6 +258,7 @@ def wire_classes() -> tuple[type, ...]:
         ScheduleReport,
         BuildCacheFacts,
         CommandResources,
+        HostDiskReading,
     )
 
 

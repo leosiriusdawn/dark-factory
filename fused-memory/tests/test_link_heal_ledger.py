@@ -1422,14 +1422,41 @@ def _action_id_lookup_plan(db: Path) -> list[str]:
         conn.close()
 
 
-def _drop_action_id_indexes(db: Path) -> None:
-    """Drop every examinations index led by action_id, as a ledger written before it lacks one."""
+def _link_lookup_plan(db: Path) -> list[str]:
+    """The query plan's detail lines for looking up examinations by link.
+
+    Not MIN(id): a MIN(id) lookup plans as a min-rowid ``SEARCH examinations``
+    walk even with no index, so it could not tell the index is missing.
+    """
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            'EXPLAIN QUERY PLAN SELECT id FROM examinations '
+            'WHERE project_id = ? AND child_id = ? AND parent_id = ?',
+            ('p', 'c', 'q'),
+        ).fetchall()
+        return [row[3] for row in rows]
+    finally:
+        conn.close()
+
+
+def _assert_searched_by_link(plan: list[str]) -> None:
+    assert any(
+        line.startswith('SEARCH examinations')
+        and '(project_id=? AND child_id=? AND parent_id=?)' in line
+        for line in plan
+    ), plan
+    assert not any(line.startswith('SCAN examinations') for line in plan), plan
+
+
+def _drop_examinations_indexes_led_by(db: Path, column: str) -> None:
+    """Drop every examinations index led by *column*, as a ledger written before it lacks one."""
     conn = sqlite3.connect(db)
     try:
         names = [row[1] for row in conn.execute("PRAGMA index_list('examinations')")]
         for name in names:
             columns = conn.execute(f"PRAGMA index_info('{name}')").fetchall()
-            if columns and columns[0][2] == 'action_id':
+            if columns and columns[0][2] == column:
                 conn.execute(f'DROP INDEX "{name}"')
         conn.commit()
     finally:
@@ -1510,7 +1537,7 @@ class TestExaminationsByAction:
     ):
         db = tmp_path / 'link_heal.db'
         LinkHealLedger(db).close()
-        _drop_action_id_indexes(db)
+        _drop_examinations_indexes_led_by(db, 'action_id')
         assert any(
             line.startswith('SCAN examinations') for line in _action_id_lookup_plan(db)
         )
@@ -1518,3 +1545,27 @@ class TestExaminationsByAction:
         LinkHealLedger(db).close()
 
         _assert_searched_by_action_id(_action_id_lookup_plan(db))
+
+
+class TestExaminationsByLink:
+    """triage_sweep_evidence's sweep join looks examinations up by (project_id, child_id, parent_id)."""
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_new_ledger_looks_up_examinations_by_link_through_an_index(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_link(_link_lookup_plan(db))
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_ledger_whose_examinations_predate_the_link_index_gains_it_on_a_read_write_open(
+        self, tmp_path,
+    ):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+        _drop_examinations_indexes_led_by(db, 'project_id')
+        assert any(line.startswith('SCAN examinations') for line in _link_lookup_plan(db))
+
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_link(_link_lookup_plan(db))

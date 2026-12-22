@@ -1,4 +1,4 @@
-"""Tests for orchestrator.session_leases: role leases (Attention Rail T7).
+"""Tests for shared.session.leases: role leases (Attention Rail T7).
 
 The lease-* CLI verbs are covered in test_session_registry.py.
 """
@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 from _session_record_fixtures import make_record, set_mtime
-
-from orchestrator import session_identity, session_leases, session_records
+from shared.session import identity as session_identity
+from shared.session import leases as session_leases
+from shared.session import records as session_records
 
 # A pid virtually guaranteed dead on any host (matches the convention in
 # shared/tests/test_proc_liveness.py: 2**31 - 1).

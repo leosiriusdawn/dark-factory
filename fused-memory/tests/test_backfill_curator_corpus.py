@@ -287,6 +287,31 @@ class TestBackfillEdgeCases:
         assert len(points) == 1
 
     @pytest.mark.asyncio
+    async def test_backfill_tolerates_malformed_metadata_files(self):
+        """A metadata.files that is an int or a dict declares nothing; backfill upserts every titled task (task 6653)."""
+        qdrant = RecordingQdrant()
+        curator = in_memory_corpus_curator(RecordingEmbedder(), qdrant_client=qdrant)
+        tasks = [
+            {'id': '40', 'title': 'Int files', 'description': 'd', 'status': 'pending',
+             'metadata': {'files': 5}},
+            {'id': '41', 'title': 'Dict files', 'description': 'd', 'status': 'pending',
+             'metadata': {'files': {'a/b.py': 1}}},
+            {'id': '42', 'title': 'Good files', 'description': 'd', 'status': 'pending',
+             'metadata': {'files': ['src/good.py']}},
+        ]
+        try:
+            result = await curator.backfill_corpus(tasks, 'proj')
+            records, _ = await qdrant.scroll('task_curator_proj', limit=10, with_payload=True)
+        finally:
+            await curator.close()
+
+        assert result == BackfillResult(upserted=3, skipped=0, errors=0)
+        payloads = [r.payload for r in records]
+        assert all(p is not None for p in payloads)
+        files_by_task = {p['task_id']: p['files_to_modify'] for p in payloads if p is not None}
+        assert files_by_task == {'40': [], '41': [], '42': ['src/good.py']}
+
+    @pytest.mark.asyncio
     async def test_backfill_empty_list(self):
         """Empty input returns BackfillResult(0, 0, 0) without calling Qdrant."""
         config = _make_config()

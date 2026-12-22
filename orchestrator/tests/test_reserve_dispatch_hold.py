@@ -28,6 +28,7 @@ from escalation.queue import EscalationQueue
 from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
+from shared.scheduler_overrides import OverrideSource, OverrideStore
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     PROTECTED,
@@ -45,7 +46,6 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.reserve_dispatch_hold import (
     QUERY_WARNING_INTERVAL_SECS,
     QueryWarningThrottle,

@@ -17,11 +17,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import _checkout as _checkout
-import httpx
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
-from migrate_metadata_modules_to_files import FusedMemoryClient, write_failure_reason
 from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION, call_site_evidence
 from orchestrator.flake_ledger import (
     DUE_ITEM_STALE_AFTER,
@@ -54,6 +52,8 @@ from orchestrator.offline_lane_records import (
     command_key,
     records_root,
 )
+from shared.mcp_envelope import McpErrorType, write_failure_reason
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.project_layout import escalation_queue_dir
 
 # The de-flake owner's metadata keys, by their PRD section 5.6 names: flake_ledger spells them
@@ -95,14 +95,9 @@ class TaskReader(Protocol):
     async def metadata_matches(self, key: str, value: str) -> tuple[MetadataMatches | None, Exception | None]: ...
 
 
-class ToolClient(Protocol):
-    """The slice of ``migrate_metadata_modules_to_files.FusedMemoryClient`` a task read uses."""
-
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict: ...
-
-
-_TASK_NOT_FOUND = 'TaskNotFoundError'
-_FAILED_CALL_ERRORS = (httpx.HTTPError, RuntimeError, ValueError, AttributeError, KeyError, TypeError)
+_FAILED_CALL_ERRORS = (McpCallError,)
+# The clientInfo.name fused-memory files this script's reads under.
+CLIENT_NAME = 'offline-lane-soak-inputs'
 # The server's cap on one lookup page (fused-memory/src/fused_memory/server/tools.py::find_tasks_by_metadata).
 _LOOKUP_PAGE = 100
 
@@ -138,16 +133,16 @@ class FusedMemoryTaskReader:
 
     A ``TaskNotFoundError`` reply is a corroborated absence.  Any other reply that
     ``write_failure_reason`` reads as a failure is a failed read.  So is a call that raises
-    what ``FusedMemoryClient.call_tool`` raises for a reply it cannot read: a transport
-    failure, a JSON-RPC error (RuntimeError), a body that is not JSON (ValueError), or one
-    that is not a JSON-RPC object (AttributeError, KeyError or TypeError, from reading it as
-    one).  Any other exception propagates.
+    :class:`shared.mcp_session.McpCallError`, which ``McpToolSession.call_tool`` raises for
+    every call that carries no reply: a transport failure, an HTTP status, a body that is not
+    JSON, a JSON-RPC error, ``result.isError``, or a result that is not a tool reply.  Any
+    other exception propagates.
 
     :meth:`metadata_matches` reads ``find_tasks_by_metadata`` page by page, and answers a
     failed reply, a reply that is not a page of task rows, or such a raise as a failed read.
     """
 
-    def __init__(self, client: ToolClient, project_root: str) -> None:
+    def __init__(self, client: McpToolCaller, project_root: str) -> None:
         self._client = client
         self._project_root = project_root
 
@@ -156,7 +151,7 @@ class FusedMemoryTaskReader:
             reply: Any = await self._client.call_tool('get_task', {'id': task_id, 'project_root': self._project_root})
         except _FAILED_CALL_ERRORS as exc:
             return None, exc
-        if isinstance(reply, dict) and reply.get('error') and reply.get('error_type') == _TASK_NOT_FOUND:
+        if isinstance(reply, dict) and reply.get('error') and reply.get('error_type') == McpErrorType.TASK_NOT_FOUND:
             return None, None
         problem = write_failure_reason(reply)
         if problem is not None:
@@ -644,14 +639,14 @@ async def load_inputs_from_server(
 ) -> SoakInputs | Unjudgeable:
     """:func:`load_inputs` reading tasks from the fused-memory server at *server_url*.
 
-    The reader returns every failed read, so an HTTP error escaping the client's
-    block came from opening or closing the client: the task store is unreachable.
+    The reader returns every failed read, so an MCP failure escaping the session's
+    block came from opening it: the task store is unreachable.
     """
     try:
-        async with FusedMemoryClient(server_url) as client:
+        async with McpToolSession(server_url, client_name=CLIENT_NAME) as client:
             return await load_inputs(
                 project_root, since=since, commands=commands, now=now,
                 task_reader=FusedMemoryTaskReader(client, str(project_root)),
             )
-    except httpx.HTTPError as exc:
+    except McpCallError as exc:
         return Unjudgeable(f'task store unreachable: {server_url}: {exc!r}')

@@ -31,8 +31,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
 
+from shared.scheduler_overrides import OverrideRow, OverrideSource
+
 from orchestrator.config import StarvationWatchdogConfig
-from orchestrator.overrides import OverrideRow, OverrideSource
 from orchestrator.pin_reservation import Blocker
 
 STARVATION_WATCHDOG_ROLE = 'orchestrator-starvation-watchdog'

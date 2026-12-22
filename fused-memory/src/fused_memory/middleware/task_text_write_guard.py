@@ -77,7 +77,7 @@ def plan_text_write(update_kwargs: Mapping[str, Any]) -> PlannedTextWrite:
     return PlannedTextWrite(
         description=update_kwargs.get('description'),
         details=details if details is not None else update_kwargs.get('prompt'),
-        details_appends=bool(update_kwargs.get('append')),
+        details_appends=update_kwargs.get('text_mode') == 'append',
     )
 
 
@@ -122,10 +122,12 @@ def check_text_base(
 ) -> TextBaseRejection | None:
     """Judge a write's declared text base against the live ``before`` read.
 
-    ``append`` onto ``description`` is left to the backend floor, the single
-    home of that rule
-    (``backends/sqlite_task_backend.py::_reject_append_on_replace_only_fields``),
-    so the caller hears the real problem first.
+    ``text_mode='append'`` onto ``description`` is left to the replace-only
+    rule, whose single home is
+    ``shared/src/shared/task_metadata_wire.py::replace_only_offenders``: the
+    MCP tool refuses it at the wire, and in process the backend floor
+    ``backends/sqlite_task_backend.py::_refuse_text_append_on_replace_only_fields``
+    does, so the caller hears the real problem first.
     """
     if not write.writes_text or write.appends_onto_description:
         return None

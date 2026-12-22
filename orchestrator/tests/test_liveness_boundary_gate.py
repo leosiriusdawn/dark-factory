@@ -228,8 +228,8 @@ def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> Asy
             'steps': [{'id': 'step-1', 'status': 'pending'}],
         },
     )
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))  # type: ignore[method-assign]
-    wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
+    assert wf.artifacts is not None
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
 
     mock_invoke = AsyncMock(return_value=invoke_result)

@@ -16,7 +16,9 @@ its recovery clause absorbing a cancellation aimed at the loop task itself:
 * Neither a raw cancel of ``SpeculativeMergeWorker.run()`` itself nor its
   return on the supervisor's terminal halt, mid-verify, may leave a task of
   the lane running: no in-flight verify, no inner verify (and with it no git
-  subprocess), and no persistent getter -- task 12348.
+  subprocess), and no persistent getter -- task 12348. On the terminal halt
+  the culprit-scan queue is stopped last, after the in-flight verifies are
+  ended, so a scan's slow teardown holds nothing else up -- task 13663.
 
 Deliberately separate from ``test_merge_queue_dispatch_fill_redispatch.py``,
 whose own docstring disclaims cancellation semantics ("These tests fence the
@@ -28,9 +30,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable
 
 import pytest
-from _merge_lane_fakes import FakeVerifier, GatedAdvanceGitOps, hangs_until
+from _merge_lane_fakes import FakeVerifier, GatedAdvanceGitOps, delegates_to, hangs_until
 from _merge_worker_drive import make_merge_request, make_real_merge_item
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
 
@@ -54,12 +57,14 @@ from test_merge_queue_dispatch_fill_redispatch import (
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.culprit_scan import ScanInput, TreeRun
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,
     ItemLifecycleState,
     MergeRequest,
     SpeculativeMergeWorker,
 )
+from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
 
@@ -671,6 +676,35 @@ class TestRawCancelLeavesNothingRunning:
         assert req.result.result().reason == MERGE_WORKER_SHUTDOWN_REASON
 
 
+class _ScanQueueStopRecorder:
+    """A ``ScanRunner`` whose drain parks in ``reclaim_leaked`` and records
+    into *order* when the scan queue's stop cancels it. No scan is begun."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+
+    async def reclaim_leaked(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.order.append('scan queue stopping')
+            raise
+
+    async def run(self, scan: ScanInput, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]:
+        raise AssertionError(f'no scan is begun in this scene, yet {scan.observation_id} ran')
+
+
+def _verify_recording_its_end(order: list[str]) -> Callable[..., Awaitable[VerifyResult]]:
+    """A scoped verify that hangs until cancelled and records into *order* when it ends."""
+    async def hang(*_args: object, **_options: object) -> VerifyResult:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            order.append('verify ended')
+        raise AssertionError('the hanging verify was released')
+    return hang
+
+
 @pytest.mark.asyncio
 class TestTerminalHaltLeavesNothingRunning:
     """run()'s other exit: once a loop dies past its restart cap the
@@ -724,3 +758,43 @@ class TestTerminalHaltLeavesNothingRunning:
             'a terminal halt no longer found its in-flight entry'
         )
         assert req.result.result().reason == MERGE_WORKER_SHUTDOWN_REASON
+
+    async def test_terminal_halt_ends_the_inflight_verify_before_stopping_the_scan_queue(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+    ) -> None:
+        order: list[str] = []
+        queue = _BreakableRequestQueue()
+        verifier = FakeVerifier(default=delegates_to(_verify_recording_its_end(order)))
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, verifier=verifier, scan_runner=_ScanQueueStopRecorder(order),
+        )
+        req = await _committed_request(git_ops, config, 'halt-scan')
+        run_task = asyncio.ensure_future(worker.run())
+        try:
+            await queue.put(req)
+            await wait_responsive(
+                verifier.await_entry(),
+                timeout=MERGE_RESULT_TIMEOUT,
+                label='the halt-scan verify to hang inside the fake verifier',
+            )
+
+            await queue.break_with(
+                make_merge_request('halt-wake', 'halt-wake', git_ops.project_root, config),
+            )
+            await wait_responsive(
+                run_task,
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label='run() to return once the merger dies past its restart cap',
+            )
+
+            assert order == ['verify ended', 'scan queue stopping'], (
+                "run()'s exit stopped the culprit-scan queue before it ended the "
+                f'in-flight verify: {order}'
+            )
+        finally:
+            queue.mend()
+            await worker.stop()
+            if not run_task.done():
+                await _cancel_run(run_task)

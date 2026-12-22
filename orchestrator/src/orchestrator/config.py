@@ -52,7 +52,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
-from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, tier_table
+from shared.task_priorities import DEFAULT_TIER, PINNED, PRIORITY_RANK, tier_table
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
@@ -200,8 +200,9 @@ def coerce_tier(value: Any) -> str:
     so it falls back to DEFAULT_TIER silently; it is a default, not a
     fail-soft fallback, and the repo's no-silent-fail-soft invariant does
     not apply to it. An unrecognized non-None value (a typo or a stale tier
-    string) still falls back to DEFAULT_TIER so legacy tasks and typos never
-    crash the scheduler, but that fallback IS logged loudly (rather than
+    string) still falls back to DEFAULT_TIER so legacy tasks and typos do
+    not crash the scheduler (``PINNED`` is the one exception, see below),
+    but that fallback IS logged loudly (rather than
     silently): it means some upstream caller passed something the config
     layer doesn't understand, and that should be observable.
     ``stacklevel=2`` attributes the log record to the caller's file/line
@@ -209,8 +210,22 @@ def coerce_tier(value: Any) -> str:
     hot path (e.g. the scheduler re-coercing the same raw values every
     tick), each distinct unrecognized value is only warned about once per
     process — see ``_warned_priority_values`` above.
+
+    ``PINNED``, the effective-only tier, passes through unchanged and
+    silently: only a reader of effective tiers can hand it one, because
+    stored priorities refuse it. It is not a key of stored-tier tables such
+    as ``PRIORITY_RANK`` or ``TIER_BASE``, so a caller that indexes such a
+    table with the result fails loudly with ``KeyError`` on a ``'pinned'``
+    that reached storage anyway (a server deployed before the write
+    refusals, or a direct sqlite write): every current caller does. Those
+    are ``Scheduler._compute_effective_priorities`` (``PRIORITY_RANK``, run
+    each tick over every task, so one such row stops the tick's priority
+    walk), ``pin_reservation.py::park_rank`` (``PRIORITY_RANK``) and the
+    scheduler's ``TIER_BASE`` scores. This is deliberate: a stored
+    ``'pinned'`` is a broken invariant, not a typo to rank as medium.
+    ``orchestrator/tests/test_pinned_stored_tier_readers.py`` pins it.
     """
-    if isinstance(value, str) and value in PRIORITY_RANK:
+    if isinstance(value, str) and (value in PRIORITY_RANK or value == PINNED):
         return value
     if value is None:
         return DEFAULT_TIER
@@ -440,6 +455,8 @@ class TimeoutsConfig(BaseModel):
     # Per-invocation ceiling of the classification-only adjudicator
     # dispatched through workflow.py::TaskWorkflow._invoke.
     resettled_adjudicator: float = Field(default=1200.0)
+    # Per-invocation ceiling of the read-only blocker severity checker (task 12182).
+    blocker_severity_checker: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         ge=0,
@@ -679,16 +696,25 @@ class ReviewConfig(BaseModel):
     """Periodic deep review checkpoint configuration."""
 
     enabled: bool = Field(default=True)
-    interval: int = Field(default=5, description='Trigger checkpoint every N merges')
+    interval: int = Field(
+        default=5,
+        description=(
+            'A focused review is due every N landings: merge_finalized '
+            'events whose request advanced main (state done or '
+            'done_wip_recovery) since the last review checkpoint that ran'
+        ),
+    )
+    # Enables the full review: due on landings and time (the two
+    # full_review_min_* gates below), plus the unconditional full review on
+    # the --until-idle exit path.
     full_review_on_complete: bool = Field(default=True)
     briefing_path: str = Field(default='review/briefing.yaml')
     reports_dir: str = Field(default='data/review-checkpoints')
-    # Run-forever rate-limit on the per-idle-cycle full review.  Both gates
-    # must be open (a true ceiling) before a drain-to-idle triggers another
-    # full review: at least ``full_review_min_interval_secs`` wall-clock since
-    # the last full review AND at least ``full_review_min_tasks`` merges since
-    # then.  Only consulted on the run-forever idle path; the exit /
-    # --until-idle post-loop review stays unconditional.
+    # The full review's two gates, both read off run events
+    # (review_cadence.py::ReviewBacklog.due) and both required: at least
+    # ``full_review_min_interval_secs`` wall-clock since the last full review
+    # that ran AND at least ``full_review_min_tasks`` landings since it.  The
+    # --until-idle exit review ignores them.
     full_review_min_interval_secs: float = Field(default=86400.0)
     full_review_min_tasks: int = Field(default=20)
     # Which reviewer generation a task's review dispatches (task 5369): the
@@ -1506,7 +1532,9 @@ class EarlyStartConfig(BaseModel):
         description=(
             'Seconds a task may wait at merge entry on the attempts it is built on before one '
             'non-gating escalation names them; the wait stays (plans/start-on-queued-work-prd.md '
-            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile).'
+            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile). '
+            'A main-health fix waiting on a request in a halted merge lane is named at once '
+            '(docs/main-health-fix-run-slot-reserve.md section 6).'
         ),
     )
     unknown_streak_alert: int = Field(
@@ -3480,6 +3508,19 @@ class MergeRejoinConfig(BaseModel):
     )
 
 
+class LandedOutboxConfig(BaseModel):
+    """Age bound on the landed rows RC-3 keeps for parked tasks (merge_lane/worker.py::reconcile_landed_row, 'skipped_parked')."""
+
+    parked_row_max_age_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a landed-outbox row RC-3 keeps for a parked task may age '
+            'before one blocking L1 lists it; the row is kept either way.'
+        ),
+    )
+
+
 class FlakeLedgerConfig(BaseModel):
     """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
 
@@ -3957,6 +3998,20 @@ class VerifyRunnerConfig(BaseModel):
             'from).  Env probes (verify_env_probes) re-root an argv element '
             'that is the local project root, or a path under it, onto this '
             'path.  None sends probe argv unmapped.'
+        ),
+    )
+    min_free_disk_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Free GiB this runner\'s verify host must report on its verify '
+            'worktree volume before a verify builds there (task 7038, '
+            'host_disk.py).  Below it the host refuses the verify, the '
+            'dispatcher benches it in the disk class and verifies elsewhere '
+            'until a reprobe reads at least this much.  0 = off: nothing is '
+            'measured and the verify command is unchanged.  Restart tier like '
+            'the rest of the runner.  Distinct from the roster\'s provision-time '
+            'disk_footprint_gib.'
         ),
     )
 
@@ -4857,6 +4912,11 @@ class OrchestratorConfig(BaseSettings):
     # to disable the temporal suppression entirely (the spatial task-2750
     # amendment-delta scope is unaffected).
     suppress_resettled_review_suggestions: bool = Field(default=True)
+    # The blocker severity check (task 12182): after the review is aggregated,
+    # one claude-fable-5-2 call demotes the blocking findings it judges
+    # needless to suggestions (never drops one). Fleet default off; on in
+    # dark-factory-orchestrator.yaml, the one project that admits the model.
+    review_blocker_severity_check: bool = Field(default=False)
     # Circuit-breaker threshold for consecutive fresh-invocation zero-output
     # timeouts (timed_out=True, turns=0, cost_usd=0.0).  After this many
     # consecutive such timeouts the orchestrator fast-fails to BLOCKED with an
@@ -6395,6 +6455,16 @@ class OrchestratorConfig(BaseSettings):
             'dispatch candidates ends the episode.'
         ),
     )
+    passed_over_event_stride: int = Field(
+        default=100,
+        ge=1,
+        description=(
+            'task_passed_over is emitted each time a task\'s passed-over count '
+            'reaches a multiple of this stride. The state snapshot\'s '
+            'passed_over_counts carries every count regardless. Observability '
+            'only, never a dispatch-policy input (PRD C8, INV-4).'
+        ),
+    )
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
@@ -6629,7 +6699,7 @@ class OrchestratorConfig(BaseSettings):
     # derivation), so this only engages for a role whose full name has no
     # matching TimeoutsConfig field — every role _invoke currently routes
     # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
-    # resettled_adjudicator) has one, so today this is a defensive
+    # resettled_adjudicator/blocker_severity_checker) has one, so today this is a defensive
     # catch-all for a future role added without a submodel field, not a
     # live fallback, and _invoke logs a WARNING whenever it engages.
     # deep_reviewer never reaches this path at all — it is dispatched
@@ -6808,6 +6878,7 @@ class OrchestratorConfig(BaseSettings):
     # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
     flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
     merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
+    landed_outbox: LandedOutboxConfig = Field(default_factory=LandedOutboxConfig)
 
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
@@ -6941,6 +7012,17 @@ class OrchestratorConfig(BaseSettings):
             'trip (streak-only).  Complements verify_host_unreachable_escalate_after_n: '
             'the time-based threshold guarantees the alarm fires within ~T seconds even '
             'when merges are sparse and RU events are infrequent.'
+        ),
+    )
+    verify_host_low_disk_escalate_after_secs: float = Field(
+        default=1800.0,
+        ge=0,
+        description=(
+            'When Lever C is on, file one verify_host_low_disk L1 once a remote host '
+            "benched in the 'disk' class (below its runner's min_free_disk_gib) has "
+            'stayed below its floor for at least this many seconds, evaluated on the '
+            'reprobe cadence (task 7038).  A benched host takes no dispatch, so there is '
+            'no streak arm.  0 disables the alarm; the bench itself is unaffected.'
         ),
     )
     verify_host_policy: VerifyHostPolicy = Field(
@@ -8274,6 +8356,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
     # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
     _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
+    # Read at each landed-outbox reconcile pass (Harness._reconcile_landed_outbox).
+    _submodel_leaf_paths('landed_outbox', LandedOutboxConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
@@ -8417,6 +8501,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'pin_blocked_emit_interval_secs',
         # park_refused cadence (task 6328): the same flat, tick-time read.
         'park_refused_emit_interval_secs',
+        # passed-over event stride (task 3825): flat, read from self.config at each emission.
+        'passed_over_event_stride',
         # Digest + EWA breaker knobs (task 4559).  Explicit literals for the
         # same reason as the backfill_* group above: these are FLAT top-level
         # fields, not a submodel, so _submodel_leaf_paths does not apply.
@@ -8646,6 +8732,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Read per review off the shared live config
+        # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
+        # live kill switch for the blocker severity check (task 12182).
+        'review_blocker_severity_check',
     },
 )
 

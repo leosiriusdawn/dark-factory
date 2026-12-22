@@ -955,7 +955,7 @@ function MergeTab({ projectFilter }) {
                         {tried.outcomes.labels.map((l, i) => (
                           <div key={l} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
                             <span style={{ width: 8, height: 8, background: tried.outcomes.colors[i] || CP.accent, borderRadius: 2 }}></span>
-                            <span style={{ color: 'var(--fg-2)' }}>{l}</span>
+                            <span style={{ color: 'var(--fg-2)' }}>{l}{tried.outcomes.families?.[i] === 'retired' && <span className="outcome-family-mark" title="no current merge outcome names this recorded code" style={{ marginLeft: 6, color: 'var(--fg-3)', fontStyle: 'italic' }}>{tried.outcomes.families[i]}</span>}</span>
                             <span className="mono">{tried.outcomes.values[i]}</span>
                           </div>
                         ))}
@@ -1047,22 +1047,15 @@ function MergeTab({ projectFilter }) {
                         <tbody>
                           {(d.train_events || []).map((ev, i) => {
                             const dt = (ev.data || {});
-                            const rawDetail = ev.event_type === 'train_member_deferred'
-                              ? `deferred: ${dt.deferred_reason || '—'}`
-                              : ev.event_type === 'train_derailed'
-                              ? `reason: ${dt.derail_reason || '—'}`
-                              : dt.member_task_ids
-                              ? `members: ${(dt.member_task_ids || []).join(', ')}`
-                              : '—';
+                            // The server decides the badge and the detail
+                            // (data/merge_queue.py::recent_train_events), so no event type is spelled here.
+                            const rawDetail = ev.detail || '—';
                             // Truncate long strings (e.g. verify failure reports) to keep
                             // the column width sane; full text is exposed via title attr.
                             const detail = rawDetail.length > 120
                               ? rawDetail.slice(0, 120) + '…'
                               : rawDetail;
-                            const evBadge = ev.event_type === 'train_merged' ? 'ok'
-                              : ev.event_type === 'train_derailed' ? 'bad'
-                              : ev.event_type === 'train_member_deferred' ? 'warn'
-                              : 'info';
+                            const evBadge = ev.badge || 'info';
                             return (
                               <tr key={i}>
                                 <td><span className={`badge ${evBadge}`}>{ev.event_type}</span></td>

@@ -650,7 +650,12 @@ class EventStore:
             return []
 
     def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None, fire_safe: bool = True,
+        self,
+        event_type: str | EventType,
+        *,
+        task_id: str | None = None,
+        after_id: int = 0,
+        fire_safe: bool = True,
     ) -> list[dict]:
         """Return all events of *event_type* across ALL runs, ordered by id.
 
@@ -663,7 +668,9 @@ class EventStore:
 
         When *task_id* is given, an additional ``task_id = ?`` predicate bounds
         the result set to that one task's rows (a handful, not the whole
-        cross-run history).  The ``data`` column of every returned row is
+        cross-run history).  *after_id* keeps only rows whose events-table id
+        is greater than it, so a caller holding a durable watermark reads just
+        what came after.  The ``data`` column of every returned row is
         parsed from JSON back to a dict.  Returns an empty list when no rows
         match.  Errors are logged and return [] (read path is fire-safe);
         ``fire_safe=False`` re-raises instead, so a caller can tell a failed
@@ -681,6 +688,9 @@ class EventStore:
             if task_id is not None:
                 sql += ' AND task_id = ?'
                 params.append(task_id)
+            if after_id:
+                sql += ' AND id > ?'
+                params.append(after_id)
             sql += ' ORDER BY id'
             conn = self._connect()
             try:

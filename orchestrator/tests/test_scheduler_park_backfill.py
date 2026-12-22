@@ -1037,22 +1037,16 @@ async def test_a_backfilled_dispatch_installs_no_park_and_expires_none(scheduler
 
 
 @pytest.mark.asyncio
-async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(schedulers: Schedulers, tmp_path):
-    """The pin loop gets no backfill, even when admission would certify it.
+async def test_a_park_blocked_pin_borrows_in_pin_order(schedulers: Schedulers, tmp_path):
+    """A pinned-tier candidate gets the park-borrowing retry in pin order (task 9939).
 
-    C7 anchors on the scored loop.  The pin loop never passes
-    ``admitted_parks``: a lock-blocked head pin RESERVES its modules (task
-    6040), it does not backfill — and the safety factor exists precisely to
-    bound what the scored loop borrows.
-
-    A park-blocked pin simply falling through is not assertable on its own:
-    the SCORED loop would then pick the same task up and back-fill it there,
-    which is correct and would look identical.  So a second, free pin is
-    dispatched instead — B coming back means the pin loop fell through and
-    returned before the scored phase ever ran, which is the only way to see
-    the pin loop's own decision in isolation.
+    plans/priority-at-later-gates-prd.md D6 replaced the rule that the pin
+    loop gets no backfill: the one ranked scan claims every entry through
+    the C7 retry, so a park-blocked pin that admission certifies borrows the
+    foreign park's gap.  A second, free pin B ranks after A, so A coming back
+    (with its grant) means A borrowed in pin order, ahead of B.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()
@@ -1097,11 +1091,10 @@ async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(schedulers: Sch
     result = await scheduler.acquire_next()
 
     assert result is not None
-    assert result.task_id == 'B', (
-        'the park-blocked pin dispatched anyway — the pin loop must keep '
-        'calling try_acquire with no admitted_parks'
-    )
-    assert _events(store, 'park_backfill_granted') == []
+    assert result.task_id == 'A', 'the park-blocked pin borrows ahead of the later pin B'
+    grants = _events(store, 'park_backfill_granted')
+    assert [g['task_id'] for g in grants] == ['A']
+    assert grants[0]['data']['park_owners'] == ['P']
 
 
 @pytest.mark.asyncio
@@ -1113,7 +1106,7 @@ async def test_backfill_borrows_through_a_pin_reservation(schedulers: Schedulers
     narrow c is admitted through that reservation, and the reservation is
     left exactly as it was — backfill borrows, it never consumes.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()

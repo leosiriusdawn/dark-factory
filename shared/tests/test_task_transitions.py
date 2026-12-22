@@ -4,7 +4,7 @@ Table A of the task-status-authority contract (PRD
 ``plans/task-status-authority-prd.md``, C1/D1/D5, findings 4.1 and the TABLE
 half of 1.2). This module is the pure, shared companion to
 ``shared.task_statuses`` (Table A's vocabulary, task 2163, merged): it adds
-``ActorClass``, ``derive_actor_class``, the ``TRANSITIONS`` union/per-actor
+``ActorClass``, the ``TRANSITIONS`` union/per-actor
 table, ``is_legal_transition``, and ``outcome_allows_status``.
 
 ``shared/tests/conftest.py`` only puts ``shared/src`` on ``sys.path`` — the
@@ -15,9 +15,9 @@ working tree on 2026-07-06" comments rather than imported.
 
 TDD pair 1: ``ActorClass`` StrEnum + exact 5-member vocabulary
 (GREEN on impl-actorclass).
-TDD pair 2: ``derive_actor_class`` agent_id-prefix mapping, including the
-``orchestrator-deterministic`` precedence-over-``orchestrator`` rule (D5)
-(GREEN on impl-derive).
+TDD pair 2 (``derive_actor_class``) was retired by task 6721: the
+agent_id -> ActorClass table now lives in ``shared.agent_identity`` and is
+pinned by ``shared/tests/test_agent_identity.py``.
 TDD pair 3: ``is_legal_transition`` core rules (same-status no-op,
 terminal-exit-needs-reopen) + the enumerated ``TRANSITIONS`` union derivation
 (GREEN on impl-transitions-core).
@@ -46,7 +46,6 @@ from shared.task_transitions import (
     TRANSITIONS,
     WORKFLOW_OUTCOMES,
     ActorClass,
-    derive_actor_class,
     is_legal_transition,
     outcome_allows_status,
 )
@@ -80,47 +79,6 @@ class TestActorClass:
     def test_members_are_genuine_str(self):
         assert ActorClass.HUMAN == 'human'
         assert isinstance(ActorClass.ORCHESTRATOR, str)
-
-
-# ---------------------------------------------------------------------------
-# Pair 2 — derive_actor_class (test-derive RED / impl-derive GREEN)
-# ---------------------------------------------------------------------------
-
-# Live agent_id prefixes verified verbatim against the working tree
-# 2026-07-06: recon-stage-{stage_id} at
-# fused-memory/src/fused_memory/reconciliation/stages/task_knowledge_sync.py:2787;
-# DETERMINISTIC_AGENT_ROLE = 'orchestrator-deterministic' at
-# orchestrator/src/orchestrator/deterministic_runner.py:171.
-_DERIVE_CASES = [
-    # (agent_id, expected ActorClass) — order matters: prefix PRECEDENCE below.
-    (None, ActorClass.HUMAN),
-    ('', ActorClass.HUMAN),
-    ('recon-stage-memory_consolidator', ActorClass.RECONCILIATION),
-    ('recon-stage-task_knowledge_sync', ActorClass.RECONCILIATION),
-    # Defensive doc-convention variant (not a live prefix, but matched anyway).
-    ('reconciliation-stage-1', ActorClass.RECONCILIATION),
-    # orchestrator-deterministic MUST win over the plain orchestrator* rule.
-    ('orchestrator-deterministic', ActorClass.DETERMINISTIC),
-    ('orchestrator-deterministic-7', ActorClass.DETERMINISTIC),
-    ('orchestrator', ActorClass.ORCHESTRATOR),
-    # Starts with 'orchestrator' but NOT 'orchestrator-deterministic'.
-    ('orchestrator-escalation-watcher-auto', ActorClass.ORCHESTRATOR),
-    ('harness-abc', ActorClass.ORCHESTRATOR),
-    ('steward', ActorClass.ORCHESTRATOR),
-    ('steward-9', ActorClass.ORCHESTRATOR),
-    ('escalation-server', ActorClass.ESCALATION),
-    ('claude-task-2168-architect', ActorClass.HUMAN),
-]
-
-
-class TestDeriveActorClass:
-    @pytest.mark.parametrize('agent_id, expected', _DERIVE_CASES)
-    def test_prefix_mapping(self, agent_id, expected):
-        assert derive_actor_class(agent_id) is expected
-
-    def test_returns_actor_class_instance(self):
-        assert isinstance(derive_actor_class('claude-task-2168-architect'), ActorClass)
-        assert isinstance(derive_actor_class(None), ActorClass)
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +267,7 @@ _CORE_UNION_PAIRS = [
         TaskStatus.IN_PROGRESS,
         TaskStatus.BLOCKED,
         'block: workflow.py::TaskWorkflow._mark_blocked, CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded, '
-        'Table B park harness.py::Harness._action_teardown_and_set_status / escalation/src/escalation/server.py::release_workflow',
+        'Table B park harness.py::Harness._action_teardown_and_set_status / orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools',
     ),
     (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED, 'block: train failer workflow.py::TaskWorkflow._attribute_train_failure'),
     (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon block cancel_backstop.py::CancelBackstop._block'),
@@ -546,7 +504,6 @@ class TestOutcomeAllowsStatus:
 
 _EXPECTED_PUBLIC_API = {
     'ActorClass',
-    'derive_actor_class',
     'TRANSITIONS',
     'is_legal_transition',
     'outcome_allows_status',

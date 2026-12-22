@@ -338,6 +338,10 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.
     review_completed = 'review_completed'
+    # The blocker severity check (task 12182), one per review while it is on. Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._check_blocker_severity; data:
+    # orchestrator/src/orchestrator/blocker_severity_check.py::SeverityCheckOutcome.event_data.
+    review_severity_check = 'review_severity_check'
     # Local-vs-remote verdict AGREEMENT.  THREE producers emit this member with
     # deliberately DIFFERENT data shapes — read the producer before the payload:
     #   - verify_runner.DriftDetector.check (the off-lane drift detective) emits
@@ -470,7 +474,27 @@ class EventType(StrEnum):
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
+    # A merge worker stop writes merge_suspended instead (task 6310); rows
+    # written before that task record a restart as state 'blocked' with reason
+    # 'Merge worker shutting down'.
     merge_finalized = 'merge_finalized'
+    # A merge request suspended by a merge worker stop (task 6310).
+    # task_id-keyed; payload shape: {request_id, branch, reason,
+    # absorbed_request_ids}, the last as on merge_finalized.  Sole emit
+    # site: orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request,
+    # when the request's future is resolved with the merge worker's shutdown
+    # outcome (orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown).
+    # The journal keeps such a request, and the next start re-enqueues it under
+    # the same request_id, so it is not terminal and gets no merge_finalized row.
+    merge_suspended = 'merge_suspended'
+    # One review checkpoint that RAN (task 5343); a skipped or capped review
+    # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
+    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
+    # the events-table id of the newest 'done' merge_finalized row the review
+    # covered.  Serializer:
+    # orchestrator/src/orchestrator/review_cadence.py::ReviewRun.event_data;
+    # reader: orchestrator/src/orchestrator/review_cadence.py::read_review_backlog.
+    review_checkpoint_run = 'review_checkpoint_run'
     # Unconditional observability of the generic merge-blocked fall-through in
     # TaskWorkflow._submit_to_merge_queue.  Emitted BEFORE _mark_blocked and
     # ungated by has_open_l1, so `merge_finalized state=blocked` can never again
@@ -546,6 +570,13 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
+    # difference between today's base rules and the lineage judge, at a closed site (base_choice,
+    # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
+    # orchestrator/src/orchestrator/merge_lane/lineage_shadow.py::LineageShadow; data is
+    # merge_lineage_shadow_data's shape {site, finding, at, ...site fields}, and
+    # read_merge_lineage_shadow decodes it. The lane's behaviour does not depend on it.
+    merge_lineage_shadow = 'merge_lineage_shadow'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -858,6 +889,13 @@ class EventType(StrEnum):
 
     # Scheduler fairness
     task_skipped = 'task_skipped'
+    # Producer: scheduler.py::Scheduler._note_passed_over, when a task's
+    # passed-over count reaches a multiple of `passed_over_event_stride` (the
+    # INV-4 storm escape; every count is in the snapshot's passed_over_counts).
+    # Payload {passed_over_count, stride, rank, dispatched_task_id}: the count,
+    # the stride it crossed, the task's 1-based rank in the scan, and the
+    # lower-ranked winner.  Observability only (PRD C8).
+    task_passed_over = 'task_passed_over'
     # Producer: scheduler.py::Scheduler._journal_age_resets, for each reset
     # age_anchors.py::AgeAnchors.observe returns.  Payload
     # {anchor: int, pending_since: str}: the max_id the task's age now counts
@@ -1477,10 +1515,14 @@ class EventType(StrEnum):
     # for every attempt it is built on to land.  Payload: {attempts:
     # [{task_id, serial, kind, tip}]}, the live attempts it waits on.
     early_start_waiting = 'early_start_waiting'
-    # early_start_settled — a task's own commits were replayed onto main and
-    # its stack-base record dropped.  Payload: {edges: [{task_id, kind,
-    # outcome}], restacks: int, waited_secs: float, conflict_resolved: bool,
-    # verify_rerun: bool}; outcome is landed_as_built_on, landed_changed or cut.
+    # early_start_settled — a task's own work was moved onto main and its
+    # stack-base record dropped: its own commits replayed, or, for a branch
+    # that merged main, its resolved tree carried onto that main as one
+    # commit (task 14699).  Payload: {edges: [{task_id, kind, outcome}],
+    # restacks: int, waited_secs: float, conflict_resolved: bool,
+    # verify_rerun: bool, own_work: 'replayed' | 'carried', carried_from:
+    # sha | None}; outcome is landed_as_built_on, landed_changed or cut, and
+    # carried_from is the original tip a carry preserved.
     early_start_settled = 'early_start_settled'
     # early_start_returned — a dependency a task was built on dropped out, so
     # the task returns to pending with its branch and record (an uncounted

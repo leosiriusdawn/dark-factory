@@ -40,7 +40,7 @@ from dashboard.data.datum import (
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
-from dashboard.data.outcome_colors import assign_outcome_colors
+from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.data.scheduler_wire import CompactionMemo
@@ -533,11 +533,19 @@ def _wire_views(
 
 
 def _shape_outcomes(chart: ChartData) -> dict[str, Any]:
-    """An outcome chart's ``{labels, values}`` plus a parallel ``colors`` list.
+    """An outcome chart's ``{labels, values}`` plus parallel ``colors`` and ``families`` lists.
 
     The colors come from :func:`~dashboard.data.outcome_colors.assign_outcome_colors`.
+    Each label's family is its
+    :func:`~dashboard.data.outcome_colors.served_family`, which the Outcomes
+    legend marks when it is the retired family.
     """
-    return {**chart, 'colors': assign_outcome_colors(chart['labels'])}
+    labels = chart['labels']
+    return {
+        **chart,
+        'colors': assign_outcome_colors(labels),
+        'families': [served_family(label) for label in labels],
+    }
 
 
 def _shape_attempts(attempts: MergeAttempts) -> dict[str, Any]:
@@ -603,8 +611,10 @@ def shape_merge_queue(
     (``dashboard/project_labels.py::ProjectLabels``) so the React side can
     match against ``PROJECTS[].name``.  Per project: ``depth`` (renamed from
     ``depth_timeseries``, its value shaped by :func:`_shape_depth`),
-    ``attempts`` (one value ``{outcomes, latency}``, whose latency's
-    ``with_duration`` and ``without_duration`` sum to the outcomes total),
+    ``attempts`` (one value ``{outcomes, latency}``, its outcomes shaped by
+    :func:`_shape_outcomes` with parallel ``colors`` and ``families``, and
+    whose latency's ``with_duration`` and ``without_duration`` sum to the
+    outcomes total),
     ``recent``, ``recent_total`` (how many merges the window holds;
     ``recent`` is capped), ``active`` (the live probe's
     entries), ``in_queue``, ``live_probe_configured`` (false keeps the

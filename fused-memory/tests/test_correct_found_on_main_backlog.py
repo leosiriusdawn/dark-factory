@@ -382,9 +382,9 @@ class TestApplyCorrectionsAnnotate:
         call = backend.update_calls[0]
         assert call['task_id'] == '9999'
         assert call['project_root'] == '/proj'
-        # metadata_mode left at its 'merge' default — never forced to
-        # 'replace', which would otherwise wipe done_provenance/files.
-        assert call['kwargs'] == {}
+        # metadata_mode is an explicit 'merge' — never 'replace', which
+        # would otherwise wipe done_provenance/files.
+        assert call['kwargs'] == {'metadata_mode': 'merge'}
 
         payload = json.loads(call['metadata'])
         annotation = payload['x_provenance_audit']

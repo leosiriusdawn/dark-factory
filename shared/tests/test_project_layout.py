@@ -20,6 +20,7 @@ from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     KNOWN_PROJECT_ROOTS_ENV,
     MARKUP_GUARD_JOURNAL_RELPATH,
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
     VERIFY_LOGS_RELPATH,
@@ -33,6 +34,7 @@ from shared.project_layout import (
     offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
+    reconciliation_escalation_queue_dir,
     reconciliation_ledger_db,
     reconciliation_tickets_db,
     resume_record_db,
@@ -127,6 +129,22 @@ class TestStoreLocators:
     def test_reconciliation_ledger_db_is_exported(self) -> None:
         assert 'reconciliation_ledger_db' in shared.project_layout.__all__
 
+    def test_reconciliation_escalation_queue_dir(self, root: str | Path) -> None:
+        expected = Path(root) / 'data' / 'reconciliation' / 'escalations'
+        assert reconciliation_escalation_queue_dir(root) == expected
+        assert reconciliation_escalation_queue_dir(root) == Path(root) / RECONCILIATION_ESCALATION_QUEUE_RELPATH
+        assert RECONCILIATION_ESCALATION_QUEUE_RELPATH == 'data/reconciliation/escalations'
+        assert 'RECONCILIATION_ESCALATION_QUEUE_RELPATH' in shared.project_layout.__all__
+        assert 'reconciliation_escalation_queue_dir' in shared.project_layout.__all__
+
+    def test_reconciliation_escalation_queue_dir_reads_its_relpath_at_call_time(
+        self, root: str | Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            shared.project_layout, 'RECONCILIATION_ESCALATION_QUEUE_RELPATH', 'data/relocated-recon-escalations'
+        )
+        assert reconciliation_escalation_queue_dir(root) == Path(root) / 'data' / 'relocated-recon-escalations'
+
     def test_tasks_db_is_the_real_store_not_the_decoy(self, root: str | Path) -> None:
         assert tasks_db(root) == Path(root) / '.taskmaster' / 'tasks' / 'tasks.db'
 
@@ -136,6 +154,7 @@ class TestStoreLocators:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_escalation_queue_dir,
             reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
@@ -183,6 +202,7 @@ class TestLocatorsArePure:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_escalation_queue_dir,
             reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
@@ -200,6 +220,7 @@ class TestLocatorsArePure:
         assert tasks_db('proj') == Path('proj/.taskmaster/tasks/tasks.db')
         assert escalation_queue_dir('proj') == Path('proj/data/escalations')
         assert reconciliation_tickets_db('proj') == Path('proj/data/reconciliation/tickets.db')
+        assert reconciliation_escalation_queue_dir('proj') == Path('proj/data/reconciliation/escalations')
 
 
 class TestKnownProjectRoots:

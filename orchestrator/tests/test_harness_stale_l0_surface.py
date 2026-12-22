@@ -13,6 +13,7 @@ from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 
 from orchestrator.harness import Harness
+from orchestrator.stale_l0_strand_identity import STALE_L0_SURFACE_SENTINEL
 from orchestrator.stale_l0_strands import StaleL0SurfaceSweep
 
 
@@ -47,7 +48,7 @@ def _assert_still_pending_l0(harness: Harness, esc: Escalation) -> None:
     record = queue.get(esc.id)
     assert record is not None
     assert (record.status, record.level) == ('pending', 0)
-    assert [e.id for e in queue.get_pending()] == [esc.id]
+    assert [e.id for e in queue.get_pending() if e.level == 0] == [esc.id]
 
 
 @pytest.mark.asyncio
@@ -113,3 +114,26 @@ class TestStaleL0SurfacePass:
         await harness._run_stale_l0_surface_pass(StaleL0SurfaceSweep())
 
         assert _surfaced(harness) == []
+
+    async def test_an_attended_strand_files_one_surface_l1_and_leaves_the_l0_alone(
+        self, harness: Harness,
+    ) -> None:
+        harness._run_id = 'run-xyz'
+        esc = _submit_aged(harness, '5189', 7200)
+        harness._escalation_events['5189'] = asyncio.Event()
+        sweep = StaleL0SurfaceSweep()
+
+        await harness._run_stale_l0_surface_pass(sweep)
+        await harness._run_stale_l0_surface_pass(sweep)
+
+        queue = harness._escalation_queue
+        assert queue is not None
+        (record,) = [
+            e for e in queue.get_pending()
+            if e.level == 1 and e.task_id == STALE_L0_SURFACE_SENTINEL
+        ]
+        assert record.filing_claimant_run_id is not None
+        assert record.filing_claimant_run_id == harness._filing_claimant_run_id
+        assert 'attended=True' in record.detail
+        assert esc.id in record.detail
+        _assert_still_pending_l0(harness, esc)

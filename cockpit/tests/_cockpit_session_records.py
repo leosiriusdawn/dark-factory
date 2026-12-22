@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from orchestrator import session_records
+from shared.session import records as session_records
 
 
 def make_record(**overrides) -> session_records.SessionRecord:

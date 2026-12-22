@@ -66,8 +66,8 @@ from fused_memory.llm.transient_retry import (
     call_with_retries,
     transient_upstream_delay,
 )
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.routing.json_extract import extract_json
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 
 # The per-store-cosine reader, IMPORTED rather than re-implemented (INV-5) —
 # the same import, for the same reason, that ``write_triage`` itself makes.

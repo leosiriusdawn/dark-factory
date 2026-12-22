@@ -59,6 +59,7 @@ from dashboard.data.active_tasks import (
 from dashboard.data.census import TaskCensus
 from dashboard.data.datum import DatumState
 from dashboard.data.task_snapshot import SnapshotHealth, TaskSnapshot, classify
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
 # REQUIRED, not tidy. The rotation offset advances on every collector call,
 # so a test asserting WHICH roots were served, or in what order, would
@@ -265,6 +266,9 @@ def _register_fetch_tasks(monkeypatch, fetch) -> None:
 
 
 _STUB_AS_OF = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
+
+_UNIT_TTL = 15.0
+"""The snapshot unit's TTL in the policies the expiry tests install on their fake clock."""
 """The instant a canned snapshot claims it was measured at."""
 
 
@@ -2175,7 +2179,7 @@ class TestTheReturnedUnitsCarryTheShapedRows:
         assert [row['project'] for row in live_rows] == ['live'] * 3, live_rows
 
     async def test_a_root_the_budget_cut_off_holds_no_rows_even_with_a_last_good(
-        self, tmp_path, monkeypatch, dummy_client,
+        self, tmp_path, monkeypatch, dummy_client, fake_clock,
     ):
         """A cut-off root's unit keeps ``value is None``, even when it was measured before.
 
@@ -2189,7 +2193,9 @@ class TestTheReturnedUnitsCarryTheShapedRows:
         real acquisition is cut off without waiting out the shipped 14 s
         share.
         """
-        import dashboard.data.task_snapshot as snapshot_mod
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=fake_clock)},
+        ))
 
         (root,) = self._roots(tmp_path, 'df')
         healthy, _calls = _canned_mcp(*self._tree())
@@ -2204,7 +2210,7 @@ class TestTheReturnedUnitsCarryTheShapedRows:
             await asyncio.Event().wait()
 
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _hangs)
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(_UNIT_TTL)
         snapshots = await collect_tasks_with_counts(
             dummy_client, config, now=_STUB_AS_OF + timedelta(seconds=20),
             budget=replace(TASKS_BUDGET, per_project=0.05),
@@ -2246,10 +2252,12 @@ class TestTheReturnedUnitsCarryTheShapedRows:
         )
 
     async def test_a_stale_rows_half_is_shaped_and_keeps_its_provenance(
-        self, tmp_path, monkeypatch, dummy_client,
+        self, tmp_path, monkeypatch, dummy_client, fake_clock,
     ):
         """Last-good raw rows served as STALE reach the wire shaped, still aged and explained."""
-        import dashboard.data.task_snapshot as snapshot_mod
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=fake_clock)},
+        ))
 
         (root,) = self._roots(tmp_path, 'df')
         healthy, _calls = _canned_mcp(*self._tree())
@@ -2263,7 +2271,7 @@ class TestTheReturnedUnitsCarryTheShapedRows:
             return await healthy(client, url, tool, args, **kwargs)
 
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _rows_read_fails)
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(_UNIT_TTL)
         later = _STUB_AS_OF + timedelta(seconds=20)
         snapshots = await collect_tasks_with_counts(dummy_client, config, now=later)
 
@@ -2274,7 +2282,7 @@ class TestTheReturnedUnitsCarryTheShapedRows:
         assert rows.value == _measured_rows(fresh_units['df'])
 
     async def test_a_stale_rows_half_is_strand_judged_when_it_was_measured(
-        self, tmp_path, monkeypatch, dummy_client,
+        self, tmp_path, monkeypatch, dummy_client, fake_clock,
     ):
         """Row badges on a STALE half agree with the unit's own ``in_progress_stranded``.
 
@@ -2285,7 +2293,9 @@ class TestTheReturnedUnitsCarryTheShapedRows:
         split (judged at ``as_of``) reports none — the same rows disagreeing
         with themselves on one wire payload.
         """
-        import dashboard.data.task_snapshot as snapshot_mod
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=fake_clock)},
+        ))
 
         (root,) = self._roots(tmp_path, 'df')
         claimed = _raw_row(1, 'in-progress')
@@ -2306,7 +2316,7 @@ class TestTheReturnedUnitsCarryTheShapedRows:
             return await healthy(client, url, tool, args, **kwargs)
 
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _rows_read_fails)
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(_UNIT_TTL)
         much_later = _STUB_AS_OF + DEFAULT_CLAIMANT_HEARTBEAT_TTL + timedelta(minutes=1)
         snapshots = await collect_tasks_with_counts(dummy_client, config, now=much_later)
 

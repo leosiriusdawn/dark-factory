@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from shared.account_reserve import WorkClass, WorkKind
 from shared.backends import parse_backend
@@ -41,12 +41,7 @@ from orchestrator.workflow import _inject_plan_tools_mcp
 
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig
-from .eval_gate import (
-    GateFactory,
-    InjectedGate,
-    build_eval_usage_gate,
-    owned_usage_gate,
-)
+from .eval_gate import GateFactory, build_eval_usage_gate
 from .judge import PlanQualityVerdict, judge_plan_quality, score_plan_structure
 from .measurement import (
     MeasurementStage,
@@ -79,6 +74,9 @@ from .snapshots import (
     get_diff_between_commits,
 )
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
 logger = logging.getLogger(__name__)
 
 _RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval')
@@ -89,8 +87,16 @@ OpenArtifacts = Callable[[Path], TaskArtifacts]
 BuildPrompt = Callable[[OrchestratorConfig, dict, Path, str], Awaitable[str]]
 InvokeAgent = Callable[..., Awaitable[AgentResult]]
 CapRetry = Callable[..., Awaitable[AgentResult]]
-JudgePlan = Callable[[dict, str, dict], Awaitable[Scored[PlanQualityVerdict] | Unmeasured]]
 ReadDiff = Callable[[Path, str, str], Awaitable[str]]
+
+
+class JudgePlan(Protocol):
+    """The plan judge: scores a plan against the landed diff, riding the cell's gate."""
+
+    def __call__(
+        self, plan: dict, reference_diff: str, task: dict, /, *, usage_gate: UsageGate | None,
+    ) -> Awaitable[Scored[PlanQualityVerdict] | Unmeasured]: ...
+
 
 CANDIDATE_ATTRIBUTABLE_CAUSES = frozenset({UnmeasuredCause.TIMEOUT})
 """Architect causes that still asked the candidate, so they never taint a cell."""
@@ -249,10 +255,14 @@ async def invoke_architect(
     deps: ArchitectEvalDeps,
     *,
     build_orch_config: Callable[[], OrchestratorConfig],
-    usage_gate: InjectedGate,
+    usage_gate: UsageGate | None,
     timeout_minutes: float,
 ) -> ArchitectAttempt:
-    """Invoke the architect once in a fresh worktree and record what it left behind."""
+    """Invoke the architect once in a fresh worktree and record what it left behind.
+
+    *usage_gate* is borrowed: its owner, ``runner.py::run_architect_eval``,
+    tears it down.
+    """
     project_root = Path(task['project_root'])
     worktree, run_id = await deps.create_worktree(
         project_root, task['id'], task['pre_task_commit'],
@@ -297,7 +307,7 @@ class _ArchitectCall:
     deps: ArchitectEvalDeps
     worktree: Path
     build_orch_config: Callable[[], OrchestratorConfig]
-    usage_gate: InjectedGate
+    usage_gate: UsageGate | None
     timeout_minutes: float
 
     @property
@@ -369,17 +379,14 @@ class _ArchitectCall:
         if dispatch.write_set is not None:
             _ensure_carve_outs(dispatch.write_set, self.label)
         try:
-            async with owned_usage_gate(
-                self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
-            ) as gate:
-                result = await self.deps.cap_retry(
-                    gate,
-                    f'Architect eval {self.label}',
-                    invoke_fn=timed_attempt,
-                    backend=self.config.backend,
-                    work_class=_RESERVE_CLASS,
-                    **dispatch.kwargs,
-                )
+            result = await self.deps.cap_retry(
+                self.usage_gate,
+                f'Architect eval {self.label}',
+                invoke_fn=timed_attempt,
+                backend=self.config.backend,
+                work_class=_RESERVE_CLASS,
+                **dispatch.kwargs,
+            )
         finally:
             if dispatch.write_set is not None:
                 _deliver_plan_tools_outbox(artifacts, self.label)
@@ -650,8 +657,9 @@ async def read_reference_diff(task: dict, deps: ArchitectEvalDeps) -> str:
 
 async def judge_plan(
     plan: dict, reference_diff: str, task: dict, deps: ArchitectEvalDeps,
+    *, usage_gate: UsageGate | None,
 ) -> PlanJudgement:
-    """Ask the plan judge; a raise becomes an ``Unmeasured`` with unknown spend."""
+    """Ask the plan judge on the cell's *usage_gate*; a raise becomes an ``Unmeasured`` with unknown spend."""
     blind = not reference_diff
     if blind:
         logger.warning(
@@ -659,7 +667,7 @@ async def judge_plan(
             f'reference diff — no ground truth to grade against'
         )
     try:
-        outcome = await deps.judge(plan, reference_diff, task)
+        outcome = await deps.judge(plan, reference_diff, task, usage_gate=usage_gate)
     except Exception as e:
         logger.warning(
             f"plan judge raised for {task['id']}; degrading to structural floor",

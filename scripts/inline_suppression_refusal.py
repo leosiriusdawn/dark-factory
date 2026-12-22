@@ -3,34 +3,25 @@
 Two things live here and nowhere else: :class:`InstrumentFailure`, the single
 exception every stratum raises when it could not take a measurement, and
 :func:`import_shared`, the scanner's only route to the ``shared`` workspace
-member.  The ``shared/src`` bootstrap below the imports is what makes that route
-read THIS checkout's ``shared``; :data:`REPO_ROOT`, the checkout it resolves,
-is public because every other path the scanner derives from its own checkout
-starts there too.  Nothing here imports another stratum.
+member.  The ``_checkout`` import is what makes that route read THIS
+checkout's ``shared``; :data:`REPO_ROOT`, this checkout's root, is public
+because every other path the scanner derives from its own checkout starts
+there too.  Nothing here imports another stratum.
 """
 
 from __future__ import annotations
 
 import importlib
-import sys
 from pathlib import Path
 from types import ModuleType
 
-# The shared/src bootstrap. Every path this scanner derives from its own
-# checkout is resolved from __file__, NEVER from the working directory: a run
-# inside a task worktree must read THAT checkout's disposition grammar, ratchet
-# kernel, tracked corpus and configuration, wherever it was launched from. The
-# idiom and the precedence argument are scripts/scan_plan_decision_pairing.py's:
-# the editable install of `shared` is an ordinary .pth entry, so sys.path ORDER
-# decides the winner, which is why this inserts at sys.path[0]. It sits BELOW
-# every import in this file rather than above them, which is the whole reason no
-# import in the scanner needs a suppression for E402: every `shared` name is
-# fetched lazily through :func:`import_shared`, so there is no module-level
-# import left to sit after this statement.
+import _checkout as _checkout
+
+# Every path this scanner derives from its own checkout is resolved from
+# __file__, NEVER from the working directory: a run inside a task worktree must
+# read THAT checkout's disposition grammar, ratchet kernel, tracked corpus and
+# configuration, wherever it was launched from.
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_SHARED_SRC = REPO_ROOT / 'shared' / 'src'
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
 
 
 class InstrumentFailure(Exception):

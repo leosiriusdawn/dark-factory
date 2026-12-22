@@ -14,9 +14,12 @@ import pytest
 
 from shared.task_priorities import (
     DEFAULT_TIER,
+    GATE_RANK,
+    PINNED,
     PRIORITY_RANK,
     PRIORITY_TIERS,
     PriorityTier,
+    pinned_storage_refusal,
     tier_table,
 )
 
@@ -106,3 +109,46 @@ class TestTierTable:
         message = str(excinfo.value)
         assert 'WEIGHTS' in message
         assert 'urgent' in message
+
+
+class TestPinned:
+    def test_is_the_plain_string_pinned(self) -> None:
+        assert PINNED == 'pinned'
+        assert type(PINNED) is str
+
+    def test_is_not_a_stored_tier(self) -> None:
+        assert PINNED not in PRIORITY_TIERS
+        assert PINNED not in PRIORITY_RANK
+        assert PINNED not in {tier.value for tier in PriorityTier}
+
+    def test_a_tier_table_keyed_by_pinned_is_refused(self) -> None:
+        table = {tier: 0 for tier in PRIORITY_TIERS}
+        table[PINNED] = 0
+        with pytest.raises(ValueError) as excinfo:
+            tier_table('T', table)
+        assert 'pinned' in str(excinfo.value)
+
+
+class TestGateRank:
+    def test_is_pinned_ahead_of_every_stored_tier(self) -> None:
+        assert (PINNED, *PRIORITY_TIERS) == GATE_RANK
+
+    def test_elements_are_plain_strings(self) -> None:
+        assert all(type(tier) is str for tier in GATE_RANK)
+
+
+class TestPinnedStorageRefusal:
+    def test_pinned_boost_tier_is_refused_naming_pinned_true(self) -> None:
+        refusal = pinned_storage_refusal('boost_tier', PINNED)
+        assert isinstance(refusal, str)
+        assert "boost_tier='pinned'" in refusal
+        assert 'set_task_priority_override(pinned=True)' in refusal
+
+    def test_the_text_names_the_field(self) -> None:
+        refusal = pinned_storage_refusal('priority', PINNED)
+        assert refusal is not None
+        assert "priority='pinned'" in refusal
+
+    @pytest.mark.parametrize('value', [*PRIORITY_TIERS, None, 'urgent'])
+    def test_judges_only_pinned(self, value: str | None) -> None:
+        assert pinned_storage_refusal('priority', value) is None

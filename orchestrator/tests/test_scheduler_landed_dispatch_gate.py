@@ -119,7 +119,7 @@ class TestLandedOutboxGatePinnedParity:
     """
 
     async def test_gated_pinned_candidate_is_not_dispatched(self, tmp_path) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')

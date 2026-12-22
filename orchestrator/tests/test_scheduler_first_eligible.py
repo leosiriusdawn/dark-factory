@@ -18,11 +18,11 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.strict_event_reads import EventReadError
 

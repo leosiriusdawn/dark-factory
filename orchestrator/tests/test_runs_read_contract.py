@@ -6,7 +6,8 @@ the real EventStore, RunStore, CostStore and flake ledger, and every exported
 query constructor of shared.runs_read must answer Read over it with typed
 values. Every query must also answer Read over the fleet's schema floor
 (orchestrator/tests/fixtures/runs_db_schema_floor.sql), and the fixture
-writer's (column, declared type) pairs must be a subset of the real store's.
+writer's (column, declared type) pairs and its (table, index, columns)
+triples must be subsets of the real store's.
 
 A query module added under shared.runs_read must add its constructors' rows
 to ``_ROWS``; an exported constructor with no row fails
@@ -32,11 +33,29 @@ from typing import Any, Generic, TypeVar, get_origin, get_type_hints
 
 import pytest
 import shared.runs_read
+from shared.chain_telemetry import ChainTelemetry
 from shared.cost_store import CostStore
+from shared.merge_outcomes import OutcomeKind
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
+from shared.runs_read.events import (
+    EventRow,
+    MalformedEventRow,
+    events_of_any_type,
+    events_of_types,
+    first_event_at,
+    latest_event_per_task,
+    tasks_with_event,
+)
 from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
+from shared.runs_read.flake import (
+    FlakeLedgerSpan,
+    FlakeObservation,
+    FlakeTestOccurrence,
+    first_flake_observed_at,
+    flake_ledger_span,
+    flake_test_occurrences,
+    flake_verdicts,
+)
 from shared.runs_read.markers import (
     ConfigReloadRow,
     ModelIdFirstUse,
@@ -46,6 +65,14 @@ from shared.runs_read.markers import (
     model_id_first_uses,
     routing_decisions,
     run_code_shas,
+)
+from shared.runs_read.merge_lane import (
+    MergeAttemptRow,
+    TrainThroughputCounts,
+    chain_telemetry_in_window,
+    merge_attempts_in_window,
+    train_lifecycle_events,
+    train_throughput_counts,
 )
 from shared.runs_read.quality import (
     AttemptCost,
@@ -78,6 +105,8 @@ from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, re
 from shared.runs_read.scheduler import SchedulerStateRow, scheduler_state_rows
 from shared.runs_read.task_results import (
     TaskResultRow,
+    done_results_by_day,
+    latest_done_result_per_task,
     review_cycle_totals,
     task_results_in_window,
 )
@@ -112,6 +141,9 @@ _CODE_SHA = "c" * 40
 _DISCARDED_MODEL_ID = "claude-opus-discarded"
 _RETURNED_MODEL_ID = "claude-opus-returned"
 _RELOAD_CHANGE = {"effort.reviewer": {"old": "high", "new": "xhigh"}}
+_MERGE_DURATION_MS = 4321
+_TASK_COMPLETED_AT = datetime(2026, 6, 1, 12, tzinfo=UTC)
+"""The contract task's completion time: fixed, so its day does not depend on the clock."""
 
 
 T = TypeVar("T")
@@ -149,12 +181,57 @@ def _check_every_event(rows: list[EventRow]) -> None:
     assert emitted == list(reversed(_EMITTED))
 
 
+def _check_latest_event_per_task(latest: Mapping[str, datetime]) -> None:
+    assert list(latest) == [_TASK]
+    assert latest[_TASK].tzinfo is not None
+
+
+def _check_tasks_with_event(tasks: frozenset[str]) -> None:
+    assert tasks == frozenset({_TASK})
+
+
+def _check_merge_attempts(rows: list[MergeAttemptRow]) -> None:
+    (row,) = rows
+    assert row.outcome is OutcomeKind.done
+    assert (row.task_id, row.run_id, row.train_id) == (_TASK, _RUN_ID, None)
+    assert row.duration_ms == _MERGE_DURATION_MS
+    assert row.timestamp.tzinfo is not None
+
+
+def _check_train_lifecycle_events(rows: list[EventRow]) -> None:
+    assert [r.event_type for r in rows] == [EventType.train_merged] * 2
+    assert [r.id for r in rows] == sorted((r.id for r in rows), reverse=True)
+    assert rows[1].data["member_task_ids"] == [_TASK, _TRAIN_MEMBER]
+
+
+def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
+    assert counts == TrainThroughputCounts(
+        trains_landed=2, tasks_landed_via_trains=2, solo_done=1,
+        train_cas_retries=0, solo_cas_retries=0,
+    )
+
+
+def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
+    assert telemetry.deep_verifies == 1
+    assert telemetry.items_landed_via_chain == 1
+
+
 def _check_task_results(rows: list[TaskResultRow]) -> None:
     (row,) = rows
     assert isinstance(row, TaskResultRow)
     assert (row.run_id, row.task_id, row.project_id) == (_RUN_ID, _TASK, _PROJECT)
     assert row.outcome == "done"
     assert row.completed_at.tzinfo is not None
+
+
+def _check_latest_done_result_per_task(latest: Mapping[str, datetime] | None) -> None:
+    assert latest is not None
+    assert list(latest) == [_TASK]
+    assert latest[_TASK].tzinfo is not None
+
+
+def _check_done_results_by_day(counts: Mapping[str, int]) -> None:
+    assert dict(counts) == {_TASK_COMPLETED_AT.date().isoformat(): 1}
 
 
 def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
@@ -247,6 +324,23 @@ def _check_flake_verdicts(rows: list[FlakeObservation]) -> None:
     assert row.observed_at.tzinfo is not None
 
 
+_FLAKE_TEST_ID = "tests/test_a.py::test_one"
+"""The one test the real flake ledger's row names (record_flake_occurrence below)."""
+
+
+def _check_flake_test_occurrences(rows: list[FlakeTestOccurrence]) -> None:
+    (row,) = rows
+    assert row.test_id == _FLAKE_TEST_ID
+    assert isinstance(row.id, int)
+    assert row.observed_at.tzinfo is not None
+
+
+def _check_flake_ledger_span(span: FlakeLedgerSpan) -> None:
+    assert span.count == 1
+    assert span.first_at is not None and span.first_at.tzinfo is not None
+    assert span.first_at == span.last_at
+
+
 def _check_routing_decisions(rows: list[RoutingDecisionRow]) -> None:
     (row,) = rows
     assert (row.role, row.source_layer, row.model, row.rule_id) == (
@@ -279,9 +373,46 @@ _ROWS: dict[str, _Row[Any]] = {
         build=lambda: events_of_any_type(newest_first=True),
         check_real=_check_every_event,
     ),
+    "shared.runs_read.events.latest_event_per_task": _Row(
+        build=lambda: latest_event_per_task(
+            EventType.task_completed, since=_LONG_AGO, outcome="done",
+        ),
+        check_real=_check_latest_event_per_task,
+    ),
+    "shared.runs_read.events.tasks_with_event": _Row(
+        build=lambda: tasks_with_event(EventType.task_started),
+        check_real=_check_tasks_with_event,
+    ),
+    "shared.runs_read.events.first_event_at": _Row(
+        build=first_event_at, check_real=_check_epoch,
+    ),
+    "shared.runs_read.merge_lane.merge_attempts_in_window": _Row(
+        build=lambda: merge_attempts_in_window(since=_LONG_AGO),
+        check_real=_check_merge_attempts,
+    ),
+    "shared.runs_read.merge_lane.train_lifecycle_events": _Row(
+        build=lambda: train_lifecycle_events(since=_LONG_AGO, limit=50),
+        check_real=_check_train_lifecycle_events,
+    ),
+    "shared.runs_read.merge_lane.train_throughput_counts": _Row(
+        build=lambda: train_throughput_counts(since=_LONG_AGO),
+        check_real=_check_train_throughput_counts,
+    ),
+    "shared.runs_read.merge_lane.chain_telemetry_in_window": _Row(
+        build=lambda: chain_telemetry_in_window(since=_LONG_AGO),
+        check_real=_check_chain_telemetry,
+    ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.task_results.latest_done_result_per_task": _Row(
+        build=latest_done_result_per_task,
+        check_real=_check_latest_done_result_per_task,
+    ),
+    "shared.runs_read.task_results.done_results_by_day": _Row(
+        build=done_results_by_day,
+        check_real=_check_done_results_by_day,
     ),
     "shared.runs_read.scheduler.scheduler_state_rows": _Row(
         build=scheduler_state_rows,
@@ -370,6 +501,12 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.flake.first_flake_observed_at": _Row(
         build=first_flake_observed_at, check_real=_check_epoch,
     ),
+    "shared.runs_read.flake.flake_test_occurrences": _Row(
+        build=flake_test_occurrences, check_real=_check_flake_test_occurrences,
+    ),
+    "shared.runs_read.flake.flake_ledger_span": _Row(
+        build=flake_ledger_span, check_real=_check_flake_ledger_span,
+    ),
 }
 
 
@@ -409,7 +546,11 @@ def _write_through_the_real_producers(db: Path) -> Path:
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
     assert events.emit(
         EventType.merge_finalized, task_id=_TASK,
-        data={"state": "done", "merge_sha": _DONE_SHA},
+        data={"state": "done", "merge_sha": _DONE_SHA, "landed_via_chain": 1},
+    ) is not None
+    assert events.emit(
+        EventType.merge_attempt, task_id=_TASK, phase="merge",
+        data={"outcome": OutcomeKind.done}, duration_ms=_MERGE_DURATION_MS,
     ) is not None
     assert events.emit(
         EventType.train_merged, task_id=_TASK,
@@ -423,7 +564,9 @@ def _write_through_the_real_producers(db: Path) -> Path:
         EventType.merge_blocked, task_id=_TASK,
         data={"reason": "red after merge", "category": "post_merge_verify"},
     ) is not None
-    assert events.emit(EventType.merge_verify, task_id=_TASK, data={"passed": True}) is not None
+    assert events.emit(
+        EventType.merge_verify, task_id=_TASK, data={"passed": True, "chain_items": 2},
+    ) is not None
     assert events.emit(
         EventType.review_completed, task_id=_TASK,
         data={"cycle": 1, "has_blocking_issues": False},
@@ -450,7 +593,10 @@ def _write_through_the_real_producers(db: Path) -> Path:
     runs.start_run(_RUN_ID, _PROJECT, now, code_sha=_CODE_SHA)
     runs.save_task_result(
         _RUN_ID,
-        TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
+        TaskReport(
+            _TASK, "contract task", WorkflowOutcome.DONE,
+            completed_at=_TASK_COMPLETED_AT.isoformat(),
+        ),
         _PROJECT,
     )
     runs.save_scheduler_pause(
@@ -491,7 +637,7 @@ def _write_through_the_real_producers(db: Path) -> Path:
         _PROJECT,
         FlakeSuppression(
             verdict=FlakeVerdict.passes_in_isolation,
-            test_ids=("tests/test_a.py::test_one",),
+            test_ids=(_FLAKE_TEST_ID,),
             observed_at=now,
             call_site=FlakeCallSite.merge_gate,
             runner="local",
@@ -560,3 +706,40 @@ def test_the_fixture_writers_columns_are_the_real_stores(real_store, tmp_path):
     for table in tables:
         extra = _columns(fixture, table) - _columns(real_store, table)
         assert not extra, f"fixture {table} has (column, type) pairs the real store lacks: {sorted(extra)}"
+
+
+def _indexes(db: Path) -> set[tuple[str, str, tuple[str, ...]]]:
+    """Every explicitly created index of *db* as (table, name, columns)."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        named = conn.execute(
+            "SELECT tbl_name, name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
+        ).fetchall()
+        return {
+            (table, name, tuple(row[2] for row in conn.execute(f"PRAGMA index_info({name})")))
+            for table, name in named
+        }
+
+
+def test_the_fixture_writers_indexes_are_the_real_stores(real_store, tmp_path):
+    fixture = write_runs_db_fixture(tmp_path / "fixture" / "runs.db")
+
+    created = _indexes(fixture)
+
+    assert created
+    extra = created - _indexes(real_store)
+    assert not extra, f"fixture indexes (table, name, columns) the real store lacks: {sorted(extra)}"
+
+
+@pytest.mark.parametrize("data", ["{not json", "[1]"])
+def test_chain_telemetry_names_a_row_whose_data_is_not_a_json_object(real_store, data):
+    with contextlib.closing(sqlite3.connect(real_store)) as conn:
+        (row_id,) = conn.execute(
+            "SELECT id FROM events WHERE event_type = ?", (EventType.merge_verify.value,)
+        ).fetchone()
+        conn.execute("UPDATE events SET data = ? WHERE id = ?", (data, row_id))
+        conn.commit()
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(real_store, chain_telemetry_in_window(since=_LONG_AGO))
+
+    assert f"events row {row_id}:" in str(excinfo.value)

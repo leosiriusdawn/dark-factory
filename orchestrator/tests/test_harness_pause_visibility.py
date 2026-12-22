@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _escalation_events import deliver
 from _harness_mock_rig import make_harness_with_mocks, query_events
 from _orch_helpers import claimant_row, wire_scheduler_liveness_mock
 from escalation.models import Escalation
@@ -114,7 +115,7 @@ async def _resolve_stranded(
     )
     resolved = queue.resolve(esc_id, 'resume: lane is green', resolved_by='steward')
     assert resolved is not None
-    harness._on_escalation_resolved(resolved)
+    deliver(harness, resolved)
     await asyncio.gather(*list(harness._background_tasks))
     return esc_id
 

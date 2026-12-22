@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _escalation_events import deliver
 from _harness_mock_rig import query_events
 from escalation.models import Escalation
 from shared.project_layout import runs_db
@@ -261,7 +262,7 @@ class TestAutoResumeOnEscalationResolve:
         await harness.pause_scheduler('cost_ceiling_orch_exceeded: collision burst', PauseClass.COST_CEILING)
 
         # Called on the loop thread (like the watcher supervisor) → create_task.
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is False, (
@@ -276,7 +277,7 @@ class TestAutoResumeOnEscalationResolve:
         await harness.pause_scheduler('cost_ceiling_orch_exceeded: burst', PauseClass.COST_CEILING)
         await harness.force_halt_scheduler('operator quiesce')
 
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
@@ -296,7 +297,7 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         await harness.force_halt_scheduler('operator quiesce')
 
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
 
         assert harness._background_tasks == set()
         assert harness.scheduler.is_paused is True
@@ -311,7 +312,7 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         await harness.pause_scheduler('held', pause_class, file_escalation=False)
 
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
         await asyncio.gather(*list(harness._background_tasks))
 
         released = pause_class not in harness.scheduler.active_holds
@@ -323,7 +324,7 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         assert harness.scheduler.is_paused is False
 
-        harness._on_escalation_resolved(_sentinel_esc())
+        deliver(harness, _sentinel_esc())
 
         # Nothing was scheduled (no resume coro), and we stay unpaused.
         assert harness._background_tasks == set()
@@ -335,7 +336,7 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         await harness.pause_scheduler('cost_ceiling_orch_exceeded: abandoned', PauseClass.COST_CEILING)
 
-        harness._on_escalation_resolved(_sentinel_esc(status='dismissed'))
+        deliver(harness, _sentinel_esc(status='dismissed'))
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True, (
@@ -374,7 +375,7 @@ class TestAutoResumeOnEscalationResolve:
         monkeypatch.setattr(harness, 'resume_scheduler', resume_then_signal)
 
         # Run the callback on a worker thread — no event loop in that thread.
-        await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())
+        await asyncio.to_thread(deliver, harness, _sentinel_esc())
 
         await asyncio.wait_for(finished, timeout=1.0)
         assert harness.scheduler.is_paused is False, (

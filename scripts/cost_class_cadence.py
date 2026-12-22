@@ -36,6 +36,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
+import _checkout as _checkout
 import _repo_root as _repo_root
 from cost_class_baseline import (
     BASELINE_RELPATH,

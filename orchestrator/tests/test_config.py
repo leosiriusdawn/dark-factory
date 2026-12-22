@@ -17,7 +17,7 @@ from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
-from shared.task_priorities import PRIORITY_TIERS
+from shared.task_priorities import PINNED, PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
@@ -32,6 +32,7 @@ from orchestrator.config import (
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
+    LandedOutboxConfig,
     LaneCommand,
     ModelsConfig,
     ModuleConfig,
@@ -2787,6 +2788,32 @@ class TestParkRefusedConfig:
         assert 'park_refused_emit_interval_secs' in RELOADABLE_FIELDS
 
 
+class TestPassedOverEventStrideConfig:
+    """The ``task_passed_over`` event stride (task 3825, PRD C8), a flat leaf beside park_refused."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_default_is_one_hundred(self):
+        assert OrchestratorConfig().passed_over_event_stride == 100
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_stride_rejects_non_positive(self, bad):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(passed_over_event_stride=bad)
+
+    def test_stride_is_green_tier_reloadable(self):
+        assert 'passed_over_event_stride' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_reloading_the_stride_retunes_the_live_config(self):
+        live = OrchestratorConfig()
+        assert live.passed_over_event_stride == 100, 'premise: the default before the reload'
+
+        report = apply_reload(live, OrchestratorConfig(passed_over_event_stride=7))
+
+        assert 'passed_over_event_stride' in report['applied']
+        assert live.passed_over_event_stride == 7
+
+
 class TestMainHealthFixReservedSlotsConfig:
     """Run slots outside max_concurrent_tasks that only a main-health fix may take (task 8480)."""
 
@@ -4700,6 +4727,24 @@ class TestCoerceTierObservability:
             f"{[r.getMessage() for r in warning_records]}"
         )
 
+    def test_pinned_effective_tier_passes_through_silently(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """PINNED, the effective-only tier, is returned unchanged with zero
+        WARNING records: an effective 'pinned' must not read as medium."""
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            result = coerce_tier(PINNED)
+
+        assert result == PINNED
+        warning_records = [
+            r for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == 'orchestrator.config'
+        ]
+        assert warning_records == [], (
+            f"coerce_tier(PINNED) must not warn; got: "
+            f"{[r.getMessage() for r in warning_records]}"
+        )
+
 
 class TestCoerceTierUnrecognizedValueDedup:
     """coerce_tier() warns on a genuinely unrecognized (non-None) priority
@@ -5298,3 +5343,20 @@ class TestMergeRejoinConfig:
 
     def test_the_wait_is_green_tier_reloadable(self) -> None:
         assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS
+
+
+class TestLandedOutboxConfig:
+    """``landed_outbox.parked_row_max_age_secs`` bounds how long RC-3 keeps a parked task's landed row before one blocking L1 lists it (task 4646)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_age_bound_is_one_day(self) -> None:
+        assert OrchestratorConfig().landed_outbox.parked_row_max_age_secs == 86400
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_an_age_bound_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'landed_outbox': {'parked_row_max_age_secs': bad}})
+
+    def test_every_leaf_is_green_tier_reloadable(self) -> None:
+        for leaf in LandedOutboxConfig.model_fields:
+            assert f'landed_outbox.{leaf}' in RELOADABLE_FIELDS

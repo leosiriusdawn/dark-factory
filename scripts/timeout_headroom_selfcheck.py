@@ -44,12 +44,15 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 import mcp_servers
+from _report_stats import parse_instant
 from junit_case_marks import CaseMarks, Unresolved
 from mcp_servers import ToolCall
 from orchestrator.config import load_config
 from orchestrator.verify_plan import FileKind, classify_file
 from shared.junit_cases import CaseOutcome, JunitCase
+from shared.mcp_session import McpCallError, tool_records
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
@@ -64,7 +67,7 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from verify_budget_census import Corpus, Record, load_records, parse_instant, sanitise_prefix
+from verify_budget_census import Corpus, Record, load_records, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
 __all__ = [
@@ -918,22 +921,30 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
-def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+def _answer(port: ToolCall, tool: str, args: dict[str, object]) -> object:
     try:
-        answer = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    answer = _answer(port, tool, args)
     if not isinstance(answer, Mapping) or 'error' in answer:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}')
     return answer
 
 
+def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """A list-annotated tool's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`SelfcheckFailure`."""
+    try:
+        return tool_records(tool, _answer(port, tool, args))
+    except McpCallError as exc:
+        raise SelfcheckFailure(FailureStage.ESCALATION, str(exc)) from exc
+
+
 def _slot_has_history(escalation: ToolCall, slot: str) -> bool:
-    answer = _call(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True})
-    records = answer.get('result')
-    if not isinstance(records, list):
-        raise SelfcheckFailure(FailureStage.ESCALATION, f'get_task_escalations answered {answer!r}')
-    return bool(records)
+    return bool(_records(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True}))
 
 
 @dataclass(frozen=True)

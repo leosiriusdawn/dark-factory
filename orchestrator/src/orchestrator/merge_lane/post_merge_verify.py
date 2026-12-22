@@ -44,6 +44,7 @@ from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_cross_check import CrossCheck, cross_check_remote_green
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
+    InfraRed,
     RedVerifyContext,
     infra_red,
     red_verify_outcome,
@@ -72,6 +73,7 @@ from orchestrator.verify_plan import effective_merge_module_configs
 from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
+    RunnerUnavailable,
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
@@ -656,7 +658,13 @@ class _PostMergeVerify:
         max_retries=0 inside the pool: post-merge verify hangs are usually
         deterministic, so only the two classified retries below re-dispatch.
         An ENOSPC red takes the prune-and-retry; any other infra-transient
-        red the bounded (possibly narrowed) retry loop — never both.
+        red the bounded (possibly narrowed) retry loop — never both.  A
+        REMOTE run's disk-full red (:func:`infra_red` is ``DISK_FULL``, so an
+        unscoped-gate red carrying disk-full text stays a red) raises
+        ``RunnerUnavailable('host_disk_pressure')`` instead (task 7038):
+        pruning this dispatcher's worktrees frees nothing on the remote, so the
+        caller benches the host in the 'disk' class and re-runs the verify
+        elsewhere.
         """
         async with contextlib.AsyncExitStack() as stack:
             if self._holds_merge_lane_lease():
@@ -667,6 +675,11 @@ class _PostMergeVerify:
                 dispatch_facts=self.dispatch_facts, schedule=self.schedule,
             )
             if not first.passed and verify_hit_enospc(first):
+                if self.runner is not None and infra_red(first) is InfraRed.DISK_FULL:
+                    raise RunnerUnavailable(
+                        f'{self.runner.name!r} ran out of disk during the verify: {first.summary}',
+                        kind='host_disk_pressure',
+                    )
                 return [first, *await self._retry_after_enospc(pool, spec)]
             if _infra_transient_red(first):
                 return [first, *await self._retry_infra_transient(pool, spec, first)]
@@ -689,7 +702,8 @@ class _PostMergeVerify:
         """Prune stale _merge-* worktrees (never task worktrees) and retry once, within budget.
 
         ENOSPC is often a self-healing host condition, and always comes from
-        the scoped phase, before the unscoped gate runs.
+        the scoped phase, before the unscoped gate runs.  Local verifies only:
+        a remote's ENOSPC benches the host (:meth:`_dispatch_attempts`).
         """
         prior_enospc = self.enospc_retries.get(self.task_id, 0)
         if prior_enospc >= self.max_enospc:

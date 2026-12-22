@@ -723,7 +723,11 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, wrapper.id) == 'resolved'
 
     def test_the_own_alarm_is_resolved_before_its_wrapper(self, tmp_path):
-        """(c) Attribution stays the detector's, not ``l2-cascade:<id>``."""
+        """(c) The detector closes its own alarm directly, not through the wrapper's cascade.
+
+        A cascade close would carry the detector's resolver too, so the alarm
+        naming no cascade parent is what shows it was closed first.
+        """
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
@@ -737,6 +741,8 @@ class TestResolveZeroProgressWrappers:
             assert record is not None
             assert record.status == 'resolved'
             assert record.resolved_by == _role(), f'{record_id} lost the detector attribution'
+        alarm_record = queue.get(alarm.id)
+        assert alarm_record is not None and alarm_record.cascade_parent_id is None
 
     def test_a_wrapper_outliving_its_operator_resolved_member_is_discharged(
         self, tmp_path,

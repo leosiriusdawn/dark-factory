@@ -26,7 +26,9 @@ import pytest
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.claude_argv import no_mcp_servers_config
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
@@ -46,7 +48,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, compose_invocation_mcp_config
 
 pytestmark = pytest.mark.medium
 
@@ -202,6 +204,35 @@ class TestShippedRoleCapabilityDeclarations:
 
         assert ROLES['judge'].strict_mcp_scope is True
 
+    def test_role_without_mcp_families_is_strictly_scoped(self):
+        """A role that declares no family and grants no mcp__ tool has an
+        empty MCP surface, so it is strictly scoped to zero servers."""
+
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        assert role.strict_mcp_scope is True
+
+    def test_no_family_role_with_an_ambient_mcp_grant_is_not_strict(self):
+        """Only an ambient server can serve an mcp__ grant outside every
+        family, so such a role must keep the ambient .mcp.json."""
+
+        role = AgentRole(
+            name='probe', system_prompt='x', mcp_families=frozenset(),
+            allowed_tools=['mcp__context7__resolve'],
+        )
+
+        assert role.strict_mcp_scope is False
+
+    def test_no_family_role_composes_the_zero_server_config(self, tmp_path):
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        config = compose_invocation_mcp_config(
+            role, mcp=None, escalation_url=None, cwd=tmp_path, task_root=tmp_path,
+            strict_mcp_config=role.strict_mcp_scope, sandboxed=False,
+        )
+
+        assert config == no_mcp_servers_config()
+
     def test_simple_task_has_both_families(self):
         """Explicit regression guard for reify esc-4943-54: simple_task's
         prompt embeds escalation/memory instructions AND requires a
@@ -340,8 +371,8 @@ class TestEveryRoleDeniesTheUncalledBuiltins:
 
     @pytest.mark.parametrize(
         'role',
-        [*ROLES.values(), RESETTLED_ADJUDICATOR],
-        ids=[*ROLES, RESETTLED_ADJUDICATOR.name],
+        [*ROLES.values(), RESETTLED_ADJUDICATOR, BLOCKER_SEVERITY_CHECKER],
+        ids=[*ROLES, RESETTLED_ADJUDICATOR.name, BLOCKER_SEVERITY_CHECKER.name],
     )
     def test_every_shipped_role_denies_all_six(self, role):
         missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
@@ -780,15 +811,32 @@ class TestInvokeScopesSelfContainedRolesStrictly:
             f"them. Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
-    async def test_family_less_role_keeps_the_ambient_merge(
+    async def test_family_less_role_is_strictly_scoped_to_zero_servers(
         self, config, git_ops, task_assignment,
     ):
         role = AgentRole(name='probe_bare', system_prompt='x', allowed_tools=[])
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
+        assert call_kwargs['strict_mcp_config'] is True, (
+            'A role declaring no MCP family and granting no mcp__ tool has an '
+            'empty MCP surface, so it must not inherit the ambient .mcp.json '
+            '(task 12182). '
+            f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
+        )
+        assert call_kwargs['mcp_config'] == no_mcp_servers_config()
+
+    async def test_family_less_role_with_an_ambient_grant_keeps_the_ambient_merge(
+        self, config, git_ops, task_assignment,
+    ):
+        role = AgentRole(
+            name='probe_bare_ambient', system_prompt='x',
+            allowed_tools=['mcp__ambient-probe__*'],
+        )
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
         assert call_kwargs['strict_mcp_config'] is False, (
-            'A role declaring no MCP family has no per-invocation server, so its '
-            'only MCP surface is the ambient one; strict scoping would remove it. '
+            'The role grants mcp__ambient-probe__*, which only the ambient config '
+            'serves; strict scoping would silently strip a granted tool. '
             f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
@@ -823,6 +871,7 @@ def _roles_invoke_dispatches() -> list:
             for briefing in ReviewBriefing for role in reviewers_for(briefing)
         ),
         (RESETTLED_ADJUDICATOR.name, RESETTLED_ADJUDICATOR),
+        (BLOCKER_SEVERITY_CHECKER.name, BLOCKER_SEVERITY_CHECKER),
     ]
     unique = {id(role): pytest.param(role, id=label) for label, role in labelled}
     return list(unique.values())

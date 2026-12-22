@@ -19,8 +19,8 @@ from _decision_fixtures import (
     seed_mixed_spellings,
     two_queues,
 )
+from shared.session import decisions as dr
 
-from orchestrator import decision_registry as dr
 from orchestrator import session_registry as sr
 
 # ---------------------------------------------------------------------------

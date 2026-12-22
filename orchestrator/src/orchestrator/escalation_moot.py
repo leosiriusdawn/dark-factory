@@ -25,7 +25,7 @@ from escalation.classify import (
     is_harness_filed,
 )
 from escalation.declared_pins import blocking_pin_declarations
-from escalation.models import Escalation, cascade_parent_id
+from escalation.models import Escalation
 from shared.task_fields import is_deterministic
 from shared.task_statuses import TaskStatus
 
@@ -295,7 +295,7 @@ def _is_coparent_orphan(l2: Escalation, members: Mapping[str, Escalation | None]
     closed = [r for r in records if r is not None and r.status != 'pending']
     if not records or len(closed) != len(records):
         return False
-    return any(cascade_parent_id(r.resolved_by) not in (None, l2.id) for r in closed)
+    return any(r.cascade_parent_id not in (None, l2.id) for r in closed)
 
 
 def _member_moot(

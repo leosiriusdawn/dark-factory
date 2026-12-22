@@ -31,8 +31,8 @@ from typing import Any, Protocol
 from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 from shared.mcp_post import call_mcp_tool, open_mcp_client
 
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 
 #: An MCP ``tools/call``: the tool's reply dict, or ``None`` when none arrived.
 ToolCaller = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]

@@ -618,6 +618,17 @@ class TestRemoteRunnerFor:
 
         assert runner.watchdog_heartbeat_timeout_secs == window
 
+    @pytest.mark.parametrize(
+        ('overrides', 'floor'), [({'min_free_disk_gib': 66}, 66 * 2**30), ({}, 0)], ids=['66-gib', 'unset'],
+    )
+    def test_the_runners_disk_floor_reaches_the_built_runner_in_bytes(self, tmp_path, overrides, floor):
+        runner = verify_hosts.remote_runner_for(
+            _config(tmp_path), _runner_config('laptop', **overrides), tmp_path,
+            deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
+        )
+
+        assert runner.min_free_disk_bytes == floor
+
 
 @pytest.mark.usefixtures('code_default_config')
 class TestPoolFromConfig:

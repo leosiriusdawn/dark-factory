@@ -502,8 +502,46 @@ async def foreign_commit_cut(
 async def _patch_equivalent_to_base(
     run: GitRunner, repo_root: Path, *, tip: str, main_ref: str, base: str,
 ) -> set[str]:
-    cherry = await git_lines(run, repo_root, 'cherry', base, tip, main_ref)
-    return {line.split()[1] for line in cherry if line.startswith('-')}
+    cherry = await read_cherry(run, repo_root, upstream=base, head=tip, limit=main_ref)
+    return set(cherry.equivalent)
+
+
+@dataclass(frozen=True)
+class CherryRead:
+    """What ``git cherry <upstream> <head> [<limit>]`` says of each non-merge
+    commit of *head* beyond *upstream* (and *limit*): whether *upstream* holds a
+    patch-equivalent commit.
+
+    Both tuples hold *head*-side shas, oldest first.  git cherry skips merges,
+    so a head whose only commits beyond upstream are merges reads as two empty
+    tuples, which proves nothing landed.
+    """
+
+    equivalent: tuple[str, ...]
+    missing: tuple[str, ...]
+
+
+async def read_cherry(
+    run: GitRunner, repo_root: Path, *, upstream: str, head: str, limit: str | None = None,
+) -> CherryRead:
+    """Read ``git cherry <upstream> <head> [<limit>]`` in *repo_root*.
+
+    Raises :class:`GitReadError` when the read fails, or on a line that is not
+    ``- <sha>`` or ``+ <sha>``, so a misparse is never read as containment.
+    """
+    args = ('cherry', upstream, head, *([limit] if limit else []))
+    equivalent: list[str] = []
+    missing: list[str] = []
+    for line in await git_lines(run, repo_root, *args):
+        sign, _, sha = line.partition(' ')
+        sha = sha.strip()
+        if sign == '-' and sha:
+            equivalent.append(sha)
+        elif sign == '+' and sha:
+            missing.append(sha)
+        else:
+            raise GitReadError(('git', *args), f'unexpected line {line!r}')
+    return CherryRead(equivalent=tuple(equivalent), missing=tuple(missing))
 
 
 def _end_of_prefix(ordered: list[str], foreign: set[str]) -> str | None:

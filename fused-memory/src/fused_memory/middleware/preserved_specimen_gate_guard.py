@@ -83,6 +83,7 @@ import logging
 import re
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
@@ -379,12 +380,13 @@ async def preserved_specimen_gate_error(
 ) -> dict[str, Any] | None:
     """Refuse a recon reset gate that names no task id or names a preserved specimen.
 
-    Gates run cheapest-first, so a non-recon caller costs one ``startswith``
-    and memory is read only on the narrow recon reset-gate path.  Returns
+    Gates run cheapest-first, so a non-recon caller (judged by
+    ``shared/agent_identity.py::AgentIdentity.is_recon_stage``) costs one
+    parse, and memory is read only on the narrow recon reset-gate path.  Returns
     ``None`` whenever the submission may proceed, including every fail-open
     outcome.  ``asyncio.CancelledError`` propagates.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
     if not files_an_escalating_gate(metadata):
         return None

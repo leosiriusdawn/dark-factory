@@ -40,6 +40,12 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from shared.mcp_envelope import wire_error_type
+
+# The child rule's one home (task 6720), reached module-qualified so its names
+# are never attributes of this module.
+from fused_memory import memory_metadata
+
 # ``split_managed_metadata`` / ``MEM0_MANAGED_METADATA_KEYS`` — the DECIDED
 # HOME (INV-5 / PRD D12) for "which payload keys are mem0's own".  A raw
 # ``get_memory_by_id`` payload is partitioned with it rather than forwarded
@@ -61,16 +67,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
-
-#: The two ``KIND_REGISTRY`` members that attach to a parent (task 3195).
-AMENDMENT_KIND = 'amendment'
-SIGHTING_KIND = 'sighting'
-CHILD_KINDS = frozenset({AMENDMENT_KIND, SIGHTING_KIND})
-
-#: The metadata key carrying the parent's full-UUID id (shape-validated by
-#: ``memory_metadata``'s ``invalid_parent_id_shape``, liveness-validated at
-#: the write seam by task 3197).
-PARENT_ID_KEY = 'parent_id'
 
 #: The judge's shipped per-field cap, used only when a direct caller names none;
 #: the search and get_memory_by_id tools pass the live value.  A reader of the
@@ -290,7 +286,7 @@ def _amendment_entry(row: Mapping[str, Any], amendment_text_chars: int) -> dict[
         'id': row.get('id'),
         'content': amendment_text(mem0_payload_text(payload), amendment_text_chars),
         'created_at': row.get('created_at'),
-        'kind': payload.get('kind', AMENDMENT_KIND),
+        'kind': payload.get('kind', memory_metadata.AMENDMENT_KIND),
     }
     if is_contested_child(payload):
         entry['contested'] = True
@@ -368,7 +364,7 @@ async def build_grouped_document(
             exc_info=True,
             extra={'project_id': project_id, 'canonical_id': canonical_id},
         )
-        return {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(exc).__name__}
+        return {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(exc)}
 
 
 async def _read_grouped_document(
@@ -383,7 +379,7 @@ async def _read_grouped_document(
     """
     total_children = await service.count_memories_by_metadata(
         project_id=project_id,
-        filters={PARENT_ID_KEY: canonical_id},
+        filters={memory_metadata.PARENT_ID_KEY: canonical_id},
     )
     if not total_children:
         return None
@@ -401,15 +397,24 @@ async def _read_grouped_document(
     sighting_count, amendment_count, rows = await gather_collect((
         service.count_memories_by_metadata(
             project_id=project_id,
-            filters={PARENT_ID_KEY: canonical_id, 'kind': SIGHTING_KIND},
+            filters={
+                memory_metadata.PARENT_ID_KEY: canonical_id,
+                'kind': memory_metadata.SIGHTING_KIND,
+            },
         ),
         service.count_memories_by_metadata(
             project_id=project_id,
-            filters={PARENT_ID_KEY: canonical_id, 'kind': AMENDMENT_KIND},
+            filters={
+                memory_metadata.PARENT_ID_KEY: canonical_id,
+                'kind': memory_metadata.AMENDMENT_KIND,
+            },
         ),
         service.get_memories_by_metadata(
             project_id=project_id,
-            filters={PARENT_ID_KEY: canonical_id, 'kind': AMENDMENT_KIND},
+            filters={
+                memory_metadata.PARENT_ID_KEY: canonical_id,
+                'kind': memory_metadata.AMENDMENT_KIND,
+            },
             limit=AMENDMENT_LIST_CAP,
         ),
     ))
@@ -439,34 +444,9 @@ async def _read_grouped_document(
     return block
 
 
-def child_parent_id(meta: Mapping[str, Any] | None) -> str | None:
-    """The parent id *meta* points at, or ``None`` when it is not a child's.
-
-    Modules that ask "is this Mem0 record a child, and of what?" call this
-    rather than restating the rule. Two copies remain:
-    ``services/topic_anchor.py::_is_child_shaped`` and
-    ``services/memory_service.py::_require_standalone_mem0_note``. Both are
-    stricter: they answer "not a child" for a non-``str`` ``kind``, where this
-    function raises ``TypeError`` on an unhashable one, so swapping either
-    copy for a call to this function must keep that guard. Task 6720 moves
-    this function into ``memory_metadata.py`` and removes both copies.
-
-    A child is identified STRICTLY by ``metadata.parent_id`` plus a child
-    ``kind`` (D5): a shared ``topic`` is not a grouping key, and two entries
-    that merely discuss the same subject stay independent peers.
-    """
-    meta = meta or {}
-    if meta.get('kind') not in CHILD_KINDS:
-        return None
-    parent_id = meta.get(PARENT_ID_KEY)
-    if isinstance(parent_id, str) and parent_id:
-        return parent_id
-    return None
-
-
 def _search_hit_parent_id(hit: Any) -> str | None:
-    """:func:`child_parent_id` for a search hit."""
-    return child_parent_id(getattr(hit, 'metadata', None))
+    """``memory_metadata.child_parent_id`` for a search hit."""
+    return memory_metadata.child_parent_id(getattr(hit, 'metadata', None))
 
 
 def _is_mem0(result: Any) -> bool:
@@ -538,7 +518,7 @@ def _parent_pointer_markers(
             exc_info=outcome,
             extra={'project_id': project_id, 'parent_id': parent_id},
         )
-        return {PARENT_UNAVAILABLE_KEY: True, 'error_type': type(outcome).__name__}
+        return {PARENT_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(outcome)}
     if not outcome:
         return {PARENT_UNRESOLVED_KEY: True}
     return {}
@@ -901,7 +881,7 @@ async def _group_hits(
                 exc_info=block,
                 extra={'project_id': project_id, 'canonical_id': target_id},
             )
-            block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(block).__name__}
+            block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(block)}
         block_by_id[target_id] = block
 
     # PIN every child that is about to be swallowed into its parent's block,
@@ -1007,7 +987,7 @@ async def group_memory_document(
     child, the other by surfacing the group.
     """
     require_positive_text_cap(amendment_text_chars)
-    parent_id = child_parent_id(record.get('metadata'))
+    parent_id = memory_metadata.child_parent_id(record.get('metadata'))
     if parent_id is None:
         return await build_grouped_document(
             service, project_id, memory_id, amendment_text_chars=amendment_text_chars,
@@ -1023,7 +1003,7 @@ async def group_memory_document(
     parent: dict[str, Any] = {'id': parent_id}
     if isinstance(block, Exception):
         # build_grouped_document contains its own faults; belt-and-braces.
-        block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(block).__name__}
+        block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(block)}
     if block:
         parent.update(block)
     grouped: dict[str, Any] = {'parent': parent}

@@ -21,7 +21,7 @@ from shared.config_key_lookup import ConfigKey, describe_config_key, render_conf
 from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_checkout_of, runs_db
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator import routing
+from orchestrator import host_disk, routing
 from orchestrator.cli_config import (
     CONFIG_OPTION_HELP_PREFIX,
     load_program_dotenv,
@@ -453,10 +453,11 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
 @pass_config()
 def status(config: OrchestratorConfig):
     """Show current task tree and status."""
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
+
     from orchestrator.scheduler import Scheduler
 
-    scheduler = Scheduler(config, override_store=OverrideStore.from_config(config))
+    scheduler = Scheduler(config, override_store=OverrideStore(config.overrides_db_path))
 
     async def _show():
         tasks = await scheduler.get_tasks()
@@ -1241,10 +1242,15 @@ def _run_remote_verify(
     preflight: Callable[
         [_RemoteVerifyContext], AbstractContextManager['VerifyResult | None']
     ] | None = None,
+    min_free_disk_bytes: int = 0,
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Parses ``--spec``, joins its own process group and writes the pgid file
+    It parses ``--spec`` first.  Then, below a *min_free_disk_bytes* floor, it
+    prints a refusal carrying the disk reading and exits 0 before the pgid
+    file, *preflight* or any build (task 7038); a volume it cannot read is
+    warned about on stderr and the verify proceeds.  Otherwise it joins its
+    own process group and writes the pgid file
     (with ``--request-id``), enters *preflight*, enters the run's scope
     record, starts the stdin watchdog, then runs *body*.  Prints one
     VerifyResult JSON to stdout and exits 0 whenever it has one (even
@@ -1258,7 +1264,7 @@ def _run_remote_verify(
     infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
-    from orchestrator.verify_runner import result_to_json
+    from orchestrator.verify_runner import host_disk_refusal_result, result_to_json
 
     try:
         spec = parse_spec(spec_json)
@@ -1270,6 +1276,17 @@ def _run_remote_verify(
     # is set) and the body's worktree work.  GitOps.__init__ is side-effect-free so
     # constructing it here is safe in all paths.
     git_ops = GitOps(config.git, config.project_root)
+
+    if min_free_disk_bytes > 0:
+        try:
+            reading = host_disk.read_host_disk(git_ops.worktree_base, min_free_disk_bytes)
+        except OSError as e:
+            # Fail open, as the dispatcher's own pre-verify guard does.
+            click.echo(f'Warning: disk floor not checked: {e}', err=True)
+        else:
+            if reading.below_floor:
+                click.echo(result_to_json(host_disk_refusal_result(reading)))
+                return
 
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
@@ -1531,6 +1548,12 @@ async def _verify_merge_body(
                 release_merge_verify_flock(build_lane_fd)
 
 
+_MIN_FREE_DISK_OPTION = click.option(
+    '--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+    help='Below this many free bytes on the worktree volume, print a host_disk_pressure '
+         'refusal instead (task 7038).  0 (the default) measures nothing.')
+
+
 @main.command('verify-merge')
 @click.option('--sha', required=True, help='Merge commit SHA to verify (must be present in the local repo)')
 @click.option('--spec', 'spec_json', required=True, help='MergeVerifySpec as a JSON string (from RemoteRunner dispatch)')
@@ -1544,7 +1567,9 @@ async def _verify_merge_body(
                    'descendant tree (including start_new_session build escapes).  '
                    'Absent → today\'s exact behavior, back-compat.  '
                    'RemoteRunner wiring is deferred to tasks β/γ.')
-def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
+@_MIN_FREE_DISK_OPTION
+def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                 min_free_disk_bytes: int):
     """Run the merge-verify bundle at a given SHA and emit a VerifyResult JSON to stdout.
 
     Materialises a detached worktree at --sha, runs the same scoped + unscoped
@@ -1585,6 +1610,7 @@ def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_i
         parse_spec=spec_from_json,
         body=functools.partial(_verify_merge_body, sha),
         preflight=_merge_lane_gate,
+        min_free_disk_bytes=min_free_disk_bytes,
     )
 
 
@@ -1625,7 +1651,9 @@ async def _verify_task_body(
               help='Optional cancellation key: joins a new process group and records the '
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
-def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
+@_MIN_FREE_DISK_OPTION
+def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                min_free_disk_bytes: int):
     """Run a task-role verify of --sha; print one VerifyResult JSON.
 
     With ``git.task_verify_lanes`` > 0 it runs in a persistent task-verify lane,
@@ -1642,7 +1670,28 @@ def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id
         config, spec_json, request_id,
         parse_spec=functools.partial(_task_spec_for_sha, sha),
         body=functools.partial(_verify_task_body, sha),
+        min_free_disk_bytes=min_free_disk_bytes,
     )
+
+
+@main.command('host-disk')
+@click.option('--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+              help='The floor the reading is reported against.')
+@pass_config()
+def host_disk_command(min_free_disk_bytes: int, config: OrchestratorConfig):
+    """Print one JSON reading of this host's verify worktree volume against a floor.
+
+    The dispatcher's reprobe runs it through the gate to readmit a disk-benched host (task 7038)."""
+    from orchestrator.git_ops import GitOps
+
+    try:
+        reading = host_disk.read_host_disk(
+            GitOps(config.git, config.project_root).worktree_base, min_free_disk_bytes,
+        )
+    except OSError as e:
+        click.echo(f'Error: cannot read the worktree volume: {e}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(reading.to_wire()))
 
 
 @main.command('verify-host-preflight')

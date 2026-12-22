@@ -17,6 +17,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
+import _checkout as _checkout
 from shared.safe_io import atomic_write_text
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / 'data' / 'sitting' / 'trigger-last-run.json'

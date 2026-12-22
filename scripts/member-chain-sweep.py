@@ -15,8 +15,8 @@ reports members in a terminal status, classified by their resolution TEXT
 (status alone is useless -- both shapes below read `dismissed`):
 
 - RULED        -- substantive ruling text: the L2 is probably ANSWERED.
-                  Recover the ruling from the record named in the member's
-                  `resolved_by` (`l2-cascade:<id>`) rather than re-deriving.
+                  Recover the ruling from the record the member's
+                  `cascade_parent_id` names rather than re-deriving.
 - DEDUP-MARKER -- "DUPLICATE of esc-X (survivor, stays open)": the
                   OPPOSITE -- a dedup pass deliberately kept this record
                   live; the question may be genuinely open.
@@ -52,7 +52,11 @@ import sys
 from pathlib import Path
 
 import _checkout as _checkout
-from shared.project_layout import default_project_root, escalation_queue_dir
+from shared.project_layout import (
+    default_project_root,
+    escalation_queue_dir,
+    reconciliation_escalation_queue_dir,
+)
 
 DEDUP_MARKER = 'survivor, stays open'
 TERMINAL_STATUSES = ('resolved', 'dismissed')
@@ -116,7 +120,7 @@ def sweep_queue(queue_dir: str) -> int:
 def default_queues() -> list[str]:
     every_project = Path(glob.escape(os.path.expanduser('~/src')), '*')
     queues = sorted(glob.glob(str(escalation_queue_dir(every_project))))
-    recon = default_project_root() / 'data' / 'reconciliation' / 'escalations'
+    recon = reconciliation_escalation_queue_dir(default_project_root())
     if recon.is_dir():
         queues.append(str(recon))
     return queues

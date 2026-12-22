@@ -157,8 +157,7 @@ async def _drive_merge_boundary(
     production merge verify flows through.
 
     The scoped verify and the post-scoped pyright gate both come from the
-    INJECTED verify port (``verifier=``), which is also what makes this
-    independent of the autouse ``_mock_merge_queue_verification`` conftest stub:
+    INJECTED verify port (``verifier=``):
       * ``run_scoped`` -> a failing VerifyResult naming *failing_node_id*;
       * ``run_unscoped_typechecks`` -> ``FakeVerifier``'s clean
         ``PostMergePyrightResult``, so the pyright gate never decides the

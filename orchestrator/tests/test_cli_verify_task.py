@@ -406,6 +406,45 @@ class TestVerifyTaskRefusals:
         assert merge_entries(GitOps(config.git, repo).worktree_base) == []
 
 
+class TestVerifyTaskBelowItsDiskFloor:
+    """Task 7038: a host below its disk floor refuses before it claims or builds anything."""
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_prints_a_refusal_and_claims_no_lane_and_builds_no_worktree(
+        self, tmp_path, monkeypatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo, git=GitConfig(task_verify_lanes=1))
+        fake_dispatch_seams(monkeypatch)
+        touched: list[str] = []
+
+        def _never_claimed(*args, **kwargs):
+            touched.append('lane')
+            raise AssertionError('the task-verify lane was claimed')
+
+        async def _never_created(self, sha):
+            touched.append('worktree')
+            raise AssertionError('a throwaway worktree was created')
+
+        monkeypatch.setattr('orchestrator.task_verify_lane.claim_task_verify_lane', _never_claimed)
+        monkeypatch.setattr(GitOps, 'create_ephemeral_verify_worktree', _never_created)
+        spec = task_verify_spec(head_sha, 'true')
+
+        r = invoke_verify_task(
+            tmp_path, head_sha, task_spec_to_json(spec),
+            '--request-id', 'req-disk', '--min-free-disk-bytes', str(2**60),
+        )
+
+        assert r.exit_code == 0, r.output
+        result = result_from_json(r.stdout)
+        assert result.host_disk_pressure is not None
+        assert result.host_disk_pressure.floor_bytes == 2**60
+        assert touched == []
+        worktree_base = GitOps(config.git, repo).worktree_base
+        assert merge_entries(worktree_base) == []
+        assert not pgid_file(worktree_base, 'req-disk').exists()
+
+
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_cancel_verify_kills_a_real_verify_task_and_reaps_its_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo,

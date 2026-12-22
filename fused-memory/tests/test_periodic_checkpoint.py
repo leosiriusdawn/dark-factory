@@ -29,12 +29,11 @@ import pytest
 from _overreach_shadow_fixtures import judged_edge, judged_episode, non_judging_shadow
 from shared.async_sqlite_base import CheckpointResult
 from shared.cost_store import CostStore
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.server import background_loops
-from fused_memory.server.tools import (
-    _checkpoint_overrides_db_if_exists,
-    _open_overrides_db,
-)
+from fused_memory.server.background_loops import checkpoint_overrides_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.overreach_shadow import SIDECAR_FILENAME, OverreachShadowStore
 
@@ -356,68 +355,51 @@ def test_the_invocations_ledger_is_checkpointed_after_every_other_store() -> Non
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_checkpoint_overrides_db_if_exists_noop_when_absent(
-    tmp_path: Path,
-) -> None:
+def test_checkpoint_overrides_if_exists_noop_when_absent(tmp_path: Path) -> None:
     """Returns CheckpointResult(0,0,0) and does NOT create the DB when absent."""
     project_root = str(tmp_path / 'proj')
 
-    result = await _checkpoint_overrides_db_if_exists(project_root)
+    result = checkpoint_overrides_if_exists(project_root)
 
     assert result == CheckpointResult(0, 0, 0)
-    db_file = Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    assert not db_file.exists(), 'guard must not create the DB file'
+    assert not scheduler_overrides_db(project_root).exists(), (
+        'guard must not create the DB file'
+    )
 
 
-@pytest.mark.asyncio
-async def test_checkpoint_overrides_db_if_exists_delegates_when_present(
-    tmp_path: Path,
-) -> None:
-    """Delegates to _checkpoint_overrides_db when the DB file exists."""
+def test_checkpoint_overrides_if_exists_checkpoints_when_present(tmp_path: Path) -> None:
+    """Runs the store's real checkpoint when the DB file exists."""
     project_root = str(tmp_path / 'proj')
+    OverrideStore(scheduler_overrides_db(project_root))
 
-    # Create the DB via the canonical opener.
-    db = await _open_overrides_db(project_root)
-    await db.close()
-
-    result = await _checkpoint_overrides_db_if_exists(project_root)
+    result = checkpoint_overrides_if_exists(project_root)
 
     assert isinstance(result, CheckpointResult)
     assert result.busy == 0
-    db_file = Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    assert db_file.exists(), 'DB file must still exist after checkpoint'
+    assert scheduler_overrides_db(project_root).exists()
 
 
-@pytest.mark.asyncio
-async def test_checkpoint_overrides_db_if_exists_picks_up_db_created_after_first_call(
+def test_checkpoint_overrides_if_exists_picks_up_db_created_after_first_call(
     tmp_path: Path,
 ) -> None:
     """A DB created after the first (no-op) call is picked up on the next call.
 
-    Exercises the transition the docstring promises: the existence check is
-    re-evaluated on every call, so a project that lazily creates its override
-    DB after server startup is covered on the very next 300s tick without a
-    restart.
+    The existence check is re-evaluated on every call, so a project that
+    lazily creates its override DB after server startup is covered on the
+    very next 300s tick without a restart.
     """
     project_root = str(tmp_path / 'proj')
-    db_file = Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
+    db_file = scheduler_overrides_db(project_root)
 
-    # First call: DB absent — must be a no-op and must not create the file.
-    first_result = await _checkpoint_overrides_db_if_exists(project_root)
-    assert first_result == CheckpointResult(0, 0, 0)
+    assert checkpoint_overrides_if_exists(project_root) == CheckpointResult(0, 0, 0)
     assert not db_file.exists(), 'first call must not create the DB file'
 
-    # Simulate the orchestrator lazily initialising the override DB after startup.
-    db = await _open_overrides_db(project_root)
-    await db.close()
-    assert db_file.exists()
+    OverrideStore(db_file)
 
-    # Second call: DB now present — must delegate to the real checkpoint.
-    second_result = await _checkpoint_overrides_db_if_exists(project_root)
+    second_result = checkpoint_overrides_if_exists(project_root)
     assert isinstance(second_result, CheckpointResult)
     assert second_result.busy == 0
-    assert db_file.exists(), 'DB file must still exist after checkpoint'
+    assert db_file.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +440,7 @@ async def test_collect_targets_cycle_integration(tmp_path: Path) -> None:
     # Create proj_a's DB; leave proj_b's absent.
     proj_a_root = str(tmp_path / 'a')
     proj_b_root = str(tmp_path / 'b')
-    db = await _open_overrides_db(proj_a_root)
-    await db.close()
+    OverrideStore(scheduler_overrides_db(proj_a_root))
 
     targets = background_loops.collect_checkpoint_targets(
         taskmaster=None,
@@ -488,8 +469,7 @@ async def test_collect_targets_cycle_integration(tmp_path: Path) -> None:
     assert b_status['detail'] is None
 
     # Guard must not have created proj_b's DB.
-    proj_b_db = Path(proj_b_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    assert not proj_b_db.exists()
+    assert not scheduler_overrides_db(proj_b_root).exists()
 
 
 def test_collect_targets_omits_overrides_when_no_known_projects() -> None:

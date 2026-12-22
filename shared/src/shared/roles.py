@@ -41,6 +41,7 @@ class RoleName(StrEnum):
     SIMPLE_TASK = 'simple_task'
     LEAF_OWNER = 'leaf_owner'
     RESETTLED_ADJUDICATOR = 'resettled_adjudicator'
+    BLOCKER_SEVERITY_CHECKER = 'blocker_severity_checker'
     UNBLOCK_AUTO = 'unblock_auto'
     WATCHER = 'watcher'
     MEMORY_LLM = 'memory_llm'
@@ -67,6 +68,7 @@ ORCHESTRATOR_ROLES: Final[frozenset[RoleName]] = frozenset(
         RoleName.SIMPLE_TASK,
         RoleName.LEAF_OWNER,
         RoleName.RESETTLED_ADJUDICATOR,
+        RoleName.BLOCKER_SEVERITY_CHECKER,
         RoleName.UNBLOCK_AUTO,
         RoleName.WATCHER,
     }

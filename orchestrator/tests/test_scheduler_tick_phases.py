@@ -18,13 +18,14 @@ from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.event_store import EventStore
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.pause_policy import PauseClass
+from orchestrator.pinned_tier import PinReach
 from orchestrator.scheduler import _CONTINUE, PsiHold, Scheduler, TickContext, TickOutcome
 from orchestrator.tip_checks import TipChecks
 
@@ -747,6 +748,8 @@ class TestSelectionPhases:
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
             ttl_until=None, source=OverrideSource.OPERATOR,
         )
+        # A pinned-tier candidate reaches the pin phase through ctx.candidates
+        # and ctx.pin_reach (task 9939), not through the override rows.
         ctx = TickContext(
             tasks=[task],
             status_map={'A': 'pending'},
@@ -754,6 +757,7 @@ class TestSelectionPhases:
             candidates=[task],
             overrides={'A': pinned_row},
             effective_priorities={'A': 'medium'},
+            pin_reach=PinReach(orders={'A': 0}, own={'A': 0}),
         )
 
         result = await scheduler._phase_select_pins(ctx)
@@ -826,13 +830,16 @@ class TestSelectionPhases:
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
             ttl_until=None, source=OverrideSource.OPERATOR,
         )
+        # A pinned-tier candidate reaches the pin phase through ctx.candidates
+        # and ctx.pin_reach (task 9939), not through the override rows.
         ctx = TickContext(
             tasks=[pinned_task, scored_task],
             status_map={'P': 'pending', 'S': 'pending'},
             tasks_by_id={'P': pinned_task, 'S': scored_task},
-            candidates=[scored_task],
+            candidates=[pinned_task, scored_task],
             overrides={'P': pinned_row},
             effective_priorities={'P': 'medium', 'S': 'medium'},
+            pin_reach=PinReach(orders={'P': 0}, own={'P': 0}),
             psi_hold=PsiHold(
                 metric='cpu_some_avg10',
                 sample=PsiSample(

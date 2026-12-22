@@ -17,20 +17,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from shared.mcp_envelope import parse_tool_result
+from shared.mcp_envelope import McpErrorType, parse_tool_result
 
 __all__ = [
-    'TASK_NOT_FOUND_ERROR_TYPE',
     'TaskAbsent',
     'TaskFound',
     'TaskRead',
     'TaskReadFailed',
     'parse_get_task_result',
 ]
-
-# fused-memory/src/fused_memory/backends/task_backend_errors.py::TaskNotFoundError:
-# a successful zero-row query, the one error reply that is an answer.
-TASK_NOT_FOUND_ERROR_TYPE = 'TaskNotFoundError'
 
 
 @dataclass(frozen=True)
@@ -63,7 +58,9 @@ def parse_get_task_result(result: Any) -> TaskRead:
         return TaskReadFailed(f'unreadable get_task response ({err.shape}): {err.payload_prefix}')
     assert inner is not None  # parse_tool_result invariant: (None, err) | (value, None)
     if 'error' in inner:
-        if inner.get('error_type') == TASK_NOT_FOUND_ERROR_TYPE:
+        # McpErrorType.TASK_NOT_FOUND is a successful zero-row query, the one
+        # error reply that is an answer.
+        if inner.get('error_type') == McpErrorType.TASK_NOT_FOUND:
             return TaskAbsent()
         return TaskReadFailed(
             f'get_task error={inner.get("error")!r}, error_type={inner.get("error_type")!r}'

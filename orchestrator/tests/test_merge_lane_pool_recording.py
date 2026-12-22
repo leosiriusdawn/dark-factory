@@ -38,6 +38,7 @@ from _merge_pool_fixtures import PriorityTable
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import (
@@ -57,7 +58,6 @@ from orchestrator.merge_lane import (
     enqueue_merge_request,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 

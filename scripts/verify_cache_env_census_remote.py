@@ -23,6 +23,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, assert_never
 
+import _checkout as _checkout
 from orchestrator.deployed_sha import DeployedSha, capture_deployed_sha, resolve_code_checkout
 from orchestrator.flake_ledger import FlakeVerdict
 from orchestrator.verify_cache.wire import optional_field, typed_field

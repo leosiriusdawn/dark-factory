@@ -28,8 +28,8 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
 from fused_memory.memory_metadata import (
-    CHILD_KINDS,
     RelatedNoteReference,
+    child_parent_id,
     stamp_declaration,
     stamp_related_note,
 )
@@ -213,17 +213,10 @@ def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> 
 
     Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
     standalone note, so the write must reach Mem0 and must not be a child.
-    The child test restates ``server/grouped_read.py::child_parent_id``
-    because services must not import server. A non-``str`` ``kind`` means
-    "not a child" (task 6720's target rule), left for the kind validator to
-    refuse. Task 6720 replaces this body with ``memory_metadata.child_parent_id``.
+    A non-``str`` ``kind`` means "not a child", left for the kind validator to
+    refuse.
     """
-    kind = meta.get('kind')
-    parent_id = meta.get('parent_id')
-    is_child = (
-        isinstance(kind, str) and kind in CHILD_KINDS
-        and isinstance(parent_id, str) and bool(parent_id)
-    )
+    is_child = child_parent_id(meta) is not None
     if not write_mem0 or is_child:
         raise ValueError(
             'related_note needs a standalone Mem0 note: '

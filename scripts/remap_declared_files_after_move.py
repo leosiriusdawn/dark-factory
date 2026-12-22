@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import ClassVar
 
 try:
+    import _checkout as _checkout
     from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
     from shared.mcp_post import mcp_server_base
     from shared.mcp_session import McpCallError, SyncMcpSession

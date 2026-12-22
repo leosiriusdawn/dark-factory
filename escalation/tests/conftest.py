@@ -178,7 +178,7 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _isolate_verify_host_roster(monkeypatch):
-    """Escalation tests drive the real load_config (test_reload_config_integration.py); none may read the operator's roster file.
+    """Any escalation test that reaches orchestrator.config.load_config must not read the operator's roster file.
 
     The name is orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV,
     spelled out because this conftest must collect without orchestrator installed.

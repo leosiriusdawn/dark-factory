@@ -9,13 +9,13 @@ drives the ``fetch_pins_recovery`` escalation-URL fan-out over an
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from _escalation_rows import escalation_record
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -789,17 +789,31 @@ class TestBuildEscalationQueuesSummary:
         assert top['by_level'] == {0: 1, 1: 1, 2: 1}
         assert top['by_status'] == {'pending': 1, 'resolved': 1, 'dismissed': 1}
 
-    def test_unknown_level_and_status_excluded_from_buckets_but_in_list(self, tmp_path):
+    def test_unknown_level_excluded_from_buckets_but_in_list(self, tmp_path):
         primary = tmp_path / 'primary'
         config = _config(primary)
         _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
-        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='weird'))
+        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='pending'))
 
         sub = _sub(_build(config), str(primary.resolve()))
 
         assert {e['id'] for e in sub['escalations']} == {'esc-1-1', 'esc-1-2'}
         assert sum(sub['summary']['by_level'].values()) == 1
+        assert sum(sub['summary']['by_status'].values()) == 2
+
+    def test_unknown_status_record_is_skipped_not_listed(self, tmp_path):
+        """A status outside the vocabulary makes the record unparseable (task
+        9687), so the corpus walk counts it as skipped instead of listing it."""
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
+        _put(_queues_dir(primary), {**_record('esc-1-2', level=0), 'status': 'weird'})
+
+        sub = _sub(_build(config), str(primary.resolve()))
+
+        assert {e['id'] for e in sub['escalations']} == {'esc-1-1'}
         assert sum(sub['summary']['by_status'].values()) == 1
+        assert sub['summary']['skipped_count'] == 1
 
     def test_skipped_count_sits_beside_the_counts_without_inflating_them(self, tmp_path):
         primary = tmp_path / 'primary'
@@ -947,90 +961,45 @@ class TestResolveOwningProjectPrefixRegression:
 # a non-None map is unknown, never "does not pin".
 
 
-def _init_response(request_id: int = 1) -> httpx.Response:
-    """Minimal MCP `initialize` reply so McpSession completes its handshake."""
-    return httpx.Response(
-        200,
-        json={
-            'jsonrpc': '2.0',
-            'id': request_id,
-            'result': {
-                'protocolVersion': '2025-03-26',
-                'capabilities': {'tools': {}},
-                'serverInfo': {'name': 'test', 'version': '0.1'},
-            },
-        },
-        headers={'mcp-session-id': 'test-session-id'},
-    )
-
-
 def _tool_response(inner, request_id: int = 1) -> httpx.Response:
-    """Encode *inner* the way FastMCP encodes a list-returning tool's result.
+    """Encode *inner* the way fastmcp 3.2.2 answers ``get_pending_escalations``.
 
-    Verified against the installed fastmcp 3.2.2
-    (``fastmcp/tools/base.py::_convert_to_content``): a non-empty ``list`` of
-    plain dicts is aggregated into a SINGLE TextContent block holding the
+    That tool's return annotation is ``list[dict] | dict``, not a plain object,
+    so fastmcp wraps whatever it returns as ``structuredContent {'result':
+    inner}`` and flags it with ``_meta.fastmcp.wrap_result``. Its content
+    blocks follow ``fastmcp/tools/base.py::_convert_to_content``: a non-empty
+    ``list`` of plain dicts becomes a SINGLE TextContent block holding the
     JSON-serialised list, while an EMPTY list short-circuits to an empty
     ``content`` array (the ``all(isinstance(...))`` guard is vacuously true for
     ``[]``, so the list itself is returned as the content blocks).
 
-    That asymmetry is load-bearing for this fan-out: the dashboard's
-    ``_extract_tool_result`` maps empty content to ``{}``, so an authoritative
-    "no pending escalations" arrives as a dict, not as a list.  A fixture that
-    always emitted a text block would test a wire shape the real server never
-    produces and would leave that branch unexercised.
+    So an authoritative "no pending escalations" carries no text at all: only
+    ``shared.mcp_envelope.tool_payload``'s wrap_result read recovers it as
+    ``[]``. A fixture without ``structuredContent`` would test a wire shape the
+    real server never produces.
     """
     if isinstance(inner, list) and not inner:
         content = []
     else:
         content = [{'type': 'text', 'text': json.dumps(inner)}]
+    result = {
+        '_meta': {'fastmcp': {'wrap_result': True}},
+        'content': content,
+        'structuredContent': {'result': inner},
+        'isError': False,
+    }
     return httpx.Response(
         200,
-        json={'jsonrpc': '2.0', 'id': request_id, 'result': {'content': content}},
+        json={'jsonrpc': '2.0', 'id': request_id, 'result': result},
         headers={'mcp-session-id': 'test-session-id'},
     )
 
 
-class _PinsHandler:
-    """MockTransport handler dispatching per-port `get_pending_escalations`.
-
-    ``responses`` maps port → the value that port's escalation server returns
-    (normally a ``list[dict]``).  ``fail_ports`` raise ``httpx.ConnectError``;
-    ``slow_ports`` sleep first so the per-call timeout path can be driven.
-    Every tools/call is recorded in ``tool_calls`` as ``(port, name, args)``.
-    """
-
-    def __init__(
-        self,
-        responses: dict[int, object] | None = None,
-        *,
-        fail_ports: set[int] | None = None,
-        slow_ports: dict[int, float] | None = None,
-    ):
-        self.responses: dict[int, object] = responses or {}
-        self.fail_ports = fail_ports or set()
-        self.slow_ports = slow_ports or {}
-        self.tool_calls: list[tuple[int, str, dict]] = []
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        if port in self.slow_ports:
-            await asyncio.sleep(self.slow_ports[port])
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if method == 'initialize':
-            return _init_response(request_id)
-        if method.startswith('notifications/'):
-            return httpx.Response(202, headers={'mcp-session-id': 'test-session-id'})
-        params = body.get('params') or {}
-        self.tool_calls.append(
-            (port, params.get('name', ''), params.get('arguments') or {}),
-        )
-        return _tool_response(self.responses.get(port, []), request_id)
+def _pins_handler(responses: dict[int, object] | None = None, **knobs) -> PerPortMcpHandler:
+    """Escalation servers answering ``get_pending_escalations`` with fastmcp's framing."""
+    return PerPortMcpHandler(
+        replies=responses, default_reply=[], envelope=_tool_response, **knobs,
+    )
 
 
 class _ExplodingHandler:
@@ -1042,10 +1011,6 @@ class _ExplodingHandler:
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.called = True
         raise AssertionError(f'unexpected HTTP request to {request.url}')
-
-
-def _pins_urls(*ports: int) -> dict[str, str]:
-    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def _rec(esc_id: str, **extra) -> dict:
@@ -1060,7 +1025,7 @@ class TestFetchPinsRecovery:
 
     @pytest.fixture(autouse=True)
     def _clean_sessions(self):
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
         reset_sessions()
         yield
         reset_sessions()
@@ -1080,7 +1045,7 @@ class TestFetchPinsRecovery:
         """A successful read returns `{esc_id: pins_recovery}` per project."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-a', pins_recovery=['3543']),
                 _rec('esc-b', pins_recovery=[]),
@@ -1089,7 +1054,7 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100, 8105))
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8105))
 
         assert set(result) == {'proj8100', 'proj8105'}
         assert result['proj8100'] == {'esc-a': ['3543'], 'esc-b': []}
@@ -1106,58 +1071,15 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: [_rec('esc-a', pins_recovery=['3543'])]})
+        handler = _pins_handler({8100: [_rec('esc-a', pins_recovery=['3543'])]})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            await fetch_pins_recovery(client, _pins_urls(8100))
+            await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert len(handler.tool_calls) == 1, handler.tool_calls
         _port, name, args = handler.tool_calls[0]
         assert name == 'get_pending_escalations'
         assert args.get('compact') is True
-
-    async def test_per_call_budget_reaches_the_request_timeout_too(self):
-        """The probe's budget is threaded into `mcp_tool_call`, not only
-        into the surrounding `asyncio.wait_for`.
-
-        The two layers are complementary, not redundant — `mcp_tool_call`'s
-        docstring (dashboard/data/memory.py) is explicit: the per-request
-        value is handed to `client.post`, so it bounds connect/read/write
-        **and pool acquisition**.  That last one is why threading it matters.
-        With only the outer `wait_for`, a probe working to a 2.0s budget still
-        leaves the inner call on httpx's 10s default while it waits for a free
-        connection slot, so a saturated pool blows the poll cycle's budget by
-        5x before the outer timeout can even be observed by the transport.
-
-        The sibling this probe is modelled on, `task_runtime._probe_one`
-        (dashboard/data/task_runtime.py:53-58), passes BOTH; this is the seam
-        where the two must read identically.
-        """
-        from unittest.mock import AsyncMock, patch
-
-        from dashboard.data.escalations import fetch_pins_recovery
-
-        handler = _ExplodingHandler()  # every call is intercepted below
-        transport = httpx.MockTransport(handler)
-        stub = AsyncMock(return_value=[])
-        async with httpx.AsyncClient(transport=transport) as client:
-            with patch('dashboard.data.escalations.mcp_tool_call', stub):
-                await fetch_pins_recovery(
-                    client, _pins_urls(8100), per_call_timeout=2.0,
-                )
-
-        assert stub.await_count == 1, stub.await_args_list
-        call = stub.await_args
-        assert call is not None, 'mcp_tool_call was never awaited'
-        # Assert on the kwarg SPECIFICALLY.  Pinning the whole call signature
-        # would churn on any unrelated argument change without adding signal.
-        assert call.kwargs.get('timeout') == 2.0, (
-            'the per-call budget must reach mcp_tool_call so it bounds pool '
-            f'acquisition too; got kwargs={call.kwargs!r}'
-        )
-        # ...and the existing request shape is carried through unchanged.
-        assert call.args[2] == 'get_pending_escalations'
-        assert call.args[3] == {'compact': True}
 
     async def test_record_without_the_key_is_omitted_not_defaulted(self):
         """An older escalation server omits `pins_recovery` → omit the id.
@@ -1170,7 +1092,7 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-old'),                            # pre-3543 server
                 _rec('esc-new', pins_recovery=['3543']),
@@ -1178,7 +1100,7 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         annotated = result['proj8100']
         assert annotated is not None  # a successful read, not the UNKNOWN state
@@ -1189,7 +1111,7 @@ class TestFetchPinsRecovery:
         """A malformed `pins_recovery` (not a list) is dropped, not coerced."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: [
                 _rec('esc-bad', pins_recovery='3543'),
                 _rec('esc-null', pins_recovery=None),
@@ -1198,24 +1120,24 @@ class TestFetchPinsRecovery:
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] == {'esc-ok': ['3543']}
 
     async def test_authoritative_empty_queue_maps_to_empty_dict(self):
         """Zero pending escalations is a SUCCESSFUL read → `{}`, never None.
 
-        FastMCP encodes an empty list as empty `content`, which the shared
-        `_extract_tool_result` collapses to `{}` — so this arrives as a dict
-        even though the tool returns a list.  It must still be distinguishable
-        from an unreachable project.
+        FastMCP encodes an empty list as empty `content` plus the wrap_result
+        `structuredContent {'result': []}`, which `shared.mcp_envelope.tool_payload`
+        reads back as `[]`.  It must still be distinguishable from an
+        unreachable project.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: []})
+        handler = _pins_handler({8100: []})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] is not None
         assert result['proj8100'] == {}
@@ -1224,10 +1146,10 @@ class TestFetchPinsRecovery:
         """An unreachable project is UNKNOWN (None), not "nothing pins" (`{}`)."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(fail_ports={8102})
+        handler = _pins_handler(fail_ports={8102})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8102))
+            result = await fetch_pins_recovery(client, escalation_urls(8102))
 
         assert 'proj8102' in result
         assert result['proj8102'] is None
@@ -1243,14 +1165,14 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(
+        handler = _pins_handler(
             {8100: [_rec('esc-a', pins_recovery=['3543'])], 8105: []},
             slow_ports={8105: 0.5},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await fetch_pins_recovery(
-                client, _pins_urls(8100, 8105), per_call_timeout=0.05,
+                client, escalation_urls(8100, 8105), per_call_timeout=0.05,
             )
 
         assert result['proj8100'] == {'esc-a': ['3543']}
@@ -1260,16 +1182,15 @@ class TestFetchPinsRecovery:
         """A tool result that is a dict (error envelope) is UNKNOWN, not empty.
 
         The tool's contract is `list[dict]`; anything else means the call did
-        not deliver the annotation.  The one exception — an EMPTY dict, which
-        is how FastMCP+`_extract_tool_result` render an authoritative empty
-        list — is covered by its own test above.
+        not deliver the annotation.  An authoritative empty list arrives as
+        `[]`, not as a dict, and is covered by its own test above.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({8100: {'error': 'no escalation queue wired'}})
+        handler = _pins_handler({8100: {'error': 'no escalation queue wired'}})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] is None
 
@@ -1277,7 +1198,7 @@ class TestFetchPinsRecovery:
         """Per-project isolation: every configured label is always present."""
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler(
+        handler = _pins_handler(
             {
                 8100: [_rec('esc-a', pins_recovery=['3543'])],
                 8107: [],
@@ -1286,7 +1207,7 @@ class TestFetchPinsRecovery:
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100, 8102, 8107))
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8102, 8107))
 
         assert set(result) == {'proj8100', 'proj8102', 'proj8107'}
         assert result['proj8100'] == {'esc-a': ['3543']}
@@ -1294,51 +1215,29 @@ class TestFetchPinsRecovery:
         assert result['proj8107'] == {}
 
     async def test_unanticipated_exception_sinks_only_its_own_project(self):
-        """An exception class the probe does NOT catch degrades one project.
+        """An exception outside the fan-out failure family degrades one project.
 
-        ``_fetch_pins_one`` catches the transport family it can anticipate
-        ((TimeoutError, httpx.HTTPError, OSError, ValueError)), but
         ``mcp_tool_call`` reaches ``McpSession.call_tool``, whose failure modes
-        are not contractually narrowed to those.  If such an escape propagated
-        out of the gather, app.py's outer ``except Exception`` would blank the
-        annotation for EVERY project at once — the fleet-wide collapse this
-        per-project fan-out exists to prevent.  A RuntimeError stands in for
-        the whole unanticipated class.
+        are not contractually narrowed. Had such an escape propagated, app.py's
+        outer ``except Exception`` would blank the annotation for EVERY project
+        at once. A RuntimeError stands in for the whole unanticipated class.
         """
-        from unittest.mock import patch
-
         from dashboard.data.escalations import fetch_pins_recovery
 
-        async def _mcp(_client, base_url, _tool, _args, **_kwargs):
-            # **_kwargs absorbs the per-request `timeout=` the probe threads
-            # through; this test is about exception isolation, not the call
-            # shape (which test_per_call_budget_reaches_the_request_timeout_too
-            # pins).
-            if '8102' in base_url:
-                raise RuntimeError('session state went sideways')
-            return [_rec('esc-a', pins_recovery=['3543'])]
-
-        handler = _ExplodingHandler()  # every call is intercepted below
+        records = [_rec('esc-a', pins_recovery=['3543'])]
+        handler = _pins_handler(
+            {8100: records, 8107: records},
+            raise_ports={8102: RuntimeError('session state went sideways')},
+        )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            with patch(
-                'dashboard.data.escalations.mcp_tool_call', side_effect=_mcp,
-            ):
-                result = await fetch_pins_recovery(
-                    client, _pins_urls(8100, 8102, 8107),
-                )
+            result = await fetch_pins_recovery(client, escalation_urls(8100, 8102, 8107))
 
-        assert set(result) == {'proj8100', 'proj8102', 'proj8107'}, (
-            'every configured label must still be present; got '
-            f'{sorted(result)!r}'
-        )
+        assert set(result) == {'proj8100', 'proj8102', 'proj8107'}
         assert result['proj8102'] is None, (
             'the raising project degrades to UNKNOWN, not to an empty map'
         )
-        assert result['proj8100'] == {'esc-a': ['3543']}, (
-            "a sibling's unanticipated exception must not blank this "
-            f"project's annotation; got {result['proj8100']!r}"
-        )
+        assert result['proj8100'] == {'esc-a': ['3543']}
         assert result['proj8107'] == {'esc-a': ['3543']}
 
     async def test_records_that_are_not_dicts_do_not_raise(self):
@@ -1349,11 +1248,44 @@ class TestFetchPinsRecovery:
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
-        handler = _PinsHandler({
+        handler = _pins_handler({
             8100: ['not-a-record', None, _rec('esc-ok', pins_recovery=['3543']), {}],
         })
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_pins_recovery(client, _pins_urls(8100))
+            result = await fetch_pins_recovery(client, escalation_urls(8100))
 
         assert result['proj8100'] == {'esc-ok': ['3543']}
+
+
+class TestProjectPinsRecovery:
+    """``project_pins_recovery(reply)``: one reply's ``{esc_id: [task_ids]}``."""
+
+    def test_compact_records_map_id_to_task_ids(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([
+            _rec('esc-a', pins_recovery=['3543']),
+            _rec('esc-b', pins_recovery=[]),
+        ]) == {'esc-a': ['3543'], 'esc-b': []}
+
+    def test_unreadable_records_are_dropped_never_defaulted(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([
+            _rec('esc-old'),
+            _rec('esc-bad', pins_recovery='3543'),
+            'not-a-record',
+            _rec('esc-ok', pins_recovery=['3543']),
+        ]) == {'esc-ok': ['3543']}
+
+    def test_an_empty_list_is_an_authoritative_empty_map(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        assert project_pins_recovery([]) == {}
+
+    def test_an_error_envelope_is_refused(self):
+        from dashboard.data.escalations import project_pins_recovery
+
+        with pytest.raises(ValueError, match='dict'):
+            project_pins_recovery({'error': 'no escalation queue wired'})

@@ -304,10 +304,10 @@ class TestRoleLatestRepeatScope:
 
 #: Resolver literals, each paired with the tier its fixture role needs.  The
 #: tiers are asserted in the tests that use them, so a fixture proves its own
-#: premise rather than assuming classify.py's membership tables.
+#: premise rather than assuming classify.py's membership tables.  A cascade is
+#: no resolver: it is the record's cascade_parent_id (S2 β2).
 _SWEEP_RESOLVER = 'auto-dismissed'
 _STEWARD_RESOLVER = 'claude-task-3902-steward'
-_CASCADE_RESOLVER = 'l2-cascade:esc-3902-9'
 _SWEPT_TEXT = 'Auto-dismissed: steward interrupted (attempt cap)'
 _LATE_TEXT = "the steward's real finding: the verify command was never run"
 
@@ -328,31 +328,52 @@ class TestIsLateResolutionWorthCapturing:
     def test_the_fixture_resolvers_have_the_tiers_their_roles_need(self):
         assert classify_resolver_tier(_SWEEP_RESOLVER) == 'reaper-sweep'
         assert classify_resolver_tier(_STEWARD_RESOLVER) == 'steward'
-        assert classify_resolver_tier(_CASCADE_RESOLVER) == 'cascade'
 
     def test_new_text_from_a_non_sweep_resolver_on_a_swept_dismissal_is_captured(self):
-        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _STEWARD_RESOLVER)
+        assert is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_stored_resolve_is_not_captured_over(self):
         esc = _swept(status='resolved')
-        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_dismissal_by_a_non_sweep_resolver_is_not_captured_over(self):
         esc = _swept(resolved_by=_STEWARD_RESOLVER)
         assert classify_resolver_tier(esc.resolved_by) != 'reaper-sweep'
-        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, 'interactive')
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, 'interactive', via_cascade=False,
+        )
+
+    def test_a_dismissal_its_cascade_made_is_not_captured_over(self):
+        """Its closer was the cascade the field names, not the sweep its resolver string reads as (β2 shape)."""
+        esc = _swept(cascade_parent_id='esc-3902-9')
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_sweep_re_closing_a_swept_record_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _SWEEP_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _SWEEP_RESOLVER, via_cascade=False,
+        )
 
     def test_empty_incoming_text_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), '', _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), '', _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_text_identical_to_the_stored_resolution_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), _SWEPT_TEXT, _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), _SWEPT_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_an_incoming_cascade_forward_is_captured(self):
-        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _CASCADE_RESOLVER)
+        """A forward of a sweep-closed L2's ruling is not a sweep re-close: the flag decides, not the string."""
+        assert is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _SWEEP_RESOLVER, via_cascade=True,
+        )
 
 
 class TestBuildLateResolution:
@@ -467,3 +488,8 @@ class TestStampedResolutionClass:
 
         with pytest.raises(ValueError, match=NOTE_TO_FILE_CLASS):
             stamped_resolution_class(esc, 'benign', _STEWARD_RESOLVER)
+
+    def test_a_cascade_close_takes_no_sweep_default(self):
+        member = _esc(level=1, cascade_parent_id='esc-9-1')
+        assert stamped_resolution_class(member, None, _SWEEP_RESOLVER) is None
+        assert stamped_resolution_class(_esc(level=1), None, _SWEEP_RESOLVER) == 'benign'

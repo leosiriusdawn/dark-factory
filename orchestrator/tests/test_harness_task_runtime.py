@@ -19,6 +19,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _task_runtime_fixtures import make_task_artifacts
 
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.attempt_register import AttemptRegister
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -38,7 +39,7 @@ class TestHarnessDelegator:
 
         ta = make_task_artifacts(worktree_base, '77', '77')
         ta.write_plan({'steps': [{'id': 's1', 'status': 'done'}]})
-        ta.append_iteration_log({'note': 'iter-1'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
         ta.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
 
         # Stub self: a bare SimpleNamespace duck-typing only the attributes

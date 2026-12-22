@@ -659,7 +659,7 @@ class TestDispatchAdmissionPinnedLoopParity:
     async def test_pinned_heavy_deferred_nonpinned_deterministic_dispatches(
         self, schedulers: Schedulers, tmp_path
     ) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())
@@ -690,7 +690,7 @@ class TestDispatchAdmissionPinnedLoopParity:
         assert len(deferred_events) == 1
 
     async def test_pinned_deterministic_dispatches_under_saturation(self, schedulers: Schedulers, tmp_path) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())

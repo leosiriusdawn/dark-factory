@@ -16,15 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TextIO
 
+import _checkout as _checkout
 import expected_user_timers
 from expected_user_timers import ExpectedTimer
-from systemd_unit_parity import emit
-from unit_load_state import LoadVerdict, load_verdict
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared' / 'src'))
-
 from shared.project_id import project_id_for_root
 from shared.project_layout import CheckoutRootError, default_project_root
+from systemd_unit_parity import emit
+from unit_load_state import LoadVerdict, load_verdict
 
 TOOL: Final = 'user_timers'
 SHOW_FIELDS: Final = ('Id', 'LoadState', 'UnitFileState', 'ActiveState')

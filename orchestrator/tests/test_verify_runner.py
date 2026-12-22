@@ -44,6 +44,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
@@ -67,6 +68,7 @@ from orchestrator.verify_runner import (
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
+    host_disk_refusal_result,
     poll_until_clean,
     result_from_dict,
     result_from_json,
@@ -893,6 +895,27 @@ class TestMakeFlockContentionResult:
         from orchestrator.verify_runner import make_flock_contention_result
         result = make_flock_contention_result(host='leo-laptop', holder_pgid=4242, waiter_pgid=4343)
         assert result_from_json(result_to_json(result)) == result
+
+
+class TestHostDiskRefusalResult:
+    """Task 7038: a verify host's below-floor refusal is a typed wire fact."""
+
+    READING = HostDiskReading('/w', 5 * 2**30, 66 * 2**30)
+
+    def test_a_reading_round_trips_as_a_typed_value(self):
+        vr = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='refused', host_disk_pressure=self.READING,
+        )
+        back = result_from_json(result_to_json(vr))
+        assert isinstance(back.host_disk_pressure, HostDiskReading)
+        assert back == vr
+
+    def test_the_builder_is_a_red_carrying_the_reading(self):
+        result = host_disk_refusal_result(self.READING)
+        assert result.passed is False
+        assert result.host_disk_pressure == self.READING
+        assert self.READING.describe() in result.summary
 
 
 # ---------------------------------------------------------------------------

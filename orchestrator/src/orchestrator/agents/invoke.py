@@ -46,7 +46,7 @@ from orchestrator.agents.agy_backend import (
     agy_agent_result,
     agy_argv,
     agy_run_home,
-    agy_signin_token_path,
+    agy_signin,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
@@ -75,7 +75,7 @@ from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
-    parse_zcode_output,
+    run_zcode_with_mcp,
     zcode_argv,
     zcode_run_home,
     zcode_spawn_env,
@@ -1424,21 +1424,22 @@ async def _invoke_zcode(
         system_prompt=system_prompt, model=model, endpoint=endpoint, mcp_config=mcp_config,
         operator_home=operator_home, worktree=cwd,
     ) as home:
-        cmd, env = _sandbox_spawn(
-            zcode_argv(prompt, home, disallowed_tools),
-            zcode_spawn_env(base_env, home),
-            cwd, sandbox_modules, [*(sandbox_extras or []), str(home.root)], canon_root=canon_root,
+        extras = [*(sandbox_extras or []), str(home.root)]
+        return await run_zcode_with_mcp(
+            home, zcode_argv(prompt, home, disallowed_tools), zcode_spawn_env(base_env, home),
+            mcp_config=mcp_config,
+            wrap=lambda argv, env: _sandbox_spawn(
+                argv, env, cwd, sandbox_modules, extras, canon_root=canon_root,
+            ),
+            run=lambda cmd, env, timeout: runner(
+                cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout,
+                transcript=None,
+            ),
+            cost_of=lambda uncached, output, cached: _estimate_cost(
+                model, uncached + cached, output, prices, cached_input_tokens=cached,
+            ),
+            timeout_seconds=timeout_seconds,
         )
-        result = await runner(
-            cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout_seconds,
-            transcript=None,
-        )
-    return parse_zcode_output(
-        result,
-        cost_of=lambda uncached, output, cached: _estimate_cost(
-            model, uncached + cached, output, prices, cached_input_tokens=cached,
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1551,7 +1552,7 @@ async def _invoke_agy(
 
     with agy_run_home(
         system_prompt=system_prompt, mcp_config=mcp_config,
-        signin_token=agy_signin_token_path(base_env), operator_home=operator_home,
+        signin=agy_signin(base_env), operator_home=operator_home,
     ) as home:
         env = agy_spawn_env(base_env, home)
         extras = [*(sandbox_extras or []), str(home.root)]

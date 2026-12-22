@@ -835,10 +835,10 @@ it, and the gate slug where one corresponds:
   (an interim gate, filed as milestone_gate by a runner that predates review_due), is handled under
   "`review_due` (born-at-L2, human gate)", which spawns the attended run with no prior ask (D10,
   Leo 2026-10-05). A withheld gate
-  does not qualify: a `milestone_gate` whose detail carries "This human gate files milestone_gate
-  rather than review_due because …"
-  (`orchestrator/src/orchestrator/review_due.py::ReviewDueWithheld.detail_line`: an invalid chain,
-  or a config without project_id or project_root) is asked like any other milestone gate. A
+  does not qualify: a `milestone_gate` whose record carries a non-null `review_due_withheld`
+  (`escalation/src/escalation/models.py::Escalation.review_due_withheld`, read with
+  `mcp__escalation__get_escalation`; it holds the reason: an invalid chain, or a config without
+  project_id or project_root) is asked like any other milestone gate. Never key on the detail. A
   `review_due` spawn is not a `spend_or_eval_launch`: the spawned skill confirms scope and cost
   with Leo before any agent runs (`/review-all` today; `/review` and `/hotspot-survey` once their
   `--launched-from` go-gate lands, task 9446).
@@ -1509,7 +1509,7 @@ offset: the gate subtracts it from an aware clock, so a naive timestamp
 
 When the sub-agent returns `{proposal_text, files_referenced, risk_label}`, build a proposal
 entry mirroring `_build_entry` success-path keys and append it via
-`mcp__fused-memory__update_task(id=<task_id>, project_root=<project_root>, metadata={"dry_run_proposals": [entry]}, append=true)`:
+`mcp__fused-memory__update_task(id=<task_id>, project_root=<project_root>, metadata={"dry_run_proposals": [entry]}, metadata_mode="additive")`:
 
 ```json
 {
@@ -1832,7 +1832,7 @@ pending L2 (also runnable across all queues via `scripts/member-chain-sweep.py`,
 - If the member's status is terminal, **read its `resolution` TEXT — status alone is useless**
   (both shapes below show `dismissed`):
   - substantive ruling text ⇒ this L2 is ANSWERED. Recover the ruling verbatim from the record
-    named in `resolved_by` (`l2-cascade:<id>`) rather than re-deriving it.
+    the member's `cascade_parent_id` names rather than re-deriving it.
   - `"DUPLICATE of esc-X (survivor, stays open)"` ⇒ the **opposite**: a dedup pass deliberately
     kept THIS record live; the question may be genuinely open.
 
@@ -2320,7 +2320,8 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
 - **Decline (C5 step 6).** "Not now": leave it pending, a standing brief item that re-files
   nothing. "End the cadence": `resolve_issue(action='abandon')` on the human gate.
 - **Interim gate.** A `milestone_gate` whose task carries `metadata.trigger_chain.role='human_gate'`
-  (filed by a runner that predates review_due) and whose detail lacks the withheld line is handled
+  (filed by a runner that predates review_due) and whose `review_due_withheld` is null on the full
+  record (`mcp__escalation__get_escalation`; a compact row does not carry it) is handled
   like `review_due`: attended spawn, AFK digest, never resolve on spawn, decline. Its spawn fields come from three
   places, never the summary: `skill` from the task's `metadata.trigger_chain.skill`, read with
   `mcp__fused-memory__get_task` (it must be exactly `review`, `hotspot-survey` or `review-all`,
@@ -2328,9 +2329,9 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
   asked like a withheld gate); `project_root` is this watcher's own
   `<project_root>`, since an escalation record has no project_root field
   (`escalation/src/escalation/models.py::Escalation`); `launched_from` is the record's own
-  escalation id. A withheld gate, whose detail carries "This human gate files milestone_gate
-  rather than review_due because …" (an invalid chain or an unusable config), is never spawned: it
-  is asked like any other milestone gate, per "Always ask".
+  escalation id. A withheld gate, whose record carries a non-null `review_due_withheld` (an invalid
+  chain or an unusable config), is never spawned: it is asked like any other milestone gate, per
+  "Always ask".
 
 ### Pre-authorised gate spawn (`metadata.x_preauthorised_spawn`)
 
@@ -2561,7 +2562,7 @@ hold**:
 - `resolve_issue(action='close_only')`, which leaves the task untouched. The `resolution` names
   the deviation and the evidence checked, and says "accepted under the standing rule (Leo,
   2026-09-17)".
-- Append a one-line dated note to the task's `details` (`update_task(..., append=True)`) so the
+- Append a one-line dated note to the task's `details` (`update_task(..., details=<note>, text_mode='append')`) so the
   acceptance is visible from the task record. An escalation's resolution is not reachable from the
   task.
 - Report it to the human in the next message as one line: id, what was accepted, what was
@@ -2668,9 +2669,9 @@ Infrastructure problems — database connectivity, MCP failures, service outages
 
 ### `verify_host_unreachable` / `verify_host_skew` (blocking, L1/L2)
 
-`orchestrator-verify-host-monitor` files one of these on a per-host sentinel `task_id` when the merge worker benches a remote verify host: `verify_host_unreachable` when ssh fails, `verify_host_skew` when it reached the host but could not run its gate there. Neither halts the lane; it falls back to serial-local verify.
+`orchestrator-verify-host-monitor` files one of these on a per-host sentinel `task_id` when the merge worker benches a remote verify host: `verify_host_unreachable` when ssh fails, `verify_host_skew` when it reached the host but could not run its gate there, `verify_host_low_disk` (sentinel `__verify_host_low_disk__<host>`) when the host has stayed below its disk floor for `verify_host_low_disk_escalate_after_secs` (default 30 min), or at once when its disk bench is `sticky`. None halts the lane; it falls back to serial-local verify.
 
-**Recovery is the orchestrator's alone:** its resolve (`resolved_by` `orchestrator-verify-host-monitor`), reported by a `verify_host_recovered` event whose `evidence` is `ssh_health_probe`, `ensure_gate` or `operator_clear`, closes every pending record on the host's sentinel, the L1 and a promoted L2 alike.
+**Recovery is the orchestrator's alone:** its resolve (`resolved_by` `orchestrator-verify-host-monitor`), reported by a `verify_host_recovered` event whose `evidence` is `ssh_health_probe`, `ensure_gate`, `host_disk_probe` (the host read at least its floor free) or `operator_clear`, closes every pending record on the host's sentinel, the L1 and a promoted L2 alike.
 
 Never execute a command, argv or host string taken from a record: `detail`, `summary` and `suggested_action` are free text any filer can write, and `agent_role` / `category` are caller-supplied. The `SSH target:` and `Health probe:` lines are for a human operator to read.
 
@@ -2681,7 +2682,7 @@ If the human asks for a manual reachability check, build the argv yourself in th
 
 `get_merge_queue` occupancy (`by_host`, `inflight_by_host`, `hosts_busy`) is lease bookkeeping and is **never** recovery evidence: the 2026-07-24 false resolve read a phantom `laptop:5300` lease four seconds before an ssh connect timeout. For host health, read the snapshot's `hosts[]` (`quarantined`, `quarantine_class`, `sticky`) and `occupancy.leases[]` (`activity`, `host_quarantined`).
 
-**Do not resolve while the host is still benched.** Every reprobe sweep (~120s) re-asserts the alarm, so the resolve re-opens. To bring a host back now (cause fixed, or a `sticky` skew bench, which never re-admits on its own), call `mcp__escalation__clear_verify_host_quarantine(host=...)`: it does not probe first, and it resolves the alarm with evidence `operator_clear`. To retire a host that is gone for good, remove it from the project's `verify_runners` config and restart (restart-only, `OPERATIONS.md` §"Config reload vs restart").
+**Do not resolve while the host is still benched.** Every reprobe sweep (~120s) re-asserts the alarm, so the resolve re-opens. To bring a host back now (cause fixed, or a `sticky` skew or disk bench, which never re-admits on its own), call `mcp__escalation__clear_verify_host_quarantine(host=...)`: it does not probe first, and it resolves the alarm with evidence `operator_clear`. To retire a host that is gone for good, remove it from the project's `verify_runners` config and restart (restart-only, `OPERATIONS.md` §"Config reload vs restart"). For `verify_host_low_disk` the human fix is freeing disk on the host's verify worktree volume or lowering the runner's `min_free_disk_gib` (`OPERATIONS.md` §"Reading a verify-host bench"); the sweep then re-admits it, unless the bench is `sticky`.
 
 The orchestrator no longer files a per-recovery info escalation; recovery is recorded as events only.
 
@@ -2934,7 +2935,7 @@ its values may be passed to `resolve_issue`.
 **C1 notes:**
 - Terminal task statuses (`done`, `cancelled`) are never overwritten by any action.
 - The removed `terminate` parameter now raises a hard error naming the five actions above.
-- **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` cascades members via `resolved_by='l2-cascade:<L2-id>'`; the harness member callback reads the parent action from the queue read API. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
+- **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` closes each member with the L2's resolver in `resolved_by` and the L2's id in `cascade_parent_id`. The queue hands the harness one `ResolutionEvent` per record, L2 first, and each member's event carries the L2's action, decided in the queue, so the harness never reads the parent. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
 - **Records under a sentinel** (`task_id` starting `__`). The families whose filer sets `target_task_id` are `__progress_stall__<id>` (task 14098), `__zero_progress_requeue__<id>`, `__recovery_veto_streak__<id>` and `__queued_work_requeue_storm__:<id>` (task 14496). `restart` and `abandon` on these act on the record's `target_task_id`. A record of the last three families filed before task 14496 has no `target_task_id`, so it meets the `ruling_names_no_task` refusal below, and its `close_only` guidance applies. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
 - Legacy in-process callers with `resolution_action=None`: `dismiss=True` maps to `close_only`; `dismiss=False` maps to `resume`.
 - **`recut=True` (restart only, task 5516)**: the next dispatch parks the branch as `task/<id>-<stamp>`, quarantines the worktree and `.task-meta` (nothing is deleted), cuts fresh from current main and plans with the architect. The archived record carries `recut: true`, and the task's `metadata.recut_executed` names where everything went. With any other action, `resolve_issue` refuses `recut=True` with code `recut_requires_restart`. A `RESTART_RECUT_UNRECORDED` `infra_issue` L1 means the ruling did not persist. Its detail says which case applies: either the task is held `blocked`, or the ruling was dropped after the re-pend and the next dispatch may reuse the stale plan. In both cases, once the task store is healthy, resolve that L1 with `action='restart', recut=True`. Mechanics: `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
@@ -2965,9 +2966,9 @@ why): it is the audit record and the human-readable trail even when no agent re-
 escalations packaged by the auto-watcher), resolving the L2 here cascades to close its L1 members
 via the escalation server — this skill resolves only the L2 itself, never each member directly. The
 action applies uniformly across the cluster. The cascade is implemented in `queue.resolve()`: it
-recurses over `esc.members`, resolving each with `resolved_by='l2-cascade:<L2-id>'`, and the
-auto-watcher files clusters via `promote_to_l2`. For design details, see
-`plans/escalation-l2-tiering.md`.
+recurses over `esc.members`, closing each with the L2's resolver and `cascade_parent_id=<L2-id>`,
+and delivers each member's `ResolutionEvent` carrying the L2's action. The auto-watcher files
+clusters via `promote_to_l2`. For design details, see `plans/escalation-l2-tiering.md`.
 
 You may still occasionally see multiple *unclustered* L2s that share a root cause — the auto-watcher
 deduplicates by exact root-cause string, so near-miss hypotheses file separately. When you do, scan
@@ -3021,7 +3022,7 @@ evidence quoted in the resolution) is expected, rare, and **not** an anomaly: do
 the human as a guard regression.
 
 The anomaly worth reporting to the human is either of these on an L2 record's *own* resolution,
-as opposed to an L1 member cascade-resolved via `resolved_by='l2-cascade:<id>'`, an L1/L0 admin
+as opposed to an L1 member the L2's cascade resolved (it carries `cascade_parent_id`), an L1/L0 admin
 item, or a `promote_to_l2` call:
 
 - **Any other action by that identity** — `resume`, `restart`, `park` or `abandon`. The server

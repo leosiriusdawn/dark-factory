@@ -10,10 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 
 
 @pytest.fixture

@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -696,7 +696,7 @@ class McpLifecycle:
     def mcp_config_json(
         self,
         escalation_url: str | None = None,
-        escalation_headers: dict | None = None,
+        escalation_headers: Mapping[str, str] | None = None,
     ) -> dict:
         """Return MCP server config dict suitable for --mcp-config.
 

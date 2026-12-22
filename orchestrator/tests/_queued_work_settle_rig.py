@@ -46,7 +46,16 @@ from _poll_responsive import poll_responsive
 from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
 from _scheduler_owner import Schedulers
-from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
+from _stacked_repo import (
+    G_FILE,
+    G_RESOLVED,
+    add_worktree,
+    commit_files,
+    git,
+    make_repo,
+    merge_main_resolving,
+    rev_parse,
+)
 from _workflow_helpers import agent_side_artifacts, built_prompt
 from escalation.queue import EscalationQueue
 
@@ -60,11 +69,17 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.lock_table import EdgeKind
 from orchestrator.mcp.verdict_tools import _submit_merge_disposition, _submit_review_verdict
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.own_work_replay import OwnWorkReplay
-from orchestrator.queued_work_settle import QueuedWorkSettle, SettleEntry, read_settle_entry
+from orchestrator.queued_work_settle import (
+    HaltedLanePort,
+    QueuedWorkSettle,
+    SettleEntry,
+    read_settle_entry,
+)
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
@@ -231,14 +246,38 @@ class SettleScene:
         merge_sha = await commit_files(
             self.root, {own_file(task_id): f'{task_id} as landed\n'}, f'land task/{task_id} changed',
         )
+        self.record_landing(task_id, state=state, merge_sha=merge_sha if state == 'done' else None)
+        return merge_sha
+
+    async def land_rebased(self, task_id: str, *, with_row: bool = True) -> str:
+        """Land *task_id*'s work rebased onto a moved main, as advance_main's
+        rebased landing does, and (when *with_row*) write the lane's
+        merge_finalized row naming the merge; returns the merge sha.
+
+        Main moves; the task's branch is reset onto it and its one recorded
+        edge commit is cherry-picked; main then merges the branch --no-ff.  So
+        the built-on tip is never on main, though its patch is (task 14988).
+        """
+        [edge] = [edge for edge in self.edges if edge.task == task_id]
+        await self.advance_main(f'before-{task_id.lower()}.txt')
+        worktree = self.worktree(task_id)
+        await git(worktree, 'reset', '--hard', 'main')
+        await git(worktree, 'cherry-pick', edge.tip)
+        await git(self.root, 'merge', '--no-ff', '-m', f'Merge task/{task_id} into main', f'task/{task_id}')
+        merge_sha = await self.main()
+        if with_row:
+            self.record_landing(task_id, state='done', merge_sha=merge_sha)
+        return merge_sha
+
+    def record_landing(self, task_id: str, *, state: str, merge_sha: str | None) -> None:
+        """Write the lane's merge_finalized row for *task_id*, naming *merge_sha*."""
         self.store.emit(
             EventType.merge_finalized, task_id=task_id,
             data={
                 'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': state,
-                'merge_sha': merge_sha if state == 'done' else None,
+                'merge_sha': merge_sha,
             },
         )
-        return merge_sha
 
     def reopen(self, task_id: str) -> None:
         """*task_id*'s request was answered failed: its attempt works again."""
@@ -255,6 +294,20 @@ class SettleScene:
 
     def end(self, task_id: str) -> None:
         self.register.end(self.attempt(task_id))
+
+    async def n_merges_main_over_a_conflict(self) -> str:
+        """N writes g.txt, main writes it otherwise, and N merges main, resolving
+        g.txt to both lines (task 14699); returns the main N merged."""
+        await commit_files(self.n_worktree, {G_FILE: 'n\n'}, 'N: write g.txt')
+        await commit_files(self.root, {G_FILE: 'x\n'}, 'main writes g.txt')
+        return await merge_main_resolving(self.n_worktree, {G_FILE: G_RESOLVED})
+
+    async def n_merges_branch(self, task_id: str) -> str:
+        """N merges task/<task_id>, unlanded work of one commit from main; returns its tip."""
+        worktree = await add_worktree(self.git_ops, task_id, 'main')
+        tip = await commit_files(worktree, {own_file(task_id): f'{task_id}\n'}, f'{task_id}: own work')
+        await git(self.n_worktree, 'merge', '--no-edit', f'task/{task_id}')
+        return tip
 
 
 def _hold_scene_locks(rig: Rig, built_on: Iterable[tuple[str, EdgeKind]], *, origin: AttemptOrigin) -> None:
@@ -379,6 +432,8 @@ class Settling:
     entry: SettleEntry | None = None
     #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
     read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
+    #: The settle's halted-lane read (a main-health fix's); none when None.
+    halted_lane_waiter: HaltedLanePort | None = None
     #: The settle; built by the first start().
     settle: QueuedWorkSettle | None = None
     task: asyncio.Task | None = None
@@ -421,6 +476,7 @@ class Settling:
             wait=self.wait,
             leave_pre_enqueue_window=self._leave_window,
             monotonic=self.scene.clock,
+            halted_lane_waiter=self.halted_lane_waiter,
         )
 
     async def waits(self, count: int) -> None:
@@ -472,6 +528,8 @@ class ScriptedAgents:
     calls: list[AgentCall] = field(default_factory=list)
     #: Called with each call once it is recorded, before the role acts.
     on_call: Callable[[AgentCall], None] | None = None
+    #: Awaited with the task's worktree once the implementer has committed ``work[task]``.
+    after_work: dict[str, Callable[[Path], Awaitable[None]]] = field(default_factory=dict)
 
     def roles(self, task_id: str) -> list[str]:
         return [call.role for call in self.calls if call.task_id == task_id]
@@ -532,6 +590,9 @@ class ScriptedAgents:
         for step in pending_steps:
             sha = await commit_files(cwd, self.work[task_id], f'{task_id}: own work')
             artifacts.update_step_status(step['id'], 'done', commit=sha)
+        after = self.after_work.get(task_id)
+        if after is not None:
+            await after(cwd)
         return AgentResult(success=True, output='Implemented', cost_usd=0.1)
 
     def _review(self, role: str, cwd: Path, session_id: str) -> AgentResult:
@@ -603,6 +664,8 @@ class BoundaryScene:
     #: The harness's merge queue and in-flight registry, which its workflows submit through.
     merge_queue: asyncio.Queue
     registry: InFlightMergeRegistry
+    #: The scene's lane worker; the harness hands it to its workflows only under ``lane_as_merge_worker``.
+    merge_worker: MergeLane
     requests: list[MergeRequest] = field(default_factory=list)
     #: Outcomes answered, in order, to a task's next requests in place of the lane's.
     answers: dict[str, list[MergeOutcome]] = field(default_factory=dict)
@@ -774,8 +837,14 @@ _PROMPT_BUILDERS = (
 @contextlib.asynccontextmanager
 async def boundary_scene(
     schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, settle_poll_secs: float = 0.05,
+    lane_as_merge_worker: bool = False,
 ) -> AsyncIterator[BoundaryScene]:
-    """The boundary scene (module docstring), its lane running for the body of the block."""
+    """The boundary scene (module docstring), its lane running for the body of the block.
+
+    With *lane_as_merge_worker* the harness hands the scene's lane to its
+    workflows as their merge worker, as production's Harness.run does; by
+    default their merge worker is None, as every earlier boundary test had it.
+    """
     launch = await build_launch_rig(schedulers, tmp_path, monkeypatch, settle_poll_secs=settle_poll_secs)
     # As this repo's own root .gitignore does: what a workflow leaves under
     # <worktree>/.task is never committed (GitOps.commit relies on it).
@@ -813,11 +882,13 @@ async def boundary_scene(
         launch.git_ops, queue, verifier=lane_verifier,
         escalation_queue=launch.escalations, event_store=launch.store,
     )
+    if lane_as_merge_worker:
+        monkeypatch.setattr(launch.harness, '_merge_worker', lane)
     async with running_lane(lane) as run:
         yield BoundaryScene(
             launch=launch, agents=agents, verify=verify, lane_verifier=lane_verifier, lane=run,
-            merge_queue=queue, registry=launch.harness._merge_inflight_registry, requests=requests,
-            answers=answers,
+            merge_queue=queue, registry=launch.harness._merge_inflight_registry, merge_worker=lane,
+            requests=requests, answers=answers,
         )
 
 
