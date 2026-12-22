@@ -13,7 +13,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Protocol
 
 from shared.project_layout import verify_outcomes_db
 from shared.run_events import EventType
@@ -22,14 +22,18 @@ from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.flake_ledger import FlakeCallSite, FlakeOccurrenceRow, FlakeVerdict
 from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
     Catch,
     ClassExposure,
+    FileClass,
     FileRun,
     FlakyRed,
+    Mode,
     require_aware,
 )
 from orchestrator.merge_test_schedule.state import recent_red_rows
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.verify_evidence import RAN_OUTCOMES, Leg, VerifyUnit, module_leg_of
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, FileRunTotals, Stage, file_run_totals
 
 
@@ -183,4 +187,125 @@ def _as_utc(moment: datetime) -> datetime:
 def _hazard_inputs(
     sources: FitSources, config: MergeTestScheduleConfig, now: datetime, counts: dict[str, int],
 ) -> tuple[tuple[ClassExposure, ...], tuple[Catch, ...]] | FitInputsUnavailable:
-    return (), ()
+    events = sources.events
+    if events is None:
+        return FitInputsUnavailable(FitInputGap.NO_EVENT_STORE, 'no event store, so no merge_verify row can be read')
+    since = now - timedelta(days=config.hazard_window_days)
+    try:
+        rows = events.fetch_events_since(EventType.merge_verify, since, fire_safe=False)
+    except Exception as exc:  # S1: a failed read is a failed fit, never an empty one
+        return FitInputsUnavailable(FitInputGap.EVENTS_UNREADABLE, repr(exc))
+    counts['merge_verify_rows'] = len(rows)
+    verifies = _scheduled_verifies(rows, counts)
+    return _exposure(verifies, counts), ()
+
+
+@dataclass(frozen=True)
+class _ScheduledVerify:
+    """One merge_verify row that carries a planned schedule block, parsed once."""
+
+    observed_at: datetime
+    task_id: str | None
+    passed: bool
+    mode: Mode
+    new_members: int
+    reached_test_verdict: bool
+    retry: bool
+    by_class: Mapping[FileClass, tuple[int | None, int]]
+    failing: tuple[tuple[str, FileClass], ...]
+    failing_overflow: int
+    request_ids: frozenset[str]
+    task_ids: frozenset[str]
+
+
+def _scheduled_verifies(rows: Sequence[Mapping[str, Any]], counts: dict[str, int]) -> tuple[_ScheduledVerify, ...]:
+    parsed: list[_ScheduledVerify] = []
+    unreadable = 0
+    for row in rows:
+        try:
+            verify = _parse_verify(row)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            unreadable += 1
+            continue
+        if verify is not None:
+            parsed.append(verify)
+    counts['scheduled_verifies'] = len(parsed)
+    counts['rows_unreadable'] = unreadable
+    return tuple(parsed)
+
+
+def _parse_verify(row: Mapping[str, Any]) -> _ScheduledVerify | None:
+    data = _mapping(row['data'], 'data')
+    block = data.get('schedule')
+    if block is None:
+        return None
+    block = _mapping(block, 'schedule')
+    if block['status'] != 'planned':
+        return None
+    task_id = row.get('task_id')
+    task_id = None if task_id is None else str(task_id)
+    return _ScheduledVerify(
+        observed_at=_as_utc(datetime.fromisoformat(row['timestamp'])),
+        task_id=task_id,
+        passed=bool(data['passed']),
+        mode=Mode(block['mode']),
+        new_members=int(block['new_members']),
+        reached_test_verdict=_reached_test_verdict(data.get('units')),
+        retry=data.get('retry_scope') is not None,
+        by_class={
+            FileClass(cls): (_optional_int(_mapping(entry, 'by_class entry').get('files')), int(entry['files_run']))
+            for cls, entry in _mapping(block['by_class'], 'by_class').items()
+        },
+        failing=tuple(
+            (str(_mapping(entry, 'failing entry')['path']), FileClass(entry['cls'])) for entry in block['failing']
+        ),
+        failing_overflow=int(block.get('failing_overflow', 0)),
+        request_ids=frozenset(str(rid) for rid in data.get('chain_request_ids') or ()),
+        task_ids=frozenset(str(tid) for tid in data.get('chain_task_ids') or ()) | (
+            frozenset() if task_id is None else frozenset({task_id})
+        ),
+    )
+
+
+def _mapping(value: object, what: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f'{what} is {type(value).__name__}, not a mapping')
+    return value
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int | float | str):
+        return int(value)
+    raise TypeError(f'{value!r} is no count')
+
+
+def _reached_test_verdict(units: object) -> bool:
+    """Whether a module test leg ran: a replay examined no file, and a verify with no units examined none."""
+    if units is None:
+        return False
+    if not isinstance(units, list):
+        raise TypeError(f'units is {type(units).__name__}, not a list')
+    for unit in (VerifyUnit.from_dict(_mapping(raw, 'unit')) for raw in units):
+        leg = module_leg_of(unit.unit)
+        if leg is not None and leg[1] is Leg.TEST and unit.outcome in RAN_OUTCOMES:
+            return True
+    return False
+
+
+def _exposure(verifies: Sequence[_ScheduledVerify], counts: dict[str, int]) -> tuple[ClassExposure, ...]:
+    """§6.1's exposure: each priced class's files the verify ran, times its new members.
+
+    Under log every file runs, so a class exposes all its files; a row written without ``files`` falls back to
+    the files the schedule would run, which errs toward a higher hazard.
+    """
+    rows: list[ClassExposure] = []
+    examined = [verify for verify in verifies if verify.reached_test_verdict and not verify.retry]
+    for verify in examined:
+        for cls, (files, files_run) in verify.by_class.items():
+            if cls in PRICED_CLASSES:
+                exposed = files if verify.mode is Mode.LOG and files is not None else files_run
+                rows.append(ClassExposure(cls, exposed * verify.new_members))
+    counts['exposure_verifies'] = len(examined)
+    return tuple(rows)
