@@ -40,6 +40,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
+    StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -5916,44 +5917,51 @@ async def test_get_statuses_fresh_sees_committed_write_despite_pinned_cached_sna
 
 
 @pytest.mark.asyncio
-async def test_get_statuses_fresh_returns_empty_when_db_file_missing(backend, project_root):
-    """get_statuses_fresh fails open to {} when the project's tasks.db file
-    has never been created — e.g. reconciliation runs for a project before
-    any task has ever been written for it. Must not raise; this pins the
-    ``if not db_path.exists(): return {}`` fast path documented on
-    get_statuses_fresh ("{} if the DB file does not exist yet...").
+async def test_get_statuses_fresh_raises_store_absent_when_db_file_missing(backend, project_root):
+    """A project whose tasks.db has never been created has no census to give:
+    get_statuses_fresh raises StatusCensusUnavailable('store_absent') rather
+    than answering an empty census, and it never creates the store.
     """
     assert not tasks_db(project_root).exists()
 
-    result = await backend.get_statuses_fresh(project_root)
+    with pytest.raises(StatusCensusUnavailable) as excinfo:
+        await backend.get_statuses_fresh(project_root)
 
-    assert result == {}
+    assert excinfo.value.cause == 'store_absent'
+    assert excinfo.value.project_root == project_root
+    assert excinfo.value.db_path == tasks_db(project_root)
+    assert not tasks_db(project_root).exists()
 
 
 @pytest.mark.asyncio
-async def test_get_statuses_fresh_returns_empty_when_connection_open_raises(
-    backend, project_root, monkeypatch,
-):
-    """get_statuses_fresh fails open to {} when opening its dedicated
-    short-lived connection raises for any reason (permission error, disk
-    I/O failure, corrupt file, ...) — not just when a read on an
-    already-open connection fails. Pins the ``except Exception: return {}``
-    branch that the reconciliation cycle relies on never raising through.
+async def test_get_statuses_fresh_raises_read_failed_on_a_corrupt_db_file(backend, project_root):
+    """A store file that does not read as SQLite raises
+    StatusCensusUnavailable('read_failed'), chained from the sqlite error,
+    rather than answering an empty census.
     """
-    from fused_memory.backends import sqlite_task_backend as _sb
+    db_path = tasks_db(project_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b'not a sqlite database' * 64)
 
-    # Seed via the real connect_daemon first so the DB file exists and we
-    # get past the "missing file" fast path exercised above.
-    await backend.add_task(project_root=project_root, title='T1')
+    with pytest.raises(StatusCensusUnavailable) as excinfo:
+        await backend.get_statuses_fresh(project_root)
 
-    def _boom(*_args, **_kwargs):
-        raise OSError('simulated connection-open failure')
+    assert excinfo.value.cause == 'read_failed'
+    assert isinstance(excinfo.value.__cause__, sqlite3.DatabaseError)
 
-    monkeypatch.setattr(_sb, 'connect_daemon', _boom)
 
-    result = await backend.get_statuses_fresh(project_root)
+def test_status_census_unavailable_refuses_an_unknown_cause():
+    """A cause outside the declared vocabulary fails at the raise site, naming
+    the value and both accepted causes. The cause arrives as untyped data
+    (decoded JSON), the runtime path the Literal annotation cannot guard."""
+    untyped_cause = json.loads('"bogus"')
+    with pytest.raises(ValueError) as excinfo:
+        StatusCensusUnavailable('/p', Path('/p/tasks.db'), untyped_cause)
 
-    assert result == {}
+    message = str(excinfo.value)
+    assert 'bogus' in message
+    assert 'store_absent' in message
+    assert 'read_failed' in message
 
 
 # ── get_statuses hot-path freshness (task 2455) ─────────────────────────
@@ -6383,16 +6391,15 @@ async def test_get_statuses_raw_propagates_when_read_connection_open_raises(
     backend, project_root, monkeypatch,
 ):
     """get_statuses_raw (and get_statuses) must PROPAGATE an error raised
-    while opening the cached read connection — NOT fail open to ``{}`` the
-    way get_statuses_fresh does.
+    while opening the cached read connection — never fail open to ``{}``.
 
-    Contrasts with
-    ``test_get_statuses_fresh_returns_empty_when_connection_open_raises``:
-    get_statuses_fresh's fail-open-to-``{}`` behavior is safe for its
-    best-effort census caller, but get_statuses/get_statuses_raw feed the
-    scheduler dispatch gate and ``get_external_statuses``, which must see a
-    failure surface as an error rather than silently misreading ``{}`` as
-    "no tasks" (see get_statuses_raw's and _get_read_access's
+    Both status readers raise on a failed read: get_statuses_fresh as
+    ``StatusCensusUnavailable`` (see
+    ``test_get_statuses_fresh_raises_read_failed_on_a_corrupt_db_file``),
+    and get_statuses/get_statuses_raw with the underlying error. They feed
+    the scheduler dispatch gate and ``get_external_statuses``, which must
+    see a failure surface as an error rather than silently misreading
+    ``{}`` as "no tasks" (see get_statuses_raw's and _get_read_access's
     docstrings). Pins that _get_read_access's error surface survived
     task 2455's move of get_statuses_raw onto it — a future refactor of
     _get_read_access that accidentally swallowed a

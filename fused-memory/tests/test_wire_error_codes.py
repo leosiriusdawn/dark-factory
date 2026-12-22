@@ -53,6 +53,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataTooDeepError,
     NoFieldsToUpdateError,
     PinnedPriorityRefusedError,
+    StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -89,6 +90,7 @@ WIRE_CODES: dict[type[BaseException], str] = {
     AppendUnsupportedFieldError: 'AppendUnsupportedFieldError',
     NoFieldsToUpdateError: 'NoFieldsToUpdateError',
     IllegalTransitionError: 'IllegalTransitionError',
+    StatusCensusUnavailable: 'StatusCensusUnavailable',
     # backends/defect_records.py
     DefectWriteRefused: 'DefectWriteRefused',
     DefectEventInvalid: 'DefectEventInvalid',
