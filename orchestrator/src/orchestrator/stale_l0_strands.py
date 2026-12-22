@@ -146,8 +146,9 @@ class StaleL0SurfaceSweep:
         event_store: EventStore | None,
         filing_claimant_run_id: str | None,
     ) -> tuple[SurfacedL0Strand, ...]:
+        pending = list(queue.get_pending())
         strands = find_stale_l0_strands(
-            queue.get_pending(), now=now, threshold_secs=threshold_secs,
+            pending, now=now, threshold_secs=threshold_secs,
             router_enabled=router_enabled,
         )
         surfaced = tuple(
@@ -162,8 +163,13 @@ class StaleL0SurfaceSweep:
             filing_claimant_run_id=filing_claimant_run_id,
         )
         # An unfiled strand stays out of _surfaced, so the next pass files it.
+        # A listed id is kept until it leaves level 0, not merely this pass's
+        # strands: one hidden for a pass (router_owns after a hot-reload of
+        # info_l0_router_enabled) must not be listed again when it returns.
         unfiled = set() if filed else {item.strand.escalation_id for item in surfaced}
-        self._surfaced = frozenset(s.escalation_id for s in strands) - unfiled
+        listed = self._surfaced | {s.escalation_id for s in strands}
+        pending_l0 = {e.id for e in pending if e.level == 0}
+        self._surfaced = frozenset(listed - unfiled) & pending_l0
         return surfaced
 
 

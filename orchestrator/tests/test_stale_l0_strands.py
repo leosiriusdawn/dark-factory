@@ -118,8 +118,12 @@ def queue(tmp_path: Path) -> EscalationQueue:
 
 def _submit(
     queue: EscalationQueue, task_id: str, *, seconds_ago: float = 7200,
+    severity: str = 'blocking',
 ) -> Escalation:
-    esc = _escalation(queue.make_id(task_id), task_id=task_id, seconds_ago=seconds_ago)
+    esc = _escalation(
+        queue.make_id(task_id), task_id=task_id, seconds_ago=seconds_ago,
+        severity=severity,
+    )
     queue.submit(esc)
     return esc
 
@@ -134,12 +138,13 @@ def _run(
     *,
     attended=_only_5189_is_attended,
     event_store: _RecordingEventStore | None,
+    router_enabled: bool = True,
 ):
     return sweep.run_pass(
         queue,
         now=NOW,
         threshold_secs=THRESHOLD_SECS,
-        router_enabled=True,
+        router_enabled=router_enabled,
         attended=attended,
         event_store=event_store,
         filing_claimant_run_id=FILER,
@@ -319,12 +324,27 @@ class TestStaleL0SurfaceRecord:
 
         _run(sweep, queue, event_store=None)
 
-        records = sorted(_surface_l1s(queue), key=lambda e: int(e.id.rsplit('-', 1)[1]))
+        records = _surface_l1s(queue)
         assert len(records) == 2
-        assert first.id in records[0].detail
-        assert second.id not in records[0].detail
-        assert second.id in records[1].detail
-        assert first.id not in records[1].detail
+        (r1,) = [r for r in records if first.id in r.detail]
+        (r2,) = [r for r in records if second.id in r.detail]
+        assert second.id not in r1.detail
+        assert first.id not in r2.detail
+
+    def test_a_strand_hidden_for_a_pass_is_not_listed_again(
+        self, queue: EscalationQueue,
+    ) -> None:
+        # A hot-reload of info_l0_router_enabled on and back off hides an info
+        # L0 from one pass's strands while it stays pending at level 0.
+        esc = _submit(queue, '5189', severity='info')
+        sweep = StaleL0SurfaceSweep()
+
+        _run(sweep, queue, event_store=None, router_enabled=False)
+        assert _run(sweep, queue, event_store=None, router_enabled=True) == ()
+        assert _run(sweep, queue, event_store=None, router_enabled=False) == ()
+
+        (record,) = _surface_l1s(queue)
+        assert esc.id in record.detail
 
 
 class _FirstL1SubmitFails(EscalationQueue):
