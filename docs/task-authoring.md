@@ -2747,6 +2747,26 @@ registered submodel (`shared/src/shared/followup_hold_records.py::FindingSetHold
 cardinality dict), written by the filing instrument at filing and not by
 `followup_hold.py`, which only reads it (§3.4).
 
+`rider_ledger` is a held task's rider history: the hosts it was offered to
+and the declines it drew (`plans/followup-riders-prd.md` §4.4). It is a typed
+slice (`shared/src/shared/rider_ledger.py::RiderLedger`, cardinality dict)
+and a row of `shared/src/shared/task_metadata.py::SLICES`, so every process
+that parses metadata validates it. It is machine-written only, and
+deliberately not Tier-A blessed. Its one writer is
+`fused-memory/src/fused_memory/middleware/rider_carry.py`, reached through the
+`apply_rider_verdicts` verb, which the orchestrator harness calls and every
+recon stage is denied. It has eight fields. `offers`, `last_host` and
+`last_offered_at` are written by the observe arm, which task 8438 delivers:
+each offer counts once on the ledger, and nothing else about the task changes.
+`declines` and `last_decline_reason` are written by the rider pass (β,
+task 8439), which also stamps `carried_at` when a host accepts the rider.
+`deliverable_at` and `deferred_promotion` are written by the carry's close
+and its promotion guard (γ, task 8440). Two readers rely on it. The selector
+(`orchestrator/src/orchestrator/riders.py::select_rider_offers`) ranks fewer
+`declines` first. PRD 2's pack exclusion reads it through
+`fused-memory/src/fused_memory/middleware/pack_sweep.py::_rider_ledger`:
+`declines` as an int, 0 when absent, and the last decline's reason.
+
 `claimant_exception` is the machine ledger entry
 `{claimant_run_id, target_status, agent_id, tag, stamped_at}`. The
 fused-memory interceptor writes it, atomically with the status, on a `done`
