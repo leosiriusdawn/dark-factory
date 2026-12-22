@@ -2745,9 +2745,10 @@ class TestComputeDeliveredCheckCache:
 
         def warning_sweeps() -> list[int]:
             return [
-                int(r.args[1])  # type: ignore[index]
+                int(str(r.args[1]))
                 for r in caplog.records
-                if r.levelno == logging.WARNING
+                if isinstance(r.args, tuple)
+                and r.levelno == logging.WARNING
                 and 'at least one check has ERRORED' in r.getMessage()
             ]
 

@@ -350,7 +350,7 @@ class TestConsecutiveExhaustedCounter:
         )
 
     def test_fires_at_threshold_then_every_refire_and_rearms_after_a_fresh_allocation(
-        self, wl_git_repo: Path
+        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """One exhaustion run fires at the crossing and every
         ``_STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY``-th trip after it, never in
@@ -369,8 +369,8 @@ class TestConsecutiveExhaustedCounter:
         assert fires == [threshold, threshold + REFIRE]
 
         lane = wl_git_repo / '.worktrees' / '_lane-rearm'
-        git_ops.warm_lane_pool.acquire_for = AsyncMock(  # type: ignore[method-assign]
-            return_value=(lane, False)
+        monkeypatch.setattr(
+            git_ops.warm_lane_pool, 'acquire_for', AsyncMock(return_value=(lane, False))
         )
         asyncio.run(git_ops.acquire_warm_lane('B', 'HEAD'))
         fires.clear()
