@@ -8,9 +8,11 @@ accompanies a PRD's ``.capability-manifest.md`` (see
 field and of a producer task's ``metadata.delivered_checks``; the scheduler
 (orchestrator, task δ) is the canonical reader of ``metadata.delivered_checks``
 at the dispatch gate. :func:`sidecar_path` is the one home of the rule that
-derives a PRD's sidecar path from its PRD key, :func:`sidecar_for` the one
-home of where that sidecar sits under a project root, and
-:func:`tracked_sidecar_paths` the one home of which sidecars git tracks there.
+derives a PRD's sidecar path from its PRD key (with its inverse
+:func:`prd_key_for_sidecar` and the ``.md`` twin's :func:`md_twin_path`),
+:func:`sidecar_for` the one home of where that sidecar sits under a project
+root, and :func:`tracked_sidecar_paths` the one home of which sidecars git
+tracks there.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from shared.external_dep import ExternalDep
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
+    'MD_TWIN_SUFFIX',
     'SIDECAR_SUFFIX',
     'CapabilityManifestDoc',
     'DeliveredCheck',
@@ -51,9 +54,11 @@ __all__ = [
     'canonical_check_entries',
     'checks_digest',
     'load_capability_manifest',
+    'md_twin_path',
     'mechanical_check_entries',
     'metadata_check_entry',
     'parse_capability_manifest',
+    'prd_key_for_sidecar',
     'read_blob_text',
     'resolve_ref_commit',
     'sidecar_for',
@@ -63,6 +68,11 @@ __all__ = [
 ]
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+MD_TWIN_SUFFIX: Final = '.capability-manifest.md'
+
+
+def _prd_family_stem(prd_key: str) -> str:
+    return re.sub(r'\.md$', '', prd_key)
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -70,7 +80,25 @@ def sidecar_path(prd_key: str) -> str:
 
     ``plans/x-prd.md`` → ``plans/x-prd.capability-manifest.yaml``.
     """
-    return re.sub(r'\.md$', '', prd_key) + SIDECAR_SUFFIX
+    return _prd_family_stem(prd_key) + SIDECAR_SUFFIX
+
+
+def md_twin_path(prd_key: str) -> str:
+    """The PRD key → ``.md`` twin path rule, by the stem rule :func:`sidecar_path` uses.
+
+    ``plans/x-prd.md`` → ``plans/x-prd.capability-manifest.md``.
+    """
+    return _prd_family_stem(prd_key) + MD_TWIN_SUFFIX
+
+
+def prd_key_for_sidecar(sidecar: str) -> str | None:
+    """The ``.md`` PRD key whose :func:`sidecar_path` is *sidecar*, or ``None`` when *sidecar* lacks :data:`SIDECAR_SUFFIX`.
+
+    ``plans/x-prd.capability-manifest.yaml`` → ``plans/x-prd.md``.
+    """
+    if not sidecar.endswith(SIDECAR_SUFFIX):
+        return None
+    return sidecar.removesuffix(SIDECAR_SUFFIX) + '.md'
 
 
 def sidecar_for(prd_path: object, project_root: str | os.PathLike[str]) -> str | None:
