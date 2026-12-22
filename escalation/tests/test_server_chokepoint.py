@@ -4864,7 +4864,7 @@ class TestGoldenFilingResponses:
         )
 
     @pytest.mark.asyncio
-    async def test_non_sentinel_critical_is_downgraded_with_the_marker(self, tmp_path: Path):
+    async def test_non_sentinel_critical_is_downgraded_and_records_the_original_severity(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'esc')
         result = await _blocker(_golden_server(queue), **_GOLDEN_FILING, severity='critical')
         _assert_golden(
@@ -4872,7 +4872,7 @@ class TestGoldenFilingResponses:
         )
         _assert_filer_fields(
             queue, result['id'], severity='blocking', level=0, status='pending',
-            summary=f"{_GOLDEN_FILING['summary']} [downgraded:critical]",
+            summary=_GOLDEN_FILING['summary'], original_severity='critical',
         )
 
     @pytest.mark.asyncio

@@ -14,7 +14,7 @@ B9  — terminate= parameter: resolve_issue returns error dict naming 5 actions
 B10 — startup-sweep replay: stranded_blocked L1 filed, resolving flips to pending
 B11 — re-block guard threshold trip: 4th same-signature flip withheld + L2 urgent
 B12 — re-block guard signature reset: new signature resets counter to 1
-B13 — chokepoint downgrade vs sentinel: implementer/critical → blocking+suffix; sentinel keeps L2
+B13 — chokepoint downgrade vs sentinel: implementer/critical → blocking+original_severity; sentinel keeps L2
 B14 — legacy in-process dismiss: resolution_action=None + dismissed → close_only → no flip
 B15 — /unblock park protection: blocked task with open pending L1 → sweep files nothing
 """
@@ -390,8 +390,8 @@ class TestEscalationServerSeamB9B13:
         self, tmp_path: Path, caplog
     ):
         """[B13] escalate_blocker with implementer role + critical severity →
-        record severity='blocking', summary ends with '[downgraded:critical]',
-        WARNING logged (C4/D3 downgrade)."""
+        record severity='blocking', original_severity='critical', the summary
+        as written, WARNING logged (C4/D3 downgrade)."""
         server, queue = make_escalation_server(tmp_path)
         tool = await server.get_tool('escalate_blocker')
         assert tool is not None
@@ -415,8 +415,9 @@ class TestEscalationServerSeamB9B13:
         assert filed.level == 0, (
             f'Downgraded record must be level 0; got level={filed.level}'
         )
-        assert filed.summary.endswith('[downgraded:critical]'), (
-            f"Summary must end with '[downgraded:critical]'; got {filed.summary!r}"
+        assert filed.summary == 'boom', f'Summary must be kept as written; got {filed.summary!r}'
+        assert filed.original_severity == 'critical', (
+            f"original_severity must record the request; got {filed.original_severity!r}"
         )
 
         warning_msgs = [r.message for r in caplog.records if r.levelno >= logging.WARNING]

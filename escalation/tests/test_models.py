@@ -3174,6 +3174,15 @@ class TestDeclaredFailureIdentity:
         record = _record(failure_signature=signature, dedupe_fingerprint=fingerprint)
         assert declared_failure_identity(record) is None
 
+    def test_a_filing_draft_is_accepted(self):
+        from escalation.filing import EscalationDraft, TaskSubject
+
+        draft = EscalationDraft(
+            subject=TaskSubject('9724'), agent_role='implementer', severity='blocking',
+            category='infra_issue', summary='s', failure_signature='sig-d', dedupe_fingerprint='fp-d',
+        )
+        assert declared_failure_identity(draft) == 'sig-d'
+
 
 class TestFailureIdentity:
     """failure_identity: the declared identity, else Harness._reblock_signature's legacy form."""

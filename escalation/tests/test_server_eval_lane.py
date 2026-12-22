@@ -382,6 +382,6 @@ class TestContainedKeepsTheFilingAsFiled:
         record = queue.get(result['id'])
         assert record is not None
         assert (record.severity, record.level) == ('critical', 1)
-        assert '[downgraded:' not in record.summary
+        assert record.original_severity is None
         assert record.filing_claimant_run_id is None
         claimant_lookup.assert_not_awaited()

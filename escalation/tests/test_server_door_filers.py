@@ -228,7 +228,7 @@ class TestPromoteToL2Create:
         assert record.agent_role == 'escalation-watcher-auto'
         assert record.category == 'design_concern'
         assert record.summary == _PROMOTE['summary']
-        assert '[downgraded:' not in record.summary
+        assert record.original_severity is None
         assert record.detail == _PROMOTE['evidence']
         assert record.members == members
         assert record.root_cause == 'Bad merge strategy'
@@ -246,7 +246,7 @@ class TestPromoteToL2Create:
         record = queue.get(response['id'])
         assert record is not None
         assert (record.level, record.severity) == (2, 'critical')
-        assert '[downgraded:' not in record.summary
+        assert record.original_severity is None
 
     async def test_the_create_is_written_by_the_filing_door(
         self, tmp_path: Path, serve_escalation_mcp, monkeypatch: pytest.MonkeyPatch,

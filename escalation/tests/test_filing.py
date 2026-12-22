@@ -57,7 +57,9 @@ from escalation.models import (
     EVAL_LANE_CONTAINMENT_RESOLVER,
     PRE_SUBMIT_CHECK_RESOLVER,
     Escalation,
+    FilingSite,
     Sentinel,
+    Severity,
     TrainState,
     UnknownEscalationValue,
 )
@@ -164,6 +166,20 @@ class TestEscalationDraft:
     def test_malformed_evidence_raises(self):
         with pytest.raises(UnknownEscalationValue):
             _draft(evidence=({'observation': 'o', 'measured_at': 'm'},))
+
+    def test_closed_fact_fields_are_stored_as_members(self):
+        draft = _draft(filing_site='done_step_commit_orphan', original_severity='urgent')
+        assert draft.filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert draft.original_severity is Severity.URGENT
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw'), [('filing_site', 'nope'), ('original_severity', 'severe')],
+    )
+    def test_an_unknown_closed_fact_value_names_its_field(self, field_name, raw):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _draft(**{field_name: raw})
+        assert info.value.field == field_name
+        assert info.value.value == raw
 
     def test_draft_is_frozen(self):
         draft = _draft()
@@ -456,6 +472,12 @@ _FULL_DRAFT: dict[str, Any] = {
     'task_meta_gc_failure': {'path': '/x'},
     'note_to_file': False,
     'id_namespace': 'ns-4242',
+    'filing_site': FilingSite.DONE_STEP_COMMIT_ORPHAN,
+    'failure_signature': 'sig-4242',
+    # With severity 'info' no downgrade happens, so the draft's own
+    # declaration is what reaches the record.
+    'original_severity': 'critical',
+    'hypothesis': 'a guess',
 }
 
 _REQUIRED_ONLY: dict[str, Any] = {
@@ -641,9 +663,40 @@ class TestLadder:
         assert record is not None
         assert record.severity == 'blocking'
         assert record.level == 0
-        assert record.summary.endswith(' [downgraded:critical]')
+        assert record.summary == draft.summary
+        assert record.original_severity == 'critical'
         warnings = [r for r in caplog.records if r.name == 'escalation.filing' and r.levelname == 'WARNING']
         assert any("'implementer'" in r.getMessage() and "'5'" in r.getMessage() for r in warnings)
+
+    @pytest.mark.asyncio
+    async def test_row14_a_downgraded_filing_keeps_its_declared_facts(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        draft = _draft(
+            subject=TaskSubject('5'), agent_role='implementer', severity='critical',
+            summary='merge lost the link', failure_signature='sig-5',
+            filing_site=FilingSite.SCOPE_DIVERGENCE, hypothesis='H: a stale lock',
+        )
+        outcome = await _filer(queue).file(draft, FilingPolicy.none(0))
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert (record.severity, record.original_severity) == ('blocking', 'critical')
+        assert record.summary == 'merge lost the link'
+        assert record.failure_signature == 'sig-5'
+        assert record.filing_site is FilingSite.SCOPE_DIVERGENCE
+        assert record.hypothesis == 'H: a stale lock'
+
+    @pytest.mark.asyncio
+    async def test_a_sentinel_urgent_records_no_original_severity(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        outcome = await _filer(queue).file(
+            _draft(subject=TaskSubject('5'), agent_role='orchestrator-x', severity='urgent'),
+            FilingPolicy.none(1),
+        )
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert (record.severity, record.original_severity) == ('urgent', None)
 
     @pytest.mark.asyncio
     async def test_row3_a_sentinel_urgent_is_born_at_l2_and_never_folded(self, tmp_path):
@@ -696,8 +749,8 @@ class TestLadder:
         assert record.resolved_by == EVAL_LANE_CONTAINMENT_RESOLVER
         assert record.resolution_class == 'benign'
         assert record.severity == severity
+        assert record.original_severity is None
         assert record.level == policy.level == outcome.level
-        assert '[downgraded:' not in record.summary
         assert record.filing_claimant_run_id is None
         assert outcome.tool_response() == {
             'id': record.id, 'status': 'resolved', 'resolution': record.resolution,
@@ -827,7 +880,7 @@ class TestLadder:
         assert (archive_dir_for_date(tmp_path, record.resolved_at) / f'{record.id}.json').is_file()
 
     @pytest.mark.asyncio
-    async def test_a_promotion_files_at_l2_with_no_marker_lookup_or_auto_resolve(self, tmp_path):
+    async def test_a_promotion_files_at_l2_with_no_downgrade_lookup_or_auto_resolve(self, tmp_path):
         queue = EscalationQueue(tmp_path)
         lookups = _Lookups(status='done', claimant='run-1')
         outcome = await _filer(queue, lookups).file(
@@ -839,7 +892,7 @@ class TestLadder:
         record = queue.get(outcome.id)
         assert record is not None
         assert (record.level, record.severity, record.status) == (2, 'blocking', 'pending')
-        assert '[downgraded:' not in record.summary
+        assert record.original_severity is None
         assert record.filing_claimant_run_id is None
         assert lookups.calls == []
 
