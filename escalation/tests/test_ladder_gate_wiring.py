@@ -2,8 +2,10 @@
 
 Boundary row 17: ``create_server(resolve_gates=...)`` is the injection seam; an
 injected gate's refusal surfaces with the gate's name and nothing is written; the
-park/archive branch is chosen before any gate. Driven through the public tool
-surface; observed through ``queue.get`` and the resolve callback.
+park/archive branch is chosen before any gate. ``promote_to_l2``'s refusals name
+their gate too, its caller gates run before argument validation, and a fold that
+loses its race is re-judged as a create. Driven through the public tool surface;
+observed through ``queue.get``, the queue's files and the resolve callback.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from typing import Any
 
 import pytest
 from _escalation_seed import seed_escalation
+from _filing_tools import call_promote
 from _resolve_issue_call import call_resolve_issue
 
 from escalation import server as escalation_server
@@ -191,3 +194,107 @@ class TestTheCarveOut:
 
         assert result['code'] == 'level_forbidden'
         assert result['gate'] == 'capability_ceiling'
+
+
+# ---------------------------------------------------------------------------
+# promote_to_l2
+# ---------------------------------------------------------------------------
+
+# An eval fixture task id, as tests/test_server_eval_lane.py names one.
+_EVAL_FIXTURE_ID = 'df_task_2430_adv_plan'
+
+
+def _promote_args(member_ids: list[str], **overrides: Any) -> dict[str, Any]:
+    return {
+        'task_id': '9181',
+        'agent_role': 'escalation-watcher-auto',
+        'member_ids': member_ids,
+        'root_cause': 'ladder gate wiring cluster',
+        'evidence': 'two L1s share one cause',
+        'options': ['A: fix it', 'B: leave it'],
+        'summary': 'ladder gate wiring cluster',
+        **overrides,
+    }
+
+
+def _queue_files(queue: EscalationQueue) -> set[Path]:
+    return {path for path in queue.queue_dir.rglob('*') if path.is_file()}
+
+
+def _level_two_ids(queue: EscalationQueue) -> list[str]:
+    return [esc.id for esc in queue.get_pending() if esc.level == 2]
+
+
+def _zero_progress_alarm(queue: EscalationQueue, sentinel: str) -> Escalation:
+    # The shape tests/test_server.py::_seed_zero_progress_alarm files.
+    return seed_escalation(
+        queue, level=1, task_id=sentinel, agent_role='orchestrator-zero-progress-requeue',
+        category='risk_identified', summary='zero-progress requeue alarm',
+    )
+
+
+class TestPromoteRefusalsNameTheirGate:
+    @pytest.mark.parametrize('member_ids', [None, []])
+    async def test_an_unpermitted_identity_is_refused_before_argument_validation(
+        self, queue, monkeypatch: pytest.MonkeyPatch, member_ids,
+    ) -> None:
+        if member_ids is None:
+            member_ids = [seed_escalation(queue, level=1, task_id='9181').id]
+        monkeypatch.setattr(
+            escalation_server, 'get_http_headers',
+            lambda: {'x-escalation-identity': 'not-a-promote-identity'},
+        )
+
+        result = await call_promote(_server(queue), **_promote_args(member_ids))
+
+        assert result['code'] == 'level_forbidden'
+        assert result['gate'] == 'promote_identity'
+
+    async def test_an_eval_lane_task_id_reads_and_writes_nothing(self, queue) -> None:
+        member = seed_escalation(queue, level=1, task_id='9181')
+        server = _server(queue)
+        before = _queue_files(queue)
+
+        result = await call_promote(
+            server, **_promote_args([member.id], task_id=_EVAL_FIXTURE_ID),
+        )
+
+        assert result['code'] == 'eval_lane_contained'
+        assert result['gate'] == 'eval_lane_task'
+        assert _queue_files(queue) == before
+
+    async def test_members_all_in_another_l2_are_already_clustered(self, queue) -> None:
+        member = seed_escalation(queue, level=1, task_id='9181')
+        server = _server(queue)
+        first = await call_promote(server, **_promote_args([member.id]))
+        assert first['status'] == 'created', first
+
+        result = await call_promote(
+            server, **_promote_args([member.id], root_cause='another cause entirely'),
+        )
+
+        assert result['code'] == 'members_already_clustered'
+        assert result['gate'] == 'already_clustered'
+
+
+class TestTheFoldRace:
+    async def test_a_lost_fold_is_re_judged_as_a_create(
+        self, queue, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        first_sentinel = '__zero_progress_requeue__5469'
+        first_member = _zero_progress_alarm(queue, first_sentinel)
+        second_member = _zero_progress_alarm(queue, '__zero_progress_requeue__7000')
+        server = _server(queue)
+        created = await call_promote(
+            server, **_promote_args([first_member.id], task_id=first_sentinel),
+        )
+        assert created['status'] == 'created', created
+        monkeypatch.setattr(queue, 'add_members_to_l2', lambda esc_id, ids, **kwargs: None)
+
+        result = await call_promote(
+            server, **_promote_args([second_member.id], task_id='5469'),
+        )
+
+        assert result['code'] == 'sentinel_task_id_required', result
+        assert result['gate'] == 'sentinel_task_id'
+        assert _level_two_ids(queue) == [created['id']]
