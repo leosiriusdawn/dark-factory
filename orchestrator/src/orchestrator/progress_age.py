@@ -149,9 +149,13 @@ def stall_sentinel(task_id: str) -> str:
     return f'{PROGRESS_STALL_SENTINEL_PREFIX}{task_id}'
 
 
-def _read_slot_events(
+def read_slot_events(
     db_path: str | os.PathLike[str], run_id: str, task_ids: Collection[str],
 ) -> dict[str, SlotEvents]:
+    """Each task's newest event and newest phase_enter in *run_id*; raises EventReadError on an unreadable store.
+
+    Shared with ``orchestrator/src/orchestrator/idle_workflow_reaper.py::IdleWorkflowReaper``.
+    """
     with task_event_reader(db_path) as reader:
         return {
             task_id: SlotEvents(
@@ -225,6 +229,7 @@ def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> S
         agent_role=PROGRESS_AGE_ROLE,
         workflow_state=age.phase.value if age.phase is not None else None,
         evidence=_evidence(age, run_id, now),
+        target_task_id=age.task_id,
     )
 
 
@@ -310,7 +315,7 @@ class ProgressAgeDetector:
             self._resolve_cleared(queue, _cleared_stalls(open_sentinels, {}))
             return
         try:
-            events = await asyncio.to_thread(_read_slot_events, store.db_path, store.run_id, tuple(slots))
+            events = await asyncio.to_thread(read_slot_events, store.db_path, store.run_id, tuple(slots))
         except EventReadError as exc:
             self._on_unreadable_pass(queue, exc)
             return

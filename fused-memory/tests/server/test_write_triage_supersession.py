@@ -15,9 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY
+from fused_memory.memory_metadata import PARENT_ID_KEY, SUPERSEDED_BY_METADATA_KEY
 from fused_memory.server import write_triage
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,

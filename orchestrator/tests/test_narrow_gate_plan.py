@@ -44,6 +44,12 @@ SHARED = ModuleConfig(
     lint_command='cd shared && uv run ruff check',
     type_check_command='cd shared && uv run pyright',
 )
+FUSED_MEMORY = ModuleConfig(
+    prefix='fused-memory',
+    test_command='uv run --directory fused-memory pytest tests/',
+    lint_command='uv run --directory fused-memory ruff check',
+    type_check_command='uv run --directory fused-memory pyright',
+)
 TESTS_SCRIPTS = ModuleConfig(
     prefix='tests/scripts',
     test_command='uv run --project shared pytest tests/scripts/',
@@ -189,6 +195,26 @@ class TestDocsGate:
         assert (run.scope_kind, run.cmd, run.scoped_targets) == (ScopeKind.SKIPPED, None, ())
         assert run.reason.startswith('pytest: docs_gate:')
 
+    def test_a_root_run_modules_guard_run_keeps_its_xdist_and_timeout_flags(self) -> None:
+        guard = 'tests/scripts/test_scripts_guard.py'
+        root_run = ModuleConfig(
+            prefix='tests/scripts',
+            test_command='uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300 -n auto --dist loadgroup',
+        )
+        plan = narrow_gate_plan(
+            MergeGateResolution.DOCS, ['README.md'], [root_run],
+            list_pkg_tests=lambda prefix: [guard] if prefix == 'tests/scripts' else [],
+            worktree_reader=_reader({guard: _GUARD_SOURCE}),
+            global_commands=NarrowGlobalCommands(), workspace_crates={},
+        )
+
+        run = _run(plan, 'tests/scripts', 'pytest')
+        assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, (guard,))
+        assert run.cmd is not None
+        for kept in ('-n', 'auto', '--dist', 'loadgroup', '--tb=short', '-q', '--timeout=300'):
+            assert kept in run.cmd.base_flags
+        assert run.cmd.targets == (guard,)
+
     def test_a_narrowed_selection_wholly_deselected_by_the_modules_marker_is_skipped(self) -> None:
         reader = _reader({
             'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
@@ -231,6 +257,20 @@ class TestCommentsGate:
 
         assert (run.scope_kind, run.cmd) == (ScopeKind.SKIPPED, None)
         assert run.reason.startswith(f'{tool}: comments_gate:')
+
+    def test_a_comments_only_change_to_a_served_description_module_runs_its_budget_test(self) -> None:
+        tools_py = 'fused-memory/src/fused_memory/server/tools.py'
+        budget_test = 'fused-memory/tests/test_fused_memory_tool_description_budget.py'
+        plan = _plan(MergeGateResolution.COMMENTS, [tools_py], [ORCH, FUSED_MEMORY])
+
+        run = _run(plan, 'fused-memory', 'pytest')
+        assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, (budget_test,))
+        assert run.cmd == scope_prefix_to_keyword(
+            'uv run --directory fused-memory pytest tests/', 'pytest', [budget_test],
+        )
+        assert tools_py in run.reason
+        lint = _run(plan, 'fused-memory', 'lint')
+        assert (lint.scope_kind, lint.scoped_targets) == (ScopeKind.FILE_SCOPED, (tools_py,))
 
     def test_a_py_owned_by_no_module_has_no_narrow_plan(self) -> None:
         assert _plan(MergeGateResolution.COMMENTS, ['setup.py', *self._PY], [ORCH, SHARED]) is None

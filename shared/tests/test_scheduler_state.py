@@ -24,6 +24,7 @@ from shared.scheduler_state import (
     BuiltOnRecord,
     CheckedSchedulerState,
     HolderRoles,
+    HoldRecord,
     MalformedSnapshotError,
     OverrideRecord,
     ParkRecord,
@@ -37,10 +38,13 @@ from shared.scheduler_state import (
 
 _SNAPSHOT_KEYS = {
     'skip_counts',
+    'passed_over_counts',
     'parks',
     'park_stacks',
     'pin_reservations',
     'effective_priorities',
+    'pin_orders',
+    'base_tiers',
     'pin_queue',
     'start_first_queue',
     'overrides',
@@ -54,6 +58,7 @@ _SNAPSHOT_KEYS = {
     'is_paused',
     'pause_reason',
     'pause_class',
+    'active_holds',
     'requeue_cooldowns',
     'snapshot_at',
 }
@@ -81,6 +86,7 @@ _FAIRNESS_STACK_ENTRY = {
 def _populated() -> SchedulerStateSnapshot:
     return SchedulerStateSnapshot(
         skip_counts={'T3': 2},
+        passed_over_counts={'T5': 3},
         parks={'P': ParkRecord(modules=('pin/mod',), installed_at=_INSTALLED_AT)},
         park_stacks={'pin/mod': (_FAIRNESS_STACK_ENTRY, _PIN_STACK_ENTRY)},
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
@@ -107,6 +113,10 @@ def _populated() -> SchedulerStateSnapshot:
         is_paused=True,
         pause_reason='operator halt',
         pause_class='operator',
+        active_holds=(
+            HoldRecord(pause_class='operator', reason='operator halt', held_since=_INSTALLED_AT),
+            HoldRecord(pause_class='cost_ceiling', reason='r1', held_since='2026-10-15T13:00:00+00:00'),
+        ),
         requeue_cooldowns={
             'T1': RequeueCooldown(
                 armed_secs=31.25,
@@ -131,10 +141,13 @@ class TestEmpty:
     def test_wire_form_values_are_empty(self) -> None:
         assert SchedulerStateSnapshot.empty().to_json() == {
             'skip_counts': {},
+            'passed_over_counts': {},
             'parks': {},
             'park_stacks': {},
             'pin_reservations': {},
             'effective_priorities': {},
+            'pin_orders': {},
+            'base_tiers': {},
             'pin_queue': [],
             'start_first_queue': [],
             'overrides': {},
@@ -148,6 +161,7 @@ class TestEmpty:
             'is_paused': False,
             'pause_reason': None,
             'pause_class': None,
+            'active_holds': [],
             'requeue_cooldowns': {},
             'snapshot_at': None,
         }
@@ -231,6 +245,62 @@ class TestWireShape:
         assert wire['pause_reason'] == 'operator halt'
         assert wire['pause_class'] == 'operator'
 
+    def test_active_holds(self) -> None:
+        assert _populated().to_json()['active_holds'] == [
+            {'pause_class': 'operator', 'reason': 'operator halt', 'held_since': _INSTALLED_AT},
+            {'pause_class': 'cost_ceiling', 'reason': 'r1', 'held_since': '2026-10-15T13:00:00+00:00'},
+        ]
+
+    def test_active_holds_round_trip(self) -> None:
+        snap = SchedulerStateSnapshot(
+            is_paused=True,
+            active_holds=(
+                HoldRecord(pause_class='cost_ceiling', reason='r1', held_since='2026-11-27T10:00:00+00:00'),
+                HoldRecord(pause_class='operator', reason='r2', held_since='2026-11-27T11:00:00+00:00'),
+            ),
+        )
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+
+class TestPinnedTier:
+    """Each pinned-tier task's pin order and each ranked task's base tier (task 9939)."""
+
+    def test_pin_orders_and_base_tiers_round_trip(self) -> None:
+        snap = SchedulerStateSnapshot(
+            effective_priorities={'A': 'pinned', 'B': 'pinned'},
+            pin_orders={'A': 2, 'B': 2},
+            base_tiers={'A': 'low', 'B': 'medium'},
+        )
+        wire = snap.to_json()
+        assert wire['pin_orders'] == {'A': 2, 'B': 2}
+        assert wire['base_tiers'] == {'A': 'low', 'B': 'medium'}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))) == snap
+
+    def test_an_older_producers_wire_form_parses_with_both_empty(self) -> None:
+        wire = SchedulerStateSnapshot(effective_priorities={'A': 'low'}).to_json()
+        del wire['pin_orders']
+        del wire['base_tiers']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.pin_orders == {}
+        assert snap.base_tiers == {}
+        assert snap.effective_priorities == {'A': 'low'}
+
+
+class TestPassedOverCounts:
+    """Each task's scans that dispatched a lower-ranked candidate while it waited (task 3825, PRD C8)."""
+
+    def test_the_counts_reach_the_wire_and_round_trip(self) -> None:
+        wire = _populated().to_json()
+        assert wire['passed_over_counts'] == {'T5': 3}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))).passed_over_counts == {'T5': 3}
+
+    def test_an_older_producers_wire_form_parses_with_no_counts(self) -> None:
+        wire = SchedulerStateSnapshot(skip_counts={'A': 1}).to_json()
+        del wire['passed_over_counts']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.passed_over_counts == {}
+        assert snap.skip_counts == {'A': 1}
+
 
 class TestHolderRolesAndBuiltOn:
     """Each held key's writers and sealed holders, and what each task is built on (plans/start-on-queued-work-prd.md section 7)."""
@@ -288,6 +358,11 @@ class TestRollingRestart:
         parsed = SchedulerStateSnapshot.from_json(wire)
         assert parsed.is_paused is True
         assert parsed.pause_class is None
+
+    def test_older_producer_without_active_holds_reads_empty(self) -> None:
+        wire = _populated().to_json()
+        del wire['active_holds']
+        assert SchedulerStateSnapshot.from_json(wire).active_holds == ()
 
     def test_older_producer_missing_keys_fill_with_defaults(self) -> None:
         parsed = SchedulerStateSnapshot.from_json({'current_holders': {'m': '7'}})
@@ -414,6 +489,17 @@ _SCHEDULER_STATE_DDL = (
     ' pause_class TEXT)'
 )
 
+# The same table after task 4691 re-keyed it to one row per (project_id, pause_class).
+_SCHEDULER_STATE_CLASS_KEYED_DDL = (
+    'CREATE TABLE scheduler_state ('
+    ' project_id TEXT NOT NULL,'
+    ' pause_reason TEXT NOT NULL,'
+    ' pause_at TEXT NOT NULL,'
+    ' set_by_run_id TEXT NOT NULL,'
+    ' pause_class TEXT NOT NULL,'
+    ' PRIMARY KEY (project_id, pause_class))'
+)
+
 
 def _write_snapshot(root: Path, snapshot: SchedulerStateSnapshot) -> None:
     path = scheduler_state_json(root)
@@ -428,7 +514,10 @@ def _write_snapshot_body(root: Path, body: str) -> None:
 
 
 def _seed_runs_db(
-    root: Path, *rows: tuple[str, str | bytes, str, str | None], with_table: bool = True,
+    root: Path,
+    *rows: tuple[str, str | bytes, str, str | None],
+    with_table: bool = True,
+    ddl: str = _SCHEDULER_STATE_DDL,
 ) -> None:
     """Create runs.db; each row is (project_id, pause_reason, pause_at, pause_class).
 
@@ -440,7 +529,7 @@ def _seed_runs_db(
     conn = sqlite3.connect(path)
     try:
         if with_table:
-            conn.execute(_SCHEDULER_STATE_DDL)
+            conn.execute(ddl)
             conn.executemany(
                 'INSERT INTO scheduler_state '
                 '(project_id, pause_reason, pause_at, set_by_run_id, pause_class) '
@@ -574,6 +663,43 @@ class TestCheckedReaderRow:
         assert "'a'" in warnings[0]
         assert "'b'" in warnings[0]
 
+    def test_two_class_rows_for_one_project_serve_the_oldest_and_every_hold(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _seed_two_class_rows(tmp_path)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert (view.is_paused, view.pause_class, view.pause_reason) == (True, 'operator', 'quiesce')
+        assert view.pause_row == PauseRow(reason='quiesce', pause_at=_T10, pause_class='operator')
+        assert view.active_holds == _TWO_HOLDS
+
+    def test_two_class_rows_under_a_running_snapshot_serve_the_row_verdict(self, tmp_path: Path) -> None:
+        _write_snapshot(tmp_path, _running_snapshot())
+        _seed_two_class_rows(tmp_path)
+        view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert view.pause_disagreement is True
+        assert (view.is_paused, view.pause_class, view.pause_reason) == (True, 'operator', 'quiesce')
+        assert view.active_holds == _TWO_HOLDS
+
+    def test_distinct_projects_warn_once_naming_each_even_with_several_class_rows(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _seed_runs_db(
+            tmp_path,
+            ('a', 'older', '2026-11-27T09:00:00+00:00', 'operator'),
+            ('b', 'quiesce', _T10, 'operator'),
+            ('b', 'spend', _T11, 'cost_ceiling'),
+            ddl=_SCHEDULER_STATE_CLASS_KEYED_DDL,
+        )
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert warnings[0].count("'a'") == 1
+        assert warnings[0].count("'b'") == 1
+        assert view.active_holds == _TWO_HOLDS
+
     def test_a_single_row_does_not_warn(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -597,10 +723,63 @@ class TestCheckedReaderRow:
             for record in caplog.records
         )
 
+    def test_a_runs_db_that_is_not_a_database_serves_the_snapshot_and_names_the_refusal(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        path = runs_db(tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'these bytes are not an sqlite database, not even close' * 40)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
+        assert str(path.resolve()) in warnings[0]
+        assert 'TaskDbUnreadable' in warnings[0]
+
+    def test_a_runs_db_that_is_a_directory_serves_the_snapshot_and_warns_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        runs_db(tmp_path).mkdir(parents=True)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
+
     def test_the_reader_never_creates_runs_db(self, tmp_path: Path) -> None:
         _write_snapshot(tmp_path, _paused_snapshot())
         read_scheduler_state_checked(tmp_path, now=_NOW)
         assert not runs_db(tmp_path).exists()
+
+
+_T10 = '2026-11-27T10:00:00+00:00'
+_T11 = '2026-11-27T11:00:00+00:00'
+_TWO_HOLDS = (
+    HoldRecord(pause_class='operator', reason='quiesce', held_since=_T10),
+    HoldRecord(pause_class='cost_ceiling', reason='spend', held_since=_T11),
+)
+
+
+def _seed_two_class_rows(root: Path) -> None:
+    _seed_runs_db(
+        root,
+        ('dark_factory', 'spend', _T11, 'cost_ceiling'),
+        ('dark_factory', 'quiesce', _T10, 'operator'),
+        ddl=_SCHEDULER_STATE_CLASS_KEYED_DDL,
+    )
 
 
 class TestCheckedReaderMalformedSnapshot:

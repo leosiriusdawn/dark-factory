@@ -8,12 +8,10 @@ X-Escalation-Identity, replacing the general-case default-open hole left by
 2041's header-opt-in capability guard.
 
 These tests pin the tables' contents (not yet the server wiring, which is
-step-4/step-6 of this task's plan) AND pin a cross-layer lockstep: the
-canonical watcher identity string is duplicated (not imported) in
-authority.py to preserve the escalation -> orchestrator layer direction (see
-authority.py module docstring), so this test imports the REAL
-``orchestrator.harness._WATCHER_ESCALATION_HEADERS`` constant and asserts it
-stays in sync with the duplicated string.
+step-4/step-6 of this task's plan) AND the supervised watcher's connection
+headers, ``watcher_connection_headers()``, which the harness sends and which
+are derived from the watcher's ceiling in ``ROLE_LEVEL_ALLOWLIST``. The watcher
+identity has one home, ``escalation/src/escalation/models.py::WATCHER_AUTO_IDENTITY``.
 """
 
 from __future__ import annotations
@@ -35,11 +33,13 @@ from escalation.authority import (
     COORDINATOR_IDENTITY,
     EXECUTOR_DENY_ROLES,
     EXECUTOR_IDENTITY,
+    HALT_CLOSE_FORBIDDEN,
     HOST_FILER_ROLES,
     L2_AUTO_CLOSE_ACTION,
     L2_AUTO_CLOSE_ALLOWLIST,
     L2_AUTO_CLOSE_DENY_CATEGORIES,
     L2_AUTO_CLOSE_DENY_ROLES,
+    MERGE_HALT_CATEGORIES,
     POLICY_TABLE,
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
@@ -48,6 +48,7 @@ from escalation.authority import (
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
     RULED_BY_HUMAN_FORBIDDEN,
+    SUPERVISOR_OUTAGE_ROLES,
     ClassSwitch,
     IllegalClassTransition,
     PolicyAction,
@@ -61,13 +62,20 @@ from escalation.authority import (
     coordinator_denied,
     executor_policy_class,
     executor_refusal,
+    halt_close_blockers,
     l2_auto_close_class,
     policy_row,
     residue_close_blockers,
     storm_escape_target,
+    watcher_connection_headers,
 )
 from escalation.categories import EscalationCategory
-from escalation.models import Escalation
+from escalation.models import (
+    IDENTITY_HEADER,
+    LEVELS_HEADER,
+    WATCHER_AUTO_IDENTITY,
+    Escalation,
+)
 from escalation.store_identity import QueueKind
 
 
@@ -75,7 +83,7 @@ class TestRoleLevelAllowlistShape:
     """ROLE_LEVEL_ALLOWLIST maps the deployed auto-watcher identity to {0,1}."""
 
     def test_watcher_identity_maps_to_levels_0_and_1(self) -> None:
-        ceiling = ROLE_LEVEL_ALLOWLIST.get('orchestrator-escalation-watcher-auto')
+        ceiling = ROLE_LEVEL_ALLOWLIST.get(WATCHER_AUTO_IDENTITY)
         assert ceiling == frozenset({0, 1}), (
             f'Expected frozenset({{0, 1}}), got: {ceiling!r}'
         )
@@ -92,52 +100,67 @@ class TestPromoteAllowedShape:
     """PROMOTE_ALLOWED is a frozenset containing the deployed auto-watcher identity."""
 
     def test_contains_watcher_identity(self) -> None:
-        assert 'orchestrator-escalation-watcher-auto' in PROMOTE_ALLOWED
+        assert WATCHER_AUTO_IDENTITY in PROMOTE_ALLOWED
 
 
-class TestCrossLayerIdentityLockstep:
-    """The duplicated identity string stays pinned to the REAL orchestrator constant.
+class TestWatcherConnectionHeaders:
+    """``watcher_connection_headers()`` — what the harness's watcher connects with.
 
-    escalation is the lower fleet-wide package and must not module-level
-    import orchestrator (see authority.py module docstring), so the
-    canonical watcher identity is duplicated there. This test is the
-    cross-layer pin: it imports the real
-    ``orchestrator.harness._WATCHER_ESCALATION_HEADERS`` wire constant and
-    asserts it is a key of ROLE_LEVEL_ALLOWLIST (mapped to exactly {0, 1} —
-    the no-op guarantee: the deployed watcher's ceiling doesn't change) AND
-    is a member of PROMOTE_ALLOWED (the deployed watcher may still promote).
+    Its levels value is derived from the watcher's ``ROLE_LEVEL_ALLOWLIST``
+    ceiling, so the levels exist once; its identity is the one
+    ``WATCHER_AUTO_IDENTITY``.
     """
 
-    def test_watcher_wire_identity_is_mapped_and_promote_allowed(self) -> None:
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
+    def test_keys_are_the_two_capability_headers(self) -> None:
+        assert set(watcher_connection_headers()) == {LEVELS_HEADER, IDENTITY_HEADER}
 
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
+    def test_identity_is_the_watcher_and_may_promote(self) -> None:
+        identity = watcher_connection_headers()[IDENTITY_HEADER]
+        assert identity == WATCHER_AUTO_IDENTITY
+        assert identity in PROMOTE_ALLOWED
 
-        assert identity in ROLE_LEVEL_ALLOWLIST, (
-            f'Real watcher identity {identity!r} must be a key of ROLE_LEVEL_ALLOWLIST'
+    def test_levels_equal_the_watcher_ceiling(self) -> None:
+        levels = watcher_connection_headers()[LEVELS_HEADER]
+        tokens = {int(token) for token in levels.split(',')}
+        assert tokens == ROLE_LEVEL_ALLOWLIST[WATCHER_AUTO_IDENTITY]
+
+    def test_levels_are_derived_not_spelled(self, monkeypatch) -> None:
+        """Patching the ceiling table changes the header: nothing restates it."""
+        monkeypatch.setitem(
+            ROLE_LEVEL_ALLOWLIST, WATCHER_AUTO_IDENTITY, frozenset({2, 0}),
         )
-        assert ROLE_LEVEL_ALLOWLIST[identity] == frozenset({0, 1}), (
-            f'Real watcher identity {identity!r} ceiling must be exactly {{0, 1}} '
-            f'(no-op guarantee), got: {ROLE_LEVEL_ALLOWLIST[identity]!r}'
-        )
-        assert identity in PROMOTE_ALLOWED, (
-            f'Real watcher identity {identity!r} must remain in PROMOTE_ALLOWED'
-        )
+        assert watcher_connection_headers()[LEVELS_HEADER] == '0,2'
+
+    def test_returned_mapping_is_read_only(self) -> None:
+        def assign_item(container, key, value) -> None:
+            container[key] = value
+
+        with pytest.raises(TypeError):
+            assign_item(watcher_connection_headers(), LEVELS_HEADER, '0,1,2')
+
+
+class TestDeterministicRunnerCategoryLockstep:
+    """The DeterministicRunner's born-at-L2 categories stay in the deny list.
+
+    Each category lives as a bare literal in ``orchestrator.deterministic_runner``
+    and again in this package's denylist, so these tests import the real
+    orchestrator constants and pin them. escalation is the lower fleet-wide
+    package and must not module-level import orchestrator (see authority.py's
+    module docstring), so the imports are function-local.
+    """
 
     def test_runner_curator_category_is_in_the_deny_list(self) -> None:
         """The category the DeterministicRunner ACTUALLY files stays denied.
 
-        Same anti-drift shape as the ``_WATCHER_AUTO_IDENTITY`` pin above, for
-        the same documented reason: the string lives as a bare literal in
+        The string lives as a bare literal in
         ``orchestrator.deterministic_runner`` and again in this package's
         denylist, with nothing otherwise tying the two together — so a rename
         on either side would silently re-open the auto-close hole while every
         test stayed green.
 
-        The orchestrator import is FUNCTION-LOCAL, exactly as
-        ``test_watcher_wire_identity_is_mapped_and_promote_allowed`` does it:
-        escalation is the lower fleet-wide package and must not module-level
-        import orchestrator (see authority.py's module docstring).
+        The orchestrator import is FUNCTION-LOCAL: escalation is the lower
+        fleet-wide package and must not module-level import orchestrator (see
+        authority.py's module docstring).
         """
         from orchestrator.deterministic_runner import (
             CURATOR_ADJUDICATION_MISSING_CATEGORY,
@@ -248,7 +271,7 @@ class TestPromoteSentinelBoundRoles:
         )
 
     def test_disjoint_from_caller_identities(self) -> None:
-        assert 'orchestrator-escalation-watcher-auto' not in PROMOTE_SENTINEL_BOUND_ROLES
+        assert WATCHER_AUTO_IDENTITY not in PROMOTE_SENTINEL_BOUND_ROLES
         assert PROMOTE_SENTINEL_BOUND_ROLES.isdisjoint(PROMOTE_ALLOWED)
 
     def test_disjoint_from_the_auto_close_role_denylist(self) -> None:
@@ -258,18 +281,14 @@ class TestPromoteSentinelBoundRoles:
 class TestL2AutoCloseClass:
     """``l2_auto_close_class`` — the narrow above-ceiling ``close_only`` carve-out.
 
-    Task 2630: identity ``orchestrator-escalation-watcher-auto`` may resolve a
+    Task 2630: identity ``WATCHER_AUTO_IDENTITY`` may resolve a
     level-2 record with ``action='close_only'`` ONLY when the record matches
     one of three allowlisted classes AND the resolution text carries that
     class's required structural evidence. Everything else at L2 stays
     forbidden (returns ``None`` — the caller falls back to ``level_forbidden``).
-
-    Uses the literal watcher identity string (mirroring the existing classes
-    above, which use the literal string rather than importing the private
-    ``_WATCHER_AUTO_IDENTITY``).
     """
 
-    WATCHER = 'orchestrator-escalation-watcher-auto'
+    WATCHER = WATCHER_AUTO_IDENTITY
 
     # -- (1) class (a): superseded_main_sweep — BOTH evidence groups required --
 
@@ -975,6 +994,27 @@ def _load_dashboard_watchdog() -> types.ModuleType:
     return module
 
 
+def _assert_executor_never_claims_or_closes(alarm: Escalation) -> None:
+    """The executor can neither claim ``alarm`` under any row nor close it once claimed."""
+    # Task 8423's claimable_l2s launches a rotation when ANY row accepts a
+    # clean claim, so every row must refuse it.
+    for row in POLICY_TABLE:
+        claim = _claim(alarm, row.policy_class, clean=True)
+        assert claim is not None, row.policy_class
+        assert claim.code is RefusalCode.DENIED_RECORD, row.policy_class
+
+    claimed = dataclasses.replace(
+        alarm, policy_class='self_cleared_infra',
+        claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
+    )
+    close = _executor(
+        claimed, resolution='ActiveState=active',
+        state={'self_cleared_infra': ClassSwitch.LIVE},
+    )
+    assert close is not None
+    assert close.code is RefusalCode.DENIED_RECORD
+
+
 class TestExecutorIdentity:
     def test_executor_identity_resolves_levels_0_to_2(self) -> None:
         assert EXECUTOR_IDENTITY == 'orchestrator-escalation-executor'
@@ -990,11 +1030,66 @@ class TestExecutorIdentity:
 
     def test_executor_deny_roles_extend_the_auto_close_deny_roles(self) -> None:
         watchdogs = {'orchestrator-watchdog', 'harness-dashboard-watchdog'}
-        assert L2_AUTO_CLOSE_DENY_ROLES | watchdogs == EXECUTOR_DENY_ROLES
+        supervisors = {'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor'}
+        assert L2_AUTO_CLOSE_DENY_ROLES | watchdogs | supervisors == EXECUTOR_DENY_ROLES
 
     def test_host_filer_roles_are_the_two_watchdogs_the_executor_denies(self) -> None:
         assert {'orchestrator-watchdog', 'harness-dashboard-watchdog'} == HOST_FILER_ROLES
-        assert EXECUTOR_DENY_ROLES == L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+
+    def test_supervisor_outage_roles_are_the_watcher_and_executor_supervisors(self) -> None:
+        assert {
+            'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+        } == SUPERVISOR_OUTAGE_ROLES
+        # Disjoint, so the return brief's Host block (scripts/sitting/fleet_state.py,
+        # built from HOST_FILER_ROLES) is unaffected.
+        assert SUPERVISOR_OUTAGE_ROLES.isdisjoint(HOST_FILER_ROLES)
+
+    def test_watcher_supervisor_outage_role_is_denied_in_lockstep(self) -> None:
+        """The role string is duplicated in authority.py to keep the escalation -> orchestrator
+        layer direction; the executor role's pin follows once task 8423's executor_rotation lands.
+        """
+        from orchestrator.harness import Harness
+
+        assert Harness._WATCHER_OUTAGE_ALARM.role in SUPERVISOR_OUTAGE_ROLES
+
+    def test_every_watcher_supervisor_alarm_is_denied_to_the_executor(self) -> None:
+        from orchestrator.watcher_rotation_exit import (
+            WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+            WATCHER_DRAINED_EXIT_STORM_ALARM,
+            WATCHER_SUPERVISOR_ROLE,
+        )
+
+        assert WATCHER_SUPERVISOR_ROLE in SUPERVISOR_OUTAGE_ROLES
+        for alarm in (WATCHER_DRAINED_CLAIM_DISPUTED_ALARM, WATCHER_DRAINED_EXIT_STORM_ALARM):
+            assert alarm.role in SUPERVISOR_OUTAGE_ROLES, (alarm.root_cause, alarm.role)
+            _assert_executor_never_claims_or_closes(Escalation(
+                id=f'esc-{alarm.root_cause}', task_id=alarm.task_id, agent_role=alarm.role,
+                severity='critical', category=alarm.category.value, summary=alarm.root_cause,
+                level=2, policy_class=None, claimed_at=None, claimed_by=None,
+            ))
+
+    @pytest.mark.parametrize(
+        ('agent_role', 'task_id'),
+        (
+            ('orchestrator-watcher-supervisor', '__watcher_supervisor__'),
+            ('orchestrator-executor-supervisor', '__executor_supervisor__'),
+        ),
+    )
+    def test_supervisor_outage_alarm_is_neither_claimable_nor_closable(
+        self, agent_role: str, task_id: str,
+    ) -> None:
+        alarm = Escalation(
+            id='esc-supervisor-outage-1', task_id=task_id, agent_role=agent_role,
+            severity='critical', category='infra_issue', summary='supervisor down',
+            level=2, policy_class=None, claimed_at=None, claimed_by=None,
+        )
+        _assert_executor_never_claims_or_closes(alarm)
+
+        # Control: the role, not the infra_issue category, is what refuses the claim.
+        control = dataclasses.replace(alarm, agent_role='implementer')
+        assert any(
+            _claim(control, row.policy_class, clean=True) is None for row in POLICY_TABLE
+        )
 
     def test_dashboard_watchdog_role_is_denied_in_lockstep(self) -> None:
         """The deny entry names the role the dashboard watchdog REALLY files under.
@@ -1015,20 +1110,7 @@ class TestExecutorIdentity:
             severity=watchdog.ESCALATION_SEVERITY,
             category='infra_issue', summary='restart ceiling hit', level=2,
         )
-        claim = _claim(alarm, 'self_cleared_infra')
-        assert claim is not None
-        assert claim.code is RefusalCode.DENIED_RECORD
-
-        claimed = dataclasses.replace(
-            alarm, policy_class='self_cleared_infra',
-            claimed_at=_FRESH, claimed_by=EXECUTOR_IDENTITY,
-        )
-        close = _executor(
-            claimed, resolution='ActiveState=active',
-            state={'self_cleared_infra': ClassSwitch.LIVE},
-        )
-        assert close is not None
-        assert close.code is RefusalCode.DENIED_RECORD
+        _assert_executor_never_claims_or_closes(alarm)
 
     def test_claim_ttl_is_the_six_hour_triage_ack_window(self) -> None:
         assert timedelta(hours=6) == CLAIM_TTL
@@ -1299,7 +1381,7 @@ def _residue(
 class TestResidueCloseBlockers:
     """Task 12940: neither the auto-watcher nor the executor may archive a pending cancel-children residue record."""
 
-    WATCHER = 'orchestrator-escalation-watcher-auto'
+    WATCHER = WATCHER_AUTO_IDENTITY
 
     def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
         assert self.WATCHER in ROLE_LEVEL_ALLOWLIST
@@ -1307,10 +1389,11 @@ class TestResidueCloseBlockers:
         assert COORDINATOR_IDENTITY not in RESIDUE_CLOSE_FORBIDDEN
 
     @pytest.mark.parametrize('identity', sorted(ROLE_LEVEL_ALLOWLIST))
-    def test_every_rotation_identity_is_refused_by_both_automated_seat_policies(self, identity: str) -> None:
-        """Both policies are denylists, so a rotation identity missing from one would pass its gate."""
+    def test_every_rotation_identity_is_refused_by_every_automated_seat_policy(self, identity: str) -> None:
+        """Every policy is a denylist, so a rotation identity missing from one would pass its gate."""
         assert identity in RESIDUE_CLOSE_FORBIDDEN
         assert identity in RULED_BY_HUMAN_FORBIDDEN
+        assert identity in HALT_CLOSE_FORBIDDEN
 
     @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
     def test_a_forbidden_seat_is_blocked_by_a_pending_residue(self, identity: str) -> None:
@@ -1334,3 +1417,52 @@ class TestResidueCloseBlockers:
         ordinary = _residue('esc-91003-1', cancel_children=None)
         first, second = _residue('esc-91001-1'), _residue('esc-91002-1')
         assert residue_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)
+
+
+def _halt_record(
+    escalation_id: str = 'esc-4838-1', *, category: str = 'wip_conflict', status: str = 'pending',
+) -> Escalation:
+    return Escalation(
+        id=escalation_id, task_id='4838', agent_role='orchestrator', severity='blocking',
+        category=category, summary='s', level=1, status=status,
+    )
+
+
+class TestHaltCloseBlockers:
+    """Task 14655: neither the auto-watcher nor the executor may archive a pending merge-halt record."""
+
+    WATCHER = WATCHER_AUTO_IDENTITY
+
+    def test_the_halt_categories_match_orchestrator(self) -> None:
+        """Duplicated per the module docstring's layer rule; the orchestrator set is the home."""
+        from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES as ORCH
+
+        assert frozenset(ORCH) == MERGE_HALT_CATEGORIES
+
+    def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
+        assert {self.WATCHER, EXECUTOR_IDENTITY} <= HALT_CLOSE_FORBIDDEN
+        assert COORDINATOR_IDENTITY not in HALT_CLOSE_FORBIDDEN
+
+    @pytest.mark.parametrize('category', sorted(MERGE_HALT_CATEGORIES))
+    @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
+    def test_a_forbidden_seat_is_blocked_by_a_pending_halt_record(self, identity: str, category: str) -> None:
+        record = _halt_record(category=category)
+        assert halt_close_blockers(identity, [record]) == (record,)
+
+    @pytest.mark.parametrize('identity', (None, COORDINATOR_IDENTITY, 'some-other-identity'))
+    def test_any_other_caller_is_never_blocked(self, identity: str | None) -> None:
+        assert halt_close_blockers(identity, [_halt_record()]) == ()
+
+    @pytest.mark.parametrize('status', ('dismissed', 'resolved'))
+    def test_an_archived_halt_record_no_longer_blocks(self, status: str) -> None:
+        assert halt_close_blockers(self.WATCHER, [_halt_record(status=status)]) == ()
+
+    @pytest.mark.parametrize('category', ('worktree_rebase_conflict', 'cleanup_needed', 'task_failure'))
+    def test_a_record_outside_the_halt_categories_does_not_block(self, category: str) -> None:
+        assert halt_close_blockers(self.WATCHER, [_halt_record(category=category)]) == ()
+
+    def test_the_blockers_keep_input_order(self) -> None:
+        ordinary = _halt_record('esc-4838-3', category='task_failure')
+        first = _halt_record('esc-4838-1', category='stash_failed')
+        second = _halt_record('esc-4838-2', category='wip_conflict')
+        assert halt_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)

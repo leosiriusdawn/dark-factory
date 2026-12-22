@@ -22,6 +22,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from shared.task_priorities import PriorityTier
 
 from client_feed.contract import FileKind, NonNegativeInt, PositiveInt, ProjectId, RepoPath
 from client_feed.sources.git import GitError, repository_toplevel
@@ -121,16 +122,6 @@ def _require_outside(what: str, path: Path, *, of: str, container: Path) -> None
         raise ValueError(f'{what} {path} must lie outside {of} {container}')
 
 
-class TaskPriority(StrEnum):
-    """The factory's task priority tiers, re-declared from orchestrator/src/orchestrator/config.py::PRIORITY_TIERS because client_feed may not import orchestrator."""
-
-    CRITICAL = 'critical'
-    HIGH = 'high'
-    MEDIUM = 'medium'
-    LOW = 'low'
-    POLISH = 'polish'
-
-
 class FilerPolicy(BaseModel):
     """The client defect filer's block (§14.3)."""
 
@@ -140,7 +131,7 @@ class FilerPolicy(BaseModel):
     state_dir: AbsolutePath
     auto_dispatch: StrictBool = False
     interval_seconds: PositiveInt = 10
-    fix_priority: TaskPriority = TaskPriority.HIGH
+    fix_priority: PriorityTier = PriorityTier.HIGH
 
 
 class NoFilerBlock(Exception):

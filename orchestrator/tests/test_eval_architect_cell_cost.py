@@ -16,7 +16,7 @@ from _architect_eval_harness import (
     token_agent_result,
 )
 from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_formed_plan
-from _eval_refusal import refused_agent_result
+from _eval_refusal import cap_retry_without_patience, refused_agent_result
 
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
@@ -525,6 +525,7 @@ class TestJudgeSkippedBranchesRecordNoJudgeSpend:
             self._cfg(),
             produced_plan=stub_with_steps([]),
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
         )
         mocks['judge'].assert_not_called()
         assert result.metrics['judge_cost_usd'] == 0.0
@@ -539,6 +540,7 @@ class TestJudgeSkippedBranchesRecordNoJudgeSpend:
             self._cfg(),
             produced_plan=well_formed_plan(),
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
         )
         mocks['judge'].assert_not_called()
         assert result.metrics['judge_cost_usd'] == 0.0

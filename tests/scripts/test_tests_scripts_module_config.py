@@ -39,11 +39,11 @@ from collections.abc import Callable
 
 import pytest
 import yaml
-from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from verify_budget_policy import min_budget
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -394,10 +394,10 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
 # tests/scripts/orchestrator.yaml. Read them there rather than copying them here.
 MEASURED_SUITE_WORST_SECS = 735.0351408086717
 # DERIVED from the measurement above, never hand-set beside it, so the two
-# cannot silently diverge again — see module_budget_family.min_budget's docstring
-# for the rot that motivated this and
-# test_min_module_budget_is_derived_from_the_measured_worst_run for the guard
-# that makes it a property here.
+# cannot silently diverge again — see the docstring of
+# test_min_module_budget_is_derived_from_the_measured_worst_run below for the
+# rot that motivated this (task 3703) and for the guard that makes it a
+# property here.
 #
 # CORRECTED IN PLACE (task 4320): this used to call a LOCAL `_min_budget` copy
 # defined a few lines above, one of three spellings of a single derivation
@@ -417,10 +417,10 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     had since recorded a 233.50s worst run of the VERBATIM command this module
     declares — so the yaml's own worst figure was gated by NOTHING, and the two
     sibling guards could only NAME the staleness in their comment blocks
-    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and
-    ``module_budget_family.min_budget``'s docstring, which inherited it from
-    ``test_module_verify_budgets.py``, both call it
-    out verbatim) rather than fail on it. Deriving the floor is what turns that
+    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and,
+    at the time, the shared ``min_budget`` helper's docstring, which inherited
+    it from ``test_module_verify_budgets.py``, both called it out verbatim)
+    rather than fail on it. Deriving the floor is what turns that
     from a documented observation into a property.
 
     SCOPE (task 3703 amendment pass, CORRECTED IN PLACE by task 4320). This
@@ -434,7 +434,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     claimed here."
 
     THAT FOLLOW-UP IS TASK 4320 AND IT LANDED. There is no local copy any more:
-    ``min_budget`` is imported from ``module_budget_family``, the family's one
+    ``min_budget`` is imported from ``verify_budget_policy``, the family's one
     implementation, and ``test_module_verify_budgets.py::
     test_the_budget_family_derives_every_floor_from_one_canonical_expression``
     reads EVERY member's published pair and evaluates each floor expression in a
@@ -554,7 +554,7 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
       here, at the level where it can actually hold: a hang in this suite
       surfaces in minutes instead of consuming the whole-fleet budget.
 
-    (d) exercises the REAL precedence mechanism (``verify._resolve_verify_timeout``)
+    (d) exercises the REAL precedence mechanism (``verify_budget.resolve_verify_timeout``)
     rather than restating it, so the assertion cannot drift from the code that
     implements it.
     """
@@ -614,13 +614,13 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
     cfg = OrchestratorConfig(
         project_root=REPO_ROOT, verify_command_timeout_secs=root_budget
     )
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not the '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not the '
         f'module budget {mc.verify_command_timeout_secs} (task 3350) — the '
         'per-module override is not reaching the code path that enforces it'
     )
     assert resolved != root_budget, (
-        f'_resolve_verify_timeout returned the repo-root global {root_budget} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_budget} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )

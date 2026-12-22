@@ -20,6 +20,7 @@ import pytest
 from shared.proc_group import scan_process_groups_under_path
 from test_offline_lane import _child_writing, _make_config, _make_git_ops, _make_worker
 
+from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_records import (
@@ -1400,8 +1401,10 @@ class TestLaneRunBound:
             store=store,
             lane_pass=lane_pass,
             phase=Phase.DETECT,
-            output_format=OutputFormat.OPAQUE,
+            output_format=OutputFormat.PYTEST,
             timeout_secs=600.0,
+            launcher=UNPREFIXED,
+            nice=(),
         ))
 
         await asyncio.wait({ready, run}, return_when=asyncio.FIRST_COMPLETED)

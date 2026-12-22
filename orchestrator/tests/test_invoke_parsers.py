@@ -1,5 +1,4 @@
-"""Tests for _parse_codex_output, _parse_gemini_output, and pi-backend parsers
-in invoke.py."""
+"""Tests for _parse_codex_output and the pi-backend parsers in invoke.py."""
 
 from __future__ import annotations
 
@@ -9,14 +8,13 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 from shared.invocation_outcome import CapHit, Failure, classify_invocation
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.invoke import (
     _estimate_cost,
     _parse_codex_output,
-    _parse_gemini_output,
     _parse_pi_output,
     _pi_thinking,
     _pi_tool_name,
@@ -40,49 +38,6 @@ def _make_subprocess_result(
         returncode=returncode,
         duration_ms=duration_ms,
     )
-
-
-class TestParseGeminiNullStats:
-
-    def test_null_stats_does_not_raise(self):
-        """_parse_gemini_output does not raise AttributeError when stats is JSON null."""
-        payload = json.dumps({'response': 'ok', 'stats': None})
-        result = _make_subprocess_result(stdout=payload)
-        # Must not raise AttributeError
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'ok'
-        assert agent_result.cost_usd == 0.0
-
-
-class TestParseGeminiAbsentStats:
-
-    def test_absent_stats_key_does_not_raise(self):
-        """_parse_gemini_output does not raise when the 'stats' key is absent (not null)."""
-        payload = json.dumps({'response': 'world'})  # no 'stats' key
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'world'
-        assert agent_result.cost_usd == 0.0
-
-
-class TestParseGeminiValidStats:
-
-    def test_valid_stats_computes_nonzero_cost(self):
-        """_parse_gemini_output computes non-zero cost when stats contains token counts."""
-        payload = json.dumps({
-            'response': 'hello',
-            'stats': {'input_tokens': 100, 'output_tokens': 50},
-        })
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(result, 'gemini-3-flash')
-        assert agent_result.success is True
-        assert agent_result.output == 'hello'
-        # gemini-3-flash: input=0.075/1M, output=0.30/1M
-        # cost = (100 * 0.075 + 50 * 0.30) / 1_000_000 = 0.0000225
-        assert agent_result.cost_usd > 0.0
-        assert agent_result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
 
 
 class TestParseCodexNullUsage:
@@ -191,24 +146,6 @@ class TestParseCodexOutputConfigPrices:
             agent_result = _parse_codex_output(result, 'o4-mini')
         assert agent_result.cost_usd == pytest.approx((200 * 1.10 + 100 * 4.40) / 1_000_000)
         assert 'o4-mini' not in caplog.text
-
-
-class TestParseGeminiOutputConfigPrices:
-    """`_parse_gemini_output` sources rates from a passed-in config-shaped
-    prices map (task 2459) rather than a hardcoded module-level table.
-    """
-
-    def test_plain_dict_prices_map_used_for_cost(self):
-        payload = json.dumps({
-            'response': 'hello',
-            'stats': {'input_tokens': 100, 'output_tokens': 50},
-        })
-        result = _make_subprocess_result(stdout=payload)
-        agent_result = _parse_gemini_output(
-            result, 'gemini-3-flash',
-            prices={'gemini-3-flash': {'input_per_1m': 0.075, 'output_per_1m': 0.30}},
-        )
-        assert agent_result.cost_usd == pytest.approx((100 * 0.075 + 50 * 0.30) / 1_000_000)
 
 
 class TestParseCodexOutputUnknownModelFallback:

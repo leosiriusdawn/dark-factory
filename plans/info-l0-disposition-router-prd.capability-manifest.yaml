@@ -46,13 +46,13 @@ tasks:
       - escalation/src/escalation/classify.py
       expect: present
   - name: disposition-event-type
-    binding: capability→producer (built by α) — orchestrator/event_store.py::EventType.info_l0_dispositioned
+    binding: capability→producer (built by α) — shared/src/shared/run_events.py::EventType.info_l0_dispositioned
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: info_l0_dispositioned
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
 - label: γ
   task_id: 5222

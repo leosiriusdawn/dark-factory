@@ -13,16 +13,23 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
+from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_checkout_of, runs_db
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
-from orchestrator.config_census_ignore import audit_census_ignore_entries
+from orchestrator import host_disk, routing
+from orchestrator.cli_config import (
+    CONFIG_OPTION_HELP_PREFIX,
+    load_program_dotenv,
+    pass_config,
+    pass_config_loader,
+)
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
+from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
@@ -32,6 +39,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_FILES_PER_MODULE_DEFAULT,
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
 )
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
@@ -71,6 +79,7 @@ if TYPE_CHECKING:
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s [%(name)s] %(message)s'
 DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
+HOST_HYGIENE_SCRIPT = PurePosixPath('scripts/verify_host_hygiene.py')
 
 # How long after asyncio.run() returns to wait before force-exiting.
 # The watchdog is armed AFTER asyncio.run() returns (not before) so that
@@ -444,10 +453,11 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
 @pass_config()
 def status(config: OrchestratorConfig):
     """Show current task tree and status."""
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
+
     from orchestrator.scheduler import Scheduler
 
-    scheduler = Scheduler(config, override_store=OverrideStore.from_config(config))
+    scheduler = Scheduler(config, override_store=OverrideStore(config.overrides_db_path))
 
     async def _show():
         tasks = await scheduler.get_tasks()
@@ -482,6 +492,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         corroborate_owners,
         render_report,
     )
+    from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -491,7 +502,10 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
+    report = build_configured_report(
+        ledger_db_path(Path(config.project_root)), config.flake_ledger,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(config),
+    )
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
 
@@ -632,7 +646,8 @@ def verify_cache_observed_pass_check_cmd():
 
 
 @verify_cache_group.command('report')
-@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree.')
+@pass_config_loader(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree. '
+                         'Not needed with --check or --capstone-check.')
 @click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
               help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
                    f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
@@ -643,27 +658,38 @@ def verify_cache_observed_pass_check_cmd():
               help='At most this many landings on main have their fall-back places computed per run.')
 @click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
               help='Every test of this many test files per module is sampled for the key figures.')
+@click.option('--check', is_flag=True,
+              help='Run no report: answer whether the newest report run measured every section and its filing is '
+                   'done (predicate πR), reading the records of the current directory\'s main checkout.')
+@click.option('--capstone-check', is_flag=True,
+              help='Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes '
+                   'since its anchor (predicate πC), reading the current directory\'s main checkout.')
 def verify_cache_report_cmd(
-    config: OrchestratorConfig, file_every_hours: float, key_units_per_run: int, landings_per_run: int,
-    key_files_per_module: int,
+    config_loader: Callable[[], OrchestratorConfig], file_every_hours: float, key_units_per_run: int,
+    landings_per_run: int, key_files_per_module: int, check: bool, capstone_check: bool,
 ):
     """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
-    and its key figures.
+    its key figures, the cost of observing and the capstone's anchor.
 
-    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaf R2. Every line is a '# ' comment naming no test.
-    The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaves R2 and R3. Every line is a '# ' comment naming no
+    test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
     under the same key, and which fall-back places tests reach; they file nothing.
     The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    It starts no work after LANE_BOUND_SHARE of git.offline_lane_run_timeout_secs from its start, and running out
+    while reading the tables pass is a failure to read.
     Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
     an unreachable task server or a filing already in progress is printed and exits 0.
+
+    --check and --capstone-check (A7.20's πR and πC) run no report and need no config: each reads the records of
+    the current directory's main checkout, writes nothing, ends with a compact JSON note, and exits 0 on pass,
+    75 on not yet and 1 when a record cannot be read or the directory is in no checkout.
     """
     from datetime import UTC, datetime
-
-    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
 
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.run_budget import RunBudget
     from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
@@ -672,23 +698,44 @@ def verify_cache_report_cmd(
     )
     from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 
+    if check and capstone_check:
+        raise click.UsageError('give at most one of --check and --capstone-check')
+    if check or capstone_check:
+        from orchestrator.verify_cache.stage1_report_checks import (
+            run_capstone_check,
+            run_report_check,
+            run_unreadable,
+        )
+
+        try:
+            checkout = main_checkout_of(Path.cwd())
+        except CheckoutRootError as exc:
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
+        if check:
+            sys.exit(run_report_check(checkout))
+        main_ref = GitConfig.model_fields['main_branch'].default
+        sys.exit(asyncio.run(run_capstone_check(checkout, main_ref, datetime.now(UTC))))
+
+    config = config_loader()
     tree = Path(config.project_root)
     try:
         main_checkout = main_checkout_of(tree)
     except CheckoutRootError as exc:
         say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
         sys.exit(EXIT_COULD_NOT_READ)
+    now = datetime.now(UTC)
     inputs = ReportInputs(
         tree=tree,
         store=store_of(tree),
         main_checkout=main_checkout,
         filer=functools.partial(file_rows, config.fused_memory.url),
         file_every_hours=file_every_hours,
-        now=datetime.now(UTC),
+        now=now,
         home=Path.home(),
         runs_db=runs_db(main_checkout),
         main_ref=config.git.main_branch,
         keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+        budget=RunBudget.within(now, config.git.offline_lane_run_timeout_secs, share=LANE_BOUND_SHARE),
     )
     sys.exit(asyncio.run(run_report(inputs)))
 
@@ -706,8 +753,6 @@ def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None
 
     The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
     """
-    from shared.project_layout import CheckoutRootError, main_checkout_of
-
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
     from orchestrator.verify_cache.registry import Registry, registry_db_path
@@ -733,7 +778,6 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
     from datetime import UTC, datetime
 
     from escalation.queue import EscalationQueue
-    from shared.project_layout import escalation_queue_dir
 
     from orchestrator.verify_cache.audit import enable
     from orchestrator.verify_cache.audit_hook import resolve_ended_blockers
@@ -794,6 +838,32 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
         click.echo(line)
 
 
+def _require_probe_budget_at_floor(
+        ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Refuse a ``--budget-usd`` below the invocation cost floor at parse time.
+
+    Past this point a sub-floor budget would make every pair's argv build raise
+    ``InvocationBudgetBelowFloor``, which ``routing.probe_models`` records as
+    'invoke_error' -- an artifact that reads as unavailability, written with
+    exit 0.  The comparison is the floor's one definition,
+    ``shared/src/shared/claude_argv.py::require_budget_at_floor``.
+    """
+    if value is None:
+        return None
+    from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
+
+    try:
+        require_budget_at_floor(value)
+    except InvocationBudgetBelowFloor as exc:
+        raise click.BadParameter(
+            f'{value} is below the invocation cost floor of {exc.floor_usd} USD '
+            f'(INVOCATION_COST_FLOOR_USD); the claude CLI would end every probe '
+            f'turn before it did useful work.',
+            ctx=ctx, param=param,
+        ) from exc
+    return value
+
+
 @main.command('probe-models')
 @pass_config()
 @click.option('--models', 'models_csv', default=None,
@@ -804,12 +874,15 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
               help='Where to write the rendered probe artifact YAML (default: '
                    'routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml).')
 @click.option('--budget-usd', 'budget_usd',
-              type=click.FloatRange(min=0.0, min_open=True),
+              type=float,
               default=None,
+              callback=_require_probe_budget_at_floor,
               help='Per-invocation USD ceiling for each probe turn (default: '
-                   'routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the '
-                   'most expensive probed model — undershooting it reports '
-                   'budget_too_low, not unavailability.')
+                   'routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the '
+                   'invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) '
+                   '— a lower value is rejected before any probe runs — and must '
+                   'exceed one turn of the most expensive probed model: undershooting '
+                   'that reports budget_too_low, not unavailability.')
 def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path: Path | None,
                  budget_usd: float | None):
     """Probe every configured pool account x candidate model for availability
@@ -827,8 +900,6 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
     evidence at all, so it must not read as a successful probe.
     """
     from datetime import UTC, datetime
-
-    from orchestrator import routing
 
     models = (
         [m.strip() for m in models_csv.split(',') if m.strip()] or None
@@ -851,7 +922,7 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
 
     click.echo(f'Wrote model availability artifact to {out_path}')
 
-    # A POSITIVE but mis-sized ceiling passes the parse-time FloatRange check
+    # An at-floor but mis-sized ceiling passes the parse-time floor check
     # and still yields an artifact that is uniformly and plausibly wrong, so
     # the artifact alone cannot be the only signal: an operator who never
     # opens the YAML would read exit 0 as evidence the models are available.
@@ -929,9 +1000,6 @@ def check_config(config_path: Path | None):
       2 — no unknown keys, but at least one HARD ignore-entry finding
           (self-refuting / missing-cite / orphaned).
     """
-    from orchestrator.config import census_config_keys
-    from orchestrator.config_census_ignore import HARD_KINDS
-
     # Resolve the config path (arg wins, then ORCH_CONFIG_PATH) without
     # constructing a validated config — census only needs the raw YAML path.
     if config_path is None:
@@ -1174,10 +1242,15 @@ def _run_remote_verify(
     preflight: Callable[
         [_RemoteVerifyContext], AbstractContextManager['VerifyResult | None']
     ] | None = None,
+    min_free_disk_bytes: int = 0,
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Parses ``--spec``, joins its own process group and writes the pgid file
+    It parses ``--spec`` first.  Then, below a *min_free_disk_bytes* floor, it
+    prints a refusal carrying the disk reading and exits 0 before the pgid
+    file, *preflight* or any build (task 7038); a volume it cannot read is
+    warned about on stderr and the verify proceeds.  Otherwise it joins its
+    own process group and writes the pgid file
     (with ``--request-id``), enters *preflight*, enters the run's scope
     record, starts the stdin watchdog, then runs *body*.  Prints one
     VerifyResult JSON to stdout and exits 0 whenever it has one (even
@@ -1191,7 +1264,7 @@ def _run_remote_verify(
     infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
-    from orchestrator.verify_runner import result_to_json
+    from orchestrator.verify_runner import host_disk_refusal_result, result_to_json
 
     try:
         spec = parse_spec(spec_json)
@@ -1203,6 +1276,17 @@ def _run_remote_verify(
     # is set) and the body's worktree work.  GitOps.__init__ is side-effect-free so
     # constructing it here is safe in all paths.
     git_ops = GitOps(config.git, config.project_root)
+
+    if min_free_disk_bytes > 0:
+        try:
+            reading = host_disk.read_host_disk(git_ops.worktree_base, min_free_disk_bytes)
+        except OSError as e:
+            # Fail open, as the dispatcher's own pre-verify guard does.
+            click.echo(f'Warning: disk floor not checked: {e}', err=True)
+        else:
+            if reading.below_floor:
+                click.echo(result_to_json(host_disk_refusal_result(reading)))
+                return
 
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
@@ -1464,6 +1548,12 @@ async def _verify_merge_body(
                 release_merge_verify_flock(build_lane_fd)
 
 
+_MIN_FREE_DISK_OPTION = click.option(
+    '--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+    help='Below this many free bytes on the worktree volume, print a host_disk_pressure '
+         'refusal instead (task 7038).  0 (the default) measures nothing.')
+
+
 @main.command('verify-merge')
 @click.option('--sha', required=True, help='Merge commit SHA to verify (must be present in the local repo)')
 @click.option('--spec', 'spec_json', required=True, help='MergeVerifySpec as a JSON string (from RemoteRunner dispatch)')
@@ -1477,7 +1567,9 @@ async def _verify_merge_body(
                    'descendant tree (including start_new_session build escapes).  '
                    'Absent → today\'s exact behavior, back-compat.  '
                    'RemoteRunner wiring is deferred to tasks β/γ.')
-def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
+@_MIN_FREE_DISK_OPTION
+def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                 min_free_disk_bytes: int):
     """Run the merge-verify bundle at a given SHA and emit a VerifyResult JSON to stdout.
 
     Materialises a detached worktree at --sha, runs the same scoped + unscoped
@@ -1518,6 +1610,7 @@ def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_i
         parse_spec=spec_from_json,
         body=functools.partial(_verify_merge_body, sha),
         preflight=_merge_lane_gate,
+        min_free_disk_bytes=min_free_disk_bytes,
     )
 
 
@@ -1558,7 +1651,9 @@ async def _verify_task_body(
               help='Optional cancellation key: joins a new process group and records the '
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
-def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
+@_MIN_FREE_DISK_OPTION
+def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+                min_free_disk_bytes: int):
     """Run a task-role verify of --sha; print one VerifyResult JSON.
 
     With ``git.task_verify_lanes`` > 0 it runs in a persistent task-verify lane,
@@ -1575,7 +1670,28 @@ def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id
         config, spec_json, request_id,
         parse_spec=functools.partial(_task_spec_for_sha, sha),
         body=functools.partial(_verify_task_body, sha),
+        min_free_disk_bytes=min_free_disk_bytes,
     )
+
+
+@main.command('host-disk')
+@click.option('--min-free-disk-bytes', type=click.IntRange(min=0), default=0,
+              help='The floor the reading is reported against.')
+@pass_config()
+def host_disk_command(min_free_disk_bytes: int, config: OrchestratorConfig):
+    """Print one JSON reading of this host's verify worktree volume against a floor.
+
+    The dispatcher's reprobe runs it through the gate to readmit a disk-benched host (task 7038)."""
+    from orchestrator.git_ops import GitOps
+
+    try:
+        reading = host_disk.read_host_disk(
+            GitOps(config.git, config.project_root).worktree_base, min_free_disk_bytes,
+        )
+    except OSError as e:
+        click.echo(f'Error: cannot read the worktree volume: {e}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(reading.to_wire()))
 
 
 @main.command('verify-host-preflight')
@@ -1829,6 +1945,40 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
             err=True,
         )
     sys.exit(rc)
+
+
+@main.command('reap-verify-worktrees')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the project whose worktree dir '
+                  'is swept.')
+def reap_verify_worktrees(config: OrchestratorConfig):
+    """Reclaim the stale ``_merge-<8hex>`` worktrees that dead verifies left, and exit.
+
+    Runs ON a verify host against that host's project config;
+    ``RemoteRunner.launch_remote_reapers`` starts it hourly through the gate
+    binary. It runs this checkout's scripts/verify_host_hygiene.py
+    ``--class merge-worktree --apply``, so the worktrees remote verifies left
+    when they died before their ``finally`` are reclaimed under that tool's
+    liveness rules, and relays its output and exit code. ``.merge_verify_pgids``
+    records are left to task 4196. The rules: OPERATIONS.md, "Verify-host disk
+    hygiene".
+    """
+    import subprocess
+
+    from orchestrator.deployed_sha import resolve_code_checkout
+
+    checkout = resolve_code_checkout()
+    if checkout is None:
+        click.echo('Error: no git checkout holds this orchestrator code', err=True)
+        sys.exit(1)
+    proc = subprocess.run(
+        [sys.executable, '-I', str(checkout / HOST_HYGIENE_SCRIPT),
+         '--repo', str(config.project_root), '--worktree-dir', config.git.worktree_dir,
+         '--class', 'merge-worktree', '--apply'],
+        capture_output=True, text=True,
+    )
+    click.echo(proc.stdout, nl=False)
+    click.echo(proc.stderr, nl=False, err=True)
+    sys.exit(proc.returncode)
 
 
 for command in eval_cli.commands.values():

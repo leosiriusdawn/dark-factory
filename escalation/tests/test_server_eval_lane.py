@@ -20,7 +20,7 @@ from _filing_tools import call_blocker, call_info, call_promote
 from fastmcp import FastMCP
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
-from escalation.models import Escalation
+from escalation.models import ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -121,15 +121,16 @@ class TestContainedDispositionIsCloseOnly:
     async def test_resolve_callback_sees_a_no_effect_action(
         self, queue, task_id, worktree
     ):
-        seen: list[Escalation] = []
+        seen: list[ResolutionEvent] = []
         queue.set_resolve_callback(seen.append)
         server, _, _ = _server(queue)
 
         await call_blocker(server, task_id=task_id, worktree=worktree, **_FILING)
 
         assert len(seen) == 1
-        assert seen[0].resolution_action == 'close_only'
-        effect = effect_for(seen[0].resolution_action, seen[0].level, seen[0].category)
+        rec = seen[0].record
+        assert rec.resolution_action == 'close_only'
+        effect = effect_for(rec.resolution_action, rec.level, rec.category)
         assert effect is not None
         assert effect.workflow_disposition == WORKFLOW_NONE
 

@@ -125,7 +125,9 @@ RU-tracked, independent of quarantine, so a host accumulating failures below the
 quarantine threshold is visible too — `unavailable_since` is an absolute epoch
 (for log correlation), `unavailable_secs` the derived downtime relative to the
 snapshot's own clock (the "how long has this host been down" form, matching every
-other age field). `hosts == []` means the allocator has not been built yet (no
+other age field). For a divergence bench, `reason` and `unavailable_since` /
+`unavailable_secs` come from its stored record (task 7267), not from an RU
+episode. `hosts == []` means the allocator has not been built yet (no
 verify dispatched) — deliberately not a fabricated `local` entry.
 
 An RU-tracked host with **no allocator slot** (an orphan — e.g. a remote dropped
@@ -221,7 +223,7 @@ exports the public subset.
 | `InflightVerifyResult` | merge_lane/types.py | Result returned by `merge_lane/verify_dispatch.py::VerifyDispatcher.run_inflight_verify` |
 | `SoloVerifyResult` | merge_lane/types.py | Result of verifying a single train member's delta in isolation |
 | `WaiterRecord` | merge_lane/types.py | Server-side durable-intent waiter record keyed by `request_id` |
-| `MergeDispatchResult` | merge_lane/types.py | Structured return value from `coalesce_or_enqueue_merge_request` |
+| `MergeDispatchResult` | merge_lane/types.py | Structured return value from `dedupe_merge_request` |
 | `InFlightMergeRegistry` (+ `_InFlightEntry`) | merge_lane/types.py | Per-branch in-flight de-dup registry and its slot record |
 | `TerminalOutcomeRetention` (+ `TerminalOutcomeRecord`) | merge_lane/types.py | Bounded ring of recent terminal merge outcomes and its record type |
 | `MergeBounceRegistry` | merge_lane/types.py | Monotonic per-branch bounce counter (η=1892 needs-rebase bounce cap) |
@@ -390,6 +392,19 @@ test or config patches later.
 | `_HEARTBEAT_POLL_S` | merge_lane/liveness.py | How often the worker heartbeat loop wakes (30.0 s); moved out of the worker, task 5036 |
 | `_MERGE_AHEAD_BOUND` | merge_lane/liveness.py | Max counted (non-speculative, non-train) items in the verifier queue at once (= 1; Mechanism 1, task 1646); moved out of the worker, task 5036 |
 
+### 7.5a merge_lane/finalize_head_liveness.py — phantom finalize-head backstop (task 3235)
+
+Detection only: nothing is retired and no Future is resolved. An escalation whose task_id starts
+with `__merge_phantom_finalize_head__` (followed by the request_id) was filed from here.
+
+| Symbol | Location | Description |
+|--------|----------|-------------|
+| `assess_finalize_head()` | merge_lane/finalize_head_liveness.py | Evidence that a finalize-head candidate is a phantom: no `_finalize_inflight` call for it is running (`_finalize_running`), its pending verify/gate task is dead, its verify is past `LaneTimingBudgets.no_progress_budget_secs` (the lane's no-progress budget), and every worktree it advertises is gone from disk and git's registry |
+| `PhantomHeadMonitor` | merge_lane/finalize_head_liveness.py | Confirms a phantom only after `PHANTOM_FINALIZE_HEAD_CONFIRM_SECS` of continuous observation, once per episode |
+| `alarm_phantom_finalize_head()` | merge_lane/finalize_head_liveness.py | WARNING plus an L1 `merge_request_stuck` escalation keyed `__merge_phantom_finalize_head__<request_id>`, plus an `escalation_created` event |
+| `_check_phantom_finalize_heads()` | merge_lane/worker.py | The heartbeat sweep: assesses every candidate and alarms on confirmed ones; runs in `_maybe_log_queue_heartbeat` before the depth gate |
+| `_finalize_head_candidates()` | merge_lane/worker.py | The single derivation of a finalize-head candidate (an `InflightEntry` in `_live_items`, absent from `_inflight`, not TERMINAL), shared by `_finalizing_head_entry` and the sweep |
+
 ### 7.6 suffix_graph.py — SuffixConflictTracker (conflict graph + bounce state) (MQ-refactor task δ)
 
 The two-layer suffix-conflict machinery — the `SuffixConflictGraph` immutable conflict-graph
@@ -474,9 +489,9 @@ API as one-statement delegators.
 | Symbol | Location | Description |
 |--------|----------|--------------|
 | `enqueue_merge_request()` / `register_and_enqueue_merge_request()` | merge_lane/intake.py | Enqueue a request and emit `merge_queued`; the workflow-path variant first registers the branch in the in-flight registry |
-| `coalesce_or_enqueue_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
+| `dedupe_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
 | `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → docs → normal; `docs` is queue-assigned, task 10996) and lane-name normalization |
-| `_emit_merge_queued()` / `emit_merge_coalesced()` | merge_lane/intake.py | `merge_queued` / `merge_coalesced` event emitters |
+| `_emit_merge_queued()` / `emit_merge_deduplicated()` | merge_lane/intake.py | `merge_queued` / `merge_deduplicated` event emitters (`merge_coalesced` is the legacy name historical rows carry) |
 | `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |
 | `IntakeLifecycle` | merge_lane/intake_buffers.py | Frozen port of the five lifecycle-registry operations the intake drives |
@@ -487,7 +502,7 @@ API as one-statement delegators.
 | `MergeIntake.request_redispatch()` / `next_redispatch()` | merge_lane/intake_buffers.py | Park an item for re-dispatch (back, or front with `front=True`) and pop the next one |
 | `MERGE_WORKER_SHUTDOWN_REASON` | merge_lane/queue_store.py | Shutdown reason whose `blocked` outcome keeps a request in the durable journal |
 | `JournaledMergeQueue` / `MergeQueueStore.admit()` | merge_lane/queue_store.py | The harness's merge queue journals each request it accepts, at its put (task 4839); `admit` removes the record at a terminal that does not survive a restart |
-| `survives_restart()` | merge_lane/queue_store.py | Whether a settled request comes back on the next start: a shutdown outcome or a non-operator cancel does; every other terminal drops its journal record |
+| `survives_restart()` | merge_lane/queue_store.py | Whether a settled request comes back on the next start: a shutdown outcome does; every other terminal, any cancel included, drops its journal record |
 | `HaltState` | merge_lane/halt.py | Lane halts, their owners and the operator halt |
 | `TipRelation` / `classify_tip_relation()` / `resolve_divergent()` | merge_lane/tip_relation.py | Topological relation of two branch tips (SAME / SUPERSET / SUBSET / DIVERGENT); a DIVERGENT pair is resolved by patch-id content comparison |
 | `AttachAction` / `decide_attach_action()` / `resolve_attach_action()` | merge_lane/tip_relation.py | What a new submission for an already in-flight branch does (COALESCE / RESNAPSHOT / ATTACH_AND_CHAIN / ATTACH_CONTAINMENT) |

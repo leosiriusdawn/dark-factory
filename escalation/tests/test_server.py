@@ -26,6 +26,7 @@ from _merge_tool_calls import (
     call_merge_status,
 )
 from _pending_tool_fixtures import _get_pending
+from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
 from shared.merge_state import MergeReason
@@ -2125,6 +2126,27 @@ _L2_DEFAULTS: dict[str, Any] = {
 }
 
 
+def _seed_raw_l1_with_severity(
+    queue: EscalationQueue, esc_id: str, task_id: str, severity: str,
+) -> None:
+    """Write a pending L1 whose severity is outside the vocabulary, as raw JSON.
+
+    No Escalation can hold such a severity (task 9687: construction parses
+    it), so a legacy or externally-written member is written straight to the
+    queue root.  Every reader then sees an unparseable record.
+    """
+    valid = Escalation(
+        id=esc_id,
+        task_id=task_id,
+        agent_role='steward',
+        severity='blocking',
+        category='design_concern',
+        summary='L1 cluster member',
+        level=1,
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
+
+
 def _seed_l1(
     queue: EscalationQueue,
     esc_id: str,
@@ -2708,19 +2730,16 @@ class TestPromoteToL2SeverityInheritance:
     ):
         """A corrupt member severity must not be minted onto the L2 verbatim.
 
-        Nothing validates a record's severity on write — `Escalation` is a
-        plain dataclass and `queue.submit`/`_rewrite` are field-agnostic
-        passthroughs — so a legacy or externally-written member can carry an
-        out-of-vocabulary string.  `max_severity` ranks an unknown at 0, but
-        its `>=` tie-break would let that string WIN over a genuine `'info'`
-        sibling and be reported back through the response `severity` key,
-        breaking the tool's promise that a filed severity is in
-        KNOWN_SEVERITIES (and falling through cockpit's severity_weights).
+        A legacy or externally-written member file can carry an
+        out-of-vocabulary severity.  Since task 9687 such a file is an
+        unparseable record the server reads as absent, so it is an unusable
+        member: it can never reach the fold, nor be reported back through the
+        response `severity` key outside KNOWN_SEVERITIES.
         """
         from escalation.models import KNOWN_SEVERITIES
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
             result = await call_promote(
@@ -2756,7 +2775,7 @@ class TestPromoteToL2SeverityInheritance:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
         _seed_l1(queue, 'esc-l1-info', 'task-2', 'info')
 
         for order in (['esc-l1-warn', 'esc-l1-info'], ['esc-l1-info', 'esc-l1-warn']):
@@ -3550,8 +3569,8 @@ class TestPromoteToL2Cascade:
         )
 
     @pytest.mark.asyncio
-    async def test_cascade_sets_resolved_by_audit_attribution(self, tmp_path: Path):
-        """(e) Members carry resolved_by='l2-cascade:{l2_id}' for audit attribution."""
+    async def test_cascade_names_the_parent_and_keeps_the_l2s_resolver(self, tmp_path: Path):
+        """(e) Members carry the L2's resolver and the L2 in cascade_parent_id for audit attribution."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
@@ -3565,9 +3584,11 @@ class TestPromoteToL2Cascade:
         await call_resolve_issue(server, escalation_id=l2_id, resolution='Fixed', resolution_class='actionable')
 
         m1 = queue.get('esc-l1-1')
-        assert m1 is not None
-        assert m1.resolved_by == f'l2-cascade:{l2_id}', (
-            f"Expected l2-cascade attribution, got {m1.resolved_by!r}"
+        l2 = queue.get(l2_id)
+        assert m1 is not None and l2 is not None
+        assert m1.cascade_parent_id == l2_id, f'got {m1.cascade_parent_id!r}'
+        assert m1.resolved_by == l2.resolved_by, (
+            f"Expected the L2's resolver {l2.resolved_by!r}, got {m1.resolved_by!r}"
         )
 
     @pytest.mark.asyncio
@@ -4026,13 +4047,13 @@ class TestMergeRequestDedup:
         # The disk-scan arm needs a real git repo + worktree to reach, so return
         # its exact result shape directly: no inflight_task_id, no
         # inflight_request_id, source='worktree'.
-        async def _fake_coalesce(*args, **kwargs):
+        async def _fake_dedupe(*args, **kwargs):
             return MergeDispatchResult(
                 dispatched=False, in_flight=True, branch='X', source='worktree',
             )
 
         monkeypatch.setattr(
-            intake, 'coalesce_or_enqueue_merge_request', _fake_coalesce,
+            intake, 'dedupe_merge_request', _fake_dedupe,
         )
 
         server = create_server(
@@ -4509,7 +4530,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -5625,16 +5646,18 @@ class TestGetMergeQueue:
             f'reverify, got: {captured_snapshot_reverify}'
         )
 
-        # The SHAs forwarded to the reverify gate must come from the
-        # AdvanceOutcome return value — the stub has no getattr side channel.
+        # The rebased SHAs forwarded to the reverify gate come from the
+        # AdvanceOutcome return value — the stub has no getattr side channel —
+        # and the delta is measured from the verified base (the item's
+        # base_sha), never from advance_main's rebased_from echo (task 6232).
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': 'base0sha',
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields from the verified base, not the echo '
+            f'{REBASED_FROM!r}; got {captured_reverify_kwargs!r}'
         )
 
         # advance_main must have been called twice
@@ -6707,172 +6730,6 @@ class TestCreateServerStartupSweep:
         assert not (queue.queue_dir / 'archive').exists()
 
 
-@pytest.mark.asyncio
-class TestOperatorHaltTools:
-    """halt_merge_queue / halt_scheduler — operator-only halt-direction tools.
-
-    Siblings of unhalt_merge_queue / resume_scheduler.  Each guards the
-    standalone (no-harness) case, requires a non-empty reason, and forwards the
-    stripped reason to the harness.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tools_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('halt_merge_queue') is not None
-        assert await server.get_tool('halt_scheduler') is not None
-
-    # ── halt_merge_queue ──────────────────────────────────────────────────
-
-    async def test_halt_merge_queue_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await call_tool(server, 'halt_merge_queue', reason='bad main')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_merge_queue_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        def _halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {'halted': True, 'reason': reason}
-
-        stub_harness = types.SimpleNamespace(halt_merge_queue=_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_merge_queue', reason='  infra incident  ')
-
-        assert calls == ['infra incident'], 'reason must be forwarded stripped'
-        assert result == {'halted': True, 'reason': 'infra incident'}
-
-    async def test_halt_merge_queue_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-        stub_harness = types.SimpleNamespace(
-            halt_merge_queue=lambda r: called.append(r),
-        )
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_merge_queue', reason='   ')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-    # ── halt_scheduler ────────────────────────────────────────────────────
-
-    async def test_halt_scheduler_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await call_tool(server, 'halt_scheduler', reason='runaway')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_scheduler_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {
-                'halted': True, 'was_paused': False,
-                'prior_reason': None, 'reason': reason,
-            }
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_scheduler', reason='  bad deploy  ')
-
-        assert calls == ['bad deploy'], 'reason must be forwarded stripped'
-        assert result['halted'] is True
-        assert result['reason'] == 'bad deploy'
-
-    async def test_halt_scheduler_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            called.append(reason)
-            return {}
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_scheduler', reason='')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-
-@pytest.mark.asyncio
-class TestReloadConfigTool:
-    """reload_config — operator-only config hot-reload trigger (task 2007, PRD gamma).
-
-    Unlike halt_scheduler / halt_merge_queue, this tool takes NO parameters: it
-    always re-reads the process's own ORCH_CONFIG_PATH, so a reload can never
-    retarget the orchestrator at another project.  It is a thin standalone-guard
-    + verbatim delegate to ``harness.reload_config()`` (task 2006), which does
-    the actual load/apply/audit work.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tool_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('reload_config') is not None
-
-    async def test_standalone_returns_wired_error(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-
-        result = await call_tool(server, 'reload_config')
-
-        assert result['reloaded'] is False
-        assert 'standalone' in result['error']
-        assert 'no harness wired' in result['error']
-
-    async def test_wired_path_returns_report_verbatim(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        canned_report = {
-            'reloaded': True,
-            'config_path': '/x/orchestrator.yaml',
-            'applied': {'some_field': 'new_value'},
-            'restart_required': {},
-            'unchanged': 3,
-            'error': None,
-        }
-
-        async def _reload_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            calls.append((args, kwargs))
-            return canned_report
-
-        stub_harness = types.SimpleNamespace(reload_config=_reload_config)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'reload_config')
-
-        assert result == canned_report, 'must return the harness report verbatim'
-        assert calls == [((), {})], 'harness.reload_config must be awaited exactly once with no arguments'
-
-
 # ---------------------------------------------------------------------------
 # TestEscalateEvidenceParam: escalate_blocker/escalate_info structured evidence
 # ---------------------------------------------------------------------------
@@ -7023,6 +6880,27 @@ class TestResolveIssueEscalateModel:
         )
 
         harness.pre_increment_routing_tier.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_restart_with_flag_on_an_l2_bumps_each_member_task(self, tmp_path: Path):
+        from unittest.mock import call
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness = self._harness()
+        server = create_server(queue, harness=harness)
+        first = seed_escalation(queue, level=1, task_id='t-em-1')
+        second = seed_escalation(queue, level=1, task_id='t-em-2')
+        head = seed_escalation(queue, level=2, task_id='t-em-1', members=[first.id, second.id])
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='fixed',
+            action='restart', escalate_model=True, resolution_class='actionable',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        assert harness.pre_increment_routing_tier.call_args_list == [
+            call('t-em-1'), call('t-em-2'),
+        ]
 
 
 # ---------------------------------------------------------------------------

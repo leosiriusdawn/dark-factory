@@ -18,6 +18,7 @@ Shape contract (returned by collect_scheduler_state):
         reserve_now        bool        from snapshot.overrides
         boost_tier         str | None  from snapshot.overrides
         ttl_until          str | None  from snapshot.overrides
+        pin_order          int | None  from snapshot.pin_orders: the pinned tier's order, own or inherited
         project            str | None  display label for the owning project
         project_root       str | None  absolute path to the owning project root
 
@@ -98,10 +99,11 @@ from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import collect_tasks_with_counts
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.lock_contention import key_holders_in, lock_wanters
-from dashboard.data.mcp_fanout import TTLCache, fanout_label, first_success
-from dashboard.data.memory import mcp_tool_call
+from dashboard.data.mcp_client import mcp_tool_call
+from dashboard.data.mcp_fanout import fanout_label, first_success
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_snapshot import SnapshotHealth, classify
+from dashboard.data.ttl_cache import SCHEDULER_STATE_POLICY, TTLCache, caches
 from dashboard.data.utils import resolve_now
 from dashboard.project_labels import ProjectLabels
 
@@ -122,14 +124,11 @@ _ParkStacks = Mapping[str, Sequence[Mapping[str, Any]]]
 # N-project collection.  A TTL >= the poll interval keeps the cache warm so
 # switching to the Scheduler tab renders instantly from already-populated
 # DF_DATA.SCHEDULER.  The 5 s window allows a few seconds of staleness, which
-# the task explicitly accepts.
-#
-# _scheduler_cache_clear() is a test hook that resets both the cache tuple and
-# the asyncio.Lock so pytest-asyncio's function-scoped event loops don't hit
-# "got Future attached to a different loop" on the second cache test.
+# the task explicitly accepts.  The cache is the app's ``scheduler`` cache
+# (``caches().scheduler``), and that window is the TTL of
+# ``ttl_cache.py::SCHEDULER_POLICY``.
 # ---------------------------------------------------------------------------
 
-_SCHEDULER_TTL_SECONDS: float = 5.0
 # Explicit event-history bound passed to the get_scheduler_events MCP tool.
 # The MCP tool defaults to limit=200, but spelling it out here hardens the
 # reader→producer contract so the dashboard stays bounded if the MCP default
@@ -170,15 +169,13 @@ _RECOVERY_EVENTS_LIMIT: int = 200
 # Constant cache key — the cache holds exactly one entry (see the
 # single-config assumption in get_scheduler_snapshot's docstring below).
 _SCHEDULER_CACHE_KEY = 'scheduler'
-_scheduler_cache: TTLCache[tuple[tuple, str]] = TTLCache(
-    ttl_seconds=lambda: _SCHEDULER_TTL_SECONDS
-)
 
 
-SCHEDULER_STATE_TTL_SECONDS: float = 5.0
-"""Age below which a root's scheduler state is served without a new read: the collection's own TTL."""
+# A root's scheduler state is served without a new read while it is younger
+# than the TTL of ``ttl_cache.py::SCHEDULER_STATE_POLICY``: the collection's
+# own TTL.
 
-SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS = 30
+SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS = int(6 * SCHEDULER_STATE_POLICY.ttl_seconds)
 """The scheduler-state Datum's freshness bound, six TTLs."""
 
 SCHEDULER_STATE_READ_TIMEOUT = 45.0
@@ -194,11 +191,6 @@ freed.
 SCHEDULER_STATE_REQUEST_WAIT_SECONDS = 4.0
 """Longest a ``/prds`` request waits on an in-flight scheduler-state read before
 it is served the last good state (or unknown); the read still lands for the next poll."""
-
-_scheduler_state: ServedRead[str, SchedulerStateSnapshot] = ServedRead(
-    ttl_seconds=lambda: SCHEDULER_STATE_TTL_SECONDS,
-    freshness_bound_seconds=SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS,
-)
 
 
 async def acquire_scheduler_state(
@@ -254,24 +246,25 @@ async def acquire_scheduler_state(
                 f'get_scheduler_state exceeded its {SCHEDULER_STATE_READ_TIMEOUT}s budget', bound,
             )
 
-    return await _scheduler_state.serve(str(root), read, now=now, wait_seconds=wait_seconds)
+    served: ServedRead[str, SchedulerStateSnapshot] = caches().scheduler_state
+    return await served.serve(
+        str(root), read, now=now, freshness_bound_seconds=bound, wait_seconds=wait_seconds,
+    )
 
 
 def clear_scheduler_state() -> None:
     """Forget every root's scheduler state (test/admin hook)."""
-    _scheduler_state.clear()
+    caches().scheduler_state.clear()
 
 
 def _scheduler_cache_clear() -> None:
-    """Clear the scheduler snapshot TTL cache, its refresh lock, and the scheduler state.
+    """Clear the scheduler snapshot TTL cache and the scheduler state.
 
-    Test/admin hook.  Delegates to ``TTLCache.clear()``, which resets both
-    the stored entry and the per-key ``asyncio.Lock`` — preventing "got
-    Future attached to a different loop" when pytest-asyncio's
-    function-scoped loops reuse the module-level cache across successive
-    test functions.
+    Test/admin hook.  Delegates to ``TTLCache.clear()`` on the installed
+    registry's caches, which forgets every key, so the next call refreshes
+    on the running loop.
     """
-    _scheduler_cache.clear()
+    caches().scheduler.clear()
     clear_scheduler_state()
 
 
@@ -281,8 +274,8 @@ async def get_scheduler_snapshot(
 ) -> tuple[tuple, str]:
     """Return cached scheduler snapshot ``(state_tuple, snapshot_at)``.
 
-    Calls :func:`collect_scheduler_state` at most once per
-    ``_SCHEDULER_TTL_SECONDS`` interval (default 5 s).  Because the
+    Calls :func:`collect_scheduler_state` at most once per TTL of
+    ``ttl_cache.py::SCHEDULER_POLICY`` (5 s).  Because the
     frontend polls every 3 s, a warm cache means every steady-state poll
     returns instantly without re-running the N-project MCP fan-out.
 
@@ -316,7 +309,8 @@ async def get_scheduler_snapshot(
         snapshot_at = datetime.now(UTC).isoformat()  # clock-exempt: single-capture writer
         return state_tuple, snapshot_at
 
-    return await _scheduler_cache.get_or_refresh(_SCHEDULER_CACHE_KEY, _refresh)
+    cache: TTLCache[tuple[tuple, str]] = caches().scheduler
+    return await cache.get_or_refresh(_SCHEDULER_CACHE_KEY, _refresh)
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +585,7 @@ def _stranded_park_rows(
             'reserve_now': False,
             'boost_tier': None,
             'ttl_until': None,
+            'pin_order': None,
             'project': project,
             'project_root': project_root,
             # Stranded markers — consumed by the JSX alert banner + future evict button
@@ -622,7 +617,9 @@ def _compose_rows(
     the contention view — they hold no scheduler locks.
 
     Snapshot fields consumed: ``skip_counts``, ``parks``, ``effective_priorities``,
-    ``overrides``.
+    ``overrides``, ``pin_orders``.  ``effective_priorities`` reads 'pinned'
+    for every pinned-tier task, own pin or inherited from a pinned dependent;
+    ``pinned`` is the task's own override row and ``pin_order`` its tier order.
 
     *now* is the reference timestamp for park-age computation, resolved via
     :func:`dashboard.data.utils.resolve_now`; pass an explicit value to share
@@ -674,6 +671,7 @@ def _compose_rows(
             'reserve_now': ov.reserve_now,
             'boost_tier': ov.boost_tier,
             'ttl_until': ov.ttl_until,
+            'pin_order': snapshot.pin_orders.get(tid),
             # project/project_root are copied verbatim so the React drawer's
             # ActionsPanel.submit and ActivePinsStrip unpin handlers can supply
             # the correct project_root in override/clear-override POSTs.

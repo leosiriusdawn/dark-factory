@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 import aiosqlite
 import pytest
 from _curator_ledger import CuratorInvocation, write_curator_invocations
-from shared.cost_store import CapReason
+from shared.cost_store import CapReason, CostStore
 
 from dashboard.data.model_role import aggregate_model_role_rollup, get_model_role_rollup
 
@@ -631,3 +631,86 @@ class TestCuratorLedgerShape:
         assert combined_by_key.pop(_LEDGER_KEY) == _EXPECTED_LEDGER_ROW
         assert combined_by_key == runs_by_key
         assert with_ledger['turn_cap_saturation'] == runs_only['turn_cap_saturation']
+
+
+# ---------------------------------------------------------------------------
+# One invocations row per attempt (S20 ζ): an invocation is counted, capped
+# and credited by the attempt it returned; its cost covers every attempt.
+# ---------------------------------------------------------------------------
+
+# (attempt, cost_usd, returned, capped_reason): two discarded attempts, the
+# first ended by an account cap, then the returned one.
+_B9_ATTEMPTS = (
+    (1, 0.5, False, CapReason.ACCOUNT),
+    (2, 0.25, False, None),
+    (3, 1.25, True, None),
+)
+
+
+async def _attempt_model_role_db(db_path) -> None:
+    """One (sonnet, implementer) invocation of done task tb9, written as three attempts.
+
+    CostStore creates ``invocations`` at its production shape: MODEL_ROLE_SCHEMA's
+    reduced invocations table lacks columns the writer inserts (input_tokens,
+    duration_ms), so it cannot be migrated into a writable one. The schema's
+    task_results and events tables are then laid down beside it.
+    """
+    async with CostStore(db_path) as store:
+        for attempt, cost_usd, returned, capped_reason in _B9_ATTEMPTS:
+            completed_at = f'2026-05-10T08:0{attempt}:00+00:00'
+            await store.save_invocation(
+                run_id='run-b9',
+                task_id='tb9',
+                project_id='p',
+                account_name='a',
+                model='sonnet',
+                role='implementer',
+                cost_usd=cost_usd,
+                input_tokens=None,
+                output_tokens=None,
+                cache_read_tokens=None,
+                cache_create_tokens=None,
+                duration_ms=1000,
+                capped=capped_reason is not None,
+                capped_reason=capped_reason,
+                started_at=completed_at,
+                completed_at=completed_at,
+                invocation_id='inv-b9',
+                attempt=attempt,
+                returned=returned,
+            )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(MODEL_ROLE_SCHEMA)
+        conn.execute(
+            'INSERT INTO task_results (run_id, task_id, project_id, outcome) VALUES (?, ?, ?, ?)',
+            ('run-b9', 'tb9', 'p', 'done'),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestReturnedAttemptCells:
+    """A discarded attempt adds to a cell's cost but not to its counts."""
+
+    @pytest.mark.asyncio
+    async def test_cell_counts_the_returned_attempt_and_costs_every_attempt(
+        self, tmp_path,
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        await _attempt_model_role_db(db_path)
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await get_model_role_rollup(conn, days=DAYS, now=NOW)
+
+        [row] = result['rows']
+        assert (row['model'], row['role']) == ('sonnet', 'implementer')
+        assert row['invocation_count'] == 1
+        assert row['capped_count'] == 0
+        assert row['cap_hit_rate'] == 0.0
+        assert row['done_count'] == 1
+        assert row['done_rate'] == 1.0
+        assert row['total_cost_usd'] == pytest.approx(2.0)
+        assert row['cost_per_done'] == pytest.approx(2.0)

@@ -49,8 +49,8 @@ def _forwarded_kwargs(**overrides: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         'prompt': None,
         'metadata': None,
-        'append': None,
         'metadata_mode': None,
+        'text_mode': 'replace',
         'tag': None,
         'title': None,
         'description': None,
@@ -95,7 +95,7 @@ class TestPlanTextWrite:
         assert write.fields == ('details',)
 
     def test_details_append_writes_but_does_not_replace(self):
-        write = plan_text_write(_forwarded_kwargs(details='x', append=True))
+        write = plan_text_write(_forwarded_kwargs(details='x', text_mode='append'))
 
         assert write.writes_text is True
         assert write.replaces_text is False
@@ -116,20 +116,20 @@ class TestPlanTextWrite:
     def test_description_always_replaces(self):
         assert plan_text_write(_forwarded_kwargs(description='x')).replaces_text is True
         assert plan_text_write(
-            _forwarded_kwargs(description='x', append=True),
+            _forwarded_kwargs(description='x', text_mode='append'),
         ).replaces_text is True
 
     def test_only_append_alongside_a_description_appends_onto_it(self):
         assert plan_text_write(
-            _forwarded_kwargs(description='x', append=True),
+            _forwarded_kwargs(description='x', text_mode='append'),
         ).appends_onto_description is True
         assert plan_text_write(_forwarded_kwargs(description='x')).appends_onto_description is False
         assert plan_text_write(
-            _forwarded_kwargs(details='x', append=True),
+            _forwarded_kwargs(details='x', text_mode='append'),
         ).appends_onto_description is False
 
     def test_written_pairs_each_payload_with_its_mode(self):
-        write = plan_text_write(_forwarded_kwargs(description='s', details='d', append=True))
+        write = plan_text_write(_forwarded_kwargs(description='s', details='d', text_mode='append'))
 
         assert write.written == (('description', 's', False), ('details', 'd', True))
 
@@ -186,7 +186,7 @@ class TestCheckTextBase:
         assert _check(expected_text_fp=None, fp_required=False, details='New body.') is None
 
     def test_a_details_append_needs_no_token(self):
-        assert _check(expected_text_fp=None, details='More.', append=True) is None
+        assert _check(expected_text_fp=None, details='More.', text_mode='append') is None
 
     def test_a_description_replace_needs_a_token(self):
         assert _check(expected_text_fp=None, description='New summary.') is not None
@@ -194,14 +194,14 @@ class TestCheckTextBase:
     @pytest.mark.parametrize('expected_text_fp', [None, 'tfp:stale'])
     def test_an_append_onto_description_is_left_to_the_backend_floor(self, expected_text_fp):
         assert _check(
-            expected_text_fp=expected_text_fp, description='New summary.', append=True,
+            expected_text_fp=expected_text_fp, description='New summary.', text_mode='append',
         ) is None
 
     def test_a_prompt_replace_needs_a_token(self):
         assert _check(expected_text_fp=None, prompt='New body.') is not None
 
     def test_a_supplied_token_is_honoured_on_an_append(self):
-        rejection = _check(expected_text_fp='tfp:stale', details='More.', append=True)
+        rejection = _check(expected_text_fp='tfp:stale', details='More.', text_mode='append')
 
         assert rejection is not None
         assert rejection.to_error_dict()['error_type'] == 'TaskTextBaseStale'
@@ -245,7 +245,7 @@ class TestVerifyTextWrite:
         verification = _verify(
             {'details': OLD_PARAGRAPH + '\n\n' + NEW_PARAGRAPH},
             details=NEW_PARAGRAPH,
-            append=True,
+            text_mode='append',
         )
 
         assert verification is not None
@@ -342,14 +342,14 @@ class TestVerifyTextWrite:
         verification = _verify(
             {'details': NEW_PARAGRAPH + '\n\n' + OLD_PARAGRAPH},
             details=NEW_PARAGRAPH,
-            append=True,
+            text_mode='append',
         )
 
         assert verification is not None
         assert verification.confirmed is False
 
     def test_an_append_onto_an_empty_base_is_confirmed(self):
-        verification = _verify({'details': NEW_PARAGRAPH}, details=NEW_PARAGRAPH, append=True)
+        verification = _verify({'details': NEW_PARAGRAPH}, details=NEW_PARAGRAPH, text_mode='append')
 
         assert verification is not None
         assert verification.confirmed is True
@@ -359,7 +359,7 @@ class TestVerifyTextWrite:
             {'description': 'New summary.', 'details': OLD_PARAGRAPH},
             description='New summary.',
             details=NEW_PARAGRAPH,
-            append=True,
+            text_mode='append',
         )
 
         assert verification is not None
@@ -475,7 +475,7 @@ class TestVerifyTextWriteLanded:
         with caplog.at_level(logging.ERROR):
             landed = await _land(
                 result, get_task=get_task, file_finding=file_finding,
-                details=NEW_PARAGRAPH, append=True,
+                details=NEW_PARAGRAPH, text_mode='append',
             )
 
         assert landed['text_verified'] is False
@@ -610,10 +610,21 @@ class TestInterceptorTextBaseBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         await interceptor.update_task(
-            '4644', '/project', details=NEW_PARAGRAPH, append=True, agent_id=RECON_AGENT,
+            '4644', '/project', details=NEW_PARAGRAPH, text_mode='append', agent_id=RECON_AGENT,
         )
 
         taskmaster.update_task.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_recon_details_replace_needs_a_token(
+        self, interceptor, taskmaster, live_row,
+    ):
+        result = await interceptor.update_task(
+            '4644', '/project', details=NEW_PARAGRAPH, text_mode='replace', agent_id=RECON_AGENT,
+        )
+
+        assert _error_type(result) == 'ReconTaskTextBaseRequired'
+        taskmaster.update_task.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('text_kwarg', ['description', 'prompt'])
@@ -632,7 +643,7 @@ class TestInterceptorTextBaseBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         await interceptor.update_task(
-            '4644', '/project', metadata='{"x_note": "seen"}', agent_id=RECON_AGENT,
+            '4644', '/project', metadata='{"x_note": "seen"}', metadata_mode='merge', agent_id=RECON_AGENT,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -680,7 +691,7 @@ class TestInterceptorTextBaseBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         await interceptor.update_task(
-            '4644', '/project', description='More.', append=True, agent_id=RECON_AGENT,
+            '4644', '/project', description='More.', text_mode='append', agent_id=RECON_AGENT,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -806,7 +817,7 @@ class TestInterceptorTextVerificationBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         result = await interceptor.update_task(
-            '4644', '/project', metadata='{"x_note": "seen"}', agent_id=RECON_AGENT,
+            '4644', '/project', metadata='{"x_note": "seen"}', metadata_mode='merge', agent_id=RECON_AGENT,
         )
 
         assert 'text_verified' not in result

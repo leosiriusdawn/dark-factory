@@ -281,19 +281,30 @@ class GateWorkspace:
     code: str
 
     @classmethod
-    async def build(cls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
-        repo, control, markers = tmp_path / 'repo', tmp_path / 'control.txt', tmp_path / 'markers.txt'
+    async def build(cls, root: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
+        cls.seed(root)
+        return await cls.attach(root, monkeypatch)
+
+    @staticmethod
+    def seed(root: Path) -> None:
+        """Put the workspace on disk under *root*: its control file, repo and pinned interpreter."""
+        control = root / 'control.txt'
         control.write_text(_GREEN)
-        build_repo(repo, gate_seed(control))
-        pin_interpreter(repo, INTERPRETER)
-        use_real_legs(tmp_path, monkeypatch, markers)
+        build_repo(root / 'repo', gate_seed(control))
+        pin_interpreter(root / 'repo', INTERPRETER)
+
+    @classmethod
+    async def attach(cls, root: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
+        """The workspace seeded under *root*, its real legs and config env set through *monkeypatch*."""
+        repo, markers = root / 'repo', root / 'markers.txt'
+        use_real_legs(root, monkeypatch, markers)
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(repo / ROOT_CONFIG))
         loaded = load_config(repo / ROOT_CONFIG)
         assert set(loaded.module_configs_or_empty) == {*KEYED_MODULES, NEVER_MODULE}, loaded.module_configs_or_empty
         return cls(
-            repo, markers, control, loaded, Registry(registry_db_path(repo)),
-            EventStore(tmp_path / 'runs.db', run_id='r'), await gate_code(),
+            repo, markers, root / 'control.txt', loaded, Registry(registry_db_path(repo)),
+            EventStore(root / 'runs.db', run_id='r'), await gate_code(),
         )
 
     @property

@@ -1,4 +1,4 @@
-"""Test doubles for the ``shared.cli_invoke.CliRunner`` spawn seam.
+"""Test doubles for the ``shared.claude_runner.CliRunner`` spawn seam.
 
     pinned = pin_claude_binary(monkeypatch, tmp_path)
     runner = RecordingRunner(canned_claude_result())
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 
 if TYPE_CHECKING:
     import pytest

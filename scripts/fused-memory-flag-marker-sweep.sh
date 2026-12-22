@@ -54,6 +54,9 @@ case "${BASH_SOURCE[0]}" in */*) _self_dir="${BASH_SOURCE[0]%/*}" ;; *) _self_di
 _uv_lib="$_self_dir/lib/resolve_uv.sh"
 # shellcheck source=lib/resolve_uv.sh
 source "$_uv_lib" || { echo "${0##*/}: ERROR: cannot load the shared uv resolver $_uv_lib -- refusing to guess which uv to run." >&2; exit 127; }
+_roots_lib="$_self_dir/lib/known_project_roots.sh"
+# shellcheck source=lib/known_project_roots.sh
+source "$_roots_lib" || { echo "${0##*/}: ERROR: cannot load the shared project-roots reader $_roots_lib -- refusing to sweep without the fleet's roots." >&2; exit 127; }
 
 REPO="${REPO:-/home/leo/src/dark-factory}"
 FM="$REPO/fused-memory"
@@ -99,35 +102,8 @@ if [ -n "${FLAG_MARKER_SWEEP_PROJECT_IDS:-}" ]; then
   PROJECT_IDS=(${FLAG_MARKER_SWEEP_PROJECT_IDS})
 else
   # --- Stage 1: import the registry from the LIVE fused-memory unit ---------
-  #
-  # MEASURED: DASHBOARD_KNOWN_PROJECT_ROOTS is NOT in the repo `.env` and NOT
-  # in the systemd user manager's own environment. It exists only as an
-  # `Environment=` line inside the INSTALLED
-  # ~/.config/systemd/user/fused-memory.service unit. Reading it back off the
-  # same unit the fused-memory server itself runs under makes DRIFT
-  # STRUCTURALLY IMPOSSIBLE: there is exactly one place the fleet's project
-  # roots are declared, and this wrapper asks that place rather than carrying
-  # a second, host-specific 9-entry copy in a committed unit file that would
-  # silently rot the first time a project is added.
-  #
-  # Same technique, same source, as skills/factory-init/scripts/
-  # find_escalation_port.py:57-63 (known_project_roots()).
-  #
-  # pipefail is disabled inside the substitution so a `grep` that matches
-  # nothing (or a `head` that closes the pipe early) reports an empty value
-  # rather than tripping `set -e`; a missing/failing systemctl degrades the
-  # same way.
-  if [ -z "${DASHBOARD_KNOWN_PROJECT_ROOTS:-}" ]; then
-    imported_roots="$(
-      set +o pipefail
-      systemctl --user show fused-memory.service -p Environment 2>/dev/null \
-        | grep -o 'DASHBOARD_KNOWN_PROJECT_ROOTS=[^[:space:]]*' \
-        | head -1 | cut -d= -f2-
-    )" || imported_roots=""
-    if [ -n "$imported_roots" ]; then
-      export DASHBOARD_KNOWN_PROJECT_ROOTS="$imported_roots"
-    fi
-  fi
+  # (scripts/lib/known_project_roots.sh; the unit's value wins).
+  import_known_project_roots
 
   # --- Stage 2: ask the sweep itself which projects are registered ----------
   #

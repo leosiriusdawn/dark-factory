@@ -320,11 +320,8 @@ GRAPHITI_MUTATORS = frozenset({
     'update_node_summary',
     'update_node_name',
     'update_node_embedding',
-    'update_edge_embedding',
     'ensure_indices',
     'drop_index',
-    'drop_vector_index',
-    'drop_vector_indices',
     '_detach_delete_entity_node',
 })
 
@@ -520,7 +517,7 @@ class TestBoundary16OverTheTree:
             'services/memory_mutations.py',
             'services/memory_reads.py',
             'reconciliation/degenerate_task_node_sweep.py',
-            'maintenance/reindex.py',
+            'maintenance/reembed/prepare.py',
         } <= rels
 
     def test_rule_i_no_backend_reach_outside_the_service(self):

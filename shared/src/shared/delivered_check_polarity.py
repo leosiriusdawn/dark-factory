@@ -127,11 +127,13 @@ very status flip it was called from. The three dispositions
 (:class:`CheckFinding`'s ``severity``) are how a caller tells a measured
 defect from an undecidable case from an availability failure.
 
-IMPORT-LIGHT BY DESIGN. stdlib only — no pydantic, no ``fused_memory``,
-no ``orchestrator``. ``shared/`` is the only package both fused-memory
-and orchestrator already depend on (fused-memory must not import
-orchestrator), so this is the sole placement that lets the authoring-time
-and runtime call sites share code at all.
+IMPORT-LIGHT BY DESIGN. No ``fused_memory`` and no ``orchestrator``.
+``shared/`` is the only package both fused-memory and orchestrator already
+depend on (fused-memory must not import orchestrator), so this is the sole
+placement that lets the authoring-time and runtime call sites share code at
+all. Beyond the stdlib and ``shared``'s own stdlib modules, pydantic and yaml
+arrive only through ``shared.capability_manifest``, imported for the one
+sidecar suffix ``SIDECAR_SUFFIX``.
 """
 
 from __future__ import annotations
@@ -147,6 +149,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
+from shared.capability_manifest import SIDECAR_SUFFIX
 from shared.declared_checks import declared_checks
 from shared.delivered_check_scope import (
     GIT_PROBE_FAILURES,
@@ -905,12 +908,6 @@ def _stale_scope_findings(
 # Diagnostic refinements, and the two rules the 2x2 cannot see
 # ---------------------------------------------------------------------------
 
-#: Mirrors ``shared/src/shared/capability_manifest.py::SIDECAR_SUFFIX``, as does
-#: ``shared/tests/cross_suite_helpers/capability_manifest_corpus.py::MANIFEST_SUFFIX``.
-#: Restated rather than imported until task 6764 (S25 ι in
-#: ``plans/review-all-s25-scripts-instruments-prd.md``) switches both to it.
-_MANIFEST_SUFFIX = '.capability-manifest.yaml'
-
 #: A match line in a non-markdown file starting (after leading whitespace)
 #: with any of these is PROSE, not a capability. ``*`` is a C block-comment
 #: continuation. In markdown a heading or a bullet can BE the capability
@@ -1044,8 +1041,8 @@ def _descriptor_family(manifest_path: str) -> frozenset[str]:
     specimen matched on the sidecar's own ``pattern:`` line, and a PRD
     naming the token it is specifying is the same non-evidence.
     """
-    if manifest_path.endswith(_MANIFEST_SUFFIX):
-        stem = manifest_path[: -len(_MANIFEST_SUFFIX)]
+    if manifest_path.endswith(SIDECAR_SUFFIX):
+        stem = manifest_path[: -len(SIDECAR_SUFFIX)]
         return frozenset({manifest_path, f'{stem}.md'})
     return frozenset({manifest_path})
 

@@ -1,6 +1,6 @@
-"""`/api/v2/dashboard/escalations` and `/escalation-analytics` — two surfaces over one corpus.
+"""`/api/v2/dashboard/escalations`, `/escalation/{id}/{queue}` and `/escalation-analytics` — three surfaces over one corpus.
 
-Both routes read the escalation corpus through
+All three routes read the escalation corpus through
 ``dashboard.data.escalation_corpus.acquire_corpus`` and its one cache
 (``plans/dashboard-one-datum-one-path-prd.md``, decision 13), so the
 Escalations tab's live queue and the analytics tab's history are counted over
@@ -12,11 +12,17 @@ active rows), and reads each row's task card by id through
 ``dashboard.data.task_lookup.lookup_tasks`` — never a whole task tree
 (decision 12).
 
+/escalation/{escalation_id}/{queue_id} serves the full record the
+/escalations rows omit, for the sidebar's on-demand read: one live-queue
+record of the queue the ESCALATIONS subsection id names, from the same walk.
+
 /escalation-analytics derives its aggregates from the same walk. The
 derivation — the archive-wide aggregation and the pins_recovery fan-out — is
 memoised per corpus GENERATION, its queues and its walk's instant, so it is
 paid once per walk and cannot be served over a different walk than the one
-/escalations reads. The memo's TTL is the corpus TTL by reference: it holds a
+/escalations reads. The memo is the app's ``analytics`` cache
+(``dashboard.data.ttl_cache.caches``), and its policy,
+``ttl_cache.py::ANALYTICS_POLICY``, is one corpus TTL long: it holds a
 derivation of one cache entry, and is not a second freshness authority.
 """
 
@@ -26,22 +32,27 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import datetime
+from typing import assert_never
 
 import httpx
+from escalation.models import Escalation
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from dashboard.api.clock import app_clock
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus, redux_api
+from dashboard.data import redux_api
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_analytics import build_escalation_analytics
 from dashboard.data.escalation_corpus import (
     EscalationCorpus,
+    MissKind,
     QueueKind,
     QueueRef,
+    RecordMiss,
     acquire_corpus,
     corpus_queues,
+    live_record,
 )
 from dashboard.data.escalations import (
     build_escalation_queues,
@@ -49,9 +60,9 @@ from dashboard.data.escalations import (
     card_task_refs,
     fetch_pins_recovery,
 )
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.data.task_snapshot import acquire_snapshot
+from dashboard.data.ttl_cache import TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
@@ -102,20 +113,59 @@ async def api_escalations(request: Request) -> JSONResponse:
     )
 
 
+@router.get('/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}')
+async def api_escalation_record(
+    request: Request, escalation_id: str, queue_id: str,
+) -> JSONResponse:
+    """ESCALATION_RECORD — one live-queue escalation's full record, from the corpus walk /escalations reads."""
+    config: DashboardConfig = request.app.state.config
+    clock = app_clock(request.app)
+
+    corpus = await acquire_corpus(corpus_queues(config), now=clock())
+    if corpus.value is None:
+        found: Escalation | RecordMiss = RecordMiss(
+            MissKind.CORPUS_UNREAD, f'the escalation corpus was not read: {corpus.reason}',
+        )
+    else:
+        found = live_record(corpus.value, queue_id, escalation_id)
+    match found:
+        case Escalation():
+            return JSONResponse({'ESCALATION_RECORD': found.to_dict()})
+        case RecordMiss(kind=kind, reason=reason):
+            status_code, error = _miss_answer(kind)
+            return JSONResponse(
+                {'error': error, 'miss': kind, 'detail': reason}, status_code=status_code,
+            )
+        case _:
+            assert_never(found)
+
+
+def _miss_answer(kind: MissKind) -> tuple[int, str]:
+    """The HTTP status and error code a record miss is answered with.
+
+    Only a queue that was read and does not hold the record is a client-side
+    absence; a queue the server could not read is the server's failure.
+    """
+    match kind:
+        case MissKind.UNKNOWN_QUEUE | MissKind.ABSENT:
+            return 404, 'escalation_not_found'
+        case MissKind.AMBIGUOUS:
+            return 409, 'escalation_ambiguous'
+        case MissKind.UNREACHED | MissKind.CORPUS_UNREAD:
+            return 503, 'escalation_queue_unread'
+        case _:
+            assert_never(kind)
+
+
 # ---------------------------------------------------------------------------
 # Escalation analytics, memoised per corpus generation
 # ---------------------------------------------------------------------------
 
 _AnalyticsKey = tuple[tuple[QueueRef, ...], datetime | None]
 
-_analytics_memo: TTLCache[dict, _AnalyticsKey] = TTLCache(
-    ttl_seconds=lambda: escalation_corpus.CORPUS_TTL_SECONDS
-)
-
-
 def _analytics_memo_clear() -> None:
     """Clear the analytics memo (test/admin hook)."""
-    _analytics_memo.clear()
+    caches().analytics.clear()
 
 
 async def _derive_analytics(
@@ -153,7 +203,8 @@ async def api_escalation_analytics(request: Request) -> JSONResponse:
     async def _refresh() -> dict:
         return await _derive_analytics(http_client, config, corpus)
 
-    payload = await _analytics_memo.get_or_refresh((queues, corpus.as_of), _refresh)
+    memo: TTLCache[dict, _AnalyticsKey] = caches().analytics
+    payload = await memo.get_or_refresh((queues, corpus.as_of), _refresh)
     return JSONResponse(
         redux_api.shape_escalation_analytics(payload, served_at=clock())
     )

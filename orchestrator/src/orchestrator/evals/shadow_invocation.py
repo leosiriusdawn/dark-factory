@@ -19,6 +19,7 @@ from pathlib import Path
 
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 from shared.git_async import run_git
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.config import (
     OrchestratorConfig,
@@ -171,7 +172,7 @@ class ScopedFinalGate:
             return await self.verify(
                 worktree, config, modules,
                 task_files=files, attempt_id=attempt_id, task_id=task_id,
-                archive_root=config.project_root / 'data' / 'verify-logs', role='task',
+                archive_root=verify_logs_dir(config.project_root), role='task',
             )
 
         for attempt in range(1, config.verify_infra_retry_max_attempts):

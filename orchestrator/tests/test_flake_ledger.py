@@ -60,6 +60,8 @@ _OCCURRENCE_COLUMNS = [
     'task_id',
     'psi_cpu_some10',
     'detail',
+    'failing_host',
+    'rerun_host',
 ]
 
 _DEBT_COLUMNS = [
@@ -486,8 +488,7 @@ class TestFailureEvidence:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         e = FailureEvidence(kind=EvidenceKind.failed, first_line='AssertionError: x')
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, e).first_line = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, e, 'first_line', 'other')
 
     def test_record_dir_defaults_to_none(self) -> None:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
@@ -1864,6 +1865,133 @@ class TestReadOccurrences:
         assert read_occurrences(tmp_path / 'absent' / 'runs.db') == []
 
 
+
+class TestOccurrenceHosts:
+    """Task 10240: every observation records WHERE the red ran and WHERE the
+    discriminator observed it (and ran any re-run), so a cross-host flake verdict is
+    visible in the ledger rather than inferred."""
+
+    # The flake_occurrence DDL as it stood BEFORE task 10240, copied literally so the
+    # migration test proves an older ledger, not today's schema minus two columns.
+    _PRE_HOST_DDL = """\
+CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per test; the evidence trail
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    observed_at     TEXT    NOT NULL,   -- ISO-8601 UTC, LEDGER-OWNED (§5.4)
+    test_id         TEXT    NOT NULL,   -- pytest node-id, or script-suite test name
+    project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
+    verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
+    call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
+    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    merge_sha       TEXT,
+    task_id         TEXT,
+    psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
+    detail          TEXT    DEFAULT '{}'
+);
+"""
+
+    def test_both_hosts_land_on_every_per_test_row(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            test_ids=('tests/test_a.py::test_one', 'tests/test_b.py::test_two'),
+            failing_host='host-a',
+            rerun_host='host-b',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha='abc', task_id='1')
+
+        rows = read_occurrences(db_path)
+        assert len(rows) == 2
+        assert [(r.failing_host, r.rerun_host) for r in rows] == [('host-a', 'host-b')] * 2
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': 'host-a', 'rerun_host': 'host-b'}] * 2
+
+    def test_an_observation_without_hosts_records_null(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression()
+        assert s.failing_host is None and s.rerun_host is None
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        (row,) = read_occurrences(db_path)
+        assert (row.failing_host, row.rerun_host) == (None, None)
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': None, 'rerun_host': None}]
+
+    def test_both_hosts_cross_the_wire(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+        from orchestrator.verify import VerifyResult
+        from orchestrator.verify_runner import result_to_dict
+
+        s = _suppression(failing_host='host-a', rerun_host='host-b')
+        vr = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='',
+            flake_suppression=s,
+        )
+        wire = json.loads(json.dumps(result_to_dict(vr)))['flake_suppression']
+        assert (wire['failing_host'], wire['rerun_host']) == ('host-a', 'host-b')
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert rt == s
+        assert (rt.failing_host, rt.rerun_host) == ('host-a', 'host-b')
+
+    def test_an_older_remotes_payload_without_hosts_rebuilds_with_none(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        wire = json.loads(json.dumps(dataclasses.asdict(_suppression())))
+        del wire['failing_host']
+        del wire['rerun_host']
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert (rt.failing_host, rt.rerun_host) == (None, None)
+        assert rt.test_ids == ('tests/test_a.py::test_one',)
+
+    def _seed_pre_host_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(self._PRE_HOST_DDL)
+            conn.execute(
+                'INSERT INTO flake_occurrence (observed_at, test_id, project_id, verdict, '
+                ' call_site, runner) '
+                "VALUES ('2026-08-01T00:00:00+00:00', 'tests/test_old.py::test_old', "
+                " 'dark_factory', 'passes_in_isolation', 'merge_gate', 'laptop')",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_both_columns_and_keeps_its_row(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_host_ledger(db_path)
+
+        (old,) = read_occurrences(db_path)
+        assert old.test_id == 'tests/test_old.py::test_old'
+        assert (old.failing_host, old.rerun_host) == (None, None)
+        assert _column_names(db_path, 'flake_occurrence') == _OCCURRENCE_COLUMNS
+
+        record_flake_occurrence(
+            db_path,
+            'dark_factory',
+            _suppression(failing_host='host-a', rerun_host='host-a'),
+            merge_sha=None,
+            task_id=None,
+        )
+        rows = read_occurrences(db_path)
+        assert [(r.test_id, r.failing_host, r.rerun_host) for r in rows] == [
+            ('tests/test_old.py::test_old', None, None),
+            ('tests/test_a.py::test_one', 'host-a', 'host-a'),
+        ]
+
+
 def _debt_row(**overrides):
     """A :class:`DebtRow` for the pure-builder tests — no DB round-trip needed."""
     from orchestrator.flake_ledger import DebtRow
@@ -1935,8 +2063,7 @@ class TestDebtContext:
     def test_is_frozen(self) -> None:
         import dataclasses
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, _lane_context()).command = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, _lane_context(), 'command', 'other')
 
     def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger

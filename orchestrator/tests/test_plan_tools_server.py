@@ -358,6 +358,7 @@ class TestCreatePlanCarriesQuarantineProvenance:
         quarantine_provenance.stamp_quarantined_from(artifacts, _quarantine_stamp('orphan-reaper'))
         before = json.dumps(artifacts.read_plan()[self.KEY])
 
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-2', task_text_fp='tfp:abc')
         artifacts.bump_revalidation_stamp('orch-sess-3')
 
@@ -521,6 +522,7 @@ class TestMarkStepDone:
 
     def test_preserves_session_id(self, artifacts):
         self._setup_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('test-1-deadbeef')
 
         _mark_step_done(artifacts, 'step-1', 'abc123')

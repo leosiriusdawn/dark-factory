@@ -8,7 +8,7 @@ builds views with ``build_prd_view`` over a small tree and those documents
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -21,7 +21,6 @@ from shared.capability_manifest import (
     sidecar_path,
 )
 
-from dashboard.data import prd_signal
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.prd_attribution import lineage_entry
 from dashboard.data.prd_signal import clear_prd_documents, read_prd_documents
@@ -35,6 +34,7 @@ from dashboard.data.prd_view import (
     TaskActivity,
     build_prd_view,
 )
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
 NOW = datetime(2026, 11, 5, 9, 0, tzinfo=UTC)
 KEY = 'plans/x-prd.md'
@@ -73,10 +73,22 @@ def _forget_documents():
     clear_prd_documents()
 
 
+DOCUMENTS_TTL = 30.0
+"""The documents read's TTL in the policy :func:`uncached` installs on fake time."""
+
+
 @pytest.fixture
-def uncached(monkeypatch):
-    """Every request reads the disk again, so only the mtime cache can answer twice."""
-    monkeypatch.setattr(prd_signal, 'PRD_DOCUMENTS_TTL_SECONDS', 0.0)
+def uncached(fake_clock) -> Callable[[], None]:
+    """The call that expires the documents read, so only the mtime cache can answer twice.
+
+    It installs a registry whose ``prd_documents`` policy runs on fake time,
+    and returns the call that advances that clock past the TTL. A test
+    calls it between two reads, so the second reads the disk again.
+    """
+    install_caches(CacheRegistry.build(
+        {'prd_documents': CachePolicy(ttl_seconds=DOCUMENTS_TTL, clock=fake_clock)},
+    ))
+    return lambda: fake_clock.advance(DOCUMENTS_TTL)
 
 
 async def documents_of(root: Path, *keys: str) -> dict[str, PrdDocument]:
@@ -213,6 +225,7 @@ async def test_an_unchanged_sidecar_is_served_the_same_parsed_document(tmp_path,
     write_sidecar(tmp_path, KEY, sidecar_yaml(KEY))
 
     first = (await documents_of(tmp_path, KEY))[KEY]
+    uncached()
     second = (await documents_of(tmp_path, KEY))[KEY]
 
     assert second.sidecar is first.sidecar
@@ -225,6 +238,7 @@ async def test_a_rewritten_sidecar_is_read_again(tmp_path, uncached):
 
     path.write_text(sidecar_yaml(KEY, labels=('gate', 'tail'), leaves='[tail]'), encoding='utf-8')
     bump_mtime(path)
+    uncached()
     second = (await documents_of(tmp_path, KEY))[KEY]
 
     assert isinstance(first.sidecar, CapabilityManifestDoc)
@@ -239,6 +253,7 @@ async def test_a_rewritten_prd_file_reads_its_new_title(tmp_path, uncached):
 
     path.write_text('# New title\n', encoding='utf-8')
     bump_mtime(path)
+    uncached()
 
     assert (await documents_of(tmp_path, KEY))[KEY].title == 'New title'
 

@@ -33,6 +33,8 @@ from _queued_work_rig import (
     running,
     store_rows,
 )
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.queue import EscalationQueue
 from shared.task_read import TaskAbsent, TaskFound
 
@@ -58,9 +60,9 @@ def _built_on(rig: Rig, task_id: str) -> list[tuple[str, EdgeKind]]:
 class TestAttemptLifecycle:
     @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
     async def test_a_dispatch_creates_a_working_attempt_and_the_release_ends_it(
-        self, tmp_path, monkeypatch, switch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, switch,
     ):
-        rig = build_rig(tmp_path, monkeypatch, switch=switch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=switch)
 
         await dispatch(rig, pending('X', 'x.py'))
 
@@ -74,8 +76,8 @@ class TestAttemptLifecycle:
         assert attempts.current('X') is None
         assert attempts.state(attempt) is AttemptState.ENDED
 
-    async def test_a_released_task_is_claimed_again_with_a_new_attempt(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_released_task_is_claimed_again_with_a_new_attempt(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         await dispatch(rig, pending('X', 'x.py'))
         first = rig.scheduler.attempts.current('X')
         rig.scheduler.release('X')
@@ -87,9 +89,9 @@ class TestAttemptLifecycle:
 
     @pytest.mark.real_dispatch_row_refresh
     async def test_a_claim_refused_at_confirmation_ends_its_attempt_and_holds_nothing(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         offer(rig.scheduler, pending('X', 'x.py'))
         store_rows(rig.scheduler, {**pending('X', 'x.py'), 'status': 'in-progress'})
         before = rig.scheduler.attempts.moment
@@ -102,9 +104,9 @@ class TestAttemptLifecycle:
 
     @pytest.mark.defect('explore:20261206T004203:4')
     async def test_a_claim_whose_acquire_raises_ends_its_attempt_and_holds_nothing(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         before = rig.scheduler.attempts.moment
         offer(rig.scheduler, pending('X', 'x.py'))
 
@@ -126,8 +128,8 @@ class TestAttemptLifecycle:
 
 
 class TestRow10TheFirstStartBuiltOnASealedHolder:
-    async def test_the_higher_priority_task_starts_and_the_next_waits_on_it(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_the_higher_priority_task_starts_and_the_next_waits_on_it(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'f.py')
         offer(
             rig.scheduler,
@@ -149,9 +151,34 @@ class TestRow10TheFirstStartBuiltOnASealedHolder:
         assert Blocker('f.py', 'N', HELD) in rig.scheduler.lock_table.blockers('L', ['f.py'])
 
 
+class TestTheAssignmentCarriesTheClaimsEdges:
+    """The harness hands T5's launch exactly what the claim decided (plans/start-on-queued-work-prd.md 5.5)."""
+
+    async def test_a_start_built_on_a_sealed_holder_carries_its_lock_edge(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'N'
+        assert assignment.built_on == rig.scheduler.lock_table.built_on_of('N')
+        [edge] = assignment.built_on
+        assert edge.kind is LOCK
+        assert edge.built_on == rig.scheduler.attempts.current('S')
+
+    async def test_an_ordinary_start_carries_no_edges(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        offer(rig.scheduler, pending('N', 'f.py'))
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.built_on == ()
+
+
 class TestRow11APinBuiltOnASealedHolder:
-    async def test_the_pin_starts_and_reserves_nothing(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, pinned=('P',))
+    async def test_the_pin_starts_and_reserves_nothing(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, pinned=('P',))
         rig.sealed('S', 'f.py')
         offer(rig.scheduler, running('S', 'f.py'), pending('P', 'f.py', priority='medium'))
 
@@ -166,8 +193,8 @@ class TestRow11APinBuiltOnASealedHolder:
 class TestRow12ASealedHolderUnderAPinReservation:
     """S is sealed on the key; pinned P declares it and w.py, which writer W holds, so P reserves both."""
 
-    def _reserved(self, tmp_path, monkeypatch, key: str) -> Rig:
-        rig = build_rig(tmp_path, monkeypatch, pinned=('P',))
+    def _reserved(self, schedulers: Schedulers, tmp_path, monkeypatch, key: str) -> Rig:
+        rig = build_rig(schedulers, tmp_path, monkeypatch, pinned=('P',))
         rig.sealed('S', key)
         rig.writer('W', 'w.py')
         return rig
@@ -182,9 +209,9 @@ class TestRow12ASealedHolderUnderAPinReservation:
         )
 
     async def test_on_a_two_holder_key_a_third_task_starts_built_on_the_sealed_holder(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._reserved(tmp_path, monkeypatch, 'two.py')
+        rig = self._reserved(schedulers, tmp_path, monkeypatch, 'two.py')
         self._offer(rig, 'two.py', pending('T', 'two.py', priority='low'))
 
         assignment = await rig.scheduler.acquire_next()
@@ -193,8 +220,8 @@ class TestRow12ASealedHolderUnderAPinReservation:
         assert _built_on(rig, 'T') == [('S', LOCK)]
         assert set(rig.scheduler.lock_table.snapshot_pin_reservations()) == {'P'}
 
-    async def test_on_a_one_holder_key_the_reservation_refuses_a_third_task(self, tmp_path, monkeypatch):
-        rig = self._reserved(tmp_path, monkeypatch, 'a.py')
+    async def test_on_a_one_holder_key_the_reservation_refuses_a_third_task(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._reserved(schedulers, tmp_path, monkeypatch, 'a.py')
         self._offer(rig, 'a.py', pending('T', 'a.py', priority='low'))
 
         assert await rig.scheduler.acquire_next() is None
@@ -203,9 +230,9 @@ class TestRow12ASealedHolderUnderAPinReservation:
         assert Blocker('a.py', 'P', PARKED) in rig.scheduler.lock_table.blockers('T', ['a.py'])
 
     async def test_once_its_other_key_frees_the_pin_starts_built_on_the_sealed_holder(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._reserved(tmp_path, monkeypatch, 'a.py')
+        rig = self._reserved(schedulers, tmp_path, monkeypatch, 'a.py')
         self._offer(rig, 'a.py')
         assert await rig.scheduler.acquire_next() is None
         assert rig.scheduler.lock_table.snapshot_pin_reservations()
@@ -219,8 +246,8 @@ class TestRow12ASealedHolderUnderAPinReservation:
 
 
 class TestRow40AKeyThatNeverRefuses:
-    async def test_the_start_is_ordinary(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_the_start_is_ordinary(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'wide.py')
 
         await dispatch(rig, pending('N', 'wide.py'), running('S', 'wide.py'))
@@ -229,9 +256,9 @@ class TestRow40AKeyThatNeverRefuses:
 
 
 class TestRow25TheRequestersEarlierAttempt:
-    async def test_a_task_reopened_beside_a_holder_built_on_it_is_refused(self, tmp_path, monkeypatch):
+    async def test_a_task_reopened_beside_a_holder_built_on_it_is_refused(self, schedulers: Schedulers, tmp_path, monkeypatch):
         """S's attempt was sealed; N was built on it and is sealed; S's attempt ended and S is pending again."""
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
         assert rig.built_on('N', 'a.py', on=('S',))
         rig.seal('N')
@@ -256,8 +283,8 @@ class TestTheRequestersOwnSealedAttempt:
         return leftover
 
     @pytest.mark.parametrize('beside_sealed_holder', [False, True], ids=['free-key', 'beside-a-sealed-holder'])
-    async def test_it_is_refused_and_keeps_its_attempt(self, tmp_path, monkeypatch, beside_sealed_holder):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_it_is_refused_and_keeps_its_attempt(self, schedulers: Schedulers, tmp_path, monkeypatch, beside_sealed_holder):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         beside = ()
         if beside_sealed_holder:
             rig.sealed('S', 'f.py')
@@ -272,8 +299,8 @@ class TestTheRequestersOwnSealedAttempt:
         assert rig.scheduler.attempts.state(leftover) is AttemptState.SEALED
         assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.OWN_ATTEMPT_SEALED
 
-    async def test_with_the_switch_off_it_starts_and_its_leftover_attempt_ends(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_with_the_switch_off_it_starts_and_its_leftover_attempt_ends(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         leftover = self._sealed_leftover(rig)
 
         await dispatch(rig, pending('N', 'f.py'))
@@ -287,8 +314,8 @@ class TestTheRequestersOwnSealedAttempt:
 
 
 class TestRow38TheSwitchOff:
-    async def test_a_sealed_holder_refuses_as_a_writer(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_a_sealed_holder_refuses_as_a_writer(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         rig.sealed('S', 'f.py')
         offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
 
@@ -336,8 +363,8 @@ def _dependent(task_id: str, *files: str, on: tuple[str, ...], **metadata: objec
 
 
 class TestRows6And7AStartBuiltOnASealedDependency:
-    async def test_row_6_the_only_unfinished_dependency_is_sealed(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_6_the_only_unfinished_dependency_is_sealed(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
 
         await dispatch(rig, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
@@ -345,8 +372,8 @@ class TestRows6And7AStartBuiltOnASealedDependency:
         assert _built_on(rig, 'D') == [('P', DEPENDENCY)]
         assert acquired_rows(rig.store, 'D')[-1]['built_on'] == [{'task_id': 'P', 'kind': 'dependency'}]
 
-    async def test_row_7_a_sealed_dependency_and_a_sealed_holder(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_7_a_sealed_dependency_and_a_sealed_holder(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         rig.sealed('S', 'f.py')
 
@@ -361,8 +388,8 @@ class TestRows6And7AStartBuiltOnASealedDependency:
 
 
 class TestRow8EveryUnfinishedDependencySealed:
-    async def test_a_working_dependency_holds_the_dependent_until_it_seals(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_working_dependency_holds_the_dependent_until_it_seals(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P1', 'p1.py')
         rig.writer('P2', 'p2.py')
         tasks = (_sealed_dependency('P1', 'p1.py'), _sealed_dependency('P2', 'p2.py'))
@@ -379,11 +406,11 @@ class TestRow8EveryUnfinishedDependencySealed:
 
 class TestRow9AScriptCheckOnASealedDependency:
     async def test_the_dependent_is_refused_and_the_script_never_runs(
-        self, tmp_path, monkeypatch, repo,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo,
     ):
         ran = tmp_path / 'script-ran'
         install_delivered_check_script(repo.root, 'scripts/cap.sh', f'#!/bin/sh\ntouch {ran}\n')
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.sealed('P', 'p.py')
         offer(
             rig.scheduler,
@@ -407,9 +434,9 @@ class TestRow43ADependencysChecksAtItsTip:
         )
 
     async def test_a_check_failing_at_the_tip_refuses_until_the_tip_moves(
-        self, tmp_path, monkeypatch, repo, evaluations,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo, evaluations,
     ):
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.sealed('P', 'p.py')
         self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
 
@@ -427,7 +454,7 @@ class TestRow43ADependencysChecksAtItsTip:
         assert rig.scheduler.queued_work_refusal('D') is None
 
     async def test_a_reloaded_check_timeout_reaches_the_next_tip_read(
-        self, tmp_path, monkeypatch, repo,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo,
     ):
         timeouts: list[float] = []
         real = tip_checks.evaluate_delivered_checks_at
@@ -437,7 +464,7 @@ class TestRow43ADependencysChecksAtItsTip:
             return await real(metadata, check_timeout_secs=check_timeout_secs, **kwargs)
 
         monkeypatch.setattr(tip_checks, 'evaluate_delivered_checks_at', recording)
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.sealed('P', 'p.py')
         self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
         started_with = rig.scheduler.config.delivered_checks.check_timeout_secs
@@ -452,9 +479,9 @@ class TestRow43ADependencysChecksAtItsTip:
         assert timeouts == [started_with, reloaded]
 
     async def test_a_check_passing_at_the_tip_starts_and_is_kept_for_that_tip(
-        self, tmp_path, monkeypatch, repo, evaluations,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo, evaluations,
     ):
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.sealed('P', 'p.py')
         self._offer(rig, grep_check(MARKER_TOKEN), 'D')
 
@@ -470,8 +497,8 @@ class TestRow43ADependencysChecksAtItsTip:
         assert _built_on(rig, 'E') == [('P', DEPENDENCY)]
         assert evaluations == [repo.tip_sha]
 
-    async def test_an_unreadable_tip_refuses_as_unread(self, tmp_path, monkeypatch, repo):
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+    async def test_an_unreadable_tip_refuses_as_unread(self, schedulers: Schedulers, tmp_path, monkeypatch, repo):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.sealed('Q', 'q.py')
         offer(
             rig.scheduler,
@@ -484,9 +511,9 @@ class TestRow43ADependencysChecksAtItsTip:
         assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.DEPENDENCY_CHECK_UNREAD
 
     async def test_with_the_delivered_check_kill_switch_off_the_tip_is_not_read(
-        self, tmp_path, monkeypatch, repo, evaluations,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo, evaluations,
     ):
-        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=repo.root)
         rig.scheduler.config.delivered_checks.enabled = False
         rig.sealed('P', 'p.py')
         self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
@@ -507,8 +534,8 @@ class TestADependentThatMayNotStartOnASealedDependency:
         ],
         ids=['milestone', 'deterministic', 'train-member'],
     )
-    async def test_it_is_refused_with_its_reason(self, tmp_path, monkeypatch, metadata, reason):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_it_is_refused_with_its_reason(self, schedulers: Schedulers, tmp_path, monkeypatch, metadata, reason):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         offer(rig.scheduler, _dependent('D', 'd.py', on=('P',), **metadata), _sealed_dependency('P', 'p.py'))
 
@@ -522,10 +549,10 @@ class TestADependentThatMayNotStartOnASealedDependency:
 class TestTheConfirmationOfAStartOnASealedDependency:
     @pytest.mark.parametrize('sealed', [True, False], ids=['sealed', 'not-sealed'])
     async def test_a_dependency_the_row_gained_refuses_the_start(
-        self, tmp_path, monkeypatch, sealed,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, sealed,
     ):
         """The re-read row also depends on Q, which the claim did not build on."""
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         snapshot = [_dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py')]
         if sealed:
@@ -545,8 +572,8 @@ class TestTheConfirmationOfAStartOnASealedDependency:
         assert rig.scheduler.attempts.current('D') is None
         assert not rig.scheduler.lock_table.is_held('D')
 
-    async def test_a_dependency_done_by_the_re_read_still_dispatches(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_dependency_done_by_the_re_read_still_dispatches(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         offer(rig.scheduler, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
         store_rows(rig.scheduler, _dependent('D', 'd.py', on=('P',)), statuses={'P': 'done'})
@@ -556,10 +583,10 @@ class TestTheConfirmationOfAStartOnASealedDependency:
         assert assignment is not None and assignment.task_id == 'D'
 
     async def test_a_switch_reloaded_off_mid_scan_refuses_the_dependent_without_raising(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
         """The reload lands while W's claim is confirmed; W has gone, and D is claimed next."""
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         dependent = {**_dependent('D', 'd.py', on=('P',)), 'priority': 'low'}
         offer(rig.scheduler, pending('W', 'w.py', priority='high'), dependent, _sealed_dependency('P', 'p.py'))
@@ -582,9 +609,9 @@ class TestTheConfirmationOfAStartOnASealedDependency:
 
 class TestTodaysDependencyAnswersKept:
     async def test_with_the_switch_off_a_dependent_waits_on_its_sealed_dependency(
-        self, tmp_path, monkeypatch, repo, evaluations,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, repo, evaluations,
     ):
-        rig = build_rig(tmp_path, monkeypatch, switch=False, project_root=repo.root)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False, project_root=repo.root)
         rig.sealed('P', 'p.py')
         offer(
             rig.scheduler,
@@ -599,9 +626,9 @@ class TestTodaysDependencyAnswersKept:
         assert evaluations == []
 
     async def test_park_gc_expires_the_park_of_a_dependent_of_a_sealed_dependency(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         rig.scheduler.lock_table.install_parks('D', ['d.py'], 'high')
         offer(rig.scheduler, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
@@ -637,9 +664,9 @@ async def _widen(rig: Rig, files: list[str], *onto: str) -> BlastRadiusResult:
 class TestRow33AWideningOntoAKeySealedAttemptsHold:
     """N runs on a.py and its refined plan also needs *onto*; what refuses *onto* decides whether the requeue counts."""
 
-    async def test_a_key_only_sealed_attempts_hold_requeues_without_a_count(self, tmp_path, monkeypatch):
+    async def test_a_key_only_sealed_attempts_hold_requeues_without_a_count(self, schedulers: Schedulers, tmp_path, monkeypatch):
         clock = _Clock()
-        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, time_source=clock)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
         attempt = rig.scheduler.attempts.current('N')
@@ -659,8 +686,8 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
 
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
-    async def test_a_full_key_writers_hold_counts(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_full_key_writers_hold_counts(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.writer('W', 'two.py')
         rig.writer('V', 'two.py')
         await dispatch(rig, pending('N', 'a.py'))
@@ -670,8 +697,8 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         assert not result.applied
         assert result.counts_against_requeue_cap is True
 
-    async def test_a_writer_among_the_refusers_counts(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_writer_among_the_refusers_counts(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'g.py')
         rig.writer('W', 'w.py')
         await dispatch(rig, pending('N', 'a.py'))
@@ -682,10 +709,10 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         assert result.counts_against_requeue_cap is True
 
     async def test_a_writer_that_leaves_room_beside_a_sealed_holder_does_not_count(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
         """On a two-holder key only the sealed holder refuses: built on it, N would fit beside the writer."""
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.writer('W', 'two.py')
         rig.sealed('S', 'two.py')
         await dispatch(rig, pending('N', 'a.py'))
@@ -694,8 +721,8 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
 
         assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
 
-    async def test_with_the_switch_off_a_sealed_holders_key_counts(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_with_the_switch_off_a_sealed_holders_key_counts(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'))
 
@@ -709,9 +736,9 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
             BlastRadiusResult(applied=True, counts_against_requeue_cap=False)
 
     async def test_a_live_slot_widen_takes_the_free_keys_and_names_the_sealed_one(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'))
         status_writes = AsyncMock()
@@ -743,17 +770,17 @@ def _counted_requeue(rig: Rig, task_id: str) -> None:
 class TestRow15TheStormEscape:
     """N's requeues that do not count, three in a row, offer it only ordinary starts until it next starts."""
 
-    def _rig(self, tmp_path, monkeypatch) -> Rig:
-        rig = build_rig(tmp_path, monkeypatch)
+    def _rig(self, schedulers: Schedulers, tmp_path, monkeypatch) -> Rig:
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.scheduler.config.early_start.requeue_streak_alert = 3
         rig.scheduler.escalation_queue = EscalationQueue(tmp_path / 'escalations')
         rig.sealed('S', 'f.py')
         return rig
 
     async def test_an_escaped_task_waits_for_an_ordinary_start_with_one_escalation(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         for _ in range(3):
             rig.scheduler.note_uncounted_requeue('N')
         offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
@@ -779,8 +806,8 @@ class TestRow15TheStormEscape:
         rig.scheduler.note_uncounted_requeue('N')
         assert _storm_escalations(rig) == []
 
-    async def test_a_counted_requeue_breaks_the_row(self, tmp_path, monkeypatch):
-        rig = self._rig(tmp_path, monkeypatch)
+    async def test_a_counted_requeue_breaks_the_row(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.note_uncounted_requeue('N')
         _counted_requeue(rig, 'N')
@@ -791,8 +818,8 @@ class TestRow15TheStormEscape:
         assert _built_on(rig, 'N') == [('S', LOCK)]
         assert _storm_escalations(rig) == []
 
-    async def test_a_requeue_that_does_not_count_keeps_the_row(self, tmp_path, monkeypatch):
-        rig = self._rig(tmp_path, monkeypatch)
+    async def test_a_requeue_that_does_not_count_keeps_the_row(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.record_requeue(
@@ -803,8 +830,8 @@ class TestRow15TheStormEscape:
 
         assert len(_storm_escalations(rig)) == 1
 
-    async def test_clearing_the_requeue_count_drops_the_row(self, tmp_path, monkeypatch):
-        rig = self._rig(tmp_path, monkeypatch)
+    async def test_clearing_the_requeue_count_drops_the_row(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.clear_requeue_count('N')
@@ -816,9 +843,9 @@ class TestRow15TheStormEscape:
         assert _storm_escalations(rig) == []
 
     async def test_an_escaped_dependent_of_a_sealed_dependency_is_not_a_candidate(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         for _ in range(3):
             rig.scheduler.note_uncounted_requeue('D')
@@ -836,8 +863,8 @@ STORM_ESCAPE_DEFECT = 'explore:20261206T004203:3'
 class TestEveryEndOfAStormEscapeResolvesItsEscalation:
     """An open storm escalation exists exactly while its task is escaped, whichever way the escape ends."""
 
-    def _rig(self, tmp_path, monkeypatch) -> Rig:
-        rig = build_rig(tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
+    def _rig(self, schedulers: Schedulers, tmp_path, monkeypatch) -> Rig:
+        rig = build_rig(schedulers, tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
         rig.scheduler.config.early_start.requeue_streak_alert = 3
         rig.sealed('S', 'f.py')
         return rig
@@ -849,13 +876,13 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
 
     @pytest.mark.defect(STORM_ESCAPE_DEFECT)
     async def test_a_fresh_scheduler_closes_the_storm_escalation_a_restart_orphaned(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
         left = EscalationQueue(tmp_path / 'escalations')
         file_sentinel_l1(left, storm_escape_l1('N', 3))
         file_sentinel_l1(left, SentinelL1('__other__', 'infra_issue', 'another condition', 'Held.', 'none'))
 
-        rig = build_rig(tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
+        rig = build_rig(schedulers, tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
 
         assert _storm_escalations(rig) == []
         queue = rig.scheduler.escalation_queue
@@ -864,9 +891,9 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
 
     @pytest.mark.defect(STORM_ESCAPE_DEFECT)
     async def test_clearing_an_escaped_tasks_requeue_count_resolves_its_escalation(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         self._escape(rig)
 
         rig.scheduler.clear_requeue_count('N')
@@ -878,9 +905,9 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
     @pytest.mark.defect(STORM_ESCAPE_DEFECT)
     @pytest.mark.parametrize('status', ['done', 'cancelled'])
     async def test_an_escaped_task_the_store_reports_finished_has_its_escalation_resolved(
-        self, tmp_path, monkeypatch, status,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, status,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         self._escape(rig)
         store_rows(rig.scheduler, statuses={'N': status})
         offer(rig.scheduler, running('S', 'f.py'))
@@ -892,9 +919,9 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
     async def test_an_escaped_task_absent_but_not_finished_keeps_its_escalation(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         self._escape(rig)
         store_rows(rig.scheduler, statuses={'N': 'infra-hold'})
         offer(rig.scheduler, running('S', 'f.py'))
@@ -905,11 +932,10 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
 
 
 class TestAStartRefusedByItsPlanIsNotLockContention:
-    """An escaped N beside sealed S is refused STORM_ESCAPE by its plan; one passed-over tick would park it."""
+    """An escaped N beside sealed S is refused STORM_ESCAPE by its plan, which is not a top-skip."""
 
-    def _rig(self, tmp_path, monkeypatch, **kwargs) -> Rig:
-        rig = build_rig(tmp_path, monkeypatch, **kwargs)
-        rig.scheduler.config.fairness.skip_threshold = 1
+    def _rig(self, schedulers: Schedulers, tmp_path, monkeypatch, **kwargs) -> Rig:
+        rig = build_rig(schedulers, tmp_path, monkeypatch, **kwargs)
         rig.scheduler.config.early_start.requeue_streak_alert = 3
         return rig
 
@@ -931,16 +957,13 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
             event for event in rig.store.fetch_events_by_type(EventType.task_skipped)
             if event['task_id'] == 'N'
         ]
-        parked = Blocker('f.py', 'N', PARKED) in rig.scheduler.lock_table.blockers('L', ['f.py'])
-        contended = refused_by == 'locks'
-        assert bool(skipped) is contended
-        assert parked is contended
+        assert bool(skipped) is (refused_by == 'locks')
 
     @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
-    async def test_the_scored_scan_neither_skips_nor_parks_a_plan_refusal(
-        self, tmp_path, monkeypatch, refused_by,
+    async def test_the_scored_scan_never_skips_a_plan_refusal(
+        self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         offer(rig.scheduler, self._holder_refusing_n(rig, refused_by), pending('N', 'f.py'))
 
         assert await rig.scheduler.acquire_next() is None
@@ -948,10 +971,10 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         self._assert_n_bumped_only_if_contended(rig, refused_by)
 
     @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
-    async def test_a_lower_ranked_winner_neither_skips_nor_parks_a_plan_refused_top(
-        self, tmp_path, monkeypatch, refused_by,
+    async def test_a_lower_ranked_winner_never_skips_a_plan_refused_top(
+        self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by,
     ):
-        rig = self._rig(tmp_path, monkeypatch)
+        rig = self._rig(schedulers, tmp_path, monkeypatch)
         offer(
             rig.scheduler,
             self._holder_refusing_n(rig, refused_by),
@@ -964,8 +987,40 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         assert assignment is not None and assignment.task_id == 'M'
         self._assert_n_bumped_only_if_contended(rig, refused_by)
 
-    async def test_a_pin_refused_by_its_plan_neither_reserves_nor_reports_blocked(self, tmp_path, monkeypatch):
-        rig = self._rig(tmp_path, monkeypatch, pinned=('P',))
+    @pytest.mark.defect('review:9939:b644cbd35628')
+    @pytest.mark.parametrize('winner', [False, True], ids=['no-winner', 'lower-ranked-winner'])
+    @pytest.mark.parametrize('pin', ['own', 'inherited'])
+    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
+    async def test_a_pinned_tier_top_its_plan_refuses_is_never_skipped_by_a_later_phase(
+        self, schedulers: Schedulers, tmp_path, monkeypatch, refused_by, pin, winner,
+    ):
+        """N, the pinned-tier score-top, is refused in the pin phase; the scored phase that ends the tick must not skip it for a plan refusal.
+
+        A lock-refused N passed over still accrues its skip: a pin changes
+        nobody's fairness (plans/priority-at-later-gates-prd.md D6, task 9939).
+        """
+        tasks = [pending('N', 'f.py', priority='high')]
+        if pin == 'own':
+            rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('N',))
+        else:
+            rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('B',))
+            dependent = pending('B', 'b.py', priority='high')
+            dependent['dependencies'] = ['N']
+            tasks.append(dependent)
+        if winner:
+            tasks.append(pending('M', 'm.py', priority='low'))
+        offer(rig.scheduler, self._holder_refusing_n(rig, refused_by), *tasks)
+
+        assignment = await rig.scheduler.acquire_next()
+
+        if winner:
+            assert assignment is not None and assignment.task_id == 'M'
+        else:
+            assert assignment is None
+        self._assert_n_bumped_only_if_contended(rig, refused_by)
+
+    async def test_a_pin_refused_by_its_plan_neither_reserves_nor_reports_blocked(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('P',))
         rig.sealed('S', 'f.py')
         self._escape(rig, 'P')
         offer(rig.scheduler, running('S', 'f.py'), pending('P', 'f.py', priority='medium'))
@@ -977,8 +1032,8 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         assert not rig.store.fetch_events_by_type(EventType.pin_blocked)
 
     @pytest.mark.defect('review:12881:b52aa0334970')
-    async def test_a_pin_its_plan_refuses_keeps_its_reservation_and_its_head(self, tmp_path, monkeypatch):
-        rig = self._rig(tmp_path, monkeypatch, pinned=('P1', 'P2'))
+    async def test_a_pin_its_plan_refuses_keeps_its_reservation_and_its_head(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._rig(schedulers, tmp_path, monkeypatch, pinned=('P1', 'P2'))
         rig.scheduler.config.pin_reservation_max_active = 1
         rig.writer('W', 'f.py')
         rig.writer('V', 'g.py')
@@ -1012,9 +1067,9 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
 class TestRow15TheStormEscapeOverRealCycles:
     """Each uncounted requeue follows a start, so the starts between them must not break the row."""
 
-    async def test_three_widenings_onto_sealed_keys_escape_the_task(self, tmp_path, monkeypatch):
+    async def test_three_widenings_onto_sealed_keys_escape_the_task(self, schedulers: Schedulers, tmp_path, monkeypatch):
         clock = _Clock()
-        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, time_source=clock)
         rig.scheduler.config.early_start.requeue_streak_alert = 3
         rig.scheduler.escalation_queue = EscalationQueue(tmp_path / 'escalations')
         sealed_keys = {'S1': 'g.py', 'S2': 'h.py', 'S3': 'i.py'}
@@ -1061,8 +1116,8 @@ class TestRememberedStartRefusals:
             'N', attempts, _BaseRefusal.BASE_CONFLICT, retry_after_secs=retry_after_secs,
         )
 
-    async def test_a_refused_start_waits_until_the_attempt_is_resubmitted(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_refused_start_waits_until_the_attempt_is_resubmitted(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'f.py')
         self._remember(rig, 'S')
         offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
@@ -1078,9 +1133,9 @@ class TestRememberedStartRefusals:
 
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
-    async def test_a_transient_refusal_lapses_on_the_clock(self, tmp_path, monkeypatch):
+    async def test_a_transient_refusal_lapses_on_the_clock(self, schedulers: Schedulers, tmp_path, monkeypatch):
         clock = _Clock()
-        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig = build_rig(schedulers, tmp_path, monkeypatch, time_source=clock)
         rig.sealed('S', 'f.py')
         self._remember(rig, 'S', retry_after_secs=60)
         offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
@@ -1092,8 +1147,8 @@ class TestRememberedStartRefusals:
 
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
-    async def test_a_different_set_of_attempts_is_a_different_start(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_different_set_of_attempts_is_a_different_start(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'f.py')
         rig.sealed('S2', 'g.py')
         self._remember(rig, 'S')
@@ -1102,8 +1157,8 @@ class TestRememberedStartRefusals:
 
         assert _built_on(rig, 'N') == [('S', LOCK), ('S2', LOCK)]
 
-    async def test_a_start_forgets_the_tasks_refusals(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_start_forgets_the_tasks_refusals(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'f.py')
         self._remember(rig, 'S')
         await dispatch(rig, pending('N', 'x.py'), running('S', 'f.py'))

@@ -1099,51 +1099,40 @@ fi
 # ---------------------------------------------------------------------------
 info "Creating Claude Code skill symlinks"
 
-COMMANDS_DIR="$HOME/.claude/commands"
-mkdir -p "$COMMANDS_DIR"
-
-declare -A SKILLS=(
-  ["orchestrate.md"]="$REPO_ROOT/skills/orchestrate/SKILL.md"
-  ["orchestrate-references"]="$REPO_ROOT/skills/orchestrate/references"
-  ["reflect.md"]="$REPO_ROOT/skills/reflect/SKILL.md"
-  ["unblock.md"]="$REPO_ROOT/skills/unblock/SKILL.md"
-  ["unblock-low-risk.md"]="$REPO_ROOT/skills/unblock-low-risk/SKILL.md"
-  ["review.md"]="$REPO_ROOT/skills/review/SKILL.md"
-  ["review-references"]="$REPO_ROOT/skills/review/references"
-  ["review-briefing.md"]="$REPO_ROOT/skills/review-briefing/SKILL.md"
-  ["review-briefing-references"]="$REPO_ROOT/skills/review-briefing/references"
-  ["escalation-watcher.md"]="$REPO_ROOT/skills/escalation-watcher/SKILL.md"
-  ["recon-escalation-watcher.md"]="$REPO_ROOT/skills/recon-escalation-watcher/SKILL.md"
-  ["merge-queue.md"]="$REPO_ROOT/skills/merge-queue/SKILL.md"
-  ["merge-queue-references"]="$REPO_ROOT/skills/merge-queue/references"
-  ["spawn.md"]="$REPO_ROOT/skills/spawn/SKILL.md"
-  ["study.md"]="$REPO_ROOT/skills/study/SKILL.md"
-  ["do.md"]="$REPO_ROOT/skills/do/SKILL.md"
-  ["census.md"]="$REPO_ROOT/skills/census/SKILL.md"
-  ["warm.md"]="$REPO_ROOT/skills/warm/SKILL.md"
-)
+# Every operator skill is wired as a whole-directory symlink under
+# ~/.claude/skills/<name> so its references/ and scripts/ travel with it and
+# other tools pick them all up from one source: Codex via an ~/.agents/skills
+# symlink, Antigravity via the ~/.gemini/config/skills.json manifest below.
+#
 # Deliberately NOT wired: escalation-watcher-auto and unblock-auto are
 # sub-agent-only skills loaded programmatically by the orchestrator/watcher —
 # they are never invoked as slash commands by an operator.
-
-for name in "${!SKILLS[@]}"; do
-  target="${SKILLS[$name]}"
-  link="$COMMANDS_DIR/$name"
-  if [ -e "$target" ] || [ -d "$target" ]; then
-    ln -sfn "$target" "$link"
-    ok "$name -> $(basename "$target")"
-  else
-    warn "Skipping $name — target does not exist: $target"
-  fi
-done
-
-# Directory-form skills (the newer Claude Code Skill mechanism): the skills
-# this loop names are wired as whole-directory symlinks under ~/.claude/skills/<name> so their
-# references/ and scripts/ travel with them (convention documented in
-# skills/prd/references/project-overlay.md).
 SKILLS_DIR="$HOME/.claude/skills"
 mkdir -p "$SKILLS_DIR"
-for name in factory-init prd hotspot-survey review-all cancel-with-children; do
+_operator_skills=(
+  cancel-with-children
+  census
+  curate-fused-memories
+  do
+  escalation-watcher
+  factory-init
+  hotspot-survey
+  merge-queue
+  orchestrate
+  prd
+  recon-escalation-watcher
+  reflect
+  review
+  review-all
+  review-briefing
+  spawn
+  study
+  team
+  unblock
+  unblock-low-risk
+  warm
+)
+for name in "${_operator_skills[@]}"; do
   target="$REPO_ROOT/skills/$name"
   link="$SKILLS_DIR/$name"
   if [ -d "$target" ]; then
@@ -1153,6 +1142,44 @@ for name in factory-init prd hotspot-survey review-all cancel-with-children; do
     warn "Skipping skills/$name — target does not exist: $target"
   fi
 done
+
+# Retire legacy ~/.claude/commands/ symlinks that pointed into dark-factory's
+# skills/ tree so Claude Code does not surface duplicate slash commands.
+# Non-symlink files and symlinks pointing elsewhere are left untouched.
+COMMANDS_DIR="$HOME/.claude/commands"
+if [ -d "$COMMANDS_DIR" ]; then
+  for name in "${_operator_skills[@]}"; do
+    for legacy in "$COMMANDS_DIR/$name.md" "$COMMANDS_DIR/$name-references"; do
+      if [ -L "$legacy" ]; then
+        legacy_target="$(readlink "$legacy")"
+        if [[ "$legacy_target" == "$REPO_ROOT/skills/"* || "$legacy_target" == */skills/"$name"/* || "$legacy_target" == */skills/"$name" ]]; then
+          rm "$legacy"
+          ok "Removed legacy commands/$(basename "$legacy")"
+        fi
+      fi
+    done
+  done
+fi
+
+# Antigravity refuses read_file on anything inside its own config dir, and
+# follows symlinks to decide, so a ~/.gemini/config/skills link lists every
+# skill but leaves each one unreadable. Declare ~/.claude/skills in a
+# skills.json manifest instead, and retire such a link. An existing
+# skills.json is the operator's own and is left alone.
+GEMINI_CONFIG_DIR="$HOME/.gemini/config"
+legacy_gemini_skills="$GEMINI_CONFIG_DIR/skills"
+if [ -L "$legacy_gemini_skills" ] && [ "$(readlink -f "$legacy_gemini_skills")" = "$(readlink -f "$SKILLS_DIR")" ]; then
+  rm "$legacy_gemini_skills"
+  ok "Removed legacy ~/.gemini/config/skills symlink"
+fi
+gemini_skills_manifest="$GEMINI_CONFIG_DIR/skills.json"
+if [ -e "$gemini_skills_manifest" ]; then
+  ok "Keeping existing ~/.gemini/config/skills.json"
+else
+  mkdir -p "$GEMINI_CONFIG_DIR"
+  printf '{\n  "entries": [\n    { "path": "~/.claude/skills" }\n  ]\n}\n' > "$gemini_skills_manifest"
+  ok "Antigravity skills.json -> ~/.claude/skills"
+fi
 
 # ---------------------------------------------------------------------------
 # 9. Git hooks

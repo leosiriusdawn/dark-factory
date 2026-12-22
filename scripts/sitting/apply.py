@@ -52,11 +52,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
-# Bind scripts/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-# Bare sys.path calls, the one statement ruff's E402 lets an import follow.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'orchestrator' / 'src'))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from escalation.authority import (
     COORDINATOR_IDENTITY,
@@ -65,8 +62,9 @@ from escalation.authority import (
     audit_escape_target,
     coordinator_denied,
 )
-from escalation.models import Escalation
-from orchestrator.decision_registry import (
+from escalation.models import IDENTITY_HEADER, Escalation
+from shared.mcp_session import McpCallError, SyncMcpSession
+from shared.session.decisions import (
     AuditVerdict,
     DecisionAuditRefused,
     DecisionRecord,
@@ -75,8 +73,7 @@ from orchestrator.decision_registry import (
     normalize_escalations_dir,
     record_audit_outcome,
 )
-from orchestrator.fleet_files import fleet_root
-from shared.mcp_session import McpCallError, SyncMcpSession
+from shared.session.fleet_files import fleet_root
 from sitting import audits, brief, payloads, ports
 from sitting import ledger as ledgers
 from sitting.inventory import AUDIT_KIND, ESCALATION_KIND, index_queue, key_str, parse_key
@@ -109,7 +106,6 @@ from escalation import policy_state
 
 EXIT_OK, EXIT_STEP_FAILED, EXIT_CONFIG, EXIT_ASK_BACK, EXIT_REFUSED = 0, 1, 2, 3, 4
 
-IDENTITY_HEADER = 'X-Escalation-Identity'
 CLIENT_NAME = 'sitting-apply'
 MEMORY_AGENT_ID = 'sitting-apply'
 REGISTRY_TIMEOUT_SECS = 120

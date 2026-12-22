@@ -56,7 +56,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "rider_offered"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "offers-skipped-event"
         binding: "capability→producer — EventType rider_offers_skipped (sketch row 21)"
@@ -64,7 +64,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "rider_offers_skipped"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "rider-ledger-model"
         binding: "capability→producer — new shared/src/shared/rider_ledger.py (RiderLedger, DeferredPromotion)"
@@ -186,7 +186,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "rider_pass_failed"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "carried-event"
         binding: "capability→producer — EventType rider_carried"
@@ -194,7 +194,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "rider_carried"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "carry-writes-merge-items"
         binding: "capability→producer — offer arm of apply_rider_verdicts merges items (merge_items, producer 8414 upstream)"

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _escalation_events import deliver
 from _harness_mock_rig import make_harness_with_mocks, query_events
 from escalation.models import Escalation, ParkStopTripFacts
 from escalation.queue import EscalationQueue
@@ -214,7 +215,7 @@ class TestSentinelIsolation:
         await rig.block(THRESHOLD)
         assert len(rig.pending_on(PARK_STOP_SENTINEL)) == 1
 
-        await rig.harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        await rig.harness.pause_scheduler('cost_ceiling_orch_exceeded: t', PauseClass.COST_CEILING)
 
         [pause_l1] = rig.pending_on(SCHEDULER_SENTINEL)
         assert pause_l1.category == 'scheduler_paused'
@@ -224,7 +225,7 @@ class TestSentinelIsolation:
         self, rig: _Rig, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         harness = rig.harness
-        await harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: t', PauseClass.COST_CEILING)
         await rig.block(THRESHOLD)
         [record] = rig.pending_on(PARK_STOP_SENTINEL)
         # A resolved non-__scheduler__ sentinel takes the generic orphan-unblock
@@ -237,22 +238,22 @@ class TestSentinelIsolation:
 
         resolved = rig.queue.resolve(record.id, 'triaged the blocked burst')
         assert resolved is not None
-        harness._on_escalation_resolved(resolved)
+        deliver(harness, resolved)
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
 
 class TestATripWhilePausedForAnotherClass:
     @pytest.mark.asyncio
     async def test_it_still_escalates_and_leaves_the_held_pause_alone(self, rig: _Rig) -> None:
-        await rig.harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        await rig.harness.pause_scheduler('cost_ceiling_orch_exceeded: t', PauseClass.COST_CEILING)
 
         await rig.block(THRESHOLD)
 
         assert len(rig.pending_on(PARK_STOP_SENTINEL)) == 1
-        assert rig.harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert rig.harness.scheduler.pause_class is PauseClass.COST_CEILING
         rig.run_store.save_scheduler_pause.assert_called_once()
 
 

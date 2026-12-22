@@ -15,14 +15,18 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
+from _agent_cli_guard import BACKEND_BINARIES
+from _agy_signin_fixture import provision_agy_signin
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
-from shared.cli_invoke import SubprocessResult, TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
+from shared.sandbox import landlock
 from shared.testing_cli_runner import (
     CANNED_CLAUDE_OUTPUT,
     CANNED_CLAUDE_SESSION,
@@ -30,10 +34,19 @@ from shared.testing_cli_runner import (
     canned_claude_result,
     pin_claude_binary,
 )
+from shared.testing_sandbox import fake_sandbox_probes
 
+from orchestrator.agents import sandbox_dispatch
+from orchestrator.agents.agy_backend import (
+    USAGE_READ_TIMEOUT_SECS,
+    agy_argv,
+    agy_stdin,
+    agy_usage_argv,
+)
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS
+from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS as MIMO_READ_TIMEOUT_SECS
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
+from orchestrator.build_canon import session_bind_prefix
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -43,7 +56,8 @@ PLAIN_STDOUT = 'plain-text-output'
 MIMO_SESSION_LIST = json.dumps([{'id': 'ses-1'}])
 TIMEOUT_SECS = 30.0
 NON_CLAUDE_BACKENDS = ('codex', 'gemini', 'pi', 'zcode', 'mimo')
-SINGLE_SPAWN_BACKENDS = ('codex', 'gemini', 'pi', 'zcode')
+SINGLE_SPAWN_BACKENDS = ('codex', 'pi', 'zcode')
+AGY_SHUTDOWN_GRACE = 60
 ENV_OVERRIDE_BACKENDS = ('pi', 'zcode', 'mimo')
 CPU_NICE = 5
 MAX_NICE = 19
@@ -96,7 +110,7 @@ def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     for name in NON_CLAUDE_BACKENDS:
-        executable = bin_dir / name
+        executable = bin_dir / _binary(name)
         executable.write_text(_FAKE_CLI.format(interpreter=sys.executable))
         executable.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
@@ -107,6 +121,11 @@ def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     for name in OPERATOR_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
+
+
+def _binary(backend: str) -> str:
+    return BACKEND_BINARIES[backend]
 
 
 @pytest.fixture
@@ -170,7 +189,7 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
         for spawn in spy.spawns:
             assert spawn.kw['backend'] == backend
             assert spawn.kw['transcript'] is None
-            assert spawn.cmd[0] == backend
+            assert spawn.cmd[0] == _binary(backend)
             assert spawn.result == SubprocessResult(
                 stdout=stdout, stderr=FAKE_STDERR, returncode=rc,
                 duration_ms=spawn.result.duration_ms,
@@ -192,6 +211,21 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
         ]
 
     @pytest.mark.timeout(60)
+    async def test_agy_reads_its_quota_after_a_failed_run(
+        self, worktree: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _fake_answers(monkeypatch, stdout=PLAIN_STDOUT, rc=3)
+        spy = _SpyRunner()
+
+        await _invoke('gemini', worktree, spy)
+
+        assert [(s.cmd, s.kw['stdin_data'], s.kw['timeout_seconds']) for s in spy.spawns] == [
+            (agy_argv('model-x', None, TIMEOUT_SECS), agy_stdin('do step-1').encode(),
+             TIMEOUT_SECS + AGY_SHUTDOWN_GRACE),
+            (agy_usage_argv(), b'', USAGE_READ_TIMEOUT_SECS),
+        ]
+
+    @pytest.mark.timeout(60)
     async def test_mimo_runs_then_reads_its_session_store(
         self, worktree: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -202,8 +236,8 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
 
         assert [(s.cmd[1], s.kw['stdin_data'], s.kw['timeout_seconds']) for s in spy.spawns] == [
             ('run', b'do step-1', TIMEOUT_SECS),
-            ('session', b'', SESSION_READ_TIMEOUT_SECS),
-            ('export', b'', SESSION_READ_TIMEOUT_SECS),
+            ('session', b'', MIMO_READ_TIMEOUT_SECS),
+            ('export', b'', MIMO_READ_TIMEOUT_SECS),
         ]
 
 
@@ -273,7 +307,15 @@ async def test_the_agent_result_is_the_parsers_reading_of_the_runner_result(
 
 
 SANDBOX_PREFIX = ['SANDBOX', '--']
-CLAUDE_TRANSCRIPT = dict(startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0)
+class _ClaudeTranscriptBounds(TypedDict):
+    startup_grace_secs: float
+    working_idle_secs: float
+    absolute_cap_secs: float
+
+
+CLAUDE_TRANSCRIPT = _ClaudeTranscriptBounds(
+    startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0,
+)
 
 
 @pytest.fixture
@@ -284,17 +326,20 @@ def pinned_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 
 @pytest.fixture
 def sandboxed():
+    canon_roots: list[str] = []
+
     def wrap_command(
         cmd: list[str], cwd: Path, sandbox_modules: list[str],
-        writable_extras: list[str] | None = None,
+        writable_extras: list[str] | None = None, *, canon_root: str = '',
     ) -> list[str]:
+        canon_roots.append(canon_root)
         return [*SANDBOX_PREFIX, *cmd]
 
     with (
         patch('orchestrator.agents.sandbox_dispatch.resolve_active_backend', return_value='bwrap'),
         patch('orchestrator.agents.sandbox_dispatch.wrap_command', side_effect=wrap_command),
     ):
-        yield
+        yield canon_roots
 
 
 async def _invoke_claude(worktree: Path, runner: Any, **overrides: Any):
@@ -368,3 +413,77 @@ class TestClaudeSpawnsThroughTheRunner:
         assert agent.cost_usd == pytest.approx(2.0)
         assert agent.cost_basis is ProcessCostBasis.SESSION_DELTA
         assert agent.reported_total_cost_usd == pytest.approx(3.0)
+
+
+CANON = '/opt/reify-canon/ws'
+
+
+@pytest.fixture
+def landlock_resolves(monkeypatch: pytest.MonkeyPatch):
+    """The real sandbox wrap, with the probes faked so landlock resolves."""
+    fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+    saved = sandbox_dispatch.get_backend()
+    sandbox_dispatch.set_backend('landlock')
+    yield
+    sandbox_dispatch.set_backend(saved)
+
+
+class TestCanonSessionBind:
+    """Task 10785 (PRD C8): a sandboxed agent session is started with the lane bound at CANON."""
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_a_sandboxed_claude_session_binds_the_lane_before_the_landlock_helper(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str,
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(
+            worktree, rec, sandbox_modules=['shared'], config_dir=tmp_path, canon_root=CANON,
+        )
+
+        [spawn] = rec.calls
+        bind = session_bind_prefix(CANON, worktree)
+        assert spawn.wrapped_cmd() == [
+            *bind, *landlock.build_landlock_command(spawn.cmd, worktree, ['shared'], writable_extras=[]),
+        ]
+        assert spawn.cmd[0] == pinned_claude
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_an_unsandboxed_claude_session_gets_no_bind(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str,
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(worktree, rec, sandbox_modules=None, config_dir=tmp_path, canon_root=CANON)
+
+        [spawn] = rec.calls
+        assert spawn.kw['wrap_argv'] is None
+        assert not any('bwrap' in token for token in spawn.cmd)
+
+    @pytest.mark.usefixtures('landlock_resolves')
+    async def test_a_sandboxed_codex_session_spawns_behind_the_bind(self, worktree: Path) -> None:
+        spawned: list[list[str]] = []
+
+        async def canned(cmd: list[str], cwd: Path, env: dict[str, str], **kw: Any) -> SubprocessResult:
+            spawned.append(list(cmd))
+            return SubprocessResult(stdout=_CODEX_TURN, stderr='', returncode=0, duration_ms=100)
+
+        await _invoke('codex', worktree, canned, sandbox_modules=['shared'], canon_root=CANON)
+
+        [cmd] = spawned
+        bind = session_bind_prefix(CANON, worktree)
+        assert cmd[:len(bind)] == bind
+        assert cmd[len(bind)] != '/usr/bin/bwrap'
+
+    async def test_invoke_agent_forwards_canon_root_to_the_sandbox_wrap(
+        self, worktree: Path, tmp_path: Path, pinned_claude: str, sandboxed: list[str],
+    ) -> None:
+        rec = RecordingRunner(canned_claude_result())
+
+        await _invoke_claude(
+            worktree, rec, sandbox_modules=['shared'], config_dir=tmp_path, canon_root=CANON,
+        )
+
+        [spawn] = rec.calls
+        spawn.wrapped_cmd()
+        assert sandboxed == [CANON]

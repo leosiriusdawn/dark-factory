@@ -20,7 +20,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from escalation.models import cascade_parent_id, closed_at_filing
+from escalation.models import closed_at_filing
 
 if TYPE_CHECKING:
     from escalation.models import Escalation
@@ -98,7 +98,7 @@ def select_rulings(
     cascade member is dropped when the L2 that resolved it is selected too.
     """
     chosen = [
-        Ruling(
+        (record.cascade_parent_id, Ruling(
             escalation_id=record.id,
             level=record.level,
             summary=record.summary,
@@ -106,13 +106,13 @@ def select_rulings(
             resolved_at=record.resolved_at,
             resolved_by=record.resolved_by,
             resolution_action=record.resolution_action,
-        )
+        ))
         for record in records
         if (resolution := ruling_resolution(record)) is not None
         and _resolved_after(record.resolved_at, since)
     ]
-    chosen_ids = {ruling.escalation_id for ruling in chosen}
-    kept = [ruling for ruling in chosen if cascade_parent_id(ruling.resolved_by) not in chosen_ids]
+    chosen_ids = {ruling.escalation_id for _, ruling in chosen}
+    kept = [ruling for parent_id, ruling in chosen if parent_id not in chosen_ids]
     return tuple(sorted(kept, key=_chronological))
 
 

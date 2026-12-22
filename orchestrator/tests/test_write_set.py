@@ -47,7 +47,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink
 from orchestrator.task_meta_gc import sweep_task_roots
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 
 def _git(args: list[str], cwd: Path) -> None:

@@ -2,8 +2,8 @@
 
 get_ticket is the durable read path for one ticket row by id: window-free and
 project-agnostic, it returns the row verbatim, ``candidate_json`` included, so
-a ``failed``/``server_restart`` ticket's full submitted payload stays readable
-after the restart sweep that failed it.
+a ticket's full submitted payload stays readable after the restart sweep that
+re-parks it for replay (or, past the replay bound, fails it).
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def _submitted_blob() -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_candidate_json_survives_a_server_restart_and_reads_back_through_get_ticket(
+async def test_candidate_json_survives_a_restart_replay_park_and_reads_back_through_get_ticket(
     tmp_path: Path,
 ):
     tickets_db = tmp_path / 'tickets.db'
@@ -75,8 +75,8 @@ async def test_candidate_json_survives_a_server_restart_and_reads_back_through_g
         await interceptor.close()
         await event_buffer.close()
 
-    assert answer['status'] == 'failed', answer
-    assert answer['reason'] == 'server_restart', answer
+    assert answer['status'] == 'awaiting_curation', answer
+    assert answer['reason'] == 'curation-replay: server_restart', answer
     assert answer['task_id'] is None, answer
     assert json.loads(answer['candidate_json']) == blob
 

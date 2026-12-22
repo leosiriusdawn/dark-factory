@@ -11,6 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _eval_refusal import REFUSAL_COST_USD, refused_agent_result
+from shared.cli_result import AgentResult
 
 from orchestrator.review_lineage import RetiredReview
 
@@ -123,13 +125,11 @@ class TestPlanOnlyCliBriefsInReplayFrame:
     def test_plan_only_architect_is_briefed_in_the_replay_frame(
         self, tmp_path, monkeypatch,
     ):
-        from unittest.mock import MagicMock
-
         from orchestrator.evals.replay_frame import build_replay_frame_block
 
         r, invoke_agent, _ = _run_plan_only_cli(
             tmp_path, monkeypatch,
-            architect=lambda **_kw: MagicMock(success=False, output='refused'),
+            architect=lambda **_kw: AgentResult(success=False, output='refused'),
         )
 
         assert r.exit_code == 0, r.output
@@ -142,17 +142,11 @@ class TestPlanOnlyCliBriefsInReplayFrame:
         self, tmp_path, monkeypatch,
     ):
         import json
-        from unittest.mock import MagicMock
 
-        from orchestrator.artifacts import TaskArtifacts
         from orchestrator.evals.replay_frame import REPLAY_FRAME_ID
 
         def architect_writes_a_plan(**kw):
-            TaskArtifacts(kw['cwd']).write_plan({
-                'task_id': 'df_task_9001',
-                'steps': [{'id': 'step-1', 'description': 'do it', 'status': 'pending'}],
-            })
-            return MagicMock(success=True, output='planned', cost_usd=0.5)
+            return _write_a_plan(kw['cwd'])
 
         r, _, fixture = _run_plan_only_cli(
             tmp_path, monkeypatch, architect=architect_writes_a_plan,
@@ -163,11 +157,48 @@ class TestPlanOnlyCliBriefsInReplayFrame:
         assert written['plan']['steps']
         assert written['plan_replay_frame'] == REPLAY_FRAME_ID
 
+    @pytest.mark.defect('followup:14766:010fbf3dfec533f3')
+    def test_a_capped_architect_is_waited_out_and_its_plan_saved(
+        self, tmp_path, monkeypatch,
+    ):
+        import json
+        from unittest.mock import AsyncMock
+
+        calls = {'n': 0}
+
+        def capped_then_plans(**kw):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return refused_agent_result()
+            return _write_a_plan(kw['cwd'])
+
+        sleep = AsyncMock()
+        monkeypatch.setattr('shared.cli_invoke.asyncio.sleep', sleep)
+
+        r, invoke_agent, fixture = _run_plan_only_cli(
+            tmp_path, monkeypatch, architect=capped_then_plans,
+        )
+
+        assert r.exit_code == 0, r.output
+        assert json.loads(fixture.read_text())['plan']['steps']
+        assert f'cost=${REFUSAL_COST_USD + 0.5:.2f}' in r.output
+        assert invoke_agent.await_count == 2
+        sleep.assert_awaited_once()
+
+
+def _write_a_plan(cwd) -> AgentResult:
+    """An architect answer: a one-step plan written through the worktree's real TaskArtifacts."""
+    from orchestrator.artifacts import TaskArtifacts
+
+    TaskArtifacts(cwd).write_plan({
+        'task_id': 'df_task_9001',
+        'steps': [{'id': 'step-1', 'description': 'do it', 'status': 'pending'}],
+    })
+    return AgentResult(success=True, output='planned', cost_usd=0.5)
+
 
 def _refusing_architect(**_kw):
-    from unittest.mock import MagicMock
-
-    return MagicMock(success=False, output='refused')
+    return AgentResult(success=False, output='refused')
 
 
 def _routing_decision_fields(stdout: str) -> dict[str, str]:

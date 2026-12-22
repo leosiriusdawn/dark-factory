@@ -51,10 +51,11 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #
 # (1a) THIS IS AN `-n 8` FIGURE, VALID ONLY WHILE THAT HOLDS. Task and
 # background legs get `-n <verify_admission_pytest_n>` appended (repo-root
-# dark-factory-orchestrator.yaml, "8" today), which overrides
-# fused-memory/pyproject.toml addopts' `-n auto`; the summaries record
-# load.xdist.n_flag="8". Task 3473's W (439.80s) was a hand run of the verbatim
-# test_command, so it ran at `-n auto` (16 or 32 workers) — exactly why it
+# dark-factory-orchestrator.yaml, "8" today); the summaries record
+# load.xdist.n_flag="8". Since task 3589 fused-memory/pyproject.toml addopts
+# carry the same `-n 8`, so these legs still run 8 workers and the figure
+# stands without a re-measure. Task 3473's W (439.80s) was a hand run of the
+# verbatim test_command, then at `-n auto` (16 or 32 workers) — exactly why it
 # under-sized this leg. A change to that knob, or to addopts' `-n` or dist mode,
 # INVALIDATES this measurement rather than merely shifting it: re-measure, do
 # not scale the number below.
@@ -75,14 +76,15 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #     1800 -> 2340, which overtook bare_magicmock_repo_scan 2160 as this leg's
 #     longest held ceiling, so the ceiling floor now binds over min_budget(W)
 #     and the key rose 4700 -> 4800. Task 13349 raised bare_magicmock_repo_scan
-#     2160 -> 2280, still below whole_tree_scan 2340, with no budget change;
-#     the gate in paragraph (6) owns the floor.
+#     2160 -> 2280, then still below whole_tree_scan 2340, with no budget
+#     change. Task 14174 raised whole_tree_scan 2340 -> 2520, so the ceiling
+#     floor rose 4800 -> 4900; the gate in paragraph (6) owns the floor.
 # This module's own load-band p50s span ~2x, which is why W is the max.
 #
 # (3) WHAT THIS ACTUALLY BUYS: a narrowing from the repo-root warm ceiling
-# (dark-factory-orchestrator.yaml::verify_command_timeout_secs) to the 4800
+# (dark-factory-orchestrator.yaml::verify_command_timeout_secs) to the 4900
 # below. It does NOT make the suite faster and does not detect suite growth. A
-# task-path hang costs up to (verify_timeout_retries + 1) x 4800s (rule (c)).
+# task-path hang costs up to (verify_timeout_retries + 1) x 4900s (rule (c)).
 # The suite budget is not the hang guard: the per-test cap (test_command's
 # `--timeout=300`, thread method per pyproject.toml) ends the session on an
 # in-test hang, and the census window shows no pure suite hang — every
@@ -94,7 +96,7 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 # NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).
 #
 # (5) RAISE THEM TOGETHER (rule (g)). If this suite grows enough to approach
-# 4800s, RE-MEASURE and raise this value,
+# 4900s, RE-MEASURE and raise this value,
 # and MEASURED_MODULE_SUITE_WORST_SECS['fused-memory'] in
 # tests/scripts/test_module_verify_budgets.py — never quietly widen one.
 #
@@ -102,4 +104,4 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 # test_module_carries_its_own_measured_verify_budget[fused-memory] and, for
 # min_leg_budget_for_ceiling(W, the longest ceiling the leg holds),
 # test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-verify_command_timeout_secs: 4800
+verify_command_timeout_secs: 4900

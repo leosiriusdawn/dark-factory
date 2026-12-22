@@ -8,15 +8,16 @@ Contract: plans/deferral-flip-condition-prd.md §9 ε.
 from __future__ import annotations
 
 import argparse
-import os
+import functools
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
-from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
-from shared.mcp_session import SyncMcpSession
+import _checkout as _checkout
+import mcp_servers
+from mcp_servers import StoreUnreachable
 from shared.project_layout import tasks_db
 from shared.task_deferral import (
     Deferral,
@@ -41,7 +42,6 @@ __all__ = [
     'StoreUnreachable',
     'TaskRow',
     'Unechoed',
-    'add_store_argument',
     'known_project',
     'store_from_args',
 ]
@@ -49,16 +49,10 @@ __all__ = [
 DEFERRAL_KEY: Final = 'deferral'
 FIND_PAGE_SIZE: Final = 100
 FIND_MAX_PAGES: Final = 200
-FUSED_MEMORY_URL_ENV: Final = 'FUSED_MEMORY_MCP_URL'
 ECHO_UNPARSEABLE: Final = 'echo_unparseable'
 _SHOWN_CHARS: Final = 200
 
 _Parsed = TypeVar('_Parsed')
-
-
-class StoreUnreachable(Exception):
-    """A store call that answered nothing usable: the transport raised, the tool
-    answered an error payload, or the reply was malformed."""
 
 
 def _shown(value: object) -> str:
@@ -251,30 +245,14 @@ class DeferralStore:
     through ``post(url, tool_name, arguments, *, timeout)``."""
 
     url: str
-    post: Callable[..., Any]
+    post: mcp_servers.Post
     call_timeout_secs: float = 30.0
 
     def _post(self, tool: str, arguments: dict[str, Any], parse: Callable[[Any], _Parsed]) -> _Parsed:
-        where = f'{tool} for {arguments["project_root"]}'
-        try:
-            reply = self.post(self.url, tool, arguments, timeout=self.call_timeout_secs)
-        except Exception as exc:
-            raise StoreUnreachable(f'{where}: the call raised {type(exc).__name__}: {exc}') from exc
-        try:
-            return parse(reply)
-        except ValueError as exc:
-            raise StoreUnreachable(f'{where}: malformed reply: {exc}') from exc
+        return mcp_servers.store_reply(self.post, self.url, tool, arguments, parse, timeout=self.call_timeout_secs)
 
     def _call(self, tool: str, arguments: dict[str, Any], parse: Callable[[Mapping[str, Any]], _Parsed]) -> _Parsed:
-        def answered(reply: object) -> _Parsed:
-            answer = _mapping(reply, 'reply')
-            if 'error' in answer:
-                raise StoreUnreachable(
-                    f'{tool} for {arguments["project_root"]}: {answer.get("error_type", "error")}: {answer["error"]}'
-                )
-            return parse(answer)
-
-        return self._post(tool, arguments, answered)
+        return mcp_servers.store_answer(self.post, self.url, tool, arguments, parse, timeout=self.call_timeout_secs)
 
     def deferred_rows(self, root: Path) -> tuple[TaskRow, ...]:
         arguments = {'project_root': _root_argument(root), 'statuses': [TaskStatus.DEFERRED.value]}
@@ -320,19 +298,8 @@ def known_project(root: Path) -> bool:
     return tasks_db(root).is_file()
 
 
-def add_store_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        '--fused-memory-url',
-        default=None,
-        help=f'fused-memory base URL (default: ${FUSED_MEMORY_URL_ENV} or {DEFAULT_FUSED_MEMORY_URLS[0]})',
-    )
-
-
-def _call_tool(base_url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name='deferral-store', timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
-
-
 def store_from_args(args: argparse.Namespace) -> DeferralStore:
-    base = args.fused_memory_url or os.environ.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
-    return DeferralStore(url=base.rstrip('/'), post=_call_tool)
+    return DeferralStore(
+        url=mcp_servers.fused_memory_url(override=args.fused_memory_url).rstrip('/'),
+        post=functools.partial(mcp_servers.call_tool, client_name='deferral-store'),
+    )

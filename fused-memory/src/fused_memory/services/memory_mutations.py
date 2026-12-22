@@ -6,7 +6,7 @@ import functools
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -16,7 +16,18 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
-from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
+from fused_memory.content_amend_contract import (
+    is_removal_only,
+    parent_content_amend_refused,
+    redaction_adds_text,
+    removed_char_count,
+)
+from fused_memory.curator_retain import (
+    CURATOR_RETAIN_KEY,
+    CuratorRetainedError,
+    is_curator_retained,
+)
+from fused_memory.memory_metadata import SERVER_OWNED_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.reconciliation import (
@@ -106,10 +117,11 @@ def apply_metadata_delta(
 
     ``metadata_mode='replace'`` replaces the custom subset with exactly what
     *metadata_patch* supplies, PLUS any ``_FUSED_MEMORY_OWNED_METADATA_KEYS``
-    or ``memory_metadata.DECLARED_LINK_KEYS`` carried over from
+    or ``memory_metadata.SERVER_OWNED_KEYS`` carried over from
     *existing_custom* — never the whole Qdrant payload. A note's declared
-    links are written only by ``stamp_declaration``, so no re-tag may drop
-    them by omission.
+    links are written only by ``stamp_declaration`` and its related-note
+    reference only by ``stamp_related_note``, so no re-tag may drop them by
+    omission.
     The carry-through is what stops a routine re-tag from silently evicting
     the record from every category-scoped search (``category`` is a Qdrant
     payload filter, so losing it has no symptom at all); a *metadata_patch*
@@ -123,7 +135,7 @@ def apply_metadata_delta(
         # not be destroyable by omission.
         new_custom = {
             k: v for k, v in existing_custom.items()
-            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | DECLARED_LINK_KEYS
+            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | SERVER_OWNED_KEYS
         }
     else:
         new_custom = dict(existing_custom)
@@ -133,22 +145,43 @@ def apply_metadata_delta(
     return new_custom
 
 
-def _without_declared_links(
+def _without_server_owned_keys(
     metadata_patch: dict | None, metadata_delete_keys: list[str] | None,
 ) -> tuple[dict | None, list[str] | None, list[str]]:
-    """The patch and delete keys minus every declared-link key, and the sorted keys removed."""
+    """The patch and delete keys minus every server-owned key, and the sorted keys removed.
+
+    ``memory_metadata.SERVER_OWNED_KEYS`` holds the declared links
+    (``DECLARED_LINK_KEYS``) and the related-note reference (``RELATED_NOTE``).
+    """
     ignored = sorted(
-        DECLARED_LINK_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
+        SERVER_OWNED_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
     )
     if not ignored:
         return metadata_patch, metadata_delete_keys, []
-    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in DECLARED_LINK_KEYS}
-    delete_keys = [k for k in metadata_delete_keys or () if k not in DECLARED_LINK_KEYS]
+    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in SERVER_OWNED_KEYS}
+    delete_keys = [k for k in metadata_delete_keys or () if k not in SERVER_OWNED_KEYS]
     return patch or None, delete_keys or None, ignored
 
 
 def _with_ignored_keys(result: dict[str, Any], ignored_keys: list[str]) -> dict[str, Any]:
     return {**result, 'ignored_metadata_keys': ignored_keys} if ignored_keys else result
+
+
+def _log_parent_redaction(
+    memory_id: str,
+    children: DescendantScan,
+    *,
+    removed_chars: int,
+    agent_id: str | None,
+    reason: str | None,
+) -> None:
+    """The WARNING audit line for an admitted redaction of a record that has children."""
+    logger.warning(
+        'update_memory: redaction of parent memory %s cutting %d character(s), '
+        'with %s%d child record(s) %s, by agent %r: %s',
+        memory_id, removed_chars, 'at least ' if children.truncated else '',
+        len(children.ids), ', '.join(children.ids), agent_id, reason,
+    )
 
 
 class MemoryMutations:
@@ -365,6 +398,57 @@ class MemoryMutations:
             truncated=len(child_ids) < child_count,
         )
 
+    async def refuse_if_curator_retained(
+        self, memory_ids: Sequence[str], *, project_id: str, cascade: bool = False
+    ) -> None:
+        """Raise one ``CuratorRetainedError`` naming every retained record among *memory_ids*.
+
+        With *cascade*, each target's descendants are read too. A target that
+        does not exist is skipped, descendants included: the delete reports
+        ``MemoryNotFound`` itself. A raised read propagates, so an unknown
+        refuses the delete.
+
+        PUBLIC and side-effect-free for the reason :meth:`refuse_if_children`
+        is: the MCP tool layer asks "would this be refused?" before a citation
+        gate mutates task metadata. A descendant hidden by a truncated
+        :meth:`list_descendant_ids` walk is still caught, because each record
+        a cascade re-enters :meth:`_delete_memory` for checks itself; that
+        late refusal names what the cascade had already deleted
+        (``CuratorRetainedError.cascade_deleted``).
+        """
+        records: dict[str, dict] = {}
+        for memory_id in memory_ids:
+            record = await get_memory_by_id(self._mem0, project_id, memory_id)
+            if record is not None:
+                records[memory_id] = record
+        await self._refuse_retained(records, project_id=project_id, cascade=cascade)
+
+    async def _refuse_retained(
+        self, records: Mapping[str, dict], *, project_id: str, cascade: bool
+    ) -> None:
+        """:meth:`refuse_if_curator_retained` over targets already read, as ``{memory_id: record}``.
+
+        Lets :meth:`_delete_memory` gate on the record its existence check
+        just fetched instead of reading the same point twice.
+        """
+        retained: dict[str, object] = {}
+
+        def note(memory_id: str, record: Mapping[str, Any]) -> None:
+            if is_curator_retained(record['metadata']):
+                retained[memory_id] = record['metadata'][CURATOR_RETAIN_KEY]
+
+        for memory_id, record in records.items():
+            note(memory_id, record)
+            if not cascade:
+                continue
+            scan = await self.list_descendant_ids(memory_id, project_id=project_id)
+            for descendant_id in scan.ids:
+                descendant = await get_memory_by_id(self._mem0, project_id, descendant_id)
+                if descendant is not None:
+                    note(descendant_id, descendant)
+        if retained:
+            raise CuratorRetainedError(retained=retained)
+
     async def _cascade_delete_children(
         self,
         memory_id: str,
@@ -442,18 +526,28 @@ class MemoryMutations:
                 break
             for child_id in fresh:
                 visited.add(child_id)
-                child_result = await self._delete_memory(
-                    memory_id=child_id,
-                    store='mem0',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    causation_id=causation_id,
-                    _source=_source,
-                    cascade=True,
-                    visited=visited,
-                    cascade_parent=memory_id,
-                )
+                try:
+                    child_result = await self._delete_memory(
+                        memory_id=child_id,
+                        store='mem0',
+                        project_id=project_id,
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        causation_id=causation_id,
+                        _source=_source,
+                        cascade=True,
+                        visited=visited,
+                        cascade_parent=memory_id,
+                    )
+                except CuratorRetainedError as refused:
+                    # A retained record the top-level pre-flight could not
+                    # see. Deletes already done stay done, so the refusal
+                    # must name them rather than claim nothing happened;
+                    # each enclosing frame prepends its own, earlier ones.
+                    raise CuratorRetainedError(
+                        retained=refused.retained,
+                        cascade_deleted=[*deleted, *refused.cascade_deleted],
+                    ) from None
                 # The child's OWN subtree went first, so its ids precede it
                 # here — the same deepest-first order the deletes actually
                 # ran in. Dropping this frame's return value would report
@@ -543,6 +637,17 @@ class MemoryMutations:
         paid only when there is something to list, because the error
         contract needs the child *ids* and a count cannot supply them.
 
+        REFUSES a curator-retained record too: a Mem0 record carrying
+        ``curator_retain`` (see ``fused_memory/curator_retain.py``) raises
+        ``CuratorRetainedError`` before any backend call, journal row or
+        event, a top-level cascade's whole visible set included. That gate
+        is unconditional as well, with no config flag and no per-call
+        override: the marker itself is the brake, and only a curator sitting
+        removing the key releases it. It reads the record the existence
+        check already fetched, so it costs no extra read on a plain delete. A retained descendant hidden from the pre-flight is
+        refused when the cascade reaches it, and that refusal names the
+        records the cascade had already deleted.
+
         ``cascade=True`` is the caller's explicit opt-in: it deletes the
         CHILDREN FIRST and the parent last, then re-checks.  See
         :meth:`_cascade_delete_children`.  The result's
@@ -582,6 +687,8 @@ class MemoryMutations:
         gives agents, rather than the inverse for internal callers.
 
         Raises:
+            CuratorRetainedError: the target, or under ``cascade`` one of
+                its descendants, carries ``curator_retain``.
             ParentHasChildrenError: the target still has children and
                 ``cascade`` was not requested — or a child SURVIVED a
                 requested cascade, in which case the parent is left in
@@ -631,15 +738,29 @@ class MemoryMutations:
                 'cascade if a plain delete of this record is what was meant.'
             )
         require_full_uuid(memory_id, field_name='memory_id')
-        if not await self.memory_exists(memory_id, store=source, project_id=project_id):
+        # In the mem0 arm ONE read answers both the existence check and the
+        # curator-retain gate below; `memory_exists` would read it again.
+        mem0_record: dict | None = None
+        if source == SourceStore.mem0:
+            mem0_record = await get_memory_by_id(self._mem0, project_id, memory_id)
+            exists = mem0_record is not None
+        else:
+            exists = await self.memory_exists(memory_id, store=source, project_id=project_id)
+        if not exists:
             return memory_not_found(store, memory_id, project_id, nothing_was='deleted')
 
-        # Child gate — BEFORE the backend call, the journal row and the
-        # event, so a refused delete leaves no trace claiming a deletion.
-        # `parent_id` is a Mem0 payload key, which is why only the mem0
-        # store is gated.
+        # Curator-retain and child gates — BEFORE the backend call, the
+        # journal row and the event, so a refused delete leaves no trace
+        # claiming a deletion. Both read Mem0 payload keys, which is why only
+        # the mem0 store (the only arm that read a record) is gated. A
+        # top-level cascade pre-flights its whole visible set; a re-entered
+        # child (`visited` set) checks only itself.
         cascaded_child_ids: list[str] = []
-        if source == SourceStore.mem0:
+        if mem0_record is not None:
+            await self._refuse_retained(
+                {memory_id: mem0_record}, project_id=project_id,
+                cascade=cascade and visited is None,
+            )
             if cascade:
                 cascaded_child_ids = await self._cascade_delete_children(
                     memory_id,
@@ -770,6 +891,36 @@ class MemoryMutations:
                 label, project_id, storm['count'],
             )
 
+    async def _gate_content_amend(
+        self,
+        memory_id: str,
+        *,
+        project_id: str,
+        before: str,
+        after: str,
+        redaction: bool,
+        agent_id: str | None,
+        reason: str | None,
+    ) -> dict | None:
+        """Gate a content amend of *memory_id*: the refusal it earns, or None to let it land.
+
+        A redaction of a record that has children is admitted and audited.
+        """
+        if redaction and not is_removal_only(before, after):
+            return redaction_adds_text(memory_id)
+        children = await self.list_child_ids(memory_id, project_id=project_id)
+        if not (children.ids or children.truncated):
+            return None
+        if not redaction:
+            return parent_content_amend_refused(
+                memory_id, children.ids, truncated=children.truncated,
+            )
+        _log_parent_redaction(
+            memory_id, children, removed_chars=removed_char_count(before, after),
+            agent_id=agent_id, reason=reason,
+        )
+        return None
+
     async def update_memory(
         self,
         memory_id: str,
@@ -784,6 +935,7 @@ class MemoryMutations:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         """Amend a Mem0 record's content and/or patch its metadata IN PLACE.
 
@@ -841,15 +993,30 @@ class MemoryMutations:
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
 
-        DECLARED LINKS are never written here. ``task_links``,
-        ``task_link_relations`` and ``file_links`` have one writer,
-        ``memory_metadata.stamp_declaration`` at add time, so they are removed
+        SERVER-OWNED KEYS are never written here. The declared links
+        (``task_links``, ``task_link_relations``, ``file_links``) have one
+        writer, ``memory_metadata.stamp_declaration`` at add time, and the
+        related-note reference one, ``memory_metadata.stamp_related_note``;
+        so every ``memory_metadata.SERVER_OWNED_KEYS`` member is removed
         from *metadata_patch* and *metadata_delete_keys* before anything else
         reads them, and named under ``ignored_metadata_keys`` in the result. A
         call left with nothing to write returns ``status='unchanged'`` without
         a backend write.
+
+        A PARENT'S TEXT IS FROZEN (task 7163). A content amend of a record
+        that has children is refused before validation and journaling, and the
+        refusal is RETURNED as ``ParentContentAmendRefused`` naming the
+        children and the supersede remedy, like ``MemoryNotFound``. Metadata-only
+        updates are unaffected. *redaction* is the one escape: content that only
+        cuts text out of the stored text (``RedactionAddsText`` otherwise, on
+        any record) lands even on a parent, logged at WARNING and journaled
+        with ``redaction`` and ``redaction_removed_chars`` and without the
+        ``content_before`` pre-image it removes. A redaction writes through
+        ``Mem0Backend.redact``, which also erases the record's prior texts
+        from mem0's history DB. Rationale: the "a parent's text is frozen"
+        addendum in ``plans/mem0-in-place-update-decision.md``.
         """
-        metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
+        metadata_patch, metadata_delete_keys, ignored_keys = _without_server_owned_keys(
             metadata_patch, metadata_delete_keys,
         )
         # Journal params: truncated copies for the audit row only. The full
@@ -888,6 +1055,13 @@ class MemoryMutations:
                 'content_amended': False,
                 'metadata_patched': False,
             }, ignored_keys)
+        if content is not None:
+            refusal = await self._gate_content_amend(
+                memory_id, project_id=project_id, before=existing.get('content') or '',
+                after=content, redaction=redaction, agent_id=agent_id, reason=reason,
+            )
+            if refusal is not None:
+                return refusal
 
         # The FULL raw Qdrant payload — mem0-owned keys and custom provenance
         # keys alike. Copied so the arms below can compute a delta against it
@@ -979,7 +1153,17 @@ class MemoryMutations:
             # to diff against, which is exactly the forensic evidence a
             # silent-rewrite alarm exists to make reachable. Truncated at 200
             # like `content`, same convention update_edge uses for `fact`.
-            params['content_before'] = (existing.get('content') or '')[:200]
+            # A redaction is the exception: its pre-image is the secret being
+            # removed, and params is also the backend row payload. It journals
+            # the scale of the cut instead, which carries none of the text,
+            # and Mem0Backend.redact erases the prior texts from mem0's history DB.
+            if redaction:
+                params['redaction'] = True
+                params['redaction_removed_chars'] = removed_char_count(
+                    existing.get('content') or '', content,
+                )
+            else:
+                params['content_before'] = (existing.get('content') or '')[:200]
 
         async with self._journaled_op(
             'update_memory', params, source=_source, project_id=project_id,
@@ -997,6 +1181,7 @@ class MemoryMutations:
                 # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
                 # mem0-owned keys are deliberately NOT forwarded because mem0
                 # restores or recomputes each of them itself.
+                write = self._mem0.redact if redaction else self._mem0.update
                 result_data = await journaled_backend_call(
                     self._write_journal,
                     write_op_id=op.write_op_id,
@@ -1004,9 +1189,7 @@ class MemoryMutations:
                     backend='mem0',
                     operation='update_memory',
                     payload=params,
-                    coro=self._mem0.update(
-                        memory_id, content, scope, metadata=new_custom,
-                    ),
+                    coro=write(memory_id, content, scope, metadata=new_custom),
                 )
                 result: dict[str, Any] = {
                     'status': 'updated',

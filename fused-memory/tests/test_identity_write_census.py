@@ -143,11 +143,23 @@ PINNED: dict[SiteKey, tuple[int, Disposition]] = {
     SiteKey(f'{_SCRIPTS}/falkordb_soak_shapes.py', 'probe_string_range', 'delete'): (
         1, NotIdentity(f'scratch probe graph: {_SCRATCH_ONLY}'),
     ),
+    SiteKey(f'{_SCRIPTS}/falkordb_soak_probes.py', '_provision_fresh', 'query'): (
+        2, NotIdentity(f'scratch in-list probe graph: {_SCRATCH_ONLY}'),
+    ),
+    SiteKey(f'{_SCRIPTS}/falkordb_soak_probes.py', 'probe_in_list', 'delete'): (
+        1, NotIdentity(f'scratch in-list probe graph: {_SCRATCH_ONLY}'),
+    ),
     SiteKey(f'{_SCRIPTS}/lane_dependency_probe.py', 'check_falkordb', 'query'): (
         2, NotIdentity('lane probe: one LaneProbe node in a per-pid graph on the scratch server, written then read back'),
     ),
     SiteKey(f'{_SCRIPTS}/seed_scratch_reference_graph.py', '_delete_unverified_copy', 'delete'): (
         1, NotIdentity('scratch copy: deletes the evalmem_ copy it just restored onto the scratch server'),
+    ),
+    SiteKey('fused-memory/src/fused_memory/maintenance/reembed/graph_writes.py', 'write_graph_vectors', 'query'): (
+        1, NotIdentity(
+            'reembed apply: an in-place SET of name_embedding or fact_embedding on records matched by uuid, '
+            'creating, deleting and rekeying nothing'
+        ),
     ),
 }
 

@@ -246,6 +246,7 @@ class PlanCheckSite(StrEnum):
     REPLAN = 'replan'
     REVALIDATION_SKIP = 'revalidation_skip'
     SIMPLE_TASK = 'simple_task'
+    LEAF_OWNER = 'leaf_owner'
 
 
 class PlanCheckAction(StrEnum):
@@ -263,6 +264,7 @@ _ENFORCED_ACTION_BY_SITE: Mapping[PlanCheckSite, PlanCheckAction | None] = {
     PlanCheckSite.REPLAN: None,
     PlanCheckSite.REVALIDATION_SKIP: PlanCheckAction.FALL_THROUGH,
     PlanCheckSite.SIMPLE_TASK: PlanCheckAction.PROCEED,
+    PlanCheckSite.LEAF_OWNER: PlanCheckAction.PROCEED,
 }
 
 
@@ -284,8 +286,9 @@ def plan_check_action(
     proceeds and is only recorded. A plan or replan is repaired at most
     once per gate call (*repaired*) and while the task-lifetime
     *repairs_total* is under *max_repairs*, else blocked. The revalidation
-    skip falls through to the architect path; the simple path is vetoed
-    up front (:func:`vetoes_simple_path`) and here only recorded.
+    skip falls through to the architect path; both single-session paths
+    (simple task and leaf owner) are vetoed up front
+    (:func:`vetoes_single_session_path`) and here only recorded.
     """
     if check.outcome is PlanCheckOutcome.OK or mode is not DefectTestsMode.ENFORCE or not live_records:
         return PlanCheckAction.PROCEED
@@ -297,8 +300,12 @@ def plan_check_action(
     return PlanCheckAction.BLOCK
 
 
-def vetoes_simple_path(mode: DefectTestsMode, defects: Iterable[DefectDeclaration]) -> bool:
-    """Whether enforce keeps a task with an open defect off the single-agent simple path."""
+def vetoes_single_session_path(mode: DefectTestsMode, defects: Iterable[DefectDeclaration]) -> bool:
+    """Whether enforce keeps a task with an open defect off both single-session paths.
+
+    The simple-task and leaf-owner sessions plan and implement in one go, so
+    their plan check cannot repair a plan; the architect path's can.
+    """
     return mode is DefectTestsMode.ENFORCE and any(
         defect.status is DefectStatus.OPEN for defect in defects
     )

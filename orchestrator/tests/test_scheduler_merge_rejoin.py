@@ -9,25 +9,37 @@ from pathlib import Path
 
 import pytest
 from _park_test_helpers import make_task
+from _queued_work_rig import pin_switch
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
     RejoinKind,
     RejoinStamp,
 )
+from shared.scheduler_overrides import OverrideStore
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.claimant_lease import ClaimantLease, Ownership
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.restored_hold import RestoredHoldKind, WaitStartMismatch
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
 
 _TID = '77'
 _CLAIMANT = {'claimant_run_id': 'run-old', 'heartbeat_at': '2026-12-09T00:00:00+00:00'}
+
+
+#: The attempt a test's restored hold of each kind is (recovered_merge_holds.py's owners name it).
+_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin] = {
+    RestoredHoldKind.RECOVERED_REQUEST: AttemptOrigin.RECOVERED_REQUEST,
+    RestoredHoldKind.WAITING_FOR_START: AttemptOrigin.REJOIN_STAMP,
+}
 
 
 def _stamp(request_id: str = 'mr-a') -> RejoinStamp:
@@ -48,12 +60,12 @@ def _row(metadata: dict, status: str = 'in-progress') -> dict:
     }
 
 
-def _rig(tmp_path: Path, metadata: dict, *, status: str = 'in-progress',
+def _rig(schedulers: Schedulers, tmp_path: Path, metadata: dict, *, status: str = 'in-progress',
          refuse_metadata_for: tuple[str, ...] = ()) -> tuple[Scheduler, AppliedWritesTaskStoreSession]:
     session = AppliedWritesTaskStoreSession(
         [_row(metadata, status)], refuse_metadata_for=refuse_metadata_for,
     )
-    return Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session), session
+    return schedulers.own(Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session)), session
 
 
 def _metadata_of(arguments: dict) -> dict:
@@ -75,9 +87,9 @@ def _rejoin_writes(session: AppliedWritesTaskStoreSession) -> list[tuple[str, di
 @pytest.mark.asyncio
 class TestStampRejoinThenPend:
     async def test_the_stamp_is_written_in_merge_mode_before_the_claim_clear_and_the_pend(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, session = _rig(tmp_path, {})
+        scheduler, session = _rig(schedulers, tmp_path, {})
         stamp = _stamp()
 
         assert await scheduler.stamp_rejoin_then_pend(_TID, stamp) is RejoinWrite.PENDED
@@ -94,9 +106,9 @@ class TestStampRejoinThenPend:
         assert session.row(_TID)['status'] == 'pending'
         assert _record_on(session) == MergeRejoinRecord(count=1, stamp=stamp)
 
-    async def test_an_existing_count_is_raised_and_other_keys_survive(self, tmp_path: Path) -> None:
+    async def test_an_existing_count_is_raised_and_other_keys_survive(self, schedulers: Schedulers, tmp_path: Path) -> None:
         earlier = MergeRejoinRecord(count=1, stamp=None).to_metadata()
-        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: earlier, 'x_note': 'keep'})
+        scheduler, session = _rig(schedulers, tmp_path, {MERGE_REJOIN_METADATA_KEY: earlier, 'x_note': 'keep'})
 
         assert await scheduler.stamp_rejoin_then_pend(_TID, _stamp('mr-b')) is RejoinWrite.PENDED
 
@@ -106,17 +118,17 @@ class TestStampRejoinThenPend:
         assert session.row(_TID)['metadata']['x_note'] == 'keep'
         assert session.row(_TID)['metadata']['files'] == ['a.py']
 
-    async def test_at_the_bound_nothing_is_written(self, tmp_path: Path) -> None:
+    async def test_at_the_bound_nothing_is_written(self, schedulers: Schedulers, tmp_path: Path) -> None:
         at_bound = MergeRejoinRecord(count=2, stamp=None).to_metadata()
-        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: at_bound})
+        scheduler, session = _rig(schedulers, tmp_path, {MERGE_REJOIN_METADATA_KEY: at_bound})
 
         assert await scheduler.stamp_rejoin_then_pend(_TID, _stamp()) is RejoinWrite.BOUND_REACHED
 
         assert session.writes == []
         assert session.row(_TID)['status'] == 'in-progress'
 
-    async def test_a_failed_stamp_write_raises_and_writes_no_status(self, tmp_path: Path) -> None:
-        scheduler, session = _rig(tmp_path, {})
+    async def test_a_failed_stamp_write_raises_and_writes_no_status(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session = _rig(schedulers, tmp_path, {})
         session.failing = {'update_task'}
 
         with pytest.raises(RejoinStampUnwritten) as caught:
@@ -127,8 +139,8 @@ class TestStampRejoinThenPend:
         assert session.count('set_task_claimant') == 0
         assert session.row(_TID)['status'] == 'in-progress'
 
-    async def test_a_refused_stamp_write_raises_and_writes_no_status(self, tmp_path: Path) -> None:
-        scheduler, session = _rig(tmp_path, {}, refuse_metadata_for=(_TID,))
+    async def test_a_refused_stamp_write_raises_and_writes_no_status(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session = _rig(schedulers, tmp_path, {}, refuse_metadata_for=(_TID,))
 
         with pytest.raises(RejoinStampUnwritten):
             await scheduler.stamp_rejoin_then_pend(_TID, _stamp())
@@ -137,9 +149,9 @@ class TestStampRejoinThenPend:
         assert MERGE_REJOIN_METADATA_KEY not in session.row(_TID)['metadata']
 
     async def test_a_failed_status_write_raises_with_the_stamp_left_on_the_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, session = _rig(tmp_path, {})
+        scheduler, session = _rig(schedulers, tmp_path, {})
         session.failing = {'set_task_status'}
         stamp = _stamp()
 
@@ -153,10 +165,10 @@ class TestStampRejoinThenPend:
 @pytest.mark.asyncio
 class TestMarkDoneClearsTheRecord:
     async def test_the_record_is_overwritten_with_the_cleared_record_after_the_done_write(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         record = MergeRejoinRecord(count=2, stamp=_stamp()).to_metadata()
-        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
+        scheduler, session = _rig(schedulers, tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
 
         await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
 
@@ -168,16 +180,17 @@ class TestMarkDoneClearsTheRecord:
         assert session.row(_TID)['status'] == 'done'
         assert _record_on(session) == MergeRejoinRecord()
 
-    async def test_a_task_without_the_record_gets_no_extra_write(self, tmp_path: Path) -> None:
-        scheduler, session = _rig(tmp_path, {})
+    async def test_a_task_without_the_record_gets_no_extra_write(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session = _rig(schedulers, tmp_path, {})
 
         await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
 
         assert session.count('update_task') == 0
         assert session.row(_TID)['status'] == 'done'
 
-    async def test_an_already_cleared_record_gets_no_extra_write(self, tmp_path: Path) -> None:
+    async def test_an_already_cleared_record_gets_no_extra_write(self, schedulers: Schedulers, tmp_path: Path) -> None:
         scheduler, session = _rig(
+            schedulers,
             tmp_path, {MERGE_REJOIN_METADATA_KEY: MergeRejoinRecord().to_metadata()},
         )
 
@@ -186,10 +199,10 @@ class TestMarkDoneClearsTheRecord:
         assert session.count('update_task') == 0
 
     async def test_a_failing_clear_does_not_fail_the_done_write(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         record = MergeRejoinRecord(count=1, stamp=None).to_metadata()
-        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
+        scheduler, session = _rig(schedulers, tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
         session.failing = {'update_task'}
 
         await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
@@ -202,6 +215,97 @@ class TestMarkDoneClearsTheRecord:
         )
 
 
+def _hold_on(session: AppliedWritesTaskStoreSession) -> object:
+    return session.row(_TID)['metadata'].get(MERGE_CARRIER_HOLD_KEY)
+
+
+@pytest.mark.asyncio
+class TestMarkDoneReleasesACarrierHold:
+    """A landing releases a hand-parked carrier's hold (task 13019)."""
+
+    async def test_the_hold_and_the_record_are_reset_in_one_update_after_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        record = MergeRejoinRecord(count=2, stamp=_stamp()).to_metadata()
+        scheduler, session = _rig(
+            schedulers, tmp_path,
+            {MERGE_REJOIN_METADATA_KEY: record, MERGE_CARRIER_HOLD_KEY: True},
+            status='merge-deferred',
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        names = [name for name, _arguments in session.writes]
+        assert names[-2:] == ['set_task_status', 'update_task']
+        assert session.count('update_task') == 1
+        _name, reset = session.writes[-1]
+        assert reset['metadata_mode'] == 'merge'
+        assert _metadata_of(reset) == {
+            MERGE_REJOIN_METADATA_KEY: {'count': 0, 'stamp': None},
+            MERGE_CARRIER_HOLD_KEY: False,
+        }
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is False
+        assert _record_on(session) == MergeRejoinRecord()
+
+    async def test_a_hold_alone_is_reset_alone(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 1
+        _name, reset = session.writes[-1]
+        assert _metadata_of(reset) == {MERGE_CARRIER_HOLD_KEY: False}
+        assert _hold_on(session) is False
+
+    @pytest.mark.parametrize('metadata', [{}, {MERGE_CARRIER_HOLD_KEY: False}, {MERGE_CARRIER_HOLD_KEY: 'yes'}])
+    async def test_a_task_neither_held_nor_recorded_gets_no_update(
+        self, schedulers: Schedulers, tmp_path: Path, metadata: dict,
+    ) -> None:
+        scheduler, session = _rig(schedulers, tmp_path, metadata, status='merge-deferred')
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 0
+        assert session.row(_TID)['status'] == 'done'
+
+    async def test_a_failing_reset_is_logged_and_does_not_fail_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+        )
+        session.failing = {'update_task'}
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is True
+        assert any(
+            MERGE_CARRIER_HOLD_KEY in rec.getMessage() and rec.levelname == 'WARNING'
+            for rec in caplog.records
+        )
+
+    async def test_a_refused_reset_is_logged_and_does_not_fail_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+            refuse_metadata_for=(_TID,),
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is True
+        assert any(
+            MERGE_CARRIER_HOLD_KEY in rec.getMessage() and rec.levelname == 'WARNING'
+            for rec in caplog.records
+        )
+
+
 _REJOINER = '80'
 _PINNED = '81'
 _RESTORED_FILES = ['a.py']
@@ -210,18 +314,21 @@ _WAIT_START = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
 
 
 def _dispatch_rig(
-    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+    schedulers: Schedulers,
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (), switch: bool | None = None,
 ) -> tuple[Scheduler, AppliedWritesTaskStoreSession, EventStore]:
+    """*switch* is pinned by :func:`_queued_work_rig.pin_switch`."""
     config = OrchestratorConfig(project_root=tmp_path, max_per_module=1, lock_depth=2)
     config.psi_admission = PsiAdmissionConfig(enabled=False)
+    pin_switch(config, switch)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for tid in pinned:
         overrides.set_override(str(config.project_root), tid, pinned=True)
     session = AppliedWritesTaskStoreSession(rows)
     store = EventStore(tmp_path / 'runs.db', 'run-rejoin')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, event_store=store, override_store=overrides, mcp_session=session,
-    )
+    ))
     return scheduler, session, store
 
 
@@ -231,6 +338,7 @@ def _restore(
     keys = derive_modules(_RESTORED_FILES, scheduler.config.lock_depth, task_id=_REJOINER)
     acquisition = scheduler.restore_hold(
         _REJOINER, keys, reason='rejoin_stamp', kind=kind,
+        attempt_origin=_ORIGIN_OF_KIND[kind],
         waiting_since=_WAIT_START if kind.waits_for_start else None,
     )
     assert acquisition.contested == ()
@@ -248,8 +356,9 @@ def _lock_events(store: EventStore, name: str, task_id: str) -> list[dict]:
 @pytest.mark.asyncio
 @pytest.mark.real_dispatch_row_refresh
 class TestADispatchOverARestoredHoldIsAUnion:
-    async def test_the_claim_adds_the_tasks_keys_and_releases_none(self, tmp_path: Path) -> None:
+    async def test_the_claim_adds_the_tasks_keys_and_releases_none(self, schedulers: Schedulers, tmp_path: Path) -> None:
         scheduler, _session, store = _dispatch_rig(
+            schedulers,
             tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)],
         )
         restored = _restore(scheduler)
@@ -263,9 +372,10 @@ class TestADispatchOverARestoredHoldIsAUnion:
         assert scheduler.restored_hold(_REJOINER) is None
 
     async def test_a_claim_refused_at_confirmation_leaves_the_restored_hold_as_it_was(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         scheduler, session, _store = _dispatch_rig(
+            schedulers,
             tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)],
         )
         restored = _restore(scheduler)
@@ -278,9 +388,10 @@ class TestADispatchOverARestoredHoldIsAUnion:
         assert scheduler.restored_hold(_REJOINER) is not None
 
     async def test_a_pin_parked_behind_the_restored_hold_does_not_stop_the_rejoiner(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         scheduler, session, _store = _dispatch_rig(
+            schedulers,
             tmp_path,
             [
                 make_task(_REJOINER, 'medium', _TASK_FILES, status='in-progress'),
@@ -338,8 +449,8 @@ def _once_claimed(
 
 @pytest.mark.defect(_WAITING_HOLD_DEFECT)
 class TestAHoldWaitingForStartIsNotOwned:
-    def test_a_waiting_hold_keeps_its_keys_and_is_not_held(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_waiting_hold_keeps_its_keys_and_is_not_held(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         restored = _restore(scheduler, RestoredHoldKind.WAITING_FOR_START)
 
@@ -347,16 +458,16 @@ class TestAHoldWaitingForStartIsNotOwned:
         assert _REJOINER not in scheduler.held_task_ids()
         assert not scheduler.is_actively_held(_REJOINER)
 
-    def test_a_recovered_request_hold_is_held(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_recovered_request_hold_is_held(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
 
         assert _REJOINER in scheduler.held_task_ids()
         assert scheduler.is_actively_held(_REJOINER)
 
-    def test_marking_a_recovered_request_hold_waiting_stops_it_counting(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_marking_a_recovered_request_hold_waiting_stops_it_counting(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
 
         assert scheduler.mark_restored_hold_waiting(_REJOINER, _WAIT_START) is True
@@ -365,14 +476,14 @@ class TestAHoldWaitingForStartIsNotOwned:
         assert not scheduler.is_actively_held(_REJOINER)
         assert scheduler.lock_table.held_modules(_REJOINER) == restored
 
-    def test_a_task_never_restored_cannot_be_marked(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_task_never_restored_cannot_be_marked(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         assert scheduler.mark_restored_hold_waiting(_REJOINER, _WAIT_START) is False
         assert scheduler.restored_hold(_REJOINER) is None
 
-    def test_a_released_hold_cannot_be_marked(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_released_hold_cannot_be_marked(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
         scheduler.release(_REJOINER)
 
@@ -380,8 +491,8 @@ class TestAHoldWaitingForStartIsNotOwned:
         assert scheduler.mark_restored_hold_waiting(_REJOINER, _WAIT_START) is False
         assert scheduler.restored_hold(_REJOINER) is None
 
-    def test_release_restored_hold_frees_a_waiting_holds_keys(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_release_restored_hold_frees_a_waiting_holds_keys(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         _restore(scheduler, RestoredHoldKind.WAITING_FOR_START)
 
         assert scheduler.release_restored_hold(_REJOINER) is True
@@ -395,57 +506,60 @@ def _rejoiner_keys(scheduler: Scheduler) -> list[str]:
 
 
 class TestAWaitingHoldRecordsWhenItBeganWaiting:
-    def test_a_waiting_hold_carries_its_wait_start(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_waiting_hold_carries_its_wait_start(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         scheduler.restore_hold(
             _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-            kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=_WAIT_START,
+            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
+            waiting_since=_WAIT_START,
         )
 
         record = scheduler.restored_hold(_REJOINER)
         assert record is not None and record.waiting_since == _WAIT_START
 
-    def test_a_waiting_hold_without_a_wait_start_takes_no_key(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_waiting_hold_without_a_wait_start_takes_no_key(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         with pytest.raises(ValueError, match=RestoredHoldKind.WAITING_FOR_START.value):
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-                kind=RestoredHoldKind.WAITING_FOR_START,
+                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
             )
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
         assert scheduler.restored_hold(_REJOINER) is None
 
-    def test_a_waiting_hold_with_a_naive_wait_start_takes_no_key(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_waiting_hold_with_a_naive_wait_start_takes_no_key(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         with pytest.raises(WaitStartMismatch, match=RestoredHoldKind.WAITING_FOR_START.value):
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-                kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=_WAIT_START.replace(tzinfo=None),
+                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
+                waiting_since=_WAIT_START.replace(tzinfo=None),
             )
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
         assert scheduler.restored_hold(_REJOINER) is None
 
-    def test_a_hold_that_does_not_wait_carries_no_wait_start(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_a_hold_that_does_not_wait_carries_no_wait_start(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
 
         with pytest.raises(ValueError, match=RestoredHoldKind.RECOVERED_REQUEST.value):
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='recovered_merge',
-                kind=RestoredHoldKind.RECOVERED_REQUEST, waiting_since=_WAIT_START,
+                kind=RestoredHoldKind.RECOVERED_REQUEST,
+                attempt_origin=AttemptOrigin.RECOVERED_REQUEST, waiting_since=_WAIT_START,
             )
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
 
-    def test_marking_a_hold_waiting_records_its_wait_start(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    def test_marking_a_hold_waiting_records_its_wait_start(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         scheduler.restore_hold(
             _REJOINER, _rejoiner_keys(scheduler), reason='recovered_merge',
-            kind=RestoredHoldKind.RECOVERED_REQUEST,
+            kind=RestoredHoldKind.RECOVERED_REQUEST, attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
         )
 
         assert scheduler.mark_restored_hold_waiting(_REJOINER, since=_WAIT_START) is True
@@ -459,8 +573,10 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
 @pytest.mark.real_dispatch_row_refresh
 @pytest.mark.defect(_WAITING_HOLD_DEFECT)
 class TestAClaimOverAWaitingHold:
-    async def test_a_started_task_cannot_be_marked(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    async def test_a_started_task_cannot_be_marked(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
@@ -471,9 +587,9 @@ class TestAClaimOverAWaitingHold:
         assert _REJOINER in scheduler.held_task_ids()
 
     async def test_a_lease_round_during_confirmation_does_not_stamp_the_claimed_task(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         restored = _restore(scheduler, RestoredHoldKind.WAITING_FOR_START)
         lease = _lease(scheduler)
         session.before_reply['get_task'] = _once_claimed(scheduler, restored, lease.reconcile)
@@ -486,8 +602,8 @@ class TestAClaimOverAWaitingHold:
         assert _REJOINER in scheduler.held_task_ids()
         assert scheduler.restored_hold(_REJOINER) is None
 
-    async def test_a_claim_refused_at_confirmation_leaves_the_hold_waiting(self, tmp_path: Path) -> None:
-        scheduler, session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    async def test_a_claim_refused_at_confirmation_leaves_the_hold_waiting(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         restored = _restore(scheduler, RestoredHoldKind.WAITING_FOR_START)
         scheduler.finish_startup()
         session.failing = {'get_task'}
@@ -501,9 +617,11 @@ class TestAClaimOverAWaitingHold:
         assert _REJOINER not in scheduler.held_task_ids()
 
     async def test_a_mark_set_while_a_claim_is_unconfirmed_survives_its_refusal(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
 
         async def mark() -> None:
@@ -525,9 +643,9 @@ class TestAClaimOverAWaitingHold:
 @pytest.mark.real_dispatch_row_refresh
 class TestAPutBackUndoesTheDispatch:
     async def test_a_put_back_over_a_waiting_hold_keeps_its_keys_and_waits_again(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, _session, store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, _session, store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         restored = _restore(scheduler)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
@@ -554,9 +672,11 @@ class TestAPutBackUndoesTheDispatch:
         assert scheduler.lock_table.held_modules(_REJOINER) == restored | _task_keys(scheduler)
 
     async def test_a_put_back_over_a_recovered_request_hold_restores_it_as_it_was(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler, _session, _store = _dispatch_rig(
+            schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)], switch=False,
+        )
         restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
@@ -570,8 +690,8 @@ class TestAPutBackUndoesTheDispatch:
         assert scheduler.lock_table.held_modules(_REJOINER) == restored
         assert _REJOINER in scheduler.held_task_ids()
 
-    async def test_a_put_back_after_a_release_restores_no_hold(self, tmp_path: Path) -> None:
-        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    async def test_a_put_back_after_a_release_restores_no_hold(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         _restore(scheduler)
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
@@ -584,8 +704,8 @@ class TestAPutBackUndoesTheDispatch:
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
         assert not scheduler.is_dispatched(_REJOINER)
 
-    async def test_a_put_back_with_no_restored_hold_releases_every_key(self, tmp_path: Path) -> None:
-        scheduler, _session, store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+    async def test_a_put_back_with_no_restored_hold_releases_every_key(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _session, store = _dispatch_rig(schedulers, tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         scheduler.finish_startup()
         assignment = await scheduler.acquire_next()
         assert assignment is not None and assignment.restored_hold is None

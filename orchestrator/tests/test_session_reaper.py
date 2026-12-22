@@ -1,4 +1,4 @@
-"""Tests for orchestrator.session_reaper: the liveness sweeps, the stale-record and pointer reaps, and run_reap.
+"""Tests for shared.session.reaper: the liveness sweeps, the stale-record and pointer reaps, and run_reap.
 
 The ``reap`` CLI verb is covered in test_session_registry.py, the window-id
 contract in test_session_windows.py.
@@ -20,8 +20,10 @@ import pytest
 from _process_identity_variants import IdentityVariant, own_identity
 from _session_record_fixtures import make_record, set_mtime, write_t3_record
 from shared.process_identity import ProcessIdentity
-
-from orchestrator import fleet_files, session_reaper, session_records, session_windows
+from shared.session import fleet_files
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
+from shared.session import windows as session_windows
 
 pytestmark = pytest.mark.medium
 
@@ -1120,7 +1122,7 @@ class TestMarkT3SessionsExited:
         ):
             write_t3_record(tmp_path, slug, thread, cwd=str(tmp_path), pointer=True)
 
-        with caplog.at_level(logging.INFO, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.INFO, logger='shared.session.reaper'):
             session_reaper.mark_t3_sessions_exited(
                 _ENVIRONMENT,
                 frozenset({_THREAD, _OTHER_THREAD}),
@@ -1131,7 +1133,7 @@ class TestMarkT3SessionsExited:
         [line] = [
             record.getMessage().replace(str(tmp_path), '<root>')
             for record in caplog.records
-            if record.name == 'orchestrator.session_reaper'
+            if record.name == 'shared.session.reaper'
             and record.levelno == logging.INFO
             and 'mark_t3_sessions_exited' in record.getMessage()
         ]
@@ -1155,7 +1157,7 @@ class TestMarkT3SessionsExited:
     ) -> None:
         write_t3_record(tmp_path, 'gone', _GONE_THREAD, cwd=str(tmp_path), pointer=True)
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             session_reaper.mark_t3_sessions_exited(
                 _ENVIRONMENT,
                 frozenset(),
@@ -1167,7 +1169,7 @@ class TestMarkT3SessionsExited:
         assert [
             record.levelno
             for record in caplog.records
-            if record.name == 'orchestrator.session_reaper'
+            if record.name == 'shared.session.reaper'
             and record.getMessage().startswith('mark_t3_sessions_exited: marked')
         ] == [level]
 

@@ -32,6 +32,8 @@ from shared.secret_redaction import (
     redaction_needles,
 )
 
+pytestmark = pytest.mark.security_invariant
+
 VAR = 'CLAUDE_OAUTH_TOKEN_A'
 VALUE = 'sk-ant-oat01-' + 'f4ke' * 9
 API_KEY_VALUE = 'sk-ant-api03-' + hashlib.sha512(b'a live anthropic key').hexdigest()[:95]

@@ -581,62 +581,6 @@ def test_index_html_registers_tab_memory_evals_load_order(
         'app.jsx renders MemoryTab, which renders MemoryEvalsSection.',
     )
 
-    # NOTE: no cache-buster assertion here. The "all /static/redux/?v= share
-    # ONE version" check is asserted once, canonically, in test_index_html.py —
-    # it was replicated across five test modules, each with its own stale
-    # monotonic floor, so every dashboard change re-failed several byte-identical
-    # copies. The monotonic floor this task needs lives in
-    # test_index_html_cache_buster_floor below.
-
-
-def test_index_html_cache_buster_floor(index_html_body: str) -> None:
-    """Every /static/redux/* asset must be at or past this task's version.
-
-    Two of the three fixes in task 3470 are pure edits to .jsx bundles that an
-    already-open dashboard has ALREADY cached — tab_memory_evals.jsx (per-eval
-    provenance key, empty-trend state) and tab_escalations.jsx (focus-miss and
-    focus-pending feedback). Neither adds a route, a template or any other
-    server-side change that would force the browser to refetch. Without a bump
-    an open dashboard keeps running the buggy bundle indefinitely: the operator
-    sees every provenance <details> pop open on the next 3s poll, a blank 26px
-    box where an empty trend should name itself, and a dead cross-tab link,
-    while the fixed source sits on disk unread.
-
-    Bumping is therefore part of the fix, not a cosmetic afterthought, so it is
-    pinned by a test like every prior bump was.
-
-    Scope, deliberately: the FLOOR only. Whether the versions are UNIFORM is one
-    property of index.html, and asserting it here too made this the sixth
-    byte-identical copy of that check (test_index_html.py, test_esc_flow_diagram
-    .py, test_tab_escalation_analytics.py, test_scheduler_page.py, and twice in
-    this module) — so any partial bump failed six tests with six different stale
-    floors in the message, and a reader had to diff them to find the
-    authoritative one. Uniformity is now asserted once, in test_index_html.py.
-    A floor stated as `min(...)` needs no uniformity precondition to be sound:
-    it is the strictly stronger claim under mixed versions, since the oldest
-    asset is the one that would still serve stale module code.
-    """
-    versions = {
-        int(v) for v in re.findall(r'/static/redux/[^"?]+\?v=(\d+)', index_html_body)
-    }
-    assert versions, (
-        'index.html carries no /static/redux/*?v=<n> asset tags at all — the '
-        'cache-buster convention has been dropped or the URLs were rewritten.'
-    )
-    assert min(versions) >= 43, (
-        f'the oldest index.html cache-buster version is {min(versions)}, '
-        "expected >= 43 so task 3481's extraction actually reaches already-open "
-        'browsers. That bump is not cosmetic here: the extraction adds a NEW '
-        'classic script (memory_evals_fmt.js) that tab_memory_evals.jsx '
-        'destructures at module top level, so a browser holding the cached '
-        'index.html would fetch neither the new tag nor the rewritten .jsx, and '
-        'one holding a cached tab_memory_evals.jsx alongside a fresh index.html '
-        'would run a .jsx whose helpers are defined twice. This floor supersedes '
-        "the three it subsumes: >= 42 (task 3470's tab_memory_evals.jsx and "
-        'tab_escalations.jsx fixes), >= 41 (test_index_html.py) and >= 38 (the '
-        'memory-evals section landing in task 3216).'
-    )
-
 
 # ---------------------------------------------------------------------------
 # Presence-grep contracts and their mutation guard (task 3471)
@@ -1330,13 +1274,14 @@ def test_tab_memory_evals_renders_eval_cards_and_trends(
         "tab_memory_evals.jsx must render each eval's `metrics` list."
     )
 
-    # (f) the trend renders from the PARALLEL-ARRAY shape, holes intact
-    assert 'trend.labels' in code, (
-        'the trend must be rendered from `trend.labels` (the payload ships two '
-        'index-aligned parallel arrays, not point objects).'
+    # (f) the trend renders from trend.values, holes intact; its run axis (the card's run_stamps) is render-tested in jsx_render.test.mjs
+    assert 'trend.labels' not in code, (
+        'the payload no longer ships a per-metric `trend.labels`; it was a copy '
+        "of the eval's `run_stamps`, which is the one run axis on the wire."
     )
     assert 'trend.values' in code, (
-        'the trend must be rendered from `trend.values`.'
+        "the trend must be rendered from `trend.values`, index-aligned to the "
+        "eval's `run_stamps`."
     )
     # The invariant is NO SILENT DROPPING, not "no null handling".  DETECTING
     # holes — counting them, testing `=== null`, gating the chart on the count —
@@ -2378,9 +2323,9 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
     #     sample" are DIFFERENT FACTS about the metric, and collapsing them
     #     would tell an operator that a measured-but-empty metric had never
     #     run.  A separate mismatch arm is required one payload shape further
-    #     out: labels and values are PARALLEL arrays (memory_evals.py:955,993),
-    #     so a disagreement makes every other sentence this cell could produce
-    #     untrustworthy.
+    #     out: the eval's run_stamps and the metric's values are index-aligned
+    #     (memory_evals.py::_build_eval, ::_metric_fields), so a disagreement
+    #     makes every other sentence this cell could produce untrustworthy.
     #
     #     `memory-eval-trend-gaps` was RENAMED to `memory-eval-trend-all-gaps`
     #     (task 3490) because its meaning NARROWED, from "the series has at
@@ -2400,7 +2345,7 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
             f'the trend cell must render a `data-testid="{testid}"` arm. The '
             'five states — drawn chart (INCLUDING a holed series, drawn by the '
             'hole-aware primitive with its gaps disclosed), unrenderable kind, '
-            'labels/values length disagreement, no runs yet, and not one run '
+            'run_stamps/values length disagreement, no runs yet, and not one run '
             'produced a sample — must be structurally distinguishable, so a '
             'rewording cannot silently collapse two of them into one.'
         )
@@ -2441,22 +2386,16 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
     )
 
     # (e) ONE series count feeds every disclosure in this cell.  Measuring the
-    #     state from `trend.values` while the footer counts `trend.labels` lets
-    #     a payload where the two disagree render the mutually contradictory
-    #     pair "no runs yet — nothing to chart" next to "N pts": the same
-    #     reads-as-a-bug outcome this state was added to prevent, moved one
-    #     line down.
+    #     state from `trend.values` while the footer counts the card's
+    #     run_stamps lets a payload where the two disagree render the mutually
+    #     contradictory pair "no runs yet — nothing to chart" next to "N pts":
+    #     the same reads-as-a-bug outcome this state was added to prevent,
+    #     moved one line down.  The footer's count over a misaligned series is
+    #     render-tested in jsx_render.test.mjs.
     assert re.search(r'\{\s*' + re.escape(points_local) + r'\s*\}', row_body), (
         f'the series-length local `{points_local}` never reaches a bare '
         '`{<local>}` render position, so the footer count is derived from some '
         'OTHER measurement than the one the trend states are gated on.'
-    )
-    stray = re.search(r'\{[^{}]*trend\.labels[^{}]*\.length[^{}]*\}', row_body)
-    assert stray is None, (
-        f'a render expression still counts `trend.labels` directly: '
-        f'{stray.group(0)!r}. Every count in this cell must read the single '
-        f'`{points_local}` local, or a labels/values disagreement prints two '
-        'contradictory sentences side by side.'
     )
 
     # ...and the disagreement itself is NAMED rather than silently reconciled
@@ -2465,9 +2404,10 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
         r'const\s+(\w+)\s*=\s*[^;\n]*\.length\s*!==\s*[^;\n]*;', row_body
     )
     assert mismatch_decl is not None, (
-        'MemoryEvalMetricRow never compares the labels and values lengths. They '
-        'are parallel arrays built from one `runs` list server-side '
-        '(memory_evals.py:955,993); a payload where they disagree is malformed, '
+        "MemoryEvalMetricRow never compares its card's run_stamps length with "
+        "the metric's values length. They are index-aligned, built from one "
+        '`runs` list server-side (memory_evals.py::_build_eval, '
+        '::_metric_fields); a payload where they disagree is malformed, '
         'and nothing this cell says about the series would be trustworthy.'
     )
     mismatch_local = mismatch_decl.group(1)

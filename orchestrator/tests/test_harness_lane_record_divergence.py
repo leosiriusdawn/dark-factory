@@ -60,12 +60,13 @@ def _assign(harness: Harness) -> None:
     pool.note_assignment('101', _lane(harness))
 
 
-def _desync(harness: Harness) -> None:
-    """Leave the durable record ASSIGNED:101 with no map entry."""
-    _assign(harness)
-    pool = harness.git_ops.warm_lane_pool
-    assert pool is not None
-    pool.drop_assignment('101')
+def _desynced_harness(tmp_path: Path, queue: EscalationQueue) -> Harness:
+    """A harness whose durable record is ASSIGNED:101 with no map entry.
+
+    An earlier harness's pool writes the record; its map does not carry over.
+    """
+    _assign(_pool_harness(tmp_path, queue))
+    return _pool_harness(tmp_path, queue)
 
 
 def _divergence_alarms(queue: EscalationQueue) -> list[Escalation]:
@@ -87,8 +88,7 @@ class TestAdvanceLaneRecordDivergenceAndAlarm:
         assert _divergence_alarms(queue) == []
 
     def test_persistent_desync_files_one_alarm(self, tmp_path, queue):
-        harness = _pool_harness(tmp_path, queue)
-        _desync(harness)
+        harness = _desynced_harness(tmp_path, queue)
         digest_dir = tmp_path / 'digests'
 
         first = _advance(harness, digest_dir)
@@ -109,8 +109,7 @@ class TestAdvanceLaneRecordDivergenceAndAlarm:
 
     def test_streak_survives_a_restart(self, tmp_path, queue):
         digest_dir = tmp_path / 'digests'
-        before_restart = _pool_harness(tmp_path, queue)
-        _desync(before_restart)
+        before_restart = _desynced_harness(tmp_path, queue)
         _advance(before_restart, digest_dir)
 
         after_restart = _pool_harness(tmp_path, queue)
@@ -120,8 +119,7 @@ class TestAdvanceLaneRecordDivergenceAndAlarm:
         assert [d.streak.consecutive_digests for d in divergences] == [2]
 
     def test_repaired_map_clears_divergence_and_streaks(self, tmp_path, queue):
-        harness = _pool_harness(tmp_path, queue)
-        _desync(harness)
+        harness = _desynced_harness(tmp_path, queue)
         digest_dir = tmp_path / 'digests'
         _advance(harness, digest_dir)
 
@@ -137,8 +135,7 @@ class TestAdvanceLaneRecordDivergenceAndAlarm:
 
     @pytest.mark.skipif(os.geteuid() == 0, reason='root reads a 0o000 file')
     def test_unreadable_records_report_unavailable_and_keep_streaks(self, tmp_path, queue):
-        harness = _pool_harness(tmp_path, queue)
-        _desync(harness)
+        harness = _desynced_harness(tmp_path, queue)
         digest_dir = tmp_path / 'digests'
         _advance(harness, digest_dir)
         streaks_before = (digest_dir / STREAKS_FILENAME).read_bytes()
@@ -181,8 +178,7 @@ class TestDigestCarriesLaneRecordDivergence:
     async def test_desync_seen_an_hour_ago_appears_in_each_digest_and_alarms_once(
         self, tmp_path, queue,
     ):
-        harness = _pool_harness(tmp_path, queue)
-        _desync(harness)
+        harness = _desynced_harness(tmp_path, queue)
         _advance(
             harness, tmp_path / 'digests',
             now=datetime.now(UTC) - PERSISTENT_DIVERGENCE_MIN_AGE,
@@ -206,8 +202,7 @@ class TestDigestCarriesLaneRecordDivergence:
     async def test_unreadable_records_still_write_a_digest_marked_unavailable(
         self, tmp_path, queue,
     ):
-        harness = _pool_harness(tmp_path, queue)
-        _desync(harness)
+        harness = _desynced_harness(tmp_path, queue)
         record = next(harness.git_ops.worktree_base.glob('*/_lane-0.json'))
 
         record.chmod(0o000)

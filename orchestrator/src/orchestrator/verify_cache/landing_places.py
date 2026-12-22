@@ -22,6 +22,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.graph_parts import PartCache
 from orchestrator.verify_cache.keyed_pairs import RecordAbsent, RecordAbsentKind, report_directory
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import (
     RULE_VERSION,
     FallbackReason,
@@ -233,10 +234,10 @@ class LandingsProgress:
 
 def advance_landings(
     git: LandingGit, parts: PartCache, main_checkout: Path, from_head: str, to_commit: str, *, limit: int,
-    now: datetime,
+    now: datetime, budget: RunBudget,
 ) -> LandingsProgress:
-    """Compute and store at most *limit* landings after *from_head* up to *to_commit* not stored yet, oldest first;
-    the record keeps only the landings on that line."""
+    """Compute and store at most *limit* landings after *from_head* up to *to_commit* not stored yet, oldest first,
+    each started only while *budget* lasts; the record keeps only the landings on that line."""
     line = landings(git, from_head, to_commit)
     if isinstance(line, NotOnLine):
         return LandingsProgress(0, 0, line)
@@ -245,8 +246,12 @@ def advance_landings(
     on_line = {landing.commit for landing in line.landings}
     known = {commit: landing for commit, landing in held.items() if commit in on_line}
     due = [landing for landing in line.landings if landing.commit not in known]
+    computed = 0
     for landing in due[:limit]:
+        if budget.spent():
+            break
         known[landing.commit] = places_changed(git, parts, landing.parent, landing.commit, now=now)
-    if due or len(known) != len(held):
+        computed += 1
+    if computed or len(known) != len(held):
         write_landings(main_checkout, LandingsRecord(known))
-    return LandingsProgress(min(limit, len(due)), max(0, len(due) - limit), line)
+    return LandingsProgress(computed, len(due) - computed, line)

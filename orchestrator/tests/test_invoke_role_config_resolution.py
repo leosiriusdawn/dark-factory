@@ -49,10 +49,19 @@ import pytest
 import yaml
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.roles import RoleName
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
-from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, ROLES, SIMPLE_TASK
+from orchestrator.agents.roles import (
+    ARCHITECT,
+    IMPLEMENTER,
+    LEAF_OWNER,
+    REVIEWER_COMPREHENSIVE,
+    ROLES,
+    SIMPLE_TASK,
+)
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -254,6 +263,60 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
 
 
 @pytest.mark.asyncio
+class TestInvokeForwardsServerErrorStartupGrace:
+    """``_invoke`` hands ``timeouts.server_error_startup_grace_secs`` to the watchdog (C5)."""
+
+    async def test_the_configured_extension_reaches_invoke_with_cap_retry(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(server_error_startup_grace_secs=654.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            IMPLEMENTER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('server_error_startup_grace_secs') == 654.0, call_kwargs
+
+
+@pytest.mark.asyncio
+class TestInvokeBlockerSeverityCheckerTimeout:
+    """The ``BLOCKER_SEVERITY_CHECKER`` role (task 12182) resolves its per-role
+    ceiling from its own ``timeouts.blocker_severity_checker`` field rather
+    than inheriting the ``invocation_timeout`` fallback.
+    """
+
+    async def test_checker_resolves_own_timeouts_field(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(blocker_severity_checker=432.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            BLOCKER_SEVERITY_CHECKER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 432.0
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_stock_config_bounds_checker_at_shipped_ceiling(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            BLOCKER_SEVERITY_CHECKER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 1200.0
+        assert TimeoutsConfig().blocker_severity_checker == 1200.0
+
+
+@pytest.mark.asyncio
 class TestInvokeResettledAdjudicatorTimeout:
     """The production ``RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
     per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
@@ -338,10 +401,62 @@ class TestInvokeResettledAdjudicatorTimeout:
         )
 
 
+@pytest.mark.asyncio
+class TestInvokeForwardsEachRolesAbsoluteCap:
+    """``_invoke`` hands the working-regime watchdog the role's own absolute cap (task 5372).
+
+    ``OrchestratorConfig.absolute_cap_secs`` resolves ``invocation_timeout_by_role``
+    and falls back to ``invocation_timeout``; ``timeouts.<role>`` stays the
+    floor of the idle window, a separate axis.
+    """
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_leaf_owner_gets_its_four_hour_cap_and_its_own_seats(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            LEAF_OWNER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == config.absolute_cap_secs('leaf_owner') == 14400.0
+        assert call_kwargs.get('timeout_seconds') == config.timeouts.leaf_owner
+        assert (
+            call_kwargs.get('model'), call_kwargs.get('max_budget_usd'),
+            call_kwargs.get('max_turns'), call_kwargs.get('effort'),
+        ) == ('opus', 25.0, 200, 'max')
+
+    async def test_the_architect_keeps_the_global_cap(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo), invocation_timeout=4321.0)
+
+        call_kwargs, _workflow = await _invoke_probe(
+            ARCHITECT, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == config.invocation_timeout == 4321.0
+
+    async def test_a_configured_override_reaches_the_session(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo), invocation_timeout_by_role={RoleName.LEAF_OWNER: 9876.0},
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            LEAF_OWNER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('absolute_cap_secs') == 9876.0
+
+
 _OUT_OF_BAND_ROLE_NAMES = frozenset({'steward', 'deep_reviewer'})
 _INVOKE_DISPATCHED_ROLES = [
     *(role for name, role in ROLES.items() if name not in _OUT_OF_BAND_ROLE_NAMES),
     RESETTLED_ADJUDICATOR,
+    BLOCKER_SEVERITY_CHECKER,
 ]
 
 

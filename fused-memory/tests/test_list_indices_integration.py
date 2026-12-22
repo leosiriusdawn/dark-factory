@@ -223,16 +223,17 @@ class TestBackendListIndicesLive:
     """Pin the end-to-end GraphitiBackend.list_indices() row-parsing path against live FalkorDB.
 
     Complements TestCallDbIndexesOverRoQuery: while that class verifies RPC-level acceptance,
-    this class verifies the full path consumed by drop_vector_indices() — that list_indices()
-    correctly projects a live response onto its {label, field, type, entity_type} RECORD keys.
+    this class verifies the full path its consumers read (ensure_indices and
+    arm_harness/scratch_indices.py) — that list_indices() correctly projects a live response
+    onto its {label, field, type, entity_type} RECORD keys.
 
     Those four keys are NOT the response's column layout: the live header is 9 columns
     (label, properties, types, options, language, stopwords, entitytype, status, info) and
     list_indices() resolves them BY NAME (task 3706).  Describing it as a 4-column layout is
     what made the old entity_type -> row[3] positional read look plausible.
 
-    Task 530 / esc-486-49.  See also: tests/test_reindex.py::TestListIndices for unit tests,
-    and tests/test_drop_vector_indices_integration.py for the live drop path itself (3769).
+    Task 530 / esc-486-49.  See also:
+    tests/test_graphiti_backend_cypher_primitives.py::TestListIndices for unit tests.
     """
 
     @pytest.mark.asyncio

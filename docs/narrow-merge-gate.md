@@ -39,7 +39,9 @@ file.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
     rebased tree (see
     [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
-  - Direct-to-main docs commits continue until migration task 8260 lands.
+  - Direct-to-main docs commits ended when migration task 8260 landed: docs
+    reach main through the merge queue, and a direct commit is for a red-main
+    fix only (CLAUDE.md §"Working in the main checkout").
 
 ## The two classes
 
@@ -121,6 +123,11 @@ tests:
 - the consumer tests of every touched behavioural artifact, from
   `orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`.
   An artifact whose consumer is a whole suite gives that module its full suite.
+
+Each FILE_SCOPED pytest run is the module's own `test_command` with its targets
+replaced and every flag kept, `-n auto --dist loadgroup` included (task 14032).
+`orchestrator/src/orchestrator/verify_plan.py::scope_prefix_to_keyword` says
+when it falls back to truncating the command at `pytest` instead.
 
 The family already holds the document-reading guards the ruling named, such as
 the design-invariants consistency suite, the capability-manifest suite, the
@@ -330,9 +337,14 @@ lanes in pick order, high, docs, normal.
   merge, the docs checks and the CAS. Until it ends the merger picks nothing
   else, not even a high-lane request, and builds no code merge ahead, so a host
   that frees meanwhile serves only merges already built. A run of docs requests
-  lands one at a time. This is accepted while docs requests are rare beside
-  code requests. Moving the host wait off the merger is follow-up work, for
-  when `merge_heartbeat` occupancy shows the idle slot time is material.
+  lands one at a time. Docs requests are not rare: from 2026-12-04 to
+  2026-12-14 the docs lane landed about 12.5 a week. Its 25 `docs_gate`
+  verifies all ran on the local host, with a median of 74 minutes (34 to 151),
+  and 25.2 h of their 31.7 h of gate time went to the `scripts` and
+  `tests/scripts` runs, which ran serially until task 14032 kept their xdist
+  flags. How long a landing holds the merger after that fix is still to be
+  measured (task 12601). Moving the host wait off the merger is follow-up work,
+  for when `merge_heartbeat` occupancy shows the idle slot time is material.
 - **Overtaking.** A docs-lane request may therefore land ahead of code requests
   dispatched before it. To each of them the landing is one more move of main,
   which their re-verify gate meets as it meets any other. Where that gate
@@ -466,11 +478,20 @@ stacked on it.
 ## Accepted residual risk
 
 Docstrings count as comments, although `__doc__` is visible at runtime: MCP tool
-descriptions and argparse help are built from it. A comments-only merge can
-therefore change runtime text without any runtime test in the narrow set. The
-backstops are:
+descriptions and argparse help are built from it. The modules each MCP server
+serves its tool descriptions and instructions from are registered in
+`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`,
+with that server's description-budget test as consumer. A comments-only change
+to one therefore runs that test, both in the narrow set and at the task leg
+(task 14408). What stays residual is argparse help, and any other test that
+pins a docstring's wording: a comments-only merge can change that text without
+the test that reads it in the narrow set. The backstops are:
 
-- the task-role verify the branch already passed;
+- the task-role verify the branch already passed. It runs only the touched
+  tests, the guard family and the registered consumers, not the importers:
+  task 10001's docstring-only change to fused-memory `tools.py` passed both
+  its task-role verify and `comments_gate` while overrunning its description
+  budget, and main stayed red until task 14405 shortened it;
 - the whole-tree guard family in the narrow set;
 - the main-tip sweep;
 - the shadow's cold leg over map-less lands.

@@ -54,9 +54,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 from fused_memory.server.write_triage import (
     OUTCOME_AMENDED,
     OUTCOME_CONTESTED,

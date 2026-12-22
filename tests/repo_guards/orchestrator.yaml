@@ -5,7 +5,9 @@
 # of shared/tests, scripts/tests and tests/scripts. A member module's verify
 # cache key covers only that member, its closure and root blobs, so a guard
 # reading a sibling tree there could pass on a stale cached result. This module
-# is never cached, so every merge gate runs it in full.
+# is never cached, so every merge gate runs it in full. A task verify also runs
+# it in full on a production diff in a registered module
+# (docs/task-role-pytest-floor.md).
 #
 # Placement is pinned from outside the module by
 # tests/scripts/test_repo_guards_module_placement.py.
@@ -42,7 +44,10 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # Task 9396 re-derived W from the same dry-run: 279.85s green, task 9158
 # attempt-2, task role, the verbatim test_command, summary
 # data/verify-logs/9158/attempt-2.tests_repo_guards.summary-20261201T030557_677088Z.json.
-# W = 279.85, recorded in
+# Task 14620 re-derived W from the same dry-run: 301.43s green, task 8599
+# attempt-1, task role, remote laptop runner, the verbatim test_command, summary
+# data/verify-logs/8599/attempt-1.remote-laptop.tests_repo_guards.summary-20261218T152202_742282Z.json.
+# W = 301.43, recorded in
 # tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS.
 # Re-measure by repeating that dry-run, and whenever guards move in or out.
 #
@@ -54,5 +59,6 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS
 # and raise this key in the same commit (rule (g)). Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-# Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
-verify_command_timeout_secs: 2700
+# Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
+# Task 14620 raised it 2800 -> 2900 when W rose to 301.43: min_leg_budget_for_ceiling(301.43, 2520) = 2900.
+verify_command_timeout_secs: 2900

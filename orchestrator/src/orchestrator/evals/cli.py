@@ -1,8 +1,11 @@
 """Every ``orchestrator eval*`` command and the drivers behind them."""
 
 import asyncio
+import functools
 import json
+import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -10,7 +13,7 @@ import click
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError, runs_db, tasks_db
 
 from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, pass_config
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, default_price_table
 from orchestrator.evals.paths import project_checkout
 from orchestrator.main_checkout_defaults import cli_default
 from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
@@ -18,6 +21,7 @@ from orchestrator.shadow_types import ShadowShape, ShadowSubject
 
 if TYPE_CHECKING:
     from orchestrator.evals.landed_test_check import LandedPopulation, LandedTestRun
+    from orchestrator.evals.shadow_judging import JudgingPopulation, JudgingRun, SeatsFactory
 
 PACKAGED_TASKS_DIR = Path(__file__).parent / 'tasks'
 
@@ -476,8 +480,6 @@ def _eval_prices(base_config) -> dict[str, Any]:
     :func:`default_price_table` fallback. Single-sourced so every stage seeds its
     price table (individual or combined-name) from the same map.
     """
-    from orchestrator.config import default_price_table
-
     return base_config.prices or default_price_table()
 
 
@@ -705,56 +707,172 @@ def eval_shadow():
     """Live paired shadow evaluation (plans/live-shadow-eval-prd.md)."""
 
 
+_WINDOW_DATE_FORMATS = ('%Y-%m-%d', '%Y-%m-%dT%H:%M:%S')
+
+
+def _window_options(command):
+    """The three cell-window options every shadow view takes, so the views cannot drift.
+
+    The command receives them folded into one ``window`` argument, a
+    shadow_cell_readings.py::CellWindow, or None when none is given.
+    """
+    @click.option('--running-from', type=click.DateTime(_WINDOW_DATE_FORMATS), default=None,
+                  help='Read only cells that started running at or after this instant (UTC).')
+    @click.option('--running-before', type=click.DateTime(_WINDOW_DATE_FORMATS), default=None,
+                  help='Read only cells that started running before this instant (UTC).')
+    @click.option('--served-model', default=None,
+                  help='Read only cells served by this model. A consequence chain is kept by its leg 1 '
+                       "(the candidate architect's) model, since the incumbent implementer serves every leg 2.")
+    @functools.wraps(command)
+    def windowed(*args, running_from, running_before, served_model, **kwargs):
+        kwargs['window'] = _cell_window(running_from, running_before, served_model)
+        return command(*args, **kwargs)
+
+    return windowed
+
+
+def _cell_window(running_from, running_before, served_model):
+    """The CellWindow the options name, with naive instants read as UTC; None when no option is given."""
+    from datetime import UTC
+
+    from orchestrator.evals.shadow_cell_readings import CellWindow
+
+    if running_from is None and running_before is None and served_model is None:
+        return None
+    try:
+        return CellWindow(
+            running_from=None if running_from is None else running_from.replace(tzinfo=UTC),
+            running_before=None if running_before is None else running_before.replace(tzinfo=UTC),
+            served_model=served_model,
+        )
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+
 @eval_shadow.command('report')
 @pass_config(help=CONFIG_OPTION_HELP_PREFIX)
-@click.option('--shape', type=click.Choice([s.value for s in ShadowShape]),
-              default=ShadowShape.IMPLEMENTER.value, show_default=True,
-              help='Cell shape to report.')
+@click.option('--shape', type=click.Choice([s.value for s in ShadowShape]), default=None,
+              help='Report only this cell shape (default: every phase shape).')
 @click.option('--candidate', default=None, help='Report only this candidate.')
+@_window_options
+@click.option('--price-sheet', 'price_sheet', type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help='The private eval price sheet the all-in section prices cells from (default: '
+                   '$ORCH_EVAL_PRICE_SHEET, else $XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml, '
+                   'else ~/.config/orchestrator/eval-price-sheet.yaml). Without one the plan basis is '
+                   'unavailable; config/eval-price-sheet.example.yaml shows its shape.')
 @click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
-def eval_shadow_report_cmd(config, shape, candidate, as_json):
-    """Report one project's shadow cells: one paired line per candidate.
+def eval_shadow_report_cmd(config, shape, candidate, window, price_sheet, as_json):
+    """Report one project's shadow cells: every phase shape, or the one --shape names.
 
-    A phase shape prints the C5 report; the steward shape prints the steward
-    view (paired cost and action agreement per L0). Exits 1 when a settled
-    cell's result is missing, in either form, so a short table never reads as
-    a complete measurement.
+    A phase shape prints the C5 report: the headline against
+    shadow_eval.control, arm against arm, block completeness, the lines
+    against production, the architect and per-stratum sections, all settled
+    and the side-by-side judging; the implementer shape adds each candidate's
+    all-in cost per finished task against the control, on the plan and list
+    bases, right after the headline. The steward shape prints the steward view
+    (paired cost and action agreement per L0). Exits 1 when a settled cell's
+    result is missing, in either form, so a short table never reads as a
+    complete measurement.
     """
-    from orchestrator.evals.shadow_report import (
-        RunsDbMissingError,
-        UnsupportedShapeError,
-        read_shadow_report,
-        render_text,
-    )
+    from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
+    from orchestrator.evals.shadow_report import RunsDbMissingError
     from orchestrator.evals.steward_shadow_report import (
         read_steward_report,
         render_steward_text,
     )
-    chosen = ShadowShape(shape)
     db_path = runs_db(config.project_root)
     project_id = config.fused_memory.project_id
     n_min = config.shadow_eval.n_min
+    chosen = None if shape is None else ShadowShape(shape)
+    if chosen is not None and chosen.subject is ShadowSubject.L0 and window is not None:
+        # The steward view reads no window yet: refuse rather than print an
+        # unwindowed view as if it were windowed (INV-11).
+        raise click.UsageError(
+            f'--running-from, --running-before and --served-model do not apply to --shape {chosen.value}: '
+            f'the steward view reads every cell'
+        )
     try:
-        if chosen.subject is ShadowSubject.L0:
+        if chosen is not None and chosen.subject is ShadowSubject.L0:
             report = read_steward_report(
                 db_path, project_id=project_id, candidate=candidate, n_min=n_min,
             )
             rendered = render_steward_text(report)
         else:
-            report = asyncio.run(read_shadow_report(
-                db_path, project_id=project_id, shape=chosen, candidate=candidate, n_min=n_min,
+            shapes = (
+                [s for s in ShadowShape if s.subject is ShadowSubject.PHASE]
+                if chosen is None else [chosen]
+            )
+            report = asyncio.run(read_full_report(
+                db_path, project_id=project_id, shapes=shapes, candidate=candidate,
+                control=config.shadow_eval.control, n_min=n_min, window=window,
+                pricing=(
+                    _all_in_pricing(config, price_sheet) if ShadowShape.IMPLEMENTER in shapes else None
+                ),
             ))
-            rendered = render_text(report)
+            rendered = render_full_text(report)
     except RunsDbMissingError as e:
         _refuse_missing_runs_db(e)
-    except UnsupportedShapeError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
     else:
         click.echo(rendered, nl=False)
     if not report.complete:
+        sys.exit(1)
+
+
+def _all_in_pricing(config, price_sheet):
+    """The price sheet at *price_sheet* (else its default location) and the config's purchase rules.
+
+    Read only for a report that includes the implementer shape, the one whose
+    all-in section uses it. A sheet that cannot be located or read is refused naming the file and
+    field, never read as missing.
+    """
+    from orchestrator.evals.price_sheet import PriceSheetError, load_price_sheet, price_sheet_path
+    from orchestrator.evals.shadow_all_in import AllInPricing
+    from orchestrator.evals.shadow_cell_pricing import PurchaseRules
+
+    try:
+        path = price_sheet if price_sheet is not None else price_sheet_path(os.environ)
+        sheet = load_price_sheet(path)
+    except PriceSheetError as e:
+        raise click.ClickException(str(e)) from e
+    return AllInPricing(sheet=sheet, rules=PurchaseRules.from_config(config), path=path)
+
+
+@eval_shadow.command('consequence-view')
+@pass_config(help=CONFIG_OPTION_HELP_PREFIX)
+@click.option('--candidate', required=True, help='The candidate architect whose consequence chains are the arm.')
+@click.option('--against', required=True, help='The candidate architect the arm is set against.')
+@_window_options
+@click.option('--json', 'as_json', is_flag=True, help='Emit the view as JSON.')
+def eval_shadow_consequence_view_cmd(config, candidate, against, window, as_json):
+    """Compare two candidate architects by their plans' consequences: the Fable-as-architect gate view.
+
+    Each arm's chain is its leg-1 plan and the incumbent implementer's leg 2
+    on it; the deltas are paired over the tasks both arms scored, and each
+    arm's whole population (declines and ended cells included) is shown
+    beside them. Exits 1 when a result is missing, in either form.
+    """
+    from orchestrator.evals.shadow_consequence_view import (
+        read_consequence_view,
+        render_consequence_view,
+    )
+    from orchestrator.evals.shadow_report import RunsDbMissingError
+
+    if candidate == against:
+        raise click.UsageError(f'--candidate and --against name the same architect {candidate!r}')
+    try:
+        view = read_consequence_view(
+            runs_db(config.project_root), project_id=config.fused_memory.project_id,
+            arm=candidate, against=against, n_min=config.shadow_eval.n_min, window=window,
+        )
+    except RunsDbMissingError as e:
+        _refuse_missing_runs_db(e)
+    if as_json:
+        click.echo(json.dumps(view.to_dict(), indent=2))
+    else:
+        click.echo(render_consequence_view(view), nl=False)
+    if not view.complete:
         sys.exit(1)
 
 
@@ -838,6 +956,92 @@ async def _run_landed_test_check(
             scratch_root=eval_worktree_root(config.project_root) / LANDED_TESTS_SCRATCH,
         )
         return await run_landed_test_check(population, config, deps, force=force)
+
+
+@dataclass(frozen=True)
+class JudgeSeatsHook:
+    """The seats ``eval-shadow judge`` judges with, handed in as its click context ``obj``.
+
+    Without one the command builds the real seats,
+    ``shadow_judging.judging_seats``; a caller passing
+    ``obj=JudgeSeatsHook(factory)`` to ``CliRunner.invoke`` has every judge
+    built by *factory* instead.
+    """
+
+    factory: 'SeatsFactory'
+
+
+@eval_shadow.command('judge')
+@pass_config(help=CONFIG_OPTION_HELP_PREFIX)
+@click.option('--limit-tasks', type=click.IntRange(min=1), default=None,
+              help="Judge only the first N tasks, in the order the control's cells ended (default: every task).")
+@click.option('--control', default=None,
+              help='The arm every candidate is judged against (default: shadow_eval.control).')
+@click.option('--force', is_flag=True, help='Re-judge pairs that already have a complete record.')
+@click.option('--report-only', is_flag=True, help='Report the stored judgements without judging.')
+@click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
+def eval_shadow_judge_cmd(config, limit_tasks, control, force, report_only, as_json):
+    """Judge each finished implementer candidate's change against the control's, blind, by opus and by sol.
+
+    The procedure is pre-registered in plans/live-shadow-eval-prd.md
+    §"Blind side-by-side judging (task 11771)". Refuses to run when neither
+    --control nor shadow_eval.control names the control. Exits 1 when a
+    verdict is unmeasured, a record unreadable, or a judgeable pair has no
+    record, in either form, so a short table never reads as a complete
+    measurement.
+    """
+    from orchestrator.evals.shadow_judge_report import build_judging_report, render_judging
+    from orchestrator.evals.shadow_judging import judging_population, read_population_judgements
+    from orchestrator.evals.shadow_report import RunsDbMissingError
+    from orchestrator.run_store import RunStore
+
+    db_path = runs_db(config.project_root)
+    if not db_path.is_file():
+        _refuse_missing_runs_db(RunsDbMissingError(db_path))
+    control = control or config.shadow_eval.control
+    if control is None:
+        raise click.UsageError(
+            'no control to judge against: set shadow_eval.control in the config or name one with --control'
+        )
+    population = judging_population(
+        RunStore(db_path), config.fused_memory.project_id, control, limit_tasks=limit_tasks,
+    )
+    run = None
+    if population.pairs and not report_only:
+        hook = click.get_current_context().find_object(JudgeSeatsHook)
+        seats = None if hook is None else hook.factory
+        run = asyncio.run(_run_shadow_judging(population, config, force=force, seats=seats))
+        click.echo(
+            f'judge: judged {len(run.judged)} pair(s), kept {len(run.kept)}, '
+            f'unreadable {len(run.unreadable)}, skipped {len(run.skipped)}',
+            err=True,
+        )
+    stored = read_population_judgements(population)
+    report = build_judging_report(
+        stored.records,
+        unreadable=(*stored.unreadable, *(() if run is None else run.unreadable)),
+        unjudged=stored.unjudged,
+        skipped=population.skipped,
+    )
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        click.echo(render_judging(report), nl=False)
+    if not report.complete:
+        sys.exit(1)
+
+
+async def _run_shadow_judging(
+    population: 'JudgingPopulation', config: OrchestratorConfig, *, force: bool,
+    seats: 'SeatsFactory | None' = None,
+) -> 'JudgingRun':
+    """The judging of *population* by the seats *seats* builds (the real ones when None), sharing one usage gate."""
+    from orchestrator.evals.eval_gate import campaign_usage_gate
+    from orchestrator.evals.shadow_judging import JudgingDeps, judging_seats, run_judging
+
+    build = judging_seats if seats is None else seats
+    async with campaign_usage_gate(config) as gate:
+        return await run_judging(population, JudgingDeps(seats=build(usage_gate=gate)), force=force)
 
 
 def _run_judge_cmd(max_rounds: int = 50, reset: bool = False):
@@ -1063,7 +1267,8 @@ def _run_plan_only(task_path: Path | None, base_config):
     Runs the architect against the pre-task commit for each task, on the
     route ``resolve_route`` gives role 'architect' under *base_config* and on
     that config's architect backend, and saves the resulting plan into the
-    task JSON file.
+    task JSON file. The architect's call goes through ``invoke_with_cap_retry``,
+    so a cap is waited out rather than ending the fixture as FAILED.
     """
     from orchestrator.evals.runner import load_task
     from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
@@ -1077,9 +1282,12 @@ def _run_plan_only(task_path: Path | None, base_config):
         sys.exit(1)
 
     async def _run():
+        from shared.cli_invoke import invoke_with_cap_retry
+
         from orchestrator.agents.invoke import invoke_agent
         from orchestrator.agents.roles import ARCHITECT
         from orchestrator.artifacts import TaskArtifacts
+        from orchestrator.evals.measurement import SpendTally
         from orchestrator.evals.replay_frame import (
             REPLAY_FRAME_ID,
             ReplayFramedBriefingAssembler,
@@ -1129,7 +1337,11 @@ def _run_plan_only(task_path: Path | None, base_config):
                     ),
                 ), base_config)
                 click.echo(_format_routing_decision(ARCHITECT.name, decision))
-                result = await invoke_agent(
+                spend = SpendTally()
+                result = await invoke_with_cap_retry(
+                    None, f'Plan-only architect {task_id}',
+                    invoke_fn=spend.counting(invoke_agent),
+                    backend=base_config.backends.architect,
                     prompt=prompt,
                     system_prompt=ARCHITECT.system_prompt,
                     cwd=worktree,
@@ -1139,7 +1351,6 @@ def _run_plan_only(task_path: Path | None, base_config):
                     allowed_tools=ARCHITECT.allowed_tools or None,
                     disallowed_tools=ARCHITECT.disallowed_tools or None,
                     effort=decision.effort,
-                    backend=base_config.backends.architect,
                 )
 
                 if not result.success:
@@ -1162,7 +1373,7 @@ def _run_plan_only(task_path: Path | None, base_config):
                 step_count = len(plan.get('steps', []))
                 click.echo(
                     f'    OK: {step_count} steps, '
-                    f'cost=${result.cost_usd:.2f}'
+                    f'cost=${spend.usd:.2f}'
                 )
 
             finally:

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -37,9 +38,10 @@ from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.git_ops import GitOps, _run
@@ -517,6 +519,19 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
+async def built_prompt(iwcr_kwargs: Mapping[str, Any]) -> str:
+    """The first dispatch's prompt, built the way ``invoke_with_cap_retry`` builds it.
+
+    ``TaskWorkflow._invoke`` hands its prompt builder down as the call's only
+    prompt source (task 6657); the real loop awaits it inside the acquired slot.
+    The one way a test double of ``invoke_with_cap_retry`` reads the prompt the
+    agent would get.
+    """
+    prompt = await iwcr_kwargs['build_prompt']()
+    assert prompt is not None, 'the prompt builder declined the first dispatch'
+    return prompt
+
+
 def _invoke_gate_attrs() -> dict[str, Any]:
     """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
     return {'scope_capacity_snapshot': MagicMock(return_value={})}
@@ -575,6 +590,7 @@ class FakeBriefing:
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return 'Implement the plan'
 
@@ -583,6 +599,7 @@ class FakeBriefing:
         task_id: str | None = None,
         *, attempt_context=None, scope_drift=None,
         rulings: Sequence[Ruling] = (),
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return f'Fix: {failures[:100]}'
 
@@ -611,7 +628,7 @@ class FakeBriefing:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list,
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
@@ -620,6 +637,11 @@ class FakeBriefing:
 
     async def build_merger_prompt(self, conflicts: str, task_intent: str) -> str:
         return f'Merge: {conflicts[:100]}'
+
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str:
+        return f'Replay onto {onto}: {", ".join(conflicted_paths)[:100]}'
 
     async def build_resume_prompt(
         self,
@@ -681,6 +703,12 @@ class FakeBriefing:
         *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
+
+    async def build_leaf_owner_prompt(
+        self, task: dict, worktree=None, context: str | None = None,
+        *, committed_work: list[dict] | None = None, rulings: Sequence[Ruling] = (),
+    ) -> str:
+        return f'Leaf owner: {task.get("title", "")}'
 
 
 def lib_task_assignment(task_id: str) -> TaskAssignment:
@@ -825,6 +853,7 @@ def _make(
     main_sha: str = 'mainsha123',
     landing_citation: str | None = 'citationsha123',
     landing_effect_present: bool = True,
+    steward_factory: type | None = None,
 ) -> _Fixture:
     """A workflow wired to git stubs for the already-merged recovery guards.
 
@@ -893,6 +922,7 @@ def _make(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        steward_factory=steward_factory,
     )
 
     worktree.mkdir(parents=True, exist_ok=True)
@@ -1134,6 +1164,7 @@ class AgentStub:
         # Last env_overrides seen per role — set by invoke_agent before dispatch.
         self.env_overrides_by_role: dict[str, dict[str, str] | None] = {}
         self.sandbox_extras_by_role: dict[str, list[str] | None] = {}
+        self.canon_root_by_role: dict[str, str] = {}
         self._impl_iteration = 0
         # Sequence of verify results to return (pops from front)
         self._verify_results = list(verify_results or [VerifyResult(
@@ -1171,17 +1202,22 @@ class AgentStub:
         env_overrides: dict[str, str] | None = None,
         spawn_env: dict[str, str] | None = None,
         startup_grace_secs: float = 120.0,
+        server_error_startup_grace_secs: float | None = None,
+        required_mcp_servers: frozenset[str] = frozenset(),
         working_idle_secs: float | None = None,
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
+        codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
         self.calls.append(role)
         self.env_overrides_by_role[role] = env_overrides
         self.sandbox_extras_by_role[role] = sandbox_extras
+        self.canon_root_by_role[role] = canon_root
 
         if role == 'architect':
             return await self._architect(cwd)
@@ -1391,7 +1427,7 @@ def _build_workflow(
     """Wire up a TaskWorkflow with all fakes injected."""
     scheduler = FakeScheduler()
     merge_queue: asyncio.Queue = asyncio.Queue()
-    worker = MergeLane(git_ops, merge_queue)
+    worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
     # Start merge worker — cleaned up when event loop tears down after test
     asyncio.create_task(worker.run(), name='test-merge-worker')
     workflow = TaskWorkflow(
@@ -1433,7 +1469,7 @@ def _build_workflow_with_escalation(
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
     merge_queue: asyncio.Queue = asyncio.Queue()
     if spawn_merge_worker:
-        worker = MergeLane(git_ops, merge_queue)
+        worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
         asyncio.create_task(worker.run(), name='test-merge-worker')
     else:
         worker = None
@@ -1532,10 +1568,13 @@ def _make_git_ops(git_repo: Path, **kwargs) -> GitOps:
     )
 
 
-async def _make_transcript_workflow(config, git_ops, task_assignment):
+async def _make_transcript_workflow(
+    config, git_ops, task_assignment, *, event_store=None, escalation_queue=None,
+):
     """Build a probe TaskWorkflow over a REAL worktree, with ``_config_dir``
     set manually (driving ``_invoke`` directly skips ``run()``'s setup where
-    ``_config_dir`` is normally created).
+    ``_config_dir`` is normally created). *event_store* and *escalation_queue*
+    are forwarded to the constructor.
 
     Named ``_make_transcript_workflow`` rather than the bare ``_make_workflow``
     for the same reason Group B's ``_make_warmlane_workflow`` was: that bare
@@ -1552,6 +1591,8 @@ async def _make_transcript_workflow(config, git_ops, task_assignment):
         scheduler=FakeScheduler(),  # type: ignore[arg-type]
         briefing=FakeBriefing(),  # type: ignore[arg-type]
         mcp=FakeMcp(),  # type: ignore[arg-type]
+        event_store=event_store,
+        escalation_queue=escalation_queue,
     )
     workflow.artifacts = None
     workflow._config_dir = TaskConfigDir(task_assignment.task_id, base_dir=cwd / '.task')

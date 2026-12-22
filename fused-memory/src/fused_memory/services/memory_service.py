@@ -27,7 +27,12 @@ from fused_memory.backends.mem0_client import (
 from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
-from fused_memory.memory_metadata import stamp_declaration
+from fused_memory.memory_metadata import (
+    RelatedNoteReference,
+    child_parent_id,
+    stamp_declaration,
+    stamp_related_note,
+)
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
@@ -88,6 +93,7 @@ from fused_memory.services.episode_identity import (
     EpisodeIdentityReconciler,
     EpisodeWriteResult,
 )
+from fused_memory.services.foreign_hold_deferrals import ForeignHoldGate
 from fused_memory.services.graph_mutations import GraphMutations, RemoveEdgesResult
 from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.services.mem0_add_outcome import (
@@ -116,7 +122,7 @@ from fused_memory.services.memory_metadata_policy import (
     stamp_unverified_claim,
 )
 from fused_memory.services.memory_mutations import DescendantScan, MemoryMutations
-from fused_memory.services.memory_reads import MemoryReads
+from fused_memory.services.memory_reads import DeclaredLinksNotOpen, MemoryReads
 from fused_memory.services.overreach_shadow import (
     OverreachShadow,
     open_overreach_shadow,
@@ -152,6 +158,7 @@ from fused_memory.services.write_journal import (
 )
 from fused_memory.utils.referent_resolution import (
     Declaration,
+    DeclaredLink,
     parse_declaration,
     resolve_referents,
 )
@@ -199,6 +206,23 @@ _MEM0_GROUP_PREFIX = 'mem0_'
 # result and an empty one is anomalous (the empty-result WARNING). Flip this in
 # lockstep if that pin is ever lifted.
 _MEM0_ADD_INFER_PINNED_FALSE = True
+
+
+def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> None:
+    """Refuse a related-note reference on a write that keeps no standalone Mem0 note.
+
+    Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
+    standalone note, so the write must reach Mem0 and must not be a child.
+    A non-``str`` ``kind`` means "not a child", left for the kind validator to
+    refuse.
+    """
+    is_child = child_parent_id(meta) is not None
+    if not write_mem0 or is_child:
+        raise ValueError(
+            'related_note needs a standalone Mem0 note: '
+            f'reaches_mem0={write_mem0}, child={is_child} '
+            '(the reference is never carried by a Graphiti-only write or a child)'
+        )
 
 
 class MemoryService:
@@ -262,6 +286,14 @@ class MemoryService:
                 BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
                 BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
             }),
+            # Late-bound, so a backend double finished after construction is
+            # the one asked.
+            foreign_hold_gate=ForeignHoldGate(
+                claim_gate=lambda group_id: self._graphiti.foreign_hold(group_id),
+                holder_of=lambda group_id: self._graphiti.identity_holder(group_id),
+                poll_seconds=qcfg.foreign_hold_poll_seconds,
+                alarm_after_seconds=qcfg.foreign_hold_alarm_seconds,
+            ),
             clock=self._queue_clock,
         )
         self.durable_queue.register_callback(
@@ -309,6 +341,7 @@ class MemoryService:
             recon_ledger=recon_ledger,
             recon_journal=recon_journal,
             planned_uuids=self._planned_uuids,
+            declared_links=self._declared_links,
         )
         # One detector per process, so its window accumulates across writes;
         # hence the storm-tuning config leaves are restart-only.
@@ -422,17 +455,25 @@ class MemoryService:
     async def initialize_for_reads(self) -> None:
         """Open only what search, count_memories_by_metadata and get_memories_by_metadata need.
 
-        Runs no Graphiti startup maintenance, starts no durable write queue and
-        opens the planned registry read-only, unless one is already wired, which
-        it keeps as initialize() does. It does NOT make the service
-        write-proof: mem0 writes would still reach Qdrant.
+        Opens no durable write queue store and opens the planned and declared
+        link registries read-only, unless one is already wired, which it keeps
+        as initialize() does; a registry whose file is absent stays None. Like
+        initialize(), it writes nothing to the graph. It does NOT make the
+        service write-proof: mem0 writes would still reach Qdrant.
         """
-        await self._graphiti.initialize(skip_maintenance=True)
+        await self._graphiti.initialize()
 
         if self.planned_episode_registry is None:
             self.planned_episode_registry = await self._open_planned_registry_read_only()
+        if self.declared_link_registry is None:
+            self.declared_link_registry = await self._open_declared_link_registry_read_only()
 
         logger.info('MemoryService initialized for reads')
+
+    async def run_startup_maintenance(self) -> None:
+        """Run the graph's startup maintenance; the server's alone, called by run_server right after initialize(), so maintenance_service never runs it."""
+        await self._graphiti.run_startup_maintenance()
+        logger.info('MemoryService startup maintenance ran')
 
     async def start(self) -> None:
         """Start the durable queue's workers once wiring is done; a second call is a no-op."""
@@ -449,6 +490,17 @@ class MemoryService:
             logger.warning(
                 'no planned episode registry under %s; search will filter no '
                 'planned-only Graphiti edges',
+                data_dir,
+            )
+            return None
+
+    async def _open_declared_link_registry_read_only(self) -> DeclaredLinkRegistry | None:
+        data_dir = self.config.queue.data_dir
+        try:
+            return await DeclaredLinkRegistry.open_read_only(data_dir)
+        except FileNotFoundError:
+            logger.warning(
+                'no declared link registry under %s; graph search hits will carry no declared links',
                 data_dir,
             )
             return None
@@ -728,14 +780,20 @@ class MemoryService:
         # Verified inside the identity-lock section below, so no wrongly
         # attached state is visible between the write and its verification.
         referents = value.referents
-        # INV-4: every attempt is counted before add_episode, failures included.
-        self.identity.record_referent_source(referents.source)
 
         # add_episode and the post-write reconcile are one critical section under
         # the per-group identity lock, so entity identity is a write-time
         # guarantee. Every Graphiti write for a group serializes here; Mem0
-        # writes never take this lock. The one unbounded holder.
-        async with self._graphiti.identity_lock(group_id, timeout=None):
+        # writes never take this lock. The one unbounded in-process holder, which
+        # never waits on another process's hold beyond one poll window:
+        # ForeignHoldDeferred returns the row to the queue, its attempt unspent.
+        async with self._graphiti.identity_lock(
+            group_id, timeout=None,
+            defer_foreign_after=self.config.queue.foreign_hold_poll_seconds,
+        ):
+            # INV-4: every attempt is counted before add_episode, failures
+            # included; a deferral is not an attempt.
+            self.identity.record_referent_source(referents.source)
             result = await journaled_backend_call(
                 self._write_journal,
                 write_op_id=envelope.write_op_id,
@@ -1147,6 +1205,8 @@ class MemoryService:
         _source: str = 'mcp_tool',
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
+        write_op_id: str | None = None,
+        related_note: RelatedNoteReference | None = None,
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
@@ -1171,6 +1231,18 @@ class MemoryService:
         failure is then reported failed, not queued, and is safe to re-run
         (a transient failure proves nothing persisted, per
         ``mem0_write_retry.classify_transient_provider_failure``).
+
+        ``write_op_id`` journals the write under a caller-chosen id instead of a
+        fresh one, so the caller can read its durable receipt
+        (``WriteJournal.mem0_receipt``); the triage observer shares one id
+        between an attach and its fallback (task 14596).
+
+        ``related_note`` is a server-only binding of the new standalone note to
+        an earlier record (``memory_metadata.RELATED_NOTE``); only the
+        write-triage live writer passes it. A caller's value in ``metadata``
+        is always discarded. It needs a Mem0 standalone to ride on, so a write
+        that keeps no Mem0 note, or whose metadata makes it a child, raises
+        ``ValueError`` before anything is written.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
@@ -1202,6 +1274,7 @@ class MemoryService:
             else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
         )
         stamp_declaration(meta, declaration, project_id=scope.project_id)
+        stamp_related_note(meta, related_note)
 
         normalize_task_id_metadata(meta)
         apply_cycle_summary_metadata_tagging(
@@ -1212,6 +1285,8 @@ class MemoryService:
         # censused as unknown, and before any intent or backend call, so a
         # rejection leaves nothing half-written on either store.
         write_mem0 = routes_to_mem0(resolved_category, dual_write=dual_write)
+        if related_note is not None:
+            _require_standalone_mem0_note(meta, write_mem0=write_mem0)
 
         await apply_memory_metadata_validation(
             meta,
@@ -1258,7 +1333,7 @@ class MemoryService:
                 **journal_params(classification_fallback),
             },
             source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
+            session_id=session_id, causation_id=causation_id, write_op_id=write_op_id,
         ) as op:
             # Graphiti: enqueue via durable queue (async, but durably persisted)
             if graphiti_referents is not None:
@@ -1439,7 +1514,7 @@ class MemoryService:
             )
         else:
             await self._write_journal.resolve_mem0_intent(
-                intent_id, Mem0IntentStatus.COMPLETED
+                intent_id, Mem0IntentStatus.COMPLETED, memory_ids=outcome.memory_ids
             )
         return Mem0LegResult(outcome)
 
@@ -1633,6 +1708,7 @@ class MemoryService:
                         intent_id,
                         Mem0IntentStatus.COMPLETED,
                         reason='reconciled: re-issued after failed-only mem0 backend_op',
+                        memory_ids=landed.memory_ids,
                     )
                     summary['reissued'] += 1
                     logger.warning(
@@ -1721,8 +1797,10 @@ class MemoryService:
         meta[CATEGORY_SOURCE_METADATA_KEY] = CategorySource.explicit.value
         # No completion-claim gate runs on this path, so it never tags.
         stamp_unverified_claim(meta, False)
-        # A system record carries no declaration: a forged link key is dropped.
+        # A system record carries no declaration and no related note: a forged
+        # link key or reference is dropped.
         stamp_declaration(meta, None, project_id=project_id)
+        stamp_related_note(meta, None)
 
         # The same task_id, cycle_summary and vocabulary handling as add_memory.
         normalize_task_id_metadata(meta)
@@ -1904,6 +1982,12 @@ class MemoryService:
             return set()
         return await registry.get_planned_uuids(group_id)
 
+    async def _declared_links(self, episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+        registry = self.declared_link_registry
+        if registry is None:
+            raise DeclaredLinksNotOpen('declared link registry not open')
+        return await registry.links_for_episodes(episode_uuids)
+
     async def search(
         self,
         query: str,
@@ -1938,6 +2022,9 @@ class MemoryService:
     async def get_episodes(self, project_id: str = 'main', last_n: int = 10) -> list[dict]:
         return await self._reads.get_episodes(project_id=project_id, last_n=last_n)
 
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict:
+        return await self._reads.get_episode(episode_uuid=episode_uuid, project_id=project_id)
+
     async def get_episode_content(self, episode_uuid: str, project_id: str) -> str | None:
         return await self._reads.get_episode_content(episode_uuid=episode_uuid, project_id=project_id)
 
@@ -1965,6 +2052,9 @@ class MemoryService:
 
     async def get_memory_by_id(self, project_id: str, memory_id: str) -> dict | None:
         return await self._reads.get_memory_by_id(project_id=project_id, memory_id=memory_id)
+
+    async def get_memories_by_ids(self, project_id: str, memory_ids: Sequence[str]) -> dict[str, dict]:
+        return await self._reads.get_memories_by_ids(project_id=project_id, memory_ids=memory_ids)
 
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,
@@ -2042,6 +2132,13 @@ class MemoryService:
     async def refuse_if_children(self, memory_id: str, *, project_id: str) -> None:
         await self._memory_mutations.refuse_if_children(memory_id, project_id=project_id)
 
+    async def refuse_if_curator_retained(
+        self, memory_ids: Sequence[str], *, project_id: str, cascade: bool = False
+    ) -> None:
+        await self._memory_mutations.refuse_if_curator_retained(
+            memory_ids, project_id=project_id, cascade=cascade,
+        )
+
     async def memory_exists(
         self, memory_id: str, *, store: SourceStore, project_id: str
     ) -> bool:
@@ -2080,13 +2177,14 @@ class MemoryService:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         return await self._memory_mutations.update_memory(
             memory_id=memory_id, project_id=project_id, content=content,
             metadata_patch=metadata_patch, metadata_delete_keys=metadata_delete_keys,
             metadata_mode=metadata_mode, reason=reason, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id, emit_event=emit_event,
-            _source=_source,
+            _source=_source, redaction=redaction,
         )
 
     async def update_edge(
@@ -2117,9 +2215,30 @@ class MemoryService:
         session_id: str | None = None,
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
+        *,
+        expected_old_endpoint_uuid: str | None = None,
     ) -> dict:
         return await self._graph_mutations.reassign_edge(
             edge_uuid=edge_uuid, new_endpoint_uuid=new_endpoint_uuid, which_end=which_end,
+            project_id=project_id, agent_id=agent_id, session_id=session_id,
+            causation_id=causation_id, _source=_source,
+            expected_old_endpoint_uuid=expected_old_endpoint_uuid,
+        )
+
+    async def split_entity(
+        self,
+        entity_uuid: str,
+        new_name: str,
+        edge_uuids: list[str],
+        *,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        causation_id: str | None = None,
+        _source: str = 'mcp_tool',
+    ) -> dict:
+        return await self._graph_mutations.split_entity(
+            entity_uuid=entity_uuid, new_name=new_name, edge_uuids=edge_uuids,
             project_id=project_id, agent_id=agent_id, session_id=session_id,
             causation_id=causation_id, _source=_source,
         )

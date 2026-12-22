@@ -21,19 +21,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentFailureKind,
+from shared.agent_failure import AgentFailureKind, build_failure_message, classify_agent_failure
+from shared.cli_invoke import invoke_claude_agent, invoke_with_cap_retry
+from shared.cli_result import (
     AgentResult,
     SubprocessResult,
-    build_failure_message,
-    classify_agent_failure,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
     is_cli_invocation_rejected,
     is_zero_output_timeout,
     parse_claude_output,
@@ -46,6 +42,8 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing import make_gate_mock
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict
 
 # The two stderr lines observed verbatim in esc-3118-1 (2026-07-28 ~16:31Z).
 FAST_EXIT_STDERR = (
@@ -57,7 +55,13 @@ FAST_EXIT_STDERR = (
 )
 
 
-def _fast_exit_subprocess(**overrides: object) -> SubprocessResult:
+def _fast_exit_subprocess(
+    *,
+    stderr: str = FAST_EXIT_STDERR,
+    duration_ms: int = 17331,
+    timed_out: bool = False,
+    transcript_turns: int | None = None,
+) -> SubprocessResult:
     """The esc-3118-1 payload as a ``SubprocessResult``.
 
     duration_ms=17331 is the measured wall clock of the observed instance --
@@ -66,16 +70,14 @@ def _fast_exit_subprocess(**overrides: object) -> SubprocessResult:
     cap hit (see TestClassifyInvocationCliInputRejectedIsNotACap for the
     sub-5s variant that does not).
     """
-    kwargs: dict[str, Any] = {
-        'stdout': '',
-        'stderr': FAST_EXIT_STDERR,
-        'returncode': 1,
-        'duration_ms': 17331,
-        'timed_out': False,
-        'transcript_turns': None,
-    }
-    kwargs.update(overrides)
-    return SubprocessResult(**kwargs)
+    return SubprocessResult(
+        stdout='',
+        stderr=stderr,
+        returncode=1,
+        duration_ms=duration_ms,
+        timed_out=timed_out,
+        transcript_turns=transcript_turns,
+    )
 
 
 class TestParseClaudeOutputMintsCliInputRejectedSubtype:
@@ -478,8 +480,8 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         """Wrap ``gate.invoke_slot`` so every yielded slot is captured.
 
         ``make_gate_mock`` builds a fresh slot per ``__aenter__`` inside its
-        own closure, so the only way to assert on what production passed to
-        ``slot.report(...)`` is to intercept the context manager here.
+        own closure, so the only way to assert on the verdict each slot's
+        ``observe`` gave is to intercept the context manager here.
         """
         slots: list = []
         inner = gate.invoke_slot
@@ -507,7 +509,12 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         return parse_claude_output(_fast_exit_subprocess(duration_ms=2100))
 
     async def test_no_account_is_ever_reported_capped(self):
-        gate = make_gate_mock(account_count=2)
+        max_attempts = 2
+        # The verdicts double refuses NOT_ACCOUNT for a result classified as
+        # CapHit, so a rejection misread as a cap fails the run loudly.
+        gate = make_gate_mock(
+            account_count=2, verdicts=[AccountVerdict.NOT_ACCOUNT] * max_attempts,
+        )
         slots = self._capture_slots(gate)
         result = self._fast_variant()
         calls: list[dict] = []
@@ -519,27 +526,27 @@ class TestCliInputRejectedIsNeverReportedAsACapHit:
         # max_cap_retries is a second, independent bound: if the synthetic-cap
         # path ever fires, this turns what would be an unbounded pool-churn
         # loop into a loud AllAccountsCappedException instead of a hang.
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate,
-                'test[cli-input-rejected]',
-                invoke_fn=fake_invoke,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate,
+            'test[cli-input-rejected]',
+            invoke_fn=fake_invoke,
+            max_cap_retries=max_attempts,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is False, 'the rejection is returned to the caller as-is'
         assert calls, 'the fake CLI was never invoked'
-        # No CapHit may be handed to slot.report() -- the direct observable.
-        reported = [
-            call.args[0] for slot in slots for call in slot.report.call_args_list if call.args
-        ]
-        assert not any(isinstance(outcome, CapHit) for outcome in reported), (
-            f'a pre-turn CLI rejection was reported as a cap hit: {reported!r}'
+        # observe ran on every captured slot. The verdicts double's
+        # reachability refusal is what fails a rejection misread as a cap: it
+        # raises for NOT_ACCOUNT on a CapHit-classified result, and
+        # invoke_with_cap_retry re-raises that, so this run would not return.
+        verdicts = [slot.verdict for slot in slots]
+        assert verdicts and all(v is AccountVerdict.NOT_ACCOUNT for v in verdicts), (
+            f'a captured slot was not observed as NOT_ACCOUNT: {verdicts!r}'
         )
-        # ...and the gate's cap-detected transition is not taken by any route.
-        gate._handle_cap_detected.assert_not_called()
 
 
 class _CountingCli:
@@ -602,16 +609,17 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate,
-                'test[reject-then-ok]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-                session_id='sess-original',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate,
+            'test[reject-then-ok]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            session_id='sess-original',
+            clock=clock,
+        )
 
         assert len(cli.calls) == 2, (
             f'expected exactly one bounded retry (2 calls), got {len(cli.calls)}'
@@ -626,16 +634,17 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            await invoke_with_cap_retry(
-                gate,
-                'test[reject-fresh]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-                session_id='sess-original',
-            )
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate,
+            'test[reject-fresh]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            session_id='sess-original',
+            clock=clock,
+        )
 
         first, retry = cli.calls
         assert 'resume_session_id' not in retry, (
@@ -652,15 +661,16 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            await invoke_with_cap_retry(
-                gate,
-                'test[reject-no-session]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-            )
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate,
+            'test[reject-no-session]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            clock=clock,
+        )
 
         assert len(cli.calls) == 2
         assert not cli.calls[1].get('session_id')
@@ -671,15 +681,16 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _succeeded())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            await invoke_with_cap_retry(
-                gate,
-                'test[reject-prompt]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-            )
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate,
+            'test[reject-prompt]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            clock=clock,
+        )
 
         assert cli.calls[1]['prompt'] == 'the original prompt'
 
@@ -689,15 +700,16 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_rejected(), _rejected())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate,
-                'test[reject-twice]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate,
+            'test[reject-twice]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            clock=clock,
+        )
 
         assert len(cli.calls) == 2, (
             f'expected the retry budget to stop at 2 calls, got {len(cli.calls)}'
@@ -710,15 +722,16 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         slots = TestCliInputRejectedIsNeverReportedAsACapHit._capture_slots(gate)
         cli = _CountingCli(_rejected(), _rejected())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            await invoke_with_cap_retry(
-                gate,
-                'test[reject-no-mutation]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-            )
+        fake, clock = fake_retry_clock()
+        await invoke_with_cap_retry(
+            gate,
+            'test[reject-no-mutation]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            clock=clock,
+        )
 
         gate._handle_cap_detected.assert_not_called()
         gate._handle_auth_failure.assert_not_called()
@@ -731,15 +744,16 @@ class TestInvokeWithCapRetryRetriesCliInputRejectedOnce:
         gate = make_gate_mock(account_count=2)
         cli = _CountingCli(_plain_empty_output(), _succeeded())
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate,
-                'test[plain-empty]',
-                invoke_fn=cli,
-                max_cap_retries=2,
-                backend='claude',
-                prompt='the original prompt',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate,
+            'test[plain-empty]',
+            invoke_fn=cli,
+            max_cap_retries=2,
+            backend='claude',
+            prompt='the original prompt',
+            clock=clock,
+        )
 
         assert len(cli.calls) == 1, (
             f'a plain empty-output failure must NOT be retried here, got '
@@ -906,7 +920,7 @@ class TestNonBlankPromptPrecondition:
             return_value=SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10),
         )
         argv_patch = patch(
-            'shared.cli_invoke.build_claude_argv',
+            'shared.claude_runner.build_claude_argv',
             return_value=(['claude', '--print'], []),
         )
         return runner, argv_patch

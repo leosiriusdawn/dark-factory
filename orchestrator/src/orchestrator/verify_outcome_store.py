@@ -43,6 +43,7 @@ __all__ = [
     'RunIdentity',
     'RunStamp',
     'Stage',
+    'failing_node_ids',
     'file_last_runs',
     'file_run_totals',
     'new_run_key',
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS test_non_passing (
 );
 CREATE INDEX IF NOT EXISTS idx_test_non_passing_recorded_at ON test_non_passing(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_test_non_passing_test ON test_non_passing(test);
+CREATE INDEX IF NOT EXISTS idx_test_non_passing_run ON test_non_passing(run);
 """
 
 _ID_LOOKUP_CHUNK = 500
@@ -453,6 +455,28 @@ def run_identity(db_path: Path, run_key: str) -> RunIdentity | None:
         return _identity_under(conn, run_key)
 
     return _read(db_path, f'run_identity({run_key!r})', read)
+
+
+def failing_node_ids(db_path: Path, run_key: str) -> tuple[str, ...] | None:
+    """The distinct node ids the run failed or errored, sorted; ``None`` when no leg of that run was recorded or the read failed."""
+
+    def read(conn: sqlite3.Connection) -> tuple[str, ...] | None:
+        if _identity_under(conn, run_key) is None:
+            return None
+        rows = conn.execute(
+            """
+            SELECT DISTINCT n.node_id
+            FROM test_non_passing np
+            JOIN verify_run r ON r.id = np.run
+            JOIN test_node n ON n.id = np.test
+            WHERE r.run_key = ?
+            ORDER BY n.node_id
+            """,
+            (run_key,),
+        )
+        return tuple(node_id for (node_id,) in rows)
+
+    return _read(db_path, f'failing_node_ids({run_key!r})', read)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:

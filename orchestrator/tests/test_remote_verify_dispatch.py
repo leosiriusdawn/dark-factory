@@ -45,8 +45,10 @@ from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
+from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
@@ -54,6 +56,7 @@ from orchestrator.verify import (
     WORKER_DEATH_SUMMARY_MARKER,
     VerifyResult,
 )
+from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_runner import (
     REMOTE_VERIFY_PROCESS_PATTERN,
     ConcurrentDispatchError,
@@ -64,6 +67,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailableKind,
     UnscopedTypecheckSpec,
     VerifyCancelledByDispatcher,
+    host_disk_refusal_result,
     remote_verify_process_pattern,
     result_from_json,
     result_to_json,
@@ -247,7 +251,10 @@ class TestRunnerUnavailableKind:
     def test_bare_construction_is_transport(self):
         assert RunnerUnavailable().kind == 'transport'
 
-    @pytest.mark.parametrize('kind', ['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape'])
+    @pytest.mark.parametrize(
+        'kind',
+        ['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape', 'host_disk_pressure'],
+    )
     def test_every_vocabulary_kind_is_accepted(self, kind: RunnerUnavailableKind):
         assert RunnerUnavailable('x', kind=kind).kind == kind
 
@@ -528,6 +535,57 @@ class TestRunTaskVerifyTransport:
         assert transport.calls == []
 
 
+_LOW_DISK = HostDiskReading('/w', 5 * 2**30, 66 * 2**30)
+
+
+class TestHostDiskPressureReply:
+    """A host below its disk floor answers with a refusal, never a red verdict."""
+
+    async def _verify(self, runner: RemoteRunner, path: str) -> VerifyResult:
+        if path == 'merge':
+            return await runner.run_merge_verify('abc123', _merge_spec())
+        return await runner.run_task_verify(_task_spec(), task_id='6667', archive_root=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_a_refusal_is_unavailable_with_the_reading(self, path: str):
+        wire = result_to_json(host_disk_refusal_result(_LOW_DISK))
+        transport = _FakeTransport(ssh_stdout=wire)
+        runner = _remote_runner(transport)
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await self._verify(runner, path)
+
+        assert excinfo.value.kind == 'host_disk_pressure'
+        assert _LOW_DISK.describe() in str(excinfo.value)
+        assert transport.deleted_refs() == ['refs/merge-verify/fixed-id']
+        assert runner.dispatch_in_flight is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_a_malformed_reading_is_wire_shape_never_a_red(self, path: str):
+        refusal = json.loads(result_to_json(host_disk_refusal_result(_LOW_DISK)))
+        wire = json.dumps({**refusal, 'host_disk_pressure': {'path': '/w'}})
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await self._verify(_remote_runner(_FakeTransport(ssh_stdout=wire)), path)
+
+        assert excinfo.value.kind == 'wire_shape'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_an_old_shape_green_without_the_key_is_returned(self, path: str):
+        old_shape = json.loads(result_to_json(_green()))
+        del old_shape['host_disk_pressure']
+
+        result = await self._verify(
+            _remote_runner(_FakeTransport(ssh_stdout=json.dumps(old_shape))), path,
+        )
+
+        assert result == _green()
+        assert result.host_disk_pressure is None
+
+
 class TestRunTaskVerifyArchive:
     @pytest.mark.asyncio
     async def test_red_archives_streams_summary_and_stderr_under_the_spec_attempt(
@@ -581,6 +639,7 @@ class TestRunTaskVerifyArchive:
             'runner': 'laptop',
             'passed': True,
             'category': 'passed',
+            'command_resources': None,
             'scope': {
                 'task_files': ['orchestrator/src/orchestrator/x.py'],
                 'force_workspace': False,
@@ -616,6 +675,86 @@ class TestRunTaskVerifyArchive:
         summary = json.loads(_one(task_dir, 'attempt-1.remote-laptop.summary-*.json').read_text())
         assert summary['role'] == 'merge'
         assert list(task_dir.glob('attempt-4.*')) == []
+
+    @pytest.mark.asyncio
+    async def test_green_archives_each_shipped_attempt_summary_beside_its_pass_summary(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_attempt_summaries(_green())))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        orchestrator_record = _one(task_dir, 'attempt-4.remote-laptop.orchestrator.summary-*.json')
+        scripts_record = _one(task_dir, 'attempt-4.remote-laptop.tests_scripts.summary-*.json')
+        assert set(task_dir.iterdir()) == {pass_summary, orchestrator_record, scripts_record}
+        assert json.loads(orchestrator_record.read_text()) == _ATTEMPT_RECORDS['orchestrator']
+        assert json.loads(scripts_record.read_text()) == _ATTEMPT_RECORDS['tests/scripts']
+        assert result.archive_log_paths == [str(pass_summary)]
+
+    @pytest.mark.asyncio
+    async def test_red_archives_no_shipped_attempt_summary(self, tmp_path: Path):
+        transport = _FakeTransport(
+            ssh_stdout=result_to_json(_with_attempt_summaries(_red())), ssh_stderr='LAPTOP LOG',
+        )
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        assert set(task_dir.iterdir()) == {
+            _one(task_dir, 'attempt-4.remote-laptop.test-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.type-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.summary-*.json'),
+            _one(task_dir, 'attempt-4.remote-laptop-*.stderr.log'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_dotted_module_prefix_costs_only_its_own_attempt_summary(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        shipped = _with_attempt_summaries(_green())
+        assert shipped.attempt_summaries is not None
+        green = dataclasses.replace(
+            shipped, attempt_summaries=(*shipped.attempt_summaries, AttemptSummary('a.b', {'role': 'task'})),
+        )
+        transport = _FakeTransport(ssh_stdout=result_to_json(green))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'):
+            result = await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path,
+            )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        orchestrator_record = _one(task_dir, 'attempt-4.remote-laptop.orchestrator.summary-*.json')
+        scripts_record = _one(task_dir, 'attempt-4.remote-laptop.tests_scripts.summary-*.json')
+        assert set(task_dir.iterdir()) == {pass_summary, orchestrator_record, scripts_record}
+        assert json.loads(orchestrator_record.read_text()) == _ATTEMPT_RECORDS['orchestrator']
+        (warning,) = (r for r in caplog.records if 'attempt summary' in r.getMessage())
+        assert repr('a.b') in warning.getMessage()
+        assert result == dataclasses.replace(_green(), archive_log_paths=[str(pass_summary)])
+
+
+def _attempt_record(prefix: str) -> dict:
+    """An opaque attempt summary record for *prefix*: the dispatcher archives it unread."""
+    command = {
+        'label': 'test', 'cmd': f'pytest {prefix}', 'rc': 0, 'timed_out': False,
+        'started_at': '2026-12-15T13:00:00+00:00', 'duration_secs': 12.5, 'category': 'passed',
+    }
+    return {'role': 'task', 'category': 'passed', 'commands': [command]}
+
+
+_ATTEMPT_RECORDS = {prefix: _attempt_record(prefix) for prefix in ('orchestrator', 'tests/scripts')}
+
+
+def _with_attempt_summaries(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(
+        result,
+        attempt_summaries=tuple(AttemptSummary(prefix, record) for prefix, record in _ATTEMPT_RECORDS.items()),
+    )
 
 
 class TestNoVerdictArchive:
@@ -697,6 +836,159 @@ class TestNoVerdictArchive:
         assert excinfo.value.kind == 'no_verdict'
         assert 'archived at' not in str(excinfo.value)
         assert runner.dispatch_in_flight is False
+
+
+_TEST_RECORD = CommandResources(
+    capture=Capture.EXIT,
+    capture_reason='read by the scope script after the command exited',
+    cpu_usec=4_200_000,
+    memory_peak_bytes=209_715_200,
+    scope_unit='df-verify-test.scope',
+    host='leo-laptop',
+    role='task',
+    task_id='6667',
+    attempt=4,
+    module='orchestrator',
+    leg='test',
+    started_at='2026-12-17T13:00:00+00:00',
+    ended_at='2026-12-17T13:01:00+00:00',
+)
+_LINT_RECORD = CommandResources(
+    capture=Capture.UNAVAILABLE,
+    capture_reason='no cgroup scope',
+    host='leo-laptop',
+    role='task',
+    task_id='6667',
+    attempt=4,
+    module='orchestrator',
+    leg='lint',
+)
+_RECORDS = (_TEST_RECORD, _LINT_RECORD)
+
+
+def _with_records(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, command_resources=_RECORDS)
+
+
+def _resource_rows(store: EventStore) -> list[dict]:
+    return store.fetch_events_by_type(EventType.verify_command_resources)
+
+
+class TestRemoteCommandResources:
+    """The C4 records a remote verdict carries are stored as runs.db events and copied to its archive (task 10459)."""
+
+    @pytest.mark.asyncio
+    async def test_a_green_task_verify_records_each_command_and_copies_them_to_its_pass_summary(
+        self, tmp_path: Path,
+    ):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_green())))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        rows = _resource_rows(store)
+        assert [row['task_id'] for row in rows] == ['6667', '6667']
+        assert [row['data'] for row in rows] == [
+            {
+                'runner': 'laptop',
+                'task_id': '6667',
+                'merge_sha': None,
+                'request_id': 'fixed-id',
+                'record': record.to_dict(),
+            }
+            for record in _RECORDS
+        ]
+        assert result.command_resources == _RECORDS
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-4.remote-laptop.pass-summary-*.json')
+        payload = json.loads(pass_summary.read_text())
+        assert payload['command_resources'] == [row['data']['record'] for row in rows]
+
+    @pytest.mark.asyncio
+    async def test_a_green_merge_verify_records_its_merge_sha(self, tmp_path: Path):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_green())))
+
+        await _remote_runner(transport).run_merge_verify(
+            'abc123', _merge_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        rows = _resource_rows(store)
+        assert [row['data'] for row in rows] == [
+            {
+                'runner': 'laptop',
+                'task_id': '6667',
+                'merge_sha': 'abc123',
+                'request_id': 'fixed-id',
+                'record': record.to_dict(),
+            }
+            for record in _RECORDS
+        ]
+        assert [row['role'] for row in rows] == ['task', 'task']
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-1.remote-laptop.pass-summary-*.json')
+        assert json.loads(pass_summary.read_text())['command_resources'] == [
+            record.to_dict() for record in _RECORDS
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_green_carrying_no_records_records_nothing_and_says_so(self, tmp_path: Path):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        assert _resource_rows(store) == []
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-4.remote-laptop.pass-summary-*.json')
+        payload = json.loads(pass_summary.read_text())
+        assert 'command_resources' in payload
+        assert payload['command_resources'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_no_verdict_records_its_commands_before_it_raises(self, tmp_path: Path):
+        worktree = tmp_path / 'worktree'
+        worktree.mkdir()
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        executed = _with_records(await _xdist_worker_death_result(worktree))
+        transport = _FakeTransport(ssh_stdout=result_to_json(executed), ssh_stderr='LAPTOP LOG')
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+            )
+
+        assert excinfo.value.kind == 'no_verdict'
+        assert [row['data']['record'] for row in _resource_rows(store)] == [
+            record.to_dict() for record in _RECORDS
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_red_task_verify_stream_summary_lists_each_legs_records(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_red())), ssh_stderr='LAPTOP LOG')
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
+        leg_resources = {entry['label']: entry['leg_resources'] for entry in summary['commands']}
+        # The green lint leg printed nothing, so it has no entry and _LINT_RECORD is
+        # in no copy here: the verify_command_resources events are the complete one.
+        assert leg_resources == {'test': [_TEST_RECORD.to_dict()], 'type': []}
+        assert all(entry['resources'] is None for entry in summary['commands'])
+
+    @pytest.mark.asyncio
+    async def test_a_red_carrying_no_records_lists_none_on_each_stream(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_red()), ssh_stderr='LAPTOP LOG')
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
+        assert [entry['leg_resources'] for entry in summary['commands']] == [None, None]
 
 
 _CASE_TIMINGS = (
@@ -951,6 +1243,84 @@ class TestWatchdogHeartbeatTimeoutDispatch:
         runner = _remote_runner(_FakeTransport(), watchdog_heartbeat_timeout_secs=window)
 
         assert runner.watchdog_heartbeat_timeout_secs == window
+
+
+def _floored_runner(transport: _FakeTransport, floor: int) -> RemoteRunner:
+    return gated_remote_runner(
+        name='laptop', ssh_host='laptop.local', git_remote='origin', cwd='/repo',
+        config_path='/etc/orch.yaml', run=transport.run, id_factory=lambda: 'fixed-id',
+        min_free_disk_bytes=floor,
+    )
+
+
+async def _verify_command_of(runner: RemoteRunner, transport: _FakeTransport, subcommand: str) -> str:
+    await _VERIFY_DISPATCHES[subcommand](runner)
+    [ssh_argv] = transport.ssh_calls()
+    return ssh_argv[-1]
+
+
+_FLOOR = 66 * 2**30
+
+
+class TestDiskFloorDispatch:
+    """Task 7038: a runner's disk floor rides its verify command and its disk probe."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_floor_zero_sends_todays_command_byte_for_byte(self, subcommand):
+        floored = _FakeTransport(ssh_stdout=result_to_json(_green()))
+        plain = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        sent = await _verify_command_of(_floored_runner(floored, 0), floored, subcommand)
+        today = await _verify_command_of(
+            _remote_runner(plain, config_path='/etc/orch.yaml'), plain, subcommand,
+        )
+
+        assert '--min-free-disk-bytes' not in gate_argv(sent)
+        assert sent == today
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_floor_rides_every_verify_command(self, subcommand):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        argv = gate_argv(await _verify_command_of(_floored_runner(transport, _FLOOR), transport, subcommand))
+
+        index = argv.index('--min-free-disk-bytes')
+        assert argv[index + 1] == str(_FLOOR)
+
+    def test_a_negative_floor_is_refused_naming_the_runner(self):
+        with pytest.raises(ValueError, match="'laptop'"):
+            _floored_runner(_FakeTransport(), -1)
+
+    def test_the_runner_exposes_its_floor(self):
+        assert _floored_runner(_FakeTransport(), _FLOOR).min_free_disk_bytes == _FLOOR
+
+    @pytest.mark.asyncio
+    async def test_disk_reading_runs_host_disk_through_the_gate(self):
+        reading = HostDiskReading('/w', 70 * 2**30, _FLOOR)
+        transport = _FakeTransport(ssh_stdout=json.dumps(reading.to_wire()) + '\n')
+
+        assert await _floored_runner(transport, _FLOOR).disk_reading() == reading
+
+        [ssh_argv] = transport.ssh_calls()
+        assert ssh_argv[-2] == 'laptop.local'
+        assert gate_argv(ssh_argv[-1]) == [
+            'host-disk', '--min-free-disk-bytes', str(_FLOOR), '--config', '/etc/orch.yaml',
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'transport',
+        [
+            pytest.param(_FakeTransport(ssh_rc=1, ssh_stderr='boom'), id='nonzero-exit'),
+            pytest.param(_FakeTransport(ssh_error=OSError('no ssh')), id='spawn-error'),
+            pytest.param(_FakeTransport(ssh_stdout='not json'), id='unparseable'),
+            pytest.param(_FakeTransport(ssh_stdout='{"path": "/w"}'), id='wrong-shape'),
+        ],
+    )
+    async def test_disk_reading_is_none_and_never_raises_on_a_failed_probe(self, transport):
+        assert await _floored_runner(transport, _FLOOR).disk_reading() is None
 
 
 class TestExclusiveDispatchAcrossPaths:

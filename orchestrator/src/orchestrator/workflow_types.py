@@ -190,9 +190,6 @@ class TerminalReport:
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
     # cause, carried to TaskReport by Harness._run_slot.
     charter_class: CharterClass | None = None
-    # The merge commit this run landed on main (TaskWorkflow._merge_sha), None
-    # when it landed none; the harness hands it to ReviewCheckpoint.record_merge.
-    merge_sha: str | None = None
     # True when run() ended because its task was hard-cancelled
     # (``WorkflowCancelled('hard')``). The harness, which knows why it
     # cancelled, maps it onto ``TaskReport.block_reason``.
@@ -328,6 +325,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         PoolFrozen,
         ProbeSpawnError,
         SessionBudgetExhausted,
+        SlotAlreadySettled,
     )
 
     from orchestrator.branch_stack import RestackBlocked, RestackConflict
@@ -357,6 +355,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.queued_work_launch import QueuedWorkStartAbandoned
     from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
@@ -711,6 +710,17 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             block_class=BlockClass.AGENT_FAILURE,
             requeue_cause=RequeueCause.RESTACK_CONFLICT,
         ),
+        # A start on queued work abandoned before its first agent (task 12589,
+        # PRD 5.5): the task never ran, so the requeue counts toward nothing.
+        QueuedWorkStartAbandoned: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=False,
+            reason_prefix='queued_work_start_abandoned',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.QUEUED_WORK_START_ABANDONED,
+        ),
         RestackBlocked: BlockDisposition(
             category=FailureCategory.NONE,
             escalate_to_human=True,
@@ -854,6 +864,16 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Illegal usage-gate transition',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # A second verdict asked of one attempt's slot (S20 η): a caller bug
+        # in the cap-retry executor, so it mirrors IllegalTransitionError.
+        SlotAlreadySettled: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Usage-gate slot observed twice',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # advance_main's WIP-parking safety mechanism (task 2556) — both are

@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import mock_lock_table, wire_scheduler_liveness_mock
 from _workflow_helpers import (
     PLAN,
@@ -34,6 +35,7 @@ from _workflow_helpers import (
     _build_workflow_with_escalation,
     _init_repo,
 )
+from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -467,7 +469,7 @@ class TestSimpleDispatchB7B8B14:
             task_id=task_id,
             resolution_action='resume',
             status='resolved',
-            resolved_by='steward',  # NOT l2-cascade prefix → orphan path
+            resolved_by='steward',  # no cascade_parent_id → orphan path
             level=2,
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
@@ -475,7 +477,7 @@ class TestSimpleDispatchB7B8B14:
         # Not in _escalation_events → orphan-unblock path fires.
         harness._escalation_events.clear()
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -493,7 +495,7 @@ class TestSimpleDispatchB7B8B14:
                 resolved_by='interactive',
                 level=level,
             )
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
             harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -510,7 +512,7 @@ class TestSimpleDispatchB7B8B14:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -666,11 +668,11 @@ class TestClusterActionsB4B5:
         )
         # Submit and mark as already resolved (simulating a real abandon).
         # We drive the harness callback directly.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason={'kind': 'moot', 'note': ABANDON_REASON_NOTE},
         )
 
         # Sweep: task is 'cancelled' — sweep never touches it.
@@ -762,7 +764,7 @@ class TestRestartLiveWorkflowB6:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -811,7 +813,7 @@ class TestRestartLiveWorkflowB6:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -847,7 +849,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -870,7 +873,7 @@ class TestReblockGuardB11B12:
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # 4th flip must be WITHHELD.
@@ -907,7 +910,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='old problem',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         old_sig = Harness._reblock_signature(old_esc)
 
@@ -916,7 +920,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='task_failure',
             summary='new failure mode',
-            resolved_by='l2-cascade:esc-200-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-200-1',
         )
         new_sig = Harness._reblock_signature(new_esc)
         assert new_sig != old_sig, 'Test setup error: signatures must differ'
@@ -938,7 +943,7 @@ class TestReblockGuardB11B12:
 
         harness.scheduler.set_task_status = spy_set  # type: ignore[method-assign]
 
-        harness._on_escalation_resolved(new_esc)
+        deliver(harness, new_esc, parent=cascade_parent(new_esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must proceed (signature changed → reset to 1, not at threshold).
@@ -964,7 +969,8 @@ class TestReblockGuardB11B12:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         task_state, _ = _make_clobber_fake_scheduler(
             harness,
@@ -975,7 +981,7 @@ class TestReblockGuardB11B12:
         )
 
         # 1st flip.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -985,7 +991,7 @@ class TestReblockGuardB11B12:
         task_state['status'] = 'blocked'
 
         # 2nd flip.
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')

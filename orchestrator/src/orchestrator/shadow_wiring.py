@@ -15,7 +15,11 @@ dependencies to the run it lives in:
   production does;
 - production's plan on disk, read without being touched, by the coordinator
   at the PLAN -> EXECUTE edge;
-- the isolation probe, the host pressure sample and the escalation queue.
+- the isolation probe, the host pressure sample, and the escalation queue
+  through ``shadow_storm_escalation.py::storm_escalator`` (the storm
+  escalation's filing and the answer to its resolution both live there);
+- the daily budget's plan-basis pricer, which reads the price sheet the
+  environment names (``evals/shadow_budget_pricing.py::budget_spend_pricer``).
 
 Imports point downward only; nothing here imports the harness.
 Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390, 5391 and 5820).
@@ -23,17 +27,16 @@ Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390, 5391 and 5820).
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from escalation.categories import EscalationCategory
 from shared.psi import read_psi_sample
 from shared.task_read import TaskRead
 
@@ -42,7 +45,9 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_budget_pricing import budget_spend_pricer
 from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_chatgpt_login import process_chatgpt_login
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
@@ -53,11 +58,10 @@ from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.routing import RoutingDecision, resolve_route
 from orchestrator.routing_dispatch import route_inputs_for
-from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
-from orchestrator.shadow_storm_policy import StormTrip
+from orchestrator.shadow_storm_escalation import storm_escalator
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 
@@ -82,7 +86,6 @@ __all__ = [
     'incumbent_names',
     'production_plan_reader',
     'steward_shape_deps',
-    'storm_escalator',
 ]
 
 SHADOW_SETTLE_INTERVAL_SECS = 600.0
@@ -229,28 +232,6 @@ def production_plan_reader(git_ops: GitOps) -> Callable[[str], dict | None]:
     return read
 
 
-def storm_escalator(
-    queue: EscalationQueue | None, project_id: str,
-) -> Callable[[StormTrip], Awaitable[None]]:
-    """The coordinator's storm sink: one open L1 per project until it is resolved."""
-    sentinel = f'shadow-eval-storm-{project_id}'
-
-    async def escalate(trip: StormTrip) -> None:
-        await asyncio.to_thread(file_sentinel_l1, queue, _storm_l1(sentinel, trip))
-
-    return escalate
-
-
-def _storm_l1(sentinel: str, trip: StormTrip) -> SentinelL1:
-    return SentinelL1(
-        sentinel=sentinel,
-        category=EscalationCategory.SHADOW_EVAL_STORM,
-        summary=f'Shadow eval paused: the {trip.cause.value} guard tripped',
-        detail=trip.detail,
-        suggested_action='investigate_shadow_storm',
-    )
-
-
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -292,6 +273,8 @@ def build_shadow_coordinator(
         psi_config=config.psi_admission,
         read_task=scheduler.read_task,
         read_production_plan=production_plan_reader(git_ops),
+        budget_spend=budget_spend_pricer(config, os.environ),
+        chatgpt_login=process_chatgpt_login,
         steward=None if steward is None else steward.deps,
     )
     try:

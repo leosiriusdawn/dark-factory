@@ -91,7 +91,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _workflow_helpers import ENC, PLAN, AgentStub, _init_repo
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.project_layout import (
     agent_transcripts_dir,
     escalation_queue_dir,
@@ -138,7 +138,7 @@ _PRODUCTION = 'http://localhost:8002'
 # ---------------------------------------------------------------------------
 
 # The added line landed as a COMMIT on the eval branch. Kept free of any token
-# ``judge._strip_metadata`` would rewrite (model names / session ids /
+# ``judge.strip_metadata`` would rewrite (model names / session ids /
 # timestamps) so it survives verbatim into B4's graded prompt.
 _ADDED_FILE = 'LANDED.py'
 _ADDED_MARKER = 'BOUNDARY_FIXTURE_SENTINEL = "committed_diff_present"'

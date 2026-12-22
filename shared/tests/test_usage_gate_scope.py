@@ -22,8 +22,8 @@ from datetime import UTC, datetime
 import pydantic
 import pytest
 
+from shared.account_state import AccountState, ScopeCap, scope_for
 from shared.config_models import UsageCapConfig
-from shared.usage_gate import AccountState, ScopeCap, scope_for
 
 
 class TestScopedCapModelsConfig:

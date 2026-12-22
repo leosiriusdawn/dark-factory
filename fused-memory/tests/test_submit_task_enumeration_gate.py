@@ -230,7 +230,7 @@ async def update(
     task_id: str = '5537',
     merge_flags: Mapping[str, Any] = MERGE,
 ) -> dict[str, Any]:
-    """*merge_flags* ride along with *metadata*; ``{}`` omits both flags."""
+    """*merge_flags* ride along with *metadata*; ``{}`` omits the mode."""
     arguments: dict[str, Any] = {
         'id': task_id, 'project_root': project_root, 'agent_id': agent_id,
     }
@@ -242,10 +242,9 @@ async def update(
 
 
 def forwarded_update(task_interceptor: AsyncMock) -> tuple[dict[str, Any], str | None]:
-    """The metadata (decoded from the JSON string the handler sends) and the
-    description the interceptor's update_task received."""
+    """The metadata dict and the description the interceptor's update_task received."""
     kwargs = forwarded(task_interceptor.update_task)
-    return json.loads(kwargs['metadata']), kwargs['description']
+    return kwargs['metadata'], kwargs['description']
 
 
 class TestUpdateTask:
@@ -442,8 +441,8 @@ class TestUpdatePersistence:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'merge_flags',
-        [{'append': True}, {'metadata_mode': 'additive'}, {'append': False}],
-        ids=['append', 'additive', 'bare-append-false'],
+        [{'metadata_mode': 'additive'}],
+        ids=['additive'],
     )
     async def test_a_non_overwriting_enumeration_update_is_refused_unwritten(
         self, persisting_server, backend, project_root, seeded_task_id,
@@ -465,24 +464,31 @@ class TestUpdatePersistence:
         assert await stored_metadata(backend, project_root, seeded_task_id) == seeded
 
     @pytest.mark.asyncio
-    async def test_a_contradictory_merge_append_pair_is_refused_by_the_backend(
-        self, persisting_server, backend, project_root, seeded_task_id,
+    @pytest.mark.parametrize(('merge_flags', 'code'), [
+        ({'metadata_mode': 'merge', 'append': True}, 'append_retired'),
+        ({'append': True}, 'append_retired'),
+        ({'append': False}, 'append_retired'),
+        ({}, 'metadata_mode_required'),
+    ], ids=['merge-plus-append', 'append', 'bare-append-false', 'mode-omitted'])
+    async def test_an_unresolvable_write_mode_is_refused_at_the_wire_before_the_gate(
+        self, persisting_server, backend, project_root, seeded_task_id, merge_flags, code,
     ):
         seeded = await stored_metadata(backend, project_root, seeded_task_id)
 
         result = await update(
             persisting_server, project_root, task_id=seeded_task_id,
             metadata={'mem0_falsified_entries': [*LIVE_IDS, DELETED_0D5]},
-            merge_flags={'metadata_mode': 'merge', 'append': True},
+            merge_flags=merge_flags,
         )
 
-        assert 'error' in result
+        assert result['error_type'] == 'WriteModeError'
+        assert result['error'] == code
         assert 'enumeration_liveness' not in result
         assert await stored_metadata(backend, project_root, seeded_task_id) == seeded
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'merge_flags', [MERGE, {}], ids=['merge', 'flags-omitted'],
+        'merge_flags', [MERGE], ids=['merge'],
     )
     async def test_an_overwriting_update_stores_what_the_gate_reports(
         self, persisting_server, backend, project_root, seeded_task_id,
@@ -536,7 +542,7 @@ class TestUpdatePersistence:
         result = await update(
             persisting_server, project_root, task_id=seeded_task_id,
             metadata={'memory_hints': {'entities': ['E2'], 'queries': ['Q2']}},
-            merge_flags={'append': True},
+            merge_flags={'metadata_mode': 'additive'},
         )
 
         assert 'error' not in result
@@ -553,7 +559,7 @@ class TestUpdatePersistence:
         result = await update(
             persisting_server, project_root, task_id=seeded_task_id,
             metadata={'origin_finding_ids': list(FINDING_IDS)},
-            merge_flags={'append': True},
+            merge_flags={'metadata_mode': 'additive'},
         )
 
         assert 'error' not in result

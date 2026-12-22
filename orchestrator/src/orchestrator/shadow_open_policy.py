@@ -1,40 +1,56 @@
-"""Which phase moves open which shadow shapes, and whether one cell opens.
+"""Which phase moves open which shadow shapes, and whether a block of cells opens.
 
 The pure open policy of the live shadow eval: deterministic sampling, the
-host-load verdict, a candidate's credentials and cost basis, the phase
-triggers, and the ordered open-gate walk over an ``OpenInputs`` snapshot. The
-coordinator (``shadow_eval.py::ShadowCoordinator``) gathers the snapshot and
-records the decision. Design: plans/live-shadow-eval-prd.md C2.
+host-load verdict, a candidate's credentials (a codex candidate's being the
+ChatGPT login, read by the caller) and cost basis, the phase triggers, and
+two ordered gate walks. Its one read of the world is an agy candidate's
+credential check, delegated to ``agents/agy_backend.py::agy_signin_present``.
+The block walk over a ``BlockInputs``
+snapshot decides once whether a sampled task's block opens, for every arm;
+the arm walk over one ``ArmInputs`` per candidate then drops only the arm
+whose own facts refuse it. The coordinator
+(``shadow_eval.py::ShadowCoordinator``) gathers the snapshots and records the
+decisions. Design: plans/live-shadow-eval-prd.md C2.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Protocol
 
+from shared.backends import Backend
 from shared.psi import PsiSample
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agents.agy_backend import agy_signin_present
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.shadow_chatgpt_login import needs_chatgpt_login
 from orchestrator.event_store import ShadowSkipReason
 from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
 
 __all__ = [
+    'ARM_SKIP_REASONS',
     'SHAPE_TRIGGERS',
+    'ArmInputs',
+    'BlockInputs',
     'HostVerdict',
     'OpenDecision',
-    'OpenInputs',
+    'ReopenInputs',
     'budget_exhausted',
     'candidate_has_credentials',
     'cost_basis_of',
-    'decide_open',
+    'decide_arm',
+    'decide_block',
+    'decide_reopen',
     'enabled_shapes_opened',
     'host_verdict',
     'phase_edges',
@@ -48,25 +64,19 @@ __all__ = [
 
 
 # --------------------------------------------------------------------------- #
-# Deterministic sampling (PRD decision 8)                                      #
+# Sampling: one deterministic draw per task (PRD decision 8)                   #
 # --------------------------------------------------------------------------- #
 
 
-def sample_point(
-    task_id: str,
-    candidate: str,
-    shape: ShadowShape,
-    stratum: tuple[str, str, str],
-    seed: int,
-) -> float:
-    """The cell's fixed point in ``[0, 1)``, identical in every process.
+def sample_point(task_id: str, seed: int) -> float:
+    """The task's one fixed point in ``[0, 1)``: one draw per task.
 
-    sha256 rather than ``hash()``, which is salted per process, so both
-    projects' coordinators cut the same set.
+    The same in every process and on every re-dispatch of the task, so a
+    sampled task runs every candidate of each triggered shape. sha256 rather
+    than ``hash()``, which is salted per process, so both projects'
+    coordinators cut the same set.
     """
-    canonical = json.dumps(
-        [task_id, candidate, shape.value, list(stratum), seed], separators=(',', ':'),
-    )
+    canonical = json.dumps([task_id, seed], separators=(',', ':'))
     digest = hashlib.sha256(canonical.encode()).digest()
     return int.from_bytes(digest[:8], 'big') / 2**64
 
@@ -108,8 +118,20 @@ def host_verdict(sample: PsiSample, cfg: PsiAdmissionConfig) -> HostVerdict:
 _CREDENTIAL_ENV_KEYS = ('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY')
 
 
-def candidate_has_credentials(config: EvalConfig) -> bool:
-    """False when the candidate names a credential key but it is blank."""
+def candidate_has_credentials(config: EvalConfig, *, chatgpt_login: bool) -> bool:
+    """False when the candidate's credential is missing.
+
+    A 'gemini' (Antigravity CLI) candidate signs in from the operator's
+    provisioned token file, not an env key, so it has credentials only when
+    ``agents/agy_backend.py::agy_signin_present`` finds that file. A codex
+    candidate needs the ChatGPT login, so it lacks credentials when
+    *chatgpt_login* is False. Every candidate also lacks credentials when it
+    names a credential key whose value is blank.
+    """
+    if config.backend == Backend.GEMINI:
+        return agy_signin_present(os.environ)
+    if needs_chatgpt_login(config) and not chatgpt_login:
+        return False
     return not any(
         key in config.env_overrides and not config.env_overrides[key].strip()
         for key in _CREDENTIAL_ENV_KEYS
@@ -197,30 +219,72 @@ def budget_exhausted(spent_usd: float, cap_usd: float) -> bool:
 
 
 @dataclass(frozen=True)
-class OpenInputs:
-    """Everything one open decision reads, gathered as a snapshot."""
+class BlockInputs:
+    """The task and host facts one block decision reads, gathered as one snapshot."""
 
     task_id: str
     shape: ShadowShape
-    candidate: str
-    stratum: tuple[str, str, str]
     base_sha: str | None
     seed: int
     sample_rate: float
     enabled: bool
     enabled_shapes: frozenset[ShadowShape]
-    end_to_end_candidates: frozenset[str]
     paused: bool
     already_open: bool
-    has_credentials: bool
     isolation_available: bool
-    credits_exhausted_recently: bool
     spent_usd: float
     daily_budget_usd: float
-    held_cells: int
-    max_concurrent: int
     host: HostVerdict
     parent_cell_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ReopenInputs:
+    """The facts a re-open after a restart reads: a block's, less its per-task ones.
+
+    A re-opened cell was already sampled and has its base, so it skips the
+    per-task gates. It still respects the operator's switch, the pause,
+    isolation, the daily budget and the host.
+    """
+
+    shape: ShadowShape
+    enabled: bool
+    enabled_shapes: frozenset[ShadowShape]
+    paused: bool
+    isolation_available: bool
+    spent_usd: float
+    daily_budget_usd: float
+    host: HostVerdict
+
+
+class _SharedFacts(Protocol):
+    """The facts both a block and a re-open decision read; each gate over them has one home."""
+
+    @property
+    def shape(self) -> ShadowShape: ...
+    @property
+    def enabled(self) -> bool: ...
+    @property
+    def enabled_shapes(self) -> frozenset[ShadowShape]: ...
+    @property
+    def paused(self) -> bool: ...
+    @property
+    def isolation_available(self) -> bool: ...
+    @property
+    def spent_usd(self) -> float: ...
+    @property
+    def daily_budget_usd(self) -> float: ...
+    @property
+    def host(self) -> HostVerdict: ...
+
+
+@dataclass(frozen=True)
+class ArmInputs:
+    """The candidate facts that can drop one arm of an open block."""
+
+    candidate: str
+    has_credentials: bool
+    credits_exhausted_recently: bool
 
 
 @dataclass(frozen=True)
@@ -241,56 +305,111 @@ class OpenDecision:
 
 def shape_refused(
     shape: ShadowShape,
-    candidate: str,
     *,
     enabled: bool,
     enabled_shapes: frozenset[ShadowShape],
-    end_to_end_candidates: frozenset[str],
 ) -> bool:
-    """Whether shadow eval's config alone refuses a *shape* cell for *candidate*."""
-    return (
-        not enabled
-        or not shape_enabled(shape, enabled_shapes)
-        or (shape is ShadowShape.END_TO_END and candidate not in end_to_end_candidates)
-    )
+    """Whether shadow eval's config alone refuses every *shape* cell."""
+    return not enabled or not shape_enabled(shape, enabled_shapes)
 
 
-def _shape_disabled(inputs: OpenInputs) -> bool:
+def _shape_disabled(inputs: _SharedFacts) -> bool:
     return shape_refused(
-        inputs.shape, inputs.candidate,
-        enabled=inputs.enabled,
-        enabled_shapes=inputs.enabled_shapes,
-        end_to_end_candidates=inputs.end_to_end_candidates,
+        inputs.shape, enabled=inputs.enabled, enabled_shapes=inputs.enabled_shapes,
     )
 
 
-def _sampled_out(inputs: OpenInputs) -> bool:
-    """A child cell was sampled with its parent; sampling it again would compound the rate."""
+def _paused(inputs: _SharedFacts) -> bool:
+    return inputs.paused
+
+
+def _isolation_unavailable(inputs: _SharedFacts) -> bool:
+    return not inputs.isolation_available
+
+
+def _over_budget(inputs: _SharedFacts) -> bool:
+    return budget_exhausted(inputs.spent_usd, inputs.daily_budget_usd)
+
+
+def _host_saturated(inputs: _SharedFacts) -> bool:
+    return inputs.host is HostVerdict.SATURATED
+
+
+def _already_open(inputs: BlockInputs) -> bool:
+    return inputs.already_open
+
+
+def _no_base_sha(inputs: BlockInputs) -> bool:
+    return not (inputs.base_sha or '').strip()
+
+
+def _sampled_out(inputs: BlockInputs) -> bool:
+    """A child block was sampled with its parent; sampling it again would compound the rate."""
     if inputs.parent_cell_id is not None:
         return False
-    point = sample_point(
-        inputs.task_id, inputs.candidate, inputs.shape, inputs.stratum, inputs.seed,
-    )
-    return not sampled_in(point, inputs.sample_rate)
+    return not sampled_in(sample_point(inputs.task_id, inputs.seed), inputs.sample_rate)
 
 
-# Walked in order: the first refusing gate is the reason. Sampling precedes
-# every resource gate, so a sampled-out cell never reports a load reason.
-_OPEN_GATES: tuple[tuple[ShadowSkipReason, Callable[[OpenInputs], bool]], ...] = (
-    (ShadowSkipReason.SHAPE_DISABLED, _shape_disabled),
-    (ShadowSkipReason.PAUSED, lambda i: i.paused),
-    (ShadowSkipReason.ALREADY_OPEN, lambda i: i.already_open),
-    (ShadowSkipReason.SAMPLED_OUT, _sampled_out),
-    (ShadowSkipReason.NO_BASE_SHA, lambda i: not (i.base_sha or '').strip()),
-    (ShadowSkipReason.NO_CREDENTIALS, lambda i: not i.has_credentials),
-    (ShadowSkipReason.ISOLATION_UNAVAILABLE, lambda i: not i.isolation_available),
-    (ShadowSkipReason.CREDITS_EXHAUSTED, lambda i: i.credits_exhausted_recently),
-    (ShadowSkipReason.BUDGET_EXHAUSTED, lambda i: budget_exhausted(i.spent_usd, i.daily_budget_usd)),
-    (ShadowSkipReason.CONCURRENCY_FULL, lambda i: i.held_cells >= i.max_concurrent),
-    (ShadowSkipReason.HOST_SATURATED, lambda i: i.host is HostVerdict.SATURATED),
+# The gates over facts a re-open also has, and those only a sampled task's block has.
+_SHARED_GATES: Mapping[ShadowSkipReason, Callable[[_SharedFacts], bool]] = MappingProxyType({
+    ShadowSkipReason.SHAPE_DISABLED: _shape_disabled,
+    ShadowSkipReason.PAUSED: _paused,
+    ShadowSkipReason.ISOLATION_UNAVAILABLE: _isolation_unavailable,
+    ShadowSkipReason.BUDGET_EXHAUSTED: _over_budget,
+    ShadowSkipReason.HOST_SATURATED: _host_saturated,
+})
+_PER_TASK_GATES: Mapping[ShadowSkipReason, Callable[[BlockInputs], bool]] = MappingProxyType({
+    ShadowSkipReason.ALREADY_OPEN: _already_open,
+    ShadowSkipReason.SAMPLED_OUT: _sampled_out,
+    ShadowSkipReason.NO_BASE_SHA: _no_base_sha,
+})
+_PER_TASK_REASONS = frozenset(_PER_TASK_GATES)
+
+# Walked in order: the first refusing gate is the block's reason, for every
+# arm. Sampling precedes every resource gate, so a sampled-out task never
+# reports a load reason.
+_BLOCK_GATE_ORDER = (
+    ShadowSkipReason.SHAPE_DISABLED,
+    ShadowSkipReason.PAUSED,
+    ShadowSkipReason.ALREADY_OPEN,
+    ShadowSkipReason.SAMPLED_OUT,
+    ShadowSkipReason.NO_BASE_SHA,
+    ShadowSkipReason.ISOLATION_UNAVAILABLE,
+    ShadowSkipReason.BUDGET_EXHAUSTED,
+    ShadowSkipReason.HOST_SATURATED,
+)
+_BLOCK_GATES: tuple[tuple[ShadowSkipReason, Callable[[BlockInputs], bool]], ...] = tuple(
+    (reason, _PER_TASK_GATES[reason] if reason in _PER_TASK_REASONS else _SHARED_GATES[reason])
+    for reason in _BLOCK_GATE_ORDER
+)
+# The block walk minus its per-task gates, in the same order.
+_REOPEN_GATES: tuple[tuple[ShadowSkipReason, Callable[[_SharedFacts], bool]], ...] = tuple(
+    (reason, _SHARED_GATES[reason])
+    for reason in _BLOCK_GATE_ORDER
+    if reason not in _PER_TASK_REASONS
 )
 
+# Walked in order for each arm of an open block: a refusal drops that arm alone.
+_ARM_GATES: tuple[tuple[ShadowSkipReason, Callable[[ArmInputs], bool]], ...] = (
+    (ShadowSkipReason.NO_CREDENTIALS, lambda i: not i.has_credentials),
+    (ShadowSkipReason.CREDITS_EXHAUSTED, lambda i: i.credits_exhausted_recently),
+)
+ARM_SKIP_REASONS: frozenset[ShadowSkipReason] = frozenset(reason for reason, _ in _ARM_GATES)
+"""The reasons that drop one arm of an OPEN block, as against every arm of a refused one."""
 
-def decide_open(inputs: OpenInputs) -> OpenDecision:
-    reason = next((reason for reason, refuses in _OPEN_GATES if refuses(inputs)), None)
+
+def decide_block(inputs: BlockInputs) -> OpenDecision:
+    """Whether a block opens; a refusal's reason applies to every arm of the block."""
+    reason = next((reason for reason, refuses in _BLOCK_GATES if refuses(inputs)), None)
     return OpenDecision(open=reason is None, reason=reason, host=inputs.host)
+
+
+def decide_reopen(inputs: ReopenInputs) -> OpenDecision:
+    """Whether a cell a restart interrupted may re-run: the block walk minus its per-task gates."""
+    reason = next((reason for reason, refuses in _REOPEN_GATES if refuses(inputs)), None)
+    return OpenDecision(open=reason is None, reason=reason, host=inputs.host)
+
+
+def decide_arm(inputs: ArmInputs) -> ShadowSkipReason | None:
+    """The reason one arm of an open block is dropped, or ``None`` when it opens."""
+    return next((reason for reason, refuses in _ARM_GATES if refuses(inputs)), None)

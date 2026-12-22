@@ -1,13 +1,7 @@
 """Regression-guard tests for mcp_lifecycle constants and helpers.
 
-TestApplyMcpStartupEnv — MCP_STARTUP_TIMEOUT_MS constant and
-apply_mcp_startup_env() helper (step-1/step-2).
-
 TestMcpConfigServerSet — mcp_config_json() assembles exactly fused-memory,
 plus escalation when a URL is given, and no other server.
-
-TestInvokeInjectsMcpStartupTimeout — _invoke_claude_with_sandbox injects
-MCP_TIMEOUT into env_overrides (step-5/step-6).
 
 TestManagedRuntimeDataDirs — managed_runtime_data_dirs() pure helper: XDG
 override, home fallback, and not-under-project-root (task 2439 step-1/step-2).
@@ -43,49 +37,6 @@ from orchestrator.mcp_lifecycle import (
     plan_tools_mcp_server,
     verdict_tools_mcp_server,
 )
-
-# ---------------------------------------------------------------------------
-# Step-1/Step-2: apply_mcp_startup_env + MCP_STARTUP_TIMEOUT_MS
-# ---------------------------------------------------------------------------
-
-
-class TestApplyMcpStartupEnv:
-    """apply_mcp_startup_env injects MCP_TIMEOUT, is copy-safe, and lets
-    explicit caller values win."""
-
-    def test_none_input_returns_dict_with_mcp_timeout(self):
-        """apply_mcp_startup_env(None) returns dict containing MCP_TIMEOUT==MCP_STARTUP_TIMEOUT_MS."""
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS, apply_mcp_startup_env
-
-        result = apply_mcp_startup_env(None)
-        assert isinstance(result, dict)
-        assert 'MCP_TIMEOUT' in result
-        assert result['MCP_TIMEOUT'] == MCP_STARTUP_TIMEOUT_MS
-
-    def test_existing_keys_are_preserved(self):
-        """Passed keys survive; result also gains MCP_TIMEOUT."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'FOO': 'bar'})
-        assert result['FOO'] == 'bar'
-        assert 'MCP_TIMEOUT' in result
-
-    def test_input_dict_is_not_mutated(self):
-        """apply_mcp_startup_env returns a copy; the original dict is unchanged."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        original = {'FOO': 'bar'}
-        result = apply_mcp_startup_env(original)
-        assert result is not original
-        assert 'MCP_TIMEOUT' not in original
-
-    def test_explicit_mcp_timeout_wins(self):
-        """An explicit MCP_TIMEOUT value in env_overrides is not overwritten."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'MCP_TIMEOUT': '5'})
-        assert result['MCP_TIMEOUT'] == '5'
-
 
 # ---------------------------------------------------------------------------
 # mcp_config_json server set
@@ -188,93 +139,6 @@ class TestMcpConfigEscalationHeaders:
         )
 
         assert with_headers['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
-
-
-# ---------------------------------------------------------------------------
-# Step-5/Step-6: _invoke_claude_with_sandbox injects MCP_TIMEOUT
-# ---------------------------------------------------------------------------
-
-
-class TestInvokeInjectsMcpStartupTimeout:
-    """_invoke_claude_with_sandbox transforms env_overrides before delegating.
-
-    Both test cases use sandbox_modules=None, which exercises the non-sandbox
-    delegate path (invoke_claude_agent).  The injection site is at the top of
-    the function — before the branch — so it covers both paths by construction,
-    but only the delegate path is directly observed here.
-    """
-
-    @pytest.mark.asyncio
-    async def test_none_env_overrides_gets_mcp_timeout(self, tmp_path):
-        """With env_overrides=None, the delegate receives MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
-
-        mock_agent = AsyncMock(return_value=MagicMock())
-        monkeypatch_target = 'orchestrator.agents.invoke.invoke_claude_agent'
-
-        import unittest.mock as um
-        with um.patch(monkeypatch_target, mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides=None,
-                runner=AsyncMock(),
-            )
-
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_existing_env_overrides_preserved_and_mcp_timeout_added(self, tmp_path):
-        """With env_overrides={'FOO': 'bar'}, delegate gets FOO and MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
-
-        mock_agent = AsyncMock(return_value=MagicMock())
-
-        import unittest.mock as um
-        with um.patch('orchestrator.agents.invoke.invoke_claude_agent', mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides={'FOO': 'bar'},
-                runner=AsyncMock(),
-            )
-
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('FOO') == 'bar', f"Expected FOO='bar' in env_overrides, got {env!r}"
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
-        )
 
 
 # ---------------------------------------------------------------------------

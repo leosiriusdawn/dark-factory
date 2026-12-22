@@ -213,6 +213,41 @@ async def stamp_entries(stack: Stack, task_id: str, *entries: CancelDispositionE
     )
 
 
+STAMPED_KEYS = frozenset({'cancel_dispositions', 'cancel_reason'})
+"""The metadata keys whose presence makes a task count as stamped in a StoreSnapshot."""
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    """Every task's status, every dependency edge, and the ids carrying a STAMPED_KEYS key."""
+
+    statuses: dict[str, str]
+    edges: dict[int, list[int]]
+    stamped: frozenset[str]
+
+
+async def store_snapshot(stack: Stack) -> StoreSnapshot:
+    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
+    return StoreSnapshot(
+        statuses={str(task['id']): task['status'] for task in tasks},
+        edges=await stack.backend.get_dependency_edges(stack.root),
+        stamped=frozenset(
+            str(task['id']) for task in tasks
+            if STAMPED_KEYS & set(task.get('metadata') or {})
+        ),
+    )
+
+
+async def assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
+    """The store still reads *before*, nothing in it was stamped, and *parent* never moved."""
+    assert await store_snapshot(stack) == before
+    assert before.stamped == frozenset()
+    assert [
+        event for event in await stack.events('task_status_changed')
+        if event.payload.get('task_id') == parent
+    ] == []
+
+
 class StackFactory:
     """Builds Stacks under one directory; close() closes every one it built."""
 
@@ -224,19 +259,22 @@ class StackFactory:
     async def build(
         self,
         *,
-        enforce: bool = True,
         backend_factory: BackendFactory = SqliteTaskBackend,
         journal_factory: JournalFactory = WriteJournal,
         other_projects: int = 0,
         register_roots: bool = False,
         backstop: bool = False,
+        reason_enforce: bool = False,
     ) -> Stack:
-        """``enforce`` sets ``cancel_children.enforce`` on the stack's config; the factories
-        let a test inject a subclass; ``other_projects`` adds that many more git checkouts
-        served by the same store, and ``register_roots`` names every project's root in a
-        BacklogPolicy through register_known_project_roots. ``backstop`` wires a
+        """The factories let a test inject a subclass; ``other_projects`` adds that many more
+        git checkouts served by the same store, and ``register_roots`` names every project's
+        root in a BacklogPolicy through register_known_project_roots. ``backstop`` wires a
         TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
-        reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor."""
+        reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor.
+        ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
+        a cancel that names no ``cancel_reason`` is refused. The default is off whatever the
+        tracked config.yaml ships (on since task 14073), so a stack built with the default lets a
+        reasonless cancel land; pass ``reason_enforce=True`` to model production."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()
@@ -258,7 +296,7 @@ class StackFactory:
         await ticket_store.initialize()
         self._closers.append(ticket_store.close)
         config = FusedMemoryConfig()
-        config.cancel_children.enforce = enforce
+        config.cancel_reason.enforce = reason_enforce
         project = Project(root, backend)
         policy: BacklogPolicy | None = None
         if register_roots:

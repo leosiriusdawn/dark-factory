@@ -1,6 +1,6 @@
 """The contract of ``_dashboard_helpers.py::drive_metrics_loop``.
 
-Five ``_metrics_loop`` tests share that driver; these pin the properties they
+Five ``metrics_loop`` tests share that driver; these pin the properties they
 rely on but do not themselves observe.
 """
 
@@ -15,14 +15,14 @@ import pytest
 from _dashboard_helpers import drive_metrics_loop
 
 from dashboard.config import DashboardConfig
-from dashboard.loops import _metrics_loop, _MetricsStore
+from dashboard.loops import MetricsStore, metrics_loop
 
 
 def _live_metrics_loop_tasks() -> list[asyncio.Task[Any]]:
     return [
         task
         for task in asyncio.all_tasks()
-        if not task.done() and getattr(task.get_coro(), 'cr_code', None) is _metrics_loop.__code__
+        if not task.done() and getattr(task.get_coro(), 'cr_code', None) is metrics_loop.__code__
     ]
 
 
@@ -58,7 +58,7 @@ async def test_drives_cycles_until_the_event_and_records_each_call(tmp_path: Pat
         if len(seen) >= 3:
             until.set()
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         calls = await drive_metrics_loop(
             store, app, pool=pool, http_client=client, until=until, on_collect=_hook
         )
@@ -80,7 +80,7 @@ async def test_drives_cycles_until_the_event_and_records_each_call(tmp_path: Pat
     assert app.state.http_client is state_http_client, (
         'the driver must never write app.state.http_client'
     )
-    assert _live_metrics_loop_tasks() == [], 'the driver must not leave a _metrics_loop running'
+    assert _live_metrics_loop_tasks() == [], 'the driver must not leave a metrics_loop running'
 
 
 @pytest.mark.asyncio
@@ -89,7 +89,7 @@ async def test_without_until_it_stops_at_the_first_collect(tmp_path: Path) -> No
     backstop = 10.0
     clock = asyncio.get_running_loop()
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         started = clock.time()
         calls = await drive_metrics_loop(
             store, app, pool=_null_pool(), http_client=MagicMock(), timeout=backstop
@@ -101,7 +101,7 @@ async def test_without_until_it_stops_at_the_first_collect(tmp_path: Path) -> No
         f'with no `until` the driver must stop at the first collect, but it ran '
         f'{elapsed:.1f}s -- out to its {backstop}s backstop'
     )
-    assert _live_metrics_loop_tasks() == [], 'the driver must not leave a _metrics_loop running'
+    assert _live_metrics_loop_tasks() == [], 'the driver must not leave a metrics_loop running'
 
 
 @pytest.mark.asyncio
@@ -110,7 +110,7 @@ async def test_returns_rather_than_raises_when_the_event_never_fires(tmp_path: P
     app = _app_with_its_own_handles(config)
     never_set = asyncio.Event()
 
-    async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
+    async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as store:
         calls = await drive_metrics_loop(
             store,
             app,

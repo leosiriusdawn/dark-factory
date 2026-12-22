@@ -67,16 +67,14 @@ from fused_memory.maintenance.link_heal_store import (
     LinkHealStore,
     text_sha256,
 )
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 
 OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDPARENT = '44444444-4444-4444-8444-444444444444'
 GRANDCHILD = '55555555-5555-4555-8555-555555555555'
 SECOND_CHILD = '66666666-6666-4666-8666-666666666666'
+REIFY_CHILD = '12121212-1212-4121-8121-121212121212'
+REIFY_PARENT = '13131313-1313-4131-8131-131313131313'
 
 
 @pytest_asyncio.fixture
@@ -478,9 +476,40 @@ class TestRunPlanLedgersANonWritingRun:
 
         assert rendered == plan_path.read_bytes()
         document = json.loads(rendered)
-        assert document['format'] == 'link-heal-plan/1'
+        assert document['format'] == 'link-heal-plan/2'
         assert len(document['actions']) == 3
+        assert {entry['dry_run_only'] for entry in document['actions']} == {False}
+        assert document['dry_run_only'] == 0
         assert rendered.endswith(b'\n')
+
+    @pytest.mark.asyncio
+    async def test_a_plan_documents_only_the_pending_heals_of_its_projects(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link(
+            kind=SIGHTING_KIND, child=REIFY_CHILD, parent=REIFY_PARENT,
+            child_text='reify child', parent_text='reify parent', project=REIFY,
+        )
+        await run_corpus_plan(harness, ledger, tmp_path / 'reify.json', (corpus_basis(
+            'EXTENDS', child=REIFY_CHILD, parent=REIFY_PARENT, child_text='reify child',
+            parent_text='reify parent', key='R001', project=REIFY,
+        ),))
+        assert len(ledger.pending_actions(RunSource.CORPUS, (REIFY,))) == 1
+        plan_path = tmp_path / 'plan.json'
+
+        report = await run_plan(
+            seed_three_heals(harness), store=harness.store(), census=harness.mem0,
+            ledger=ledger, limits=DEFAULT_LIMITS, projects=(DF,), source=RunSource.CORPUS,
+            plan_path_for=lambda _run_id: plan_path,
+        )
+
+        document = json.loads(plan_path.read_bytes())
+        assert {entry['project_id'] for entry in document['actions']} == {DF}
+        assert len(document['actions']) == 3
+        assert ledger.resolve_run(report.run_id).projects == (DF,)
+        assert report.plan_sha256 == pending_plan_sha256(
+            ledger.pending_actions(RunSource.CORPUS, (DF,)),
+        )
 
     @pytest.mark.asyncio
     async def test_a_plan_run_writes_nothing_to_the_store(self, harness, ledger, tmp_path):

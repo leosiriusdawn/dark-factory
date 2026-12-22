@@ -1,0 +1,187 @@
+# Machine-readable twin of falkordb-replica-route-resoak-prd.capability-manifest.md
+prd: plans/falkordb-replica-route-resoak-prd.md
+schema_version: 1
+signal_leaves: ["ζ"]
+tasks:
+  - label: "α"
+    task_id: 14520
+    title: "Node fulltext indexes provisioned by CREATE FULLTEXT INDEX"
+    capabilities:
+      - name: "provisioning-consumer-plans-only-missing-specs"
+        binding: "`grep:fused-memory/src/fused_memory/backends/graphiti_client.py::GraphitiBackend._ensure_indices_locked` wired: it diffs the catalog against the expected set and executes what `grep:fused-memory/src/fused_memory/backends/falkor_indices.py::plan_index_statements` returns"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main; alpha's own live test proves a second run issues nothing"
+      - name: "node-fulltext-ddl-with-stopword-options"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "OPTIONS.*stopwords"
+          paths: ["fused-memory/src/fused_memory/backends/falkor_indices.py"]
+          expect: present
+      - name: "options-tail-parses-back"
+        binding: "built here; the parser it extends is `grep:fused-memory/src/fused_memory/backends/falkor_indices.py::parse_index_statement`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "a round-trip property of the planner and parser, proved by alpha's unit tests, not by a text match"
+      - name: "ddl-equals-procedure-on-4.18"
+        binding: "measured 2026-12-17 on a private 4.18.0 server: the catalog row is identical and the same words are dropped; the missing-only bare form is the one form a partly covered label accepts"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "a server behaviour; alpha's live test on the scratch FalkorDB re-measures it"
+      - name: "index-creation-guard-sees-fulltext-ddl"
+        binding: "built here; the guard is `grep:fused-memory/tests/test_falkor_index_barrier_guard.py::_INDEX_CREATION`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "the guard's own test must show a CREATE FULLTEXT INDEX literal is in scope; a text match on the regex would not prove that"
+  - label: "β"
+    task_id: 14521
+    title: "Soak tools: replica pairs, probes, server-side timing, endurance load"
+    capabilities:
+      - name: "private-container-harness-exists"
+        binding: "`grep:scripts/falkordb_soak_container.py::start` and `grep:scripts/falkordb_soak_container.py::require_private_name` wired into `grep:scripts/falkordb_soak_container.py::main`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main"
+      - name: "replica-pair-commands"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "force-full-resync"
+          paths: ["scripts/falkordb_soak_container.py"]
+          expect: present
+      - name: "probes-module"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["fused-memory/scripts/falkordb_soak_probes.py"]
+      - name: "workload-ops-declare-production-and-record-server-time"
+        binding: "built here; the op table is `grep:fused-memory/scripts/falkordb_soak_workload.py::build_ops`; the falkordb client's QueryResult.run_time_ms exists in the installed package"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "run_time_ms"
+          paths: ["fused-memory/scripts/falkordb_soak_workload.py"]
+          expect: present
+      - name: "census-diffs-vector-rows"
+        binding: "built here; the diff is `grep:fused-memory/scripts/falkordb_soak_census.py::diff_census`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "proved by the census tests on a graph with a vector index"
+      - name: "probes-refuse-production"
+        binding: "`grep:fused-memory/scripts/_falkordb_soak_common.py::require_soak_endpoint` is the refusal the new module reuses"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "proved by the probes' own test against production's endpoint values"
+  - label: "γ"
+    task_id: 14522
+    title: "Stage 1: 4.18 to newest 4.24.x in place"
+    capabilities:
+      - name: "read-only-copy-out"
+        binding: "`grep:scripts/falkordb_soak_container.py::copy_out` wired into `grep:scripts/falkordb_soak_container.py::main`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main; used by task 12459 on 2026-12-02"
+      - name: "server-time-and-probes"
+        binding: "producer β, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "β's own delivered checks gate this task's dispatch"
+      - name: "4.24-loads-4.18-files"
+        binding: "measured 2026-12-17: 4.24.1 served a 4.18.0 append log with a non-empty incr file, counts and fulltext equal"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "a server behaviour; the stage measures it on production's copy and reports either outcome"
+      - name: "report-created"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          expect: present
+          paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
+  - label: "δ"
+    task_id: 14523
+    title: "Stage 2: the replica route"
+    capabilities:
+      - name: "replica-pair-commands"
+        binding: "producer β, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "β's own delivered checks gate this task's dispatch"
+      - name: "route-works-on-a-small-graph"
+        binding: "measured 2026-12-17 on 4.24.1 and 6.4.0: attach, switch-over, forced full resync from 6.4 to 4.24 and switch-back kept every write"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "a server behaviour; the stage measures it at production's size and reports either outcome"
+      - name: "stage-2-section"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^## Stage 2: the replica route"
+          paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
+          expect: present
+  - label: "ε"
+    task_id: 14524
+    title: "Stage 3: 6.4 as a server, then start the endurance pair"
+    capabilities:
+      - name: "live-suite-runs-on-6.x"
+        binding: "producer α, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "α's own delivered check gates this task's dispatch"
+      - name: "load-container-and-labels"
+        binding: "producer β, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "β's own delivered checks gate this task's dispatch"
+      - name: "stage-3-section"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^## Stage 3: 6.4 as a server"
+          paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
+          expect: present
+  - label: "ζ"
+    task_id: 14525
+    title: "Stage 4: read the endurance pair, write the verdict, clean up"
+    capabilities:
+      - name: "endurance-pair-running"
+        binding: "producer ε, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "a host state ε leaves behind; ζ reports a missing pair as not measured"
+      - name: "delayed-milestone"
+        binding: "`grep:shared/src/shared/task_metadata.py::Milestone` carries the delayed mode the task is filed with"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "substrate already on main"
+      - name: "verdict-section"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^## Verdict for gate 7795"
+          paths: ["plans/falkordb-replica-route-soak-2027-01.md"]
+          expect: present

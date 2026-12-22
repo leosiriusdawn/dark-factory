@@ -27,7 +27,9 @@ from typing import Literal
 # Why a remote host produced no usable verdict.  The single vocabulary of
 # ``verify_runner.RunnerUnavailable.kind``; the design's D6 table gives each
 # kind its quarantine class, reprobe and escalation.
-RunnerUnavailableKind = Literal['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape']
+RunnerUnavailableKind = Literal[
+    'transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape', 'host_disk_pressure',
+]
 
 # How a remote command reached the host: run over ``ssh``, or a ``git push``
 # whose own transport is ssh.  The two report a connect failure differently.
@@ -206,7 +208,10 @@ def wire_classes() -> tuple[type, ...]:
     """
     from shared.junit_cases import CaseTimingTable, JunitCase
 
+    from orchestrator.attempt_summary import AttemptSummary
+    from orchestrator.build_cache_facts import BuildCacheFacts
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
+    from orchestrator.host_disk import HostDiskReading
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
     from orchestrator.task_verify_spec import TaskVerifySpec
@@ -217,6 +222,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.verify_cache.recorder import CacheReport, ReportedUnit
     from orchestrator.verify_cache.registry import Candidate
     from orchestrator.verify_cache.remote_view import ShippedView
+    from orchestrator.verify_command_resources import CommandResources
     from orchestrator.verify_evidence import PerTestHit, PerTestTally, UnitFailure, VerifyUnit
     from orchestrator.verify_outcome_store import NodeExecution
     from orchestrator.verify_runner import MergeVerifySpec, UnscopedTypecheckSpec
@@ -246,6 +252,10 @@ def wire_classes() -> tuple[type, ...]:
         JunitCase,
         LegOutcomes,
         NodeExecution,
+        AttemptSummary,
+        BuildCacheFacts,
+        CommandResources,
+        HostDiskReading,
     )
 
 

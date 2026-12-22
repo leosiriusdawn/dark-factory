@@ -13,16 +13,16 @@ operator-tunable, and a restated value is the copy that drifts.
 
 `verify_command_timeout_secs` bounds each leg on its own: the test, lint and
 type commands are each timed against the whole budget, never summed
-(`orchestrator/src/orchestrator/verify.py::_resolve_verify_timeout`, applied per
+(`orchestrator/src/orchestrator/verify_budget.py::resolve_verify_timeout`, applied per
 command by `verify.py::run_verification`).
 
 ## (b) The cold cascade
 
 A module that leaves `verify_cold_command_timeout_secs` unset does NOT get its
-warm budget on a cold verify. `verify.py::_resolve_verify_timeout` resolves a
+warm budget on a cold verify. `verify_budget.py::resolve_verify_timeout` resolves a
 cold verify in this order:
 
-1. on a merge verify (always cold, `is_merge_verify=True`),
+1. on a merge verify (always cold, `merge_cold=True`),
    `merge_verify_cold_command_timeout_secs`, shipped by
    `orchestrator/src/orchestrator/defaults.yaml` and invisible to a reader of
    the root config alone; it wins even over a module's own cold key;
@@ -68,7 +68,10 @@ re-measure rather than trusting the multiple.
 ## (e) Sizing
 
 W is the leg's worst GREEN run on record, of any role and any command the leg
-runs, never the mean: this host shows a ~3x spread for a byte-identical command
+runs, never the mean. The one ruled way an old run stops counting is a
+registered leg-run retirement
+(`scripts/timeout_headroom_selfcheck.py::registered_leg_retirements`; rules in
+OPERATIONS.md, "Timeout headroom self-check (01:30)", Check 2). This host shows a ~3x spread for a byte-identical command
 on a byte-identical tree, which is load, not suite variance. Loadavg does not
 predict wall clock here, so a figure cannot be normalised to a clean host.
 
@@ -77,11 +80,12 @@ Re-measure by
 (OPERATIONS.md, "Timeout headroom self-check (01:30)"), never by scaling an old
 W by a test-count ratio. Archive records age out after about seven days, so a W
 that drops between two dry-runs means records left the window, not that the
-suite got faster: the recorded W is the all-time worst and does not fall.
+suite got faster: the recorded W is the all-time worst and does not fall,
+except by a registered leg-run retirement.
 
 The key declares the larger of the two gated floors:
 `max(min_budget(W), min_leg_budget_for_ceiling(W, ceiling))`
-(`tests/scripts/module_budget_family.py::min_budget`,
+(`scripts/verify_budget_policy.py::min_budget`,
 `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling`), and
 stays strictly below the repo-root warm ceiling. The 2.6x multiple and the 600s
 absolute floor are task 3473's historical sizing habits, recorded in older
@@ -106,5 +110,5 @@ commit. Never widen one without the other. Each module block names its own
 table entry; most are in
 `tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS`.
 A raise past ruling D17's ceiling
-(`tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING`) is
+(`scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING`) is
 not made: escalate instead.

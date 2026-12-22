@@ -68,6 +68,7 @@ class TestSchedulerCallbacksDataclass:
             'read_pending_escalations_by_task',
             'allowance_reserve_refusal',
             'auto_eval_pair_gate',
+            'halted_lane_merge_waiter',
         }
 
     def test_is_frozen(self):
@@ -178,9 +179,6 @@ class TestConstructorInjectedHooksFire:
                 enabled=True, skip_threshold=3, idle_secs=100.0,
             ),
         )
-        # Keep fairness parks from installing before the watchdog threshold
-        # (mirrors the isolation trick in TestStarvationWatchdog).
-        config.fairness.skip_threshold = 9999
         scheduler = Scheduler(
             config,
             wall_time_source=lambda: wall[0],

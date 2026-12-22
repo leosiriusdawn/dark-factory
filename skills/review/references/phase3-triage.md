@@ -53,7 +53,7 @@ An error payload means step 1 did not run — never read it as "no match". The t
 
 `search_tasks(project_root=…, query=<paraphrase of the statement naming the anchor>, score_threshold=0.6)`. Its corpus excludes `deferred` tasks, which is why step 1 ran first. Read each plausible match with `get_task` before deciding: the same cost at the same anchor → `filed:<id>` (and stamp the key onto that task, below); a near miss → file.
 
-Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]})` — a list write replaces, so carry the keys already there.
+Stamping a key onto an existing task: `update_task(id=<id>, project_root=…, metadata={"x_finding_key": [<existing keys…>, <key>]}, metadata_mode="merge")` — a list write replaces, so carry the keys already there.
 
 ### §8 step 3 — the curator
 
@@ -125,7 +125,8 @@ The user's answer sets the disposition:
                   details="Accepted by <who> on <date>. Reopen if <condition>.",
                   metadata={"source": "review", "x_finding_key": finding["key"], "x_finding_run": run_id,
                             "x_acceptance_reason": "<the reason, as the user gave it>"})
-  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                  cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
   ```
 
   The reason goes in at submit, so the task is never seen cancelled without it. The acceptance task was filed a moment ago, so nothing depends on it or was spawned from it, and the cancel needs no `children`. A `cancel_children_undispositioned` refusal means something attached to it since: run `/cancel-with-children <task_id>`. Never accept by deferring: a `deferred` task is postponed work (contract §7).

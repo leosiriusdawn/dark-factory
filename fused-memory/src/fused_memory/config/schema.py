@@ -14,11 +14,16 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
+from shared.project_layout import (
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+)
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.holders import HoldersConfig
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
     PROVENANCE_FIELD,
@@ -29,6 +34,7 @@ from fused_memory.config.overlay import (
 from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
@@ -44,6 +50,7 @@ from fused_memory.topic_slug import (
     TOPIC_SLUG_RE,
     is_valid_topic_slug,
 )
+from fused_memory.utils.safe_yaml import SAFE_YAML_LOADER
 
 # Config path used when the ``CONFIG_PATH`` env var is unset. Single-sourced here
 # so both ``settings_customise_sources`` (the actual loader) and the reload_config
@@ -129,8 +136,10 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
             return {}
         try:
             with open(self.config_path, encoding='utf-8') as f:
-                raw_config = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, OSError) as e:
+                raw_config = yaml.load(f, Loader=SAFE_YAML_LOADER) or {}
+        # Bytes that are not UTF-8 fail in the text handle's codec, before YAML
+        # sees them, as a UnicodeDecodeError: neither a YAMLError nor an OSError.
+        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             raise RuntimeError(f'Failed to load configuration from {self.config_path}: {e}') from e
         if isinstance(raw_config, dict) and PROVENANCE_FIELD in raw_config:
             raise _provenance_forged(str(self.config_path))
@@ -729,6 +738,25 @@ class QueueConfig(BaseModel):
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
+    foreign_hold_poll_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            'How long the durable-queue worker waits before re-checking a group '
+            "another process holds. Also the queue worker's host-wide wait at the "
+            'identity lock before it raises ForeignHoldDeferred and returns the '
+            'row to the queue. Restart-only.'
+        ),
+    )
+    foreign_hold_alarm_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        description=(
+            'A deferral older than this logs one queue_foreign_hold_alarm WARNING '
+            "naming the holder's pid and /proc state; state T means a stopped "
+            'holder. Restart-only.'
+        ),
+    )
     # A relative value is anchored at the checkout root at load
     # (config/checkout_anchor.py::anchor_at_checkout), never the process CWD (task 10210).
     data_dir: str = Field(default='./data/queue', validate_default=True)
@@ -963,6 +991,26 @@ class FollowupHoldConfig(BaseModel):
     )
 
 
+class ManifestResyncConfig(BaseModel):
+    """The periodic capability-manifest re-sync sweep (fused_memory/server/manifest_resync.py)."""
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-syncs, in every known project, each '
+            'capability-manifest sidecar edit that has landed on main into its non-terminal '
+            'producers\' metadata.delivered_checks, at startup and then every interval_seconds '
+            '(server/background_loops.py::start_manifest_resync_sweep). A pass skips every '
+            'sidecar whose blob at main is unchanged since its last clean pass.'
+        ),
+    )
+    interval_seconds: float = Field(
+        default=3600.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the manifest re-sync sweep.',
+    )
+
+
 # --- Mem0 metadata write-boundary validation (task 3195, leaf β) ---
 
 _RETIRED_MEMORY_METADATA_KEYS: frozenset[str] = frozenset({'enforce_kind_registry'})
@@ -1068,18 +1116,17 @@ class TaskStatusConfig(BaseModel):
     )
 
 
-class CancelChildrenConfig(BaseModel):
-    """The cancel-with-children gate's rollout flag (plans/cancel-with-children-prd.md §4.14)."""
+class CancelReasonConfig(BaseModel):
+    """The cancel-reason gate's rollout flag (docs/task-authoring.md §9, task 8264)."""
 
     enforce: bool = Field(
         default=False,
         description=(
-            'Observe mode when False: a cancel that leaves a live child without a '
-            'disposition is allowed and journals one cancel_children_would_refuse '
-            'write_op row. True refuses it as cancel_children_undispositioned. '
-            'Green-tier: read per call off the interceptor\'s shared config. Owned '
-            'by task 8147 (zeta), which flips it, and task 8148 (eta), which '
-            'removes it.'
+            'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
+            'validated and stamped. On: a cancel with no cancel_reason is refused as '
+            'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
+            'shared config. The schema default stays off for code-default configs, '
+            'while the tracked config.yaml ships it on (task 14073); task 13129 removes it.'
         ),
     )
 
@@ -2309,7 +2356,7 @@ class ReconciliationConfig(BaseModel):
     # Escalation
     escalation_port: int = Field(default=8103)
     escalation_host: str = Field(default='127.0.0.1')
-    escalation_queue_dir: str = Field(default='./data/reconciliation/escalations')
+    escalation_queue_dir: str = Field(default=RECONCILIATION_ESCALATION_QUEUE_RELPATH)
 
     # Aggregate storm alarm for dead_owner_shielded suppression bursts (task 1755 / PRD β).
     # When >=threshold suppressions occur within a rolling window_seconds, a single loud
@@ -3195,6 +3242,12 @@ def _require_cutoffs_in_unit_range(
     return value
 
 
+#: The most provider calls one judged write may make. Every concurrent judged
+#: write retries on the same schedule against an upstream that has just said it
+#: is overloaded, so a hot-reloaded count must not turn into a retry storm.
+JUDGE_MAX_ATTEMPTS_CEILING = 10
+
+
 class WriteTriageConfig(BaseModel):
     """Server-owned band thresholds for add_memory write triage (task 3130).
 
@@ -3394,19 +3447,43 @@ class WriteTriageConfig(BaseModel):
             'and read as a total judge outage caused by nothing. 15 s rather '
             'than 10 s because the frontier judge arms measured p95 4.6-6.4 s '
             '(plans/write-triage-flip-readiness-prd.md §11.2 D15). This budget '
-            'is the judge call\'s overall bound, and nothing retries inside it: '
-            'every judge arm builds its SDK client with max_retries=0 '
-            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so a '
-            'provider 5xx, 429 or connection error is raised on its first '
-            'occurrence and the fail-open record names it, instead of being '
-            'retried with backoff inside this budget and logged as a bare '
-            'TimeoutError. The SDK\'s own per-attempt timeouts still apply '
-            'within the budget: the openai and anthropic connect timeout '
-            'defaults to 5 s, so a DNS or connect stall fails open at about 5 s '
-            'as APITimeoutError, and a budget below 5 s expires first. The '
-            'accepted cost: a transient error a retry would have rescued is a '
-            'counted fail-open, and the write is still stored (contract C1). '
-            'Task 8521.'
+            'is the judge call\'s overall bound, attempts and waits included: '
+            'each attempt gets what remains of it, and a retry is taken only '
+            'when its wait ends inside it. Retries are bounded by '
+            'judge_max_attempts and taken only for a transient upstream answer '
+            '(task 13952, superseding task 8521\'s no-retry stance for those). '
+            'The SDK client still makes one request per attempt '
+            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so every '
+            'attempt is counted and the fail-open record names the provider\'s '
+            'own error rather than a bare TimeoutError. The SDK\'s own '
+            'per-attempt timeouts still apply within the budget: the openai and '
+            'anthropic connect timeout defaults to 5 s, so a DNS or connect '
+            'stall fails open at about 5 s as APITimeoutError, and a budget '
+            'below 5 s expires first. A failure that is not retried, or the '
+            'last one, is a counted fail-open, and the write is still stored '
+            '(contract C1). Task 8521.'
+        ),
+    )
+    judge_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=JUDGE_MAX_ATTEMPTS_CEILING,
+        description=(
+            'Provider calls one judged write may make, the first included. Only '
+            'a transient upstream answer is retried: a 5xx, or a 429 naming its '
+            'Retry-After; billing exhaustion never is '
+            '(fused_memory/llm/transient_retry.py::transient_upstream_delay). '
+            '1 restores single-attempt behaviour. Green-tier, read live per '
+            'judged write. Task 13952.'
+        ),
+    )
+    judge_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0,
+        description=(
+            'The wait before judge retry n is base * 2 ** (n - 1) seconds, '
+            'unless the upstream names its own Retry-After. 0 retries at once. '
+            'Green-tier, read live per judged write. Task 13952.'
         ),
     )
     judge_reasoning_effort: JudgeReasoningEffort | None = Field(
@@ -3765,7 +3842,11 @@ class Mem0UpdateConfig(BaseModel):
 
 
 class EntityMintConfig(BaseModel):
-    """Authorization + storm knobs for the ensure_entity_node MCP tool (task 4932).
+    """Authorization + storm knobs for the minting MCP tools (task 4932).
+
+    ensure_entity_node (task 4932) and split_entity (task 3010) share this
+    gate, and both count toward the storm alarm; the set is
+    ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``.
 
     Minting a Graphiti Entity node from MCP is a write-time-IDENTITY primitive:
     a mint that lands under a non-canonical name splits a referent instead of
@@ -3791,7 +3872,8 @@ class EntityMintConfig(BaseModel):
     enabled: bool = Field(
         default=True,
         description=(
-            'Kill switch for the ensure_entity_node MCP tool. When false EVERY '
+            'Kill switch for the minting MCP tools, ensure_entity_node and '
+            'split_entity. When false EVERY '
             'caller is denied regardless of agent_id, with error_type '
             'EntityMintToolDisabled — the single knob an operator flips to stop '
             'a runaway minter without a restart. Defaults ON, mirroring '
@@ -3864,7 +3946,8 @@ class IdentityLockConfig(BaseModel):
             'The INTERACTIVE caller class\'s bound (MCP tools, reconciliation) on '
             'both halves of backends/graphiti_client.py::GraphitiBackend.'
             'bounded_identity_locks: merge_entities, rename_entity, delete_entity, '
-            'reassign_edge and ensure_entity_node. The cross_graph_move moves use '
+            'reassign_edge, ensure_entity_node, split_entity and the server\'s startup dup-uuid '
+            'edge repair. The cross_graph_move moves use '
             'maintenance_acquire_timeout_seconds instead. The durable-queue worker '
             'is the one unbounded holder, across a full LLM extraction, so an '
             'unbounded wait here could block an MCP request for tens of seconds. '
@@ -4375,6 +4458,135 @@ class LinkHealConfig(BaseModel):
     )
 
 
+class OvertakenClaimsWrites(BaseModel):
+    """Whether the overtaken-claim sweep may write amendments, per claim kind.
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7, "Shadow
+    and switch-on". Both ship off. Gate θ's ruling and leaf λ turn a kind on,
+    and a writing kind also needs a calibration record for the adjudicator's
+    current identity.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    task_link: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared blocker or fix writes its '
+            'amendment, and whether a reopened task gets its reopened amendment. '
+            'PRD C7.'
+        ),
+    )
+    file_marker: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared file marker writes its '
+            'amendment. PRD C7.'
+        ),
+    )
+
+
+class OvertakenClaimsConfig(BaseModel):
+    """The overtaken-claim adjudicator's sweep, judge and alarms (task 12466).
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. The only
+    consumer is ``fused-memory/scripts/overtaken_claims.py``, which loads config
+    afresh at each run start; the server holds no copy, so every leaf is
+    green-tier.
+    """
+
+    projects: list[str] = Field(
+        default_factory=list,
+        description=(
+            'The projects one sweep covers. Empty means the home project only. '
+            'PRD C7, "Candidates".'
+        ),
+    )
+    writes: OvertakenClaimsWrites = Field(
+        default_factory=OvertakenClaimsWrites,
+        description='Write switches per claim kind; both ship off. PRD C7.',
+    )
+    adjudicator_model: str = Field(
+        default='opus',
+        min_length=1,
+        description=(
+            "Claude CLI model alias the judge asks; half of the adjudicator's "
+            'identity. PRD C7, "Judge".'
+        ),
+    )
+    shard_size: int = Field(
+        default=40,
+        ge=1,
+        description='Claims per judge CLI call. PRD C7, "Judge".',
+    )
+    field_chars: int = Field(
+        default=4000,
+        ge=1,
+        description=(
+            "Cap per judged text (note text, diff), with link-heal's truncation "
+            'marker. Part of the prompt hash. PRD C7, "Judge".'
+        ),
+    )
+    shard_failure_streak: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive failed judge calls that stop judging for the run and '
+            'raise the batch-failure alarm. PRD C7, "Alarms".'
+        ),
+    )
+    max_adjudications_per_run: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            'Most claims one run judges, oldest note first; the rest are backlog '
+            'and are counted. PRD C7, "Candidates".'
+        ),
+    )
+    rejudge_after_days: int = Field(
+        default=30,
+        ge=1,
+        description=(
+            'A file marker judged holds or unclear is judged again only after a '
+            'further commit and no sooner than this. PRD C7, "Candidates".'
+        ),
+    )
+    max_write_attempts: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Most times one overtaken verdict's amendment write is tried and "
+            'fails before the sweep gives it up; withheld and stale-input '
+            'outcomes do not count. PRD C7, "Writes".'
+        ),
+    )
+    unclear_share_ceiling: float = Field(
+        default=0.25,
+        ge=0,
+        le=1,
+        description=(
+            "A kind's unclear share above this in one run raises the "
+            'unclear-share alarm. PRD C7, "Alarms".'
+        ),
+    )
+    share_alarm_min_verdicts: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            'Verdicts of a kind one run needs before either share alarm may '
+            'fire. PRD C7, "Alarms".'
+        ),
+    )
+    backlog_alarm_runs: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive runs that end with backlog for a kind before the backlog '
+            'alarm fires. PRD C7, "Alarms".'
+        ),
+    )
+
+
 class OverreachGuardConfig(BaseModel):
     """The ruling-overreach guard's Stage S shadow (design.md §6.1, task 6137)."""
 
@@ -4421,15 +4633,20 @@ class FusedMemoryConfig(BaseSettings):
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
+    manifest_resync: ManifestResyncConfig = Field(default_factory=ManifestResyncConfig)
+    # Restart-only: not in config/reload.py RELOADABLE_FIELDS, though the interceptor
+    # reads it per call (docs/task-authoring.md §3.4).
+    holders: HoldersConfig = Field(default_factory=HoldersConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
-    # Bare submodel for the same per-leaf-reload reason as write_triage below.
-    cancel_children: CancelChildrenConfig = Field(default_factory=CancelChildrenConfig)
+    cancel_reason: CancelReasonConfig = Field(default_factory=CancelReasonConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would
     # cost the section its per-leaf hot-reload.
     write_triage: WriteTriageConfig = Field(default_factory=WriteTriageConfig)
+    # Restart-only, read afresh by each audit run (config/triage_audit.py).
+    triage_audit: TriageAuditConfig = Field(default_factory=TriageAuditConfig)
     # Top-level, NOT inside write_triage: calibrate_write_triage.py's pooled
     # writer owns that block's span, so a nested key would be re-emitted among
     # the hand-set knobs or dropped by a reify --write-config.
@@ -4465,6 +4682,8 @@ class FusedMemoryConfig(BaseSettings):
     )
     # Bare submodel for the same per-leaf-reload reason as write_triage above.
     link_heal: LinkHealConfig = Field(default_factory=LinkHealConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    overtaken_claims: OvertakenClaimsConfig = Field(default_factory=OvertakenClaimsConfig)
     curator: CuratorConfig = Field(default_factory=CuratorConfig)
     summary_rebuild: SummaryRebuildConfig = Field(default_factory=SummaryRebuildConfig)
     path_scope_adjudicator: PathScopeAdjudicatorConfig = Field(

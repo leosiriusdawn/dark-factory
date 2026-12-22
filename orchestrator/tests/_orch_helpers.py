@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import json
@@ -31,7 +32,7 @@ from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
-from orchestrator.config import ModuleConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
 
 if TYPE_CHECKING:
@@ -363,7 +364,7 @@ class SpawnBudget(NamedTuple):
 # asyncio.  pytest-timeout then ended the worker AT THIS MARKER, which is why no
 # widening could close it.  The scene now runs with the probe switched off
 # (`escalate_preexisting_main_break=False` in `_make_config`), and conftest's
-# `_drain_leaked_tasks` delivers the first cancel before any loop closes.
+# `_drain_leaked_tasks` fails any test that leaks a task, draining it first.
 # Why the `+++ Timeout +++` banner's absence from a log proved nothing, and
 # what now reaches the log instead: test_whole_tree_scan_timeout_guard.py::
 # TestTimeoutConstants.
@@ -1344,6 +1345,32 @@ def _init_harness_state_for_test(h: Harness) -> None:
     h._init_digest_state()
 
 
+_LANE_TIMING_INPUTS = (
+    'verify_command_timeout_secs',
+    'verify_cold_command_timeout_secs',
+    'merge_verify_cold_command_timeout_secs',
+    'merge_verify_progress',
+    'orchestrator_restart_min_interval_secs',
+)
+
+
+@functools.cache
+def _package_defaults() -> OrchestratorConfig:
+    return package_defaults_config()
+
+
+def give_lane_timing_inputs(config: MagicMock) -> None:
+    """Give a mock config the package defaults of every field the lane timing derivation reads.
+
+    ``Harness._start_merge_worker`` derives the lane timing budgets (task 9140,
+    INV-16) outside any non-fatal guard, so a mock value there fails the start.
+    """
+    defaults = _package_defaults()
+    for name in _LANE_TIMING_INPUTS:
+        setattr(config, name, getattr(defaults, name))
+    config.module_configs_or_empty = {}
+
+
 def pydantic_spec(model: type[BaseModel]) -> type:
     """Return a proxy class exposing ``model``'s fields for ``MagicMock(spec_set=...)``.
 
@@ -1724,7 +1751,6 @@ def build_usage_gate(
     gate._run_id = None
     gate._last_account_name = None
     gate._background_tasks = set()
-    gate._probe_config_dir = MagicMock()
     gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)

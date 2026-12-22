@@ -61,6 +61,7 @@ from orchestrator.evals.landed_test_trees import (
     write_overlay,
 )
 from orchestrator.evals.measurement import Scored, Unmeasured
+from orchestrator.event_store import EventStore
 from orchestrator.run_store import RunStore, ShadowCellQuery
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.verify import provision_merge_tree, run_node_id_results
@@ -137,11 +138,15 @@ class ProductionTests:
         return (*self.files.unsupported, *self.unparseable)
 
 
+_POPULATION_READER = 'landed-test-population'
+
+
 class SkipReason(StrEnum):
     """Why a landed cell of the population is counted but not checked."""
 
     NO_TIP = 'no_tip'
     NO_RESULT_PATH = 'no_result_path'
+    TRAIN_UNION_REFERENCE = 'train_union_reference'
 
 
 @dataclass(frozen=True)
@@ -177,14 +182,32 @@ def landed_population(store: RunStore, project_id: str, *, limit_tasks: int | No
     by_task: dict[str, list[ShadowCell]] = {}
     for cell in sorted(landed, key=_landing_order):
         by_task.setdefault(cell.task_id, []).append(cell)
-    chosen = list(by_task.values())[:limit_tasks]
+    events = EventStore(store.db_path, _POPULATION_READER)
+    union: list[ShadowCell] = []
+    eligible: list[tuple[LandedTask, list[ShadowCell]]] = []
+    for cells in by_task.values():
+        task = _landed_task(cells)
+        if _is_train_union_reference(events, task):
+            union.extend(cells)
+        else:
+            eligible.append((task, cells))
+    chosen = eligible[:limit_tasks]
     return LandedPopulation(
-        tasks=tuple(_landed_task(cells) for cells in chosen),
-        skipped=tuple(
-            SkippedCell(cell.cell_id, cell.task_id, cell.candidate, reason)
-            for cells in chosen for cell in cells if (reason := _skip_reason(cell)) is not None
+        tasks=tuple(task for task, _ in chosen),
+        skipped=(
+            *(SkippedCell(c.cell_id, c.task_id, c.candidate, SkipReason.TRAIN_UNION_REFERENCE) for c in union),
+            *(
+                SkippedCell(cell.cell_id, cell.task_id, cell.candidate, reason)
+                for _, cells in chosen for cell in cells if (reason := _skip_reason(cell)) is not None
+            ),
         ),
     )
+
+
+def _is_train_union_reference(events: EventStore, task: LandedTask) -> bool:
+    """Whether the task's reference is a train's union merge, whose diff carries co-members' changes."""
+    train = events.latest_train_landing(task.task_id, cross_run=True, fire_safe=False)
+    return train is not None and train.merge_sha == task.reference_sha and train.spans_other_tasks
 
 
 def _landing_order(cell: ShadowCell) -> tuple[datetime, str]:

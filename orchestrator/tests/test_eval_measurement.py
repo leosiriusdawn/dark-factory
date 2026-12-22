@@ -14,13 +14,23 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
+from _eval_refusal import (
+    CLAUDE_CRASH_STDERR,
+    CLAUDE_INIT_STDERR,
+    CODEX_INIT_STDERR,
+    claude_answer_without_plan,
+    claude_launch_failure,
+    codex_answer_without_plan,
+    codex_launch_failure,
+)
 from _orch_helpers import build_usage_gate
-from _zcode_fixture import refused_stderr
+from _zcode_fixture import measured_output, refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
-from shared.cli_invoke import AgentResult, AllAccountsCappedException, SubprocessResult
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
     NON_CAP_CLI_ERROR_MARKERS,
@@ -28,8 +38,9 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing import make_gate_mock
+from shared.testing_retry_clock import fake_retry_clock
 
-from orchestrator.agents.zcode_backend import parse_zcode_output
+from orchestrator.agents.zcode_backend import parse_zcode_output, with_unregistered_mcp_servers
 from orchestrator.evals.measurement import (
     MeasurementStage,
     Scored,
@@ -101,6 +112,23 @@ def _server_error_result(status: int = 529) -> AgentResult:
     )
 
 
+def _mcp_unregistered_zcode_run() -> AgentResult:
+    """The value zcode_backend returns for a measured run whose plan-tools missed the tool snapshot."""
+    ran = parse_zcode_output(
+        SubprocessResult(
+            stdout=json.dumps(measured_output()), stderr='', returncode=0, duration_ms=90_000,
+        ),
+        cost_of=lambda uncached, output, cached: 0.4,
+    )
+    return dataclasses.replace(
+        with_unregistered_mcp_servers(ran, frozenset({'plan-tools'})), turns=35,
+    )
+
+
+def _stamped(result: AgentResult) -> AgentResult:
+    return dataclasses.replace(result, unregistered_mcp_servers=frozenset({'plan-tools'}))
+
+
 def _classify(result: AgentResult, *, backend: str = 'claude') -> Unmeasured | None:
     return classify_unmeasured(result, stage=MeasurementStage.ARCHITECT, backend=backend)
 
@@ -113,6 +141,7 @@ class TestVocabulary:
             'cap_hit', 'auth_failed', 'model_not_found', 'api_error',
             'server_error', 'wedge', 'timeout', 'cap_exhausted',
             'harness_error', 'raised', 'unparseable', 'legacy_unclassified',
+            'launch_failed', 'mcp_unregistered',
         }
 
     def test_measurement_stage_values(self):
@@ -220,12 +249,13 @@ class TestWorkflowInvocationErrors:
             {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
         ]
 
-    def test_a_refused_zcode_debugger_is_an_api_error(self):
+    def test_a_refused_zcode_debugger_is_a_cap_hit(self):
         failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=0),)
 
         records = workflow_invocation_errors(failures)
 
-        assert [(r['stage'], r['cause']) for r in records] == [('workflow', 'api_error')]
+        assert [(r['stage'], r['cause']) for r in records] == [('workflow', 'cap_hit')]
+        assert [r['reason'] for r in records] == ['debugger: zcode cap hit: HTTP 429']
 
     def test_an_ordinary_content_failure_is_no_record(self):
         content_failure = AgentResult(success=False, output='tests still failing')
@@ -243,7 +273,29 @@ class TestWorkflowInvocationErrors:
         records = workflow_invocation_errors(failures)
 
         assert [r['reason'] for r in records] == [
-            'implementer: HTTP 429', 'debugger: HTTP 429',
+            'implementer: HTTP 429', 'debugger: zcode cap hit: HTTP 429',
+        ]
+
+    def test_an_implementer_without_its_plan_tools_is_mcp_unregistered(self):
+        failures = (FailedInvocation(
+            'implementer', 'zcode', _mcp_unregistered_zcode_run(), invocation_index=0,
+        ),)
+
+        [record] = workflow_invocation_errors(failures)
+
+        assert record['stage'] == 'workflow'
+        assert record['cause'] == 'mcp_unregistered'
+        assert record['reason'].startswith('implementer:')
+        assert 'plan-tools' in record['reason']
+
+    def test_a_workflow_role_that_died_at_init_is_a_launch_failure(self):
+        failures = (FailedInvocation('implementer', 'codex', codex_launch_failure(), invocation_index=0),)
+
+        assert workflow_invocation_errors(failures) == [
+            {
+                'stage': 'workflow', 'cause': 'launch_failed',
+                'reason': clip_reason(f'implementer: {CODEX_INIT_STDERR}'),
+            },
         ]
 
 
@@ -383,6 +435,155 @@ class TestClassifyUnmeasured:
         assert _classify(near_with_5xx) is None
 
 
+class TestMcpUnregistered:
+    """A run whose per-invocation server never registered is unmeasured, never the candidate's no-plan."""
+
+    @pytest.mark.parametrize('backend', ['claude', 'zcode'])
+    def test_a_stamped_run_is_mcp_unregistered_naming_the_server(self, backend):
+        result = _mcp_unregistered_zcode_run()
+        assert result.turns == 35
+
+        u = _classify(result, backend=backend)
+
+        assert u is not None
+        assert u.stage is MeasurementStage.ARCHITECT
+        assert u.cause is UnmeasuredCause.MCP_UNREGISTERED
+        assert 'plan-tools' in u.reason
+        assert u.cost_usd == 0.4
+
+    def test_the_stamp_outranks_a_zero_work_shape(self):
+        zero_work = _stamped(AgentResult(
+            success=False, output='', stderr='', cost_usd=0.0, duration_ms=300, turns=0,
+        ))
+
+        u = _classify(zero_work, backend='zcode')
+
+        assert u is not None and u.cause is UnmeasuredCause.MCP_UNREGISTERED
+
+    @pytest.mark.parametrize('status', [429, 529])
+    def test_the_stamp_outranks_a_429_and_a_5xx(self, status):
+        u = _classify(_stamped(_server_error_result(status)))
+
+        assert u is not None and u.cause is UnmeasuredCause.MCP_UNREGISTERED
+
+    @pytest.mark.parametrize(('result', 'cause'), [
+        pytest.param(_cap_agent_result(), UnmeasuredCause.CAP_HIT, id='cap_hit'),
+        pytest.param(
+            AgentResult(success=False, output='', api_error_status=401),
+            UnmeasuredCause.AUTH_FAILED, id='auth_failed',
+        ),
+        pytest.param(
+            AgentResult(success=False, output='', api_error_status=404),
+            UnmeasuredCause.MODEL_NOT_FOUND, id='model_not_found',
+        ),
+    ])
+    def test_cap_auth_and_model_not_found_keep_their_own_causes(self, result, cause):
+        u = _classify(_stamped(result))
+
+        assert u is not None and u.cause is cause
+
+    def test_a_successful_stamped_run_is_still_answered(self):
+        ok = _stamped(AgentResult(success=True, output='planned', cost_usd=1.0, turns=9))
+
+        assert _classify(ok) is None
+
+
+class TestLaunchFailure:
+    """A child that exited before any model turn is launch_failed, never a candidate no-plan."""
+
+    def test_a_codex_child_that_died_at_init_is_a_launch_failure(self):
+        result = codex_launch_failure()
+
+        u = _classify(result, backend='codex')
+
+        assert u == Unmeasured(
+            MeasurementStage.ARCHITECT, UnmeasuredCause.LAUNCH_FAILED,
+            CODEX_INIT_STDERR, cost_usd=0.0,
+        )
+        # The 'permission denied' marker makes it a CliLocalError; that no longer hides it.
+        assert isinstance(
+            classify_invocation(result, strict_confirm=True, backend='codex'), CliLocalError,
+        )
+
+    def test_a_claude_child_that_died_at_init_is_a_launch_failure(self):
+        result = claude_launch_failure()
+
+        u = _classify(result, backend='claude')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == CLAUDE_INIT_STDERR
+        # No CliLocalError marker matches: the tier keys on the zero-work shape, not marker text.
+        assert not isinstance(
+            classify_invocation(result, strict_confirm=True, backend='claude'), CliLocalError,
+        )
+
+    def test_a_crashed_runtime_s_reason_is_its_error_not_its_banner(self):
+        u = _classify(claude_launch_failure(CLAUDE_CRASH_STDERR), backend='claude')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == clip_reason(CLAUDE_INIT_STDERR)
+
+    def test_the_claude_input_required_rejection_is_a_launch_failure(self):
+        rejected = parse_claude_output(SubprocessResult(
+            stdout='',
+            stderr='Error: Input must be provided either through stdin or as a prompt argument when using --print',
+            returncode=1, duration_ms=300,
+        ))
+        assert rejected.subtype == 'error_cli_input_rejected'
+
+        u = _classify(rejected)
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+
+    @pytest.mark.parametrize(('stderr', 'reason'), [
+        ('WARNING: x\n\nError: boom\n', 'Error: boom'),
+        ('Error: boom\nfatal\n', 'Error: boom'),
+        ('WARNING: x\nfatal\n', 'fatal'),
+        ('', '<no stderr captured>'),
+        ('x' * 200, 'x' * 80),
+    ])
+    def test_the_reason_is_the_first_error_line_else_the_stderr_tail(self, stderr, reason):
+        u = _classify(dataclasses.replace(codex_launch_failure(), stderr=stderr), backend='codex')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == reason
+        assert len(u.reason) <= 80
+
+    def test_an_external_kill_after_real_turns_is_not_a_launch_failure(self):
+        killed = parse_claude_output(SubprocessResult(
+            stdout='', stderr='', returncode=137, duration_ms=90_000,
+            timed_out=False, transcript_turns=12,
+        ))
+
+        assert _classify(killed) is None
+
+    def test_a_codex_clean_exit_without_a_plan_is_not_a_launch_failure(self):
+        assert _classify(codex_answer_without_plan(), backend='codex') is None
+
+    def test_a_claude_answer_without_a_plan_is_not_a_launch_failure(self):
+        assert _classify(claude_answer_without_plan()) is None
+
+    def test_a_usage_limit_on_an_empty_output_stays_a_cap_hit(self):
+        capped = dataclasses.replace(
+            codex_launch_failure(), stderr='Error: usage limit reached, try again at 1:07 PM',
+        )
+
+        u = _classify(capped, backend='codex')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.CAP_HIT
+
+    def test_a_zero_output_timeout_stays_a_wedge(self):
+        u = _classify(_wedged_agent_result())
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.WEDGE
+
+
 def _answer(output: str, *, cost_usd: float = 0.0, structured_output: Any = None) -> AgentResult:
     return AgentResult(
         success=True, output=output, cost_usd=cost_usd, duration_ms=1000,
@@ -455,7 +656,9 @@ class TestMeasuredCall:
         assert calls[0]['backend'] == 'claude'
 
     async def test_transport_refusal_is_unmeasured_and_never_parsed(self):
-        invoke, _ = _recording_invoke(_cap_agent_result(cost_usd=0.3))
+        # A cap is no longer a refusal (it is waited out); a 5xx still is.
+        refused = dataclasses.replace(_server_error_result(529), cost_usd=0.3)
+        invoke, calls = _recording_invoke(refused)
 
         outcome = await measured_call(
             invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
@@ -464,8 +667,57 @@ class TestMeasuredCall:
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.stage is MeasurementStage.JUDGE
-        assert outcome.cause is UnmeasuredCause.CAP_HIT
+        assert outcome.cause is UnmeasuredCause.SERVER_ERROR
         assert outcome.cost_usd == 0.3
+        assert len(calls) == 1
+
+    async def test_an_ungated_cap_is_waited_out_then_scored(self):
+        """Leo's rule (2026-12-20): with no gate there is no failover, but a cap still waits."""
+        # The capped attempt carries a session, so the retry loop COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
+
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', clock=clock,
+        )
+
+        assert isinstance(outcome, Scored)
+        assert outcome.value == {'x': 2}
+        assert outcome.cost_usd == pytest.approx(0.7)
+        assert len(calls) == 2
+        # The capped attempt had a session to resume, yet measured_call still
+        # retries fresh with the real prompt: a stateless judge is never resumed.
+        assert calls[1]['prompt'] == 'P'
+        assert 'resume_session_id' not in calls[1]
+        assert len(fake.sleeps) == 1
+
+    async def test_an_ungated_cap_whose_patience_is_spent_is_cap_exhausted(self):
+        invoke, calls = _recording_invoke(_cap_agent_result(cost_usd=0.3))
+
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', max_cap_retries=1, clock=clock,
+        )
+
+        assert isinstance(outcome, Unmeasured)
+        assert outcome.cause is UnmeasuredCause.CAP_EXHAUSTED
+        assert outcome.cost_usd == pytest.approx(0.3)
+        assert len(calls) == 1
+        assert fake.sleeps == ()
+
+    async def test_a_judge_child_that_died_at_init_is_a_launch_failure_not_parsed(self):
+        invoke, _ = _recording_invoke(claude_launch_failure())
+
+        outcome = await measured_call(
+            invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P',
+        )
+
+        assert isinstance(outcome, Unmeasured)
+        assert outcome.cause is UnmeasuredCause.LAUNCH_FAILED
 
     async def test_unparseable_answer_is_unmeasured_with_one_warning(self, caplog):
         caplog.set_level(logging.WARNING, logger='orchestrator.evals.measurement')
@@ -546,22 +798,24 @@ class TestMeasuredCall:
             ],
             ['tok-a', 'tok-b'],
         )
-        invoke, calls = _recording_invoke(
-            _cap_agent_result(cost_usd=0.2), _answer('{"x": 2}', cost_usd=0.5),
-        )
+        # The capped attempt carries a session, so failover COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
-        with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()):
-            outcome = await measured_call(
-                invoke, json_answer, stage=MeasurementStage.JUDGE,
-                backend='claude', usage_gate=gate, prompt='P',
-            )
+        _, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE,
+            backend='claude', usage_gate=gate, prompt='P', clock=clock,
+        )
 
         assert isinstance(outcome, Scored)
         assert outcome.value == {'x': 2}
         assert outcome.cost_usd == pytest.approx(0.7)
         assert len(calls) == 2
         assert calls[1]['oauth_token'] == 'tok-b'
+        # Failover retries fresh with the real prompt: a stateless judge is never resumed.
         assert calls[1]['prompt'] == 'P'
+        assert 'resume_session_id' not in calls[1]
 
     async def test_a_gated_call_declares_background_work_named_for_its_stage(self):
         gate = make_gate_mock()

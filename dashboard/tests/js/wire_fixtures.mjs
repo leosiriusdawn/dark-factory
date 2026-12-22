@@ -161,14 +161,15 @@ export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
   };
 }
 
-// One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it: the
-// escalation record's fields plus `project` and its task card `task`, never
+// One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it:
+// the rendered record fields (_ESCALATION_ROW_FIELDS) plus its task card
+// `task`; never `detail`, which the sidebar reads on demand, nor
 // `project_root`. `deliveredCheckOwner` is emitted only when given, so leaving
 // it out is real absence (a record written before task 7514), not an
 // undefined-valued key; pass null for a record that has the key but no owner.
 export function escalationRow({
   id, taskId, level = 2, status = 'pending', severity = 'critical', category = 'dependency_capability',
-  summary, detail = '', project, deliveredCheckOwner, task,
+  summary, dedupeCount = 0, project, deliveredCheckOwner, task,
 }) {
   const row = {
     id,
@@ -178,7 +179,7 @@ export function escalationRow({
     severity,
     category,
     summary,
-    detail,
+    dedupe_count: dedupeCount,
     project,
     task: task ?? wireDatum({ id: Number(taskId), title: `task ${taskId}`, status: 'blocked' }),
   };
@@ -224,11 +225,30 @@ export function escalationsPayload(subsections) {
   };
 }
 
+// A measured window that exercised no deep chain, as redux_api.py::_shape_chains
+// serves shared/src/shared/chain_telemetry.py::ChainTelemetry(): no buckets, and
+// both rates null, never 0.
+export function noDeepChains() {
+  return {
+    histogram: [],
+    deep_verifies: 0,
+    deep_failures: 0,
+    deep_fail_rate: null,
+    items_landed_via_chain: 0,
+    items_landed_per_deep_verify: null,
+    excluded_legacy_depth: 0,
+  };
+}
+
 // The unknown triad data/datum.py::unknown_datum emits, for a runs.db that
 // could not be read.
 function unreadWireDatum(reason) {
   return wireDatum(null, { as_of: null, state: 'unknown', reason });
 }
+
+// The family mergeQueueBlock serves an outcome label its outcomeFamilies leaves
+// out: a member family, so a test that names no family draws no retired mark.
+export const OUTCOME_FAMILY_DEFAULT = 'terminal_success';
 
 // One MERGE_QUEUE[project] block, as data/redux_api.py::shape_merge_queue
 // serves it: a measured, empty queue whose depth series holds `buckets` labels
@@ -237,14 +257,23 @@ function unreadWireDatum(reason) {
 // no trailing window): `rates` per point at labels spaced like the depth's, or,
 // when null, 1/day at each depth label, and serves `meanPerDay` as the window mean
 // the server counted over the whole window. `outcomes` counts the window's untimed
-// attempts by outcome. With `unread`, the project's runs.db could not be read,
+// attempts by outcome; `outcomeFamilies` names a label's served family
+// (outcome_colors.py::family_of's value, or 'retired' for a code no OutcomeKind
+// member names), and a label it leaves out is served OUTCOME_FAMILY_DEFAULT.
+// With `unread`, the project's runs.db could not be read,
 // so its depth, landing rate and attempts are unknown. With `noRunsDb`, the
 // project has no runs.db file at all: it is served runs_db_present false, its
-// depth, landing rate and attempts unknown saying so. `active`, `recent` and
-// `metrics` are served as given.
+// depth, landing rate and attempts unknown saying so. `chains` is the window's
+// deep-chain telemetry as redux_api.py::_shape_chains serves it; when null, a
+// measured window with no deep chains (noDeepChains()). With `unread` or
+// `noRunsDb` it is unknown, as the depth is. `active`, `recent` and `metrics`
+// are served as given, and so are `trainEvents` (mergeTrainEvent rows). `verifyingNow` is the live probe's verifying_now wire
+// Datum (verifyingNowValue below); the block carries the key ONLY when it is
+// given, so a test that has no reason to name the live reading leaves it out.
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
-  unread = false, noRunsDb = false, active = [], recent = [], metrics = {},
+  outcomeFamilies = {}, unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
+  verifyingNow = undefined, trainEvents = [],
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -268,22 +297,56 @@ export function mergeQueueBlock({
     attempts: unread
       ? unreadWireDatum(unreadReason)
       : wireDatum({
-        outcomes: { labels: outcomeLabels, values: outcomeValues, colors: outcomeLabels.map(() => '#888888') },
+        outcomes: {
+          labels: outcomeLabels, values: outcomeValues, colors: outcomeLabels.map(() => '#888888'),
+          families: outcomeLabels.map(label => outcomeFamilies[label] ?? OUTCOME_FAMILY_DEFAULT),
+        },
         latency: { p50: null, p95: null, p99: null, mean_ms: null, with_duration: 0, without_duration: attempts },
       }),
     recent,
     active,
     recent_total: wireDatum(0),
-    speculative: wireDatum({ hit_count: 0, discard_count: 0, total: 0, hit_rate: null }),
     in_queue: wireDatum(0),
     live_probe_configured: true,
     runs_db_present: !noRunsDb,
     active_spark: { labels: [], values: [] },
     halt: { offline: true },
-    train_events: [],
+    train_events: trainEvents,
     train_throughput: wireDatum({}),
+    chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
     metrics,
+    ...(verifyingNow === undefined ? {} : { verifying_now: verifyingNow }),
   };
+}
+
+// ── verifying_now: the live "Verifying now" reading ──
+// Each builder emits exactly the keys its server source's to_wire emits, in
+// dashboard/src/dashboard/data/merge_chains.py.
+
+// merge_chains.py::ChainLink.to_wire; `flag` is a merge_chains.py::LinkFlag value.
+export function chainLink(taskId, flag = 'live') {
+  return { task_id: taskId, flag };
+}
+
+// merge_chains.py::Chain.to_wire: a reserved chain, its tip null while building.
+export function chainOf({ ownerTaskId = '1', tip = null, secondsLeft = null, links = [] } = {}) {
+  return { owner_task_id: ownerTaskId, tip, seconds_left: secondsLeft, links };
+}
+
+// merge_chains.py::VerifyRow.to_wire: one verify in flight, its instants ISO.
+export function verifyRow({
+  taskId = '1', kind = 'verify', host = 'verify-a', startedAt = WIRE_AS_OF, deadlineAt = WIRE_AS_OF,
+  baseMainSha = null, chain = null,
+} = {}) {
+  return {
+    task_id: taskId, kind, host, started_at: startedAt, deadline_at: deadlineAt,
+    base_main_sha: baseMainSha, chain,
+  };
+}
+
+// merge_chains.py::VerifyingNow.to_wire: the verifies, and the chains held without one.
+export function verifyingNowValue({ verifies = [], held = [] } = {}) {
+  return { verifies, held_without_verify: held };
 }
 
 // One MERGE_QUEUE[project].active row: data/merge_queue.py::_normalize_entry plus redux_api.py::shape_merge_queue's title Datum.
@@ -291,13 +354,25 @@ export function mergeActiveRow({ taskId = '1', state = 'queued' } = {}) {
   return { task_id: taskId, branch: `task/${taskId}`, state, age_secs: 60, position: 1, waiter_alive: true, title: wireDatum(`task ${taskId}`) };
 }
 
+// One MERGE_QUEUE[project].train_events row, the keys data/merge_queue.py::recent_train_events
+// serves: `badge` a merge_queue.py::TrainEventBadge value, `detail` merge_queue.py::train_event_detail's text.
+export function mergeTrainEvent({
+  eventType = 'train_started', badge = 'info', detail = '—', taskId = '1', trainId = 'train-1',
+} = {}) {
+  return {
+    task_id: taskId, run_id: `run-${taskId}`, event_type: eventType, timestamp: WIRE_AS_OF,
+    data: { train_id: trainId }, badge, detail,
+  };
+}
+
 // One MERGE_QUEUE[project].recent row: data/merge_queue.py::recent_merges plus redux_api.py::shape_merge_queue's title Datum.
 export function mergeRecentRow({ taskId = '1', outcome = 'done' } = {}) {
   return { task_id: taskId, run_id: `run-${taskId}`, outcome, duration_ms: 1200, timestamp: WIRE_AS_OF, title: wireDatum(`task ${taskId}`) };
 }
 
-// The SCHEDULER payload, as /scheduler serves it: the keys data.js seeds it
-// with, every project in `offlineProjects` listed offline, nothing paused.
+// SCHEDULER as DF_DATA holds it once data.js has expanded /scheduler's compact
+// wire: the keys data.js seeds it with, every project in `offlineProjects`
+// listed offline, nothing paused.
 export function schedulerSnapshot({ offlineProjects = [], rows = [], modules = [] } = {}) {
   return {
     rows,
@@ -371,8 +446,13 @@ export function memoryEvalEscalation(id, overrides = {}) {
   };
 }
 
+// The run axis memoryEvalCard gives an eval unless told otherwise: one stamp
+// per run, oldest first, as data/memory_evals.py::_build_eval emits run_stamps.
+export const MEMORY_EVAL_RUN_STAMPS = ['20260704T031500Z', '20260705T031500Z'];
+
 // One metric row, as data/memory_evals.py::_build_metric_row emits it: one
-// unjudged, unlinked verdict entry unless overridden.
+// unjudged, unlinked verdict entry unless overridden. Its trend values are
+// index-aligned to its eval's run_stamps.
 export function memoryEvalMetric(overrides = {}) {
   return {
     metric_id: 'canonical-in-top-5',
@@ -382,7 +462,7 @@ export function memoryEvalMetric(overrides = {}) {
     n: 30,
     denominator: 30,
     direction: 'lower_is_worse',
-    trend: { labels: ['20260704T031500Z', '20260705T031500Z'], values: [0.9, 0.9] },
+    trend: { values: [0.9, 0.9] },
     value: null,
     limit_ref: null,
     run_stamp: null,
@@ -407,10 +487,9 @@ export function memoryEvalVerdict(overrides = {}) {
 }
 
 // One eval card, as data/memory_evals.py::_build_eval emits it, over the run
-// axis of its first metric's trend: fresh, untruncated, with no limits
-// artifact. memoryEvalsPayload copies the run's storm_escape onto it.
-export function memoryEvalCard(evalId, metrics) {
-  const runStamps = metrics[0]?.trend.labels ?? [];
+// axis `runStamps`: fresh, untruncated, with no limits artifact.
+// memoryEvalsPayload copies the run's storm_escape onto it.
+export function memoryEvalCard(evalId, metrics, runStamps = MEMORY_EVAL_RUN_STAMPS) {
   return {
     eval_id: evalId,
     latest_run_stamp: runStamps.at(-1) ?? null,
@@ -456,21 +535,28 @@ const NO_BASELINE = { p0: null, state: null, since_ordinal: null };
 // One axis point per entry of `axis`, ordinals 0, 1, ... landing an hour apart
 // and ending at WIRE_AS_OF; each entry overrides its point's fields, so `{}` is
 // a first-parent, first-claim landing. A unit is its merge sha, or for a late
-// claim its own unit of one, unless the entry names it.
+// claim its own unit of one, unless the entry names it. Like the route, a point
+// carries unit_id only when the unit is not its merge sha, git_first_parent
+// only when false and late_claim only when true: an absent key reads as the
+// plain landing's value.
 function qualityAxis(axis) {
   const landedAt = sampleLabels(axis.length);
   return axis.map((overrides, ordinal) => {
+    const { unit_id: unitId, git_first_parent: firstParent = true, late_claim: lateClaim = false, ...fields } = overrides;
     const point = {
       ordinal,
       merge_sha: `sha-${ordinal}`,
       task_id: String(1000 + ordinal),
       landed_at: landedAt[ordinal],
-      git_first_parent: true,
-      late_claim: false,
-      ...overrides,
+      ...fields,
     };
-    const ownUnit = point.late_claim ? `${point.merge_sha}:${point.task_id}` : point.merge_sha;
-    return { ...point, unit_id: overrides.unit_id ?? ownUnit };
+    const unit = unitId ?? (lateClaim ? `${point.merge_sha}:${point.task_id}` : point.merge_sha);
+    return {
+      ...point,
+      ...(unit === point.merge_sha ? {} : { unit_id: unit }),
+      ...(firstParent ? {} : { git_first_parent: false }),
+      ...(lateClaim ? { late_claim: true } : {}),
+    };
   });
 }
 

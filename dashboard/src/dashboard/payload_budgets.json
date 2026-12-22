@@ -126,6 +126,11 @@
           "budget_bytes": 840000,
           "task": "10139",
           "reason": "Measured 2026-11-15 10:27Z against the live dashboard (127.0.0.1:8080): 670,204 bytes with window=all. Twelve projects, against ten: eight have recent at the 200-row cap and dark-factory adds 50 train_events; pump-web-ui has 70 rows; autotrade, mission-control and market-predictor are empty. Organic growth since task 5824's 2026-10-15 measurement, with the field mix unchanged. Dominant fields: MERGE_QUEUE.{}.recent[].title.reason 14%, recent[].timestamp 12%. The payload is bounded per project: about 64-73 KB with the cap full, 95 KB for reify and 144 KB for dark-factory with their train events. If the three empty projects and pump-web-ui fill, the request reaches about 0.91 MB, above this budget."
+        },
+        {
+          "budget_bytes": 940000,
+          "task": "10758",
+          "reason": "Measured 2026-12-20 08:39Z against the live dashboard (127.0.0.1:8080), which still serves main's shape: m_live = 743,644 bytes with window=all, 13 projects of which 12 have a live get_merge_queue probe configured. Task 10758 adds one verifying_now Datum per project (PRD plans/merge-chain-visibility-prd.md §8.3): the committed fixture shared/tests/fixtures/merge_queue_snapshot_chain.json (one verify with a one-link chain) projects to 542 bytes served, key included, so b = 542 x 12 = 6,504 and m = 750,148. Budget = round_up_2sf(max(1.25*m, m + 16384)) = 940,000. The payload fleet (dashboard/tests/_payload_fleet.py), now serving every probed project's queue busy (a verify on each of 3 hosts and one reserved chain), measures 636,960 bytes, each busy project's verifying_now 956-961 bytes; the budget is inside the sweep's slack rule against it."
         }
       ]
     },
@@ -168,6 +173,10 @@
         [
           "SCHEDULER",
           "recovery_event_counts"
+        ],
+        [
+          "SCHEDULER",
+          "project_roots"
         ]
       ],
       "history": [
@@ -185,6 +194,11 @@
           "budget_bytes": 10500000,
           "task": "13852",
           "reason": "Organic growth: 9,609,505 bytes measured 2026-12-10, against the 9,600,000 budget set by task 10139. The dominant fields kept their order, though lock_set's and path's shares fell: SCHEDULER.rows[].lock_set 18.8% (23% at task 10139), rows[].title 14.7%, modules[].path 6.7% (8%). A re-measure on 2026-12-13 read 9,707,203 bytes. A small raise now, with the real shrink filed as task 13850 (owner ruling esc-13423-1: small raise plus shrink). 10,500,000 is deliberately below the headroom convention, which would give 13,000,000 over the re-measure. It leaves 792,797 bytes (about 8%): about 10 days at the 2026-11-15 to 2026-12-10 growth of about 79 KB a day, about 24 days at the 2026-12-10 to 2026-12-13 rate of about 33 KB a day. So unless task 13850 lands first, the daily live check fails again between about 2026-12-23 and 2027-01-06; a failure in that window means 13850 has not landed yet, not new growth. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 5100000,
+          "task": "13850",
+          "reason": "Lowered: the payload shrank (task 13850, owner ruling esc-13423-1: small raise plus shrink). /scheduler now serves a compact SCHEDULER (dashboard/src/dashboard/data/scheduler_wire.py::compact_scheduler), which data.js expands back to the old shape on arrival (static/redux/scheduler_wire.js::expandSchedulerWire). Three moves: each lock path crosses once, in a paths table, with rows[].lock_set and modules[].path sent as indices (lock_ix, path_ix); project_root crosses once per project, in project_roots; and a key whose value equals its default is omitted, with the defaults sent once as row_defaults and module_defaults. Titles stay on the wire. Measured 2026-12-13 21:56Z against the live dashboard (127.0.0.1:8080), still running main: 9,771,293 bytes with no query, 10,746 rows and 11,478 modules across 9 projects, none offline. Projected m = 4,069,529 bytes (58.4% smaller): that body with its rows, modules and pin_queue replaced by compact_scheduler's output, re-serialized as Starlette's JSONResponse does (json.dumps ensure_ascii=False, allow_nan=False, separators=(',', ':')), which reproduced the raw body's byte count exactly before the change. Budget = max(1.25*m, m + 16384) rounded up to 2 significant figures. The synthetic fleet serves 2,751,213 bytes (8,093,289 before), so the budget is within the slack rule. Dominant fields now (live projection): SCHEDULER.rows[].title 35.8%, paths 14.2%, rows[].effective_priority 7.0%, modules[].project 6.4%; before: rows[].lock_set 18.4%, rows[].title 14.9%, modules[].path 6.6%, rows[].project_root 4.6%. Confirmed live only once the dashboard runs the merged code (scripts/check_dashboard_payload_budgets.sh)."
         }
       ]
     },
@@ -207,6 +221,16 @@
           "budget_bytes": 1200000,
           "task": "12324",
           "reason": "Measured 2026-12-01 10:15Z against the live dashboard (127.0.0.1:8080): 833,869 bytes with no query. The headroom convention is applied to 922,138 bytes, the peak the chain's own predicate recorded that morning at 09:08Z (esc-12253-1), because the size tracks the pending-card count: it fell from 922,138 through 905,337 to 833,869 within about an hour as cards were resolved. 161 pending in 13 queues, 90 of them in the reconciliation queue, against 138 on 2026-11-14; mean detail is about 2,318 characters, against 1,950. Organic growth since task 5824's 2026-11-14 measurement, with the field mix unchanged. Dominant fields: ESCALATIONS.subsections[].escalations[].detail 45%, .dedupe_children 9%."
+        },
+        {
+          "budget_bytes": 1600000,
+          "task": "13885",
+          "reason": "Measured 2026-12-14 against the live dashboard (127.0.0.1:8080): 1,009,207 bytes with no query. The headroom convention is applied to 1,276,034 bytes, the peak the chain's own check recorded at 2026-12-13 21:39Z (esc-13423-2, 1.06x the 1,200,000 budget), because the size tracks the pending-card count and swung from 1,276,034 to 1,009,207 within hours as cards were resolved. Dominant fields at the peak: ESCALATIONS.subsections[].escalations[].detail 46.3%, .dedupe_children 7.0%. Organic growth with the field mix unchanged; this raise is task 13885, and the shrink that brings the size back down is task 13886, which will lower this budget."
+        },
+        {
+          "budget_bytes": 260000,
+          "task": "13886",
+          "reason": "Lowered by task 13886, which projects each row to the fields the Escalations tab renders (redux_api.py::_ESCALATION_ROW_FIELDS) plus its task card. Dropped from the list: detail, which the sidebar now reads on demand from the per-escalation record route /api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}; dedupe_children, replaced by dedupe_count; triage_note, amendments, evidence, options, dedupe_fingerprint and every other unrendered record field. Measured 2026-12-14 14:27Z against the live dashboard (127.0.0.1:8080, still running main): 987,820 bytes with no query, 189 pending in 13 queues. That body projected offline as the shaper now does and re-serialized as Starlette does (re-serializing the unprojected body reproduced 987,820 exactly) is 155,172 bytes, -84.3%. The size tracks the pending-card count, so, following tasks 12324 and 13885, the headroom convention is applied to the peak-equivalent 200,446 bytes: 155,172 scaled by 1,276,034 / 987,820, the ratio of the 2026-12-13 21:39Z peak (esc-13423-2) to this reading. That ESTIMATE assumes the projected bytes per card held at the peak."
         }
       ]
     },
@@ -324,6 +348,16 @@
           "budget_bytes": 100000,
           "task": "10137",
           "reason": "Measured 2026-11-23: 65,320 bytes, by building this route with task 10137's code (build_memory_evals plus shape_memory_evals, serialized as Starlette's JSONResponse does) over the live artifact tree fused-memory/data/memory-evals and the live reconciliation queue, since the live dashboard still served main's code. In the old per-item-row shape the live dashboard served 79,622 bytes on 2026-11-14 and 116,964 on 2026-11-17. Census: 7 eval dirs, 5 with runs: e1-retrieval-health 6 metric rows over 12 runs (a tripwire's 34 items nested under it), 11,146 B; e4-staleness-sweep 5 rows over 11 runs (78 items nested), 13,436 B; e6-corpus-health 44 rows over 8 runs, 34,114 B; link-heal 7 rows over 2 runs, 3,364 B; e7-write-after-miss 1 row over 11 runs, 2,147 B; 2 run-less dirs. Item rows no longer copy the metric fields or the trend, so the payload is O(items) plus one trend per metric. That trend term still grows by about 1.9 KB per daily run, two thirds of it trend.labels, which repeats the eval's run_stamps in every metric row (follow-up ticket tkt_0RXAFRYTP5CSB76AZ8G8PKCKNM removes it). The headroom convention would give 82,000, about 9 days of that growth. This budget is sized for the growth instead, about 18 days, so the daily live check holds until the follow-up lands and lowers it. It stays within the sweep's slack rule over the fleet's 52,354 bytes."
+        },
+        {
+          "budget_bytes": 130000,
+          "task": "13885",
+          "reason": "Measured 2026-12-14 against the live dashboard (127.0.0.1:8080): 102,250 bytes with no query, 1.02x the 100,000 budget set by task 10137 (esc-13423-2). Headroom convention: round 1.25 * 102,250 up to 2 significant figures. Dominant fields: MEMORY_EVALS.evals[].metrics[].trend.labels 34.2%, .trend.values 13.4%, .verdicts[].verdict_detail 5.3%. Organic growth of the per-metric trend term over 10137's census, which that task's reason already forecast: measured today it grows about 1.7 KB per daily run (10137 forecast 1.9 KB). RUNWAY: this leaves 27,750 bytes, about 16 days at 1.7 KB a run (14 at 1.9 KB), so the daily live check is expected to fail again around 2026-12-28 to 2026-12-30. This raise is task 13885, and the shrink that brings the size back down is task 13887, which must land before then and will lower this budget."
+        },
+        {
+          "budget_bytes": 84000,
+          "task": "13887",
+          "reason": "Lowered: the payload shrank (task 13887, owner ruling esc-13423-2: shrink alongside task 13885's raise). Each metric row's trend now ships only values, index-aligned to its eval's run_stamps, the payload's one run axis (data/memory_evals.py::_metric_fields). trend.labels was a copy of the eval's run_stamps in every metric row (0 mismatches over 64 rows), 34.2% of the body. The view reads the card's run_stamps in its place (static/redux/tab_memory_evals.jsx::MemoryEvalCard passes ev.run_stamps to MemoryEvalMetricRow), so it renders unchanged. Measured 2026-12-14 15:53Z against the live dashboard (127.0.0.1:8080), still running main: 102,250 bytes with no query. Census: 7 eval dirs, 2 of them run-less; e1-retrieval-health 6 metrics over 33 runs, e4-staleness-sweep 5 over 31, e6-corpus-health 44 over 28, e7-write-after-miss 1 over 32, link-heal 8 over 24: 64 metric rows. Projected m = 67,175 bytes (34.3% smaller): that body with every evals[].metrics[].trend.labels removed, re-serialized as Starlette's JSONResponse does (json.dumps ensure_ascii=False, allow_nan=False, separators=(',', ':')), which reproduced the raw body's byte count exactly before the removal. Budget = max(1.25*m, m + 16384) rounded up to 2 significant figures. The synthetic fleet serves 56,641 bytes (88,116 before), so the budget is within the slack rule; 13885's 130,000 would now be slack. Dominant fields now (live projection): MEMORY_EVALS.evals[].metrics[].trend.values 20.3%, .verdicts[].verdict_detail 8.1%, .verdicts[].item 7.3%, .verdicts[].fingerprint 6.6%. RUNWAY: growth is now about 550 bytes per daily run, measured by appending one run's stamp and one value per metric to the projected body: trend.values (64 metrics at about 7 bytes a sample) plus the eval-level run_stamps. This leaves 16,825 bytes, about 30 days, so the daily live check is expected to fail again around 2027-01-13. With today's metrics the size plateaus near 101 KB at memory_evals.py::_TREND_RUN_CAP=90, about the pre-raise 100,000. The remaining growth term is trend.values, which this task does not cut because the view draws it. Confirmed live only once the dashboard runs the merged code (scripts/check_dashboard_payload_budgets.sh)."
         }
       ]
     },
@@ -399,6 +433,11 @@
           "budget_bytes": 4900000,
           "task": "12324",
           "reason": "Measured 2026-12-01 10:15Z against the live dashboard (127.0.0.1:8080): 3,902,351 bytes at the tab's widest landing window. 4,512 landings, against 3,736 on 2026-11-14: about 1,070 bytes per added landing, and 420 module rows. Organic growth since task 5824's 2026-11-14 measurement, with the field mix unchanged. Dominant fields: QUALITY.value.metrics 69%, .axis 26%. The window=all body is unbounded by design: it grows with every landing and never falls back on its own. The shrink levers (float precision in the metric series, default-valued axis fields) are filed as follow-up ticket tkt_0RXMCSF4G4RV3NQMZY0DSQ43MB. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 4100000,
+          "task": "12325",
+          "reason": "Lowered after a shrink. Measured 2026-12-18 14:00Z by serving this task's code in-process (the real app through TestClient, DASHBOARD_SAMPLERS=off) over the live df quality.db, because the live dashboard serves main's code until a deploy: 3,260,946 bytes at the tab's widest landing window, 5,317 landings and 569 module rows. At base the same probe was byte-equal to live, and live itself served 5,011,081 bytes at 5,316 landings at 13:58Z, already over the 4,900,000 budget. Two levers: rolling center/lo/hi and ewma line/ucl are served at 4 significant digits (saving 1,240,451 bytes on the live body), and an axis point carries unit_id, git_first_parent and late_claim only where they depart from the plain landing (saving 509,952). The body now averages about 613 bytes per landing (m/N), against about 943 at base, and grows at about that rate. The payload fleet, re-grown to 5,317 landings, serves 2,668,718 bytes. The window=all body stays unbounded by design: it grows with every landing and never falls back on its own."
         }
       ]
     },
@@ -422,6 +461,10 @@
     {
       "path": "/api/v2/dashboard/task/{project:path}/T-{task_id}",
       "reason": "Serves ONE task's prose on demand, so its size is bounded by a single task record, not by population; it cannot grow organically. Measured 2026-10-15: 15,728 bytes for T-4866."
+    },
+    {
+      "path": "/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}",
+      "reason": "Serves ONE escalation record on demand to the Escalations sidebar (task 13886), so its size is bounded by that record, not by population: its dedupe_children and amendments are capped by the escalation queue. Not every list is: an L2 cluster record's members and member_folded_at grow by one entry per fold (escalation/src/escalation/queue.py::add_members_to_l2), and evidence has no cap, so one long-lived record can grow, though only that one record. Estimated 2026-12-14 from the live /escalations body, which still carried whole records: the largest of 189 pending would serve 18,824 bytes (esc-3546-1), the median 4,455."
     }
   ]
 }

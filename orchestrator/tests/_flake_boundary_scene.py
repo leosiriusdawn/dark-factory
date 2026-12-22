@@ -64,6 +64,7 @@ from orchestrator.flake_ledger import (
 from orchestrator.flake_recorder import record_call_site_observations
 from orchestrator.flake_report import FlakeLedgerReport, build_configured_report
 from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 from orchestrator.merge_lane.main_health_probe import classify_main_health_red
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
@@ -396,12 +397,13 @@ class FlakeBoundaryScene:
 
     async def health_tick(self, at: datetime) -> HealthPassReport | None:
         """One harness tick of the health sweep at *at*, reading the scene's live
-        ``flake_ledger`` settings, as ``harness.py::Harness._run_flake_ledger_health_tick``
-        reads them."""
+        ``flake_ledger`` settings and the rerun's reach, as
+        ``harness.py::Harness._run_flake_ledger_health_tick`` reads them."""
         self.health_clock.now = at
         return await self.health_sweep.run_tick(
             self.ledger, self.config.fused_memory.project_id, self.config.flake_ledger,
             task_client=self.client, escalation_queue=self.queue, filing_claimant_run_id=None,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(self.config),
         )
 
     def reload(self, **flake_ledger_leaves: object) -> dict[str, Any]:

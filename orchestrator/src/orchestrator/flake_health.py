@@ -17,10 +17,11 @@ import hashlib
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from escalation.categories import EscalationCategory
@@ -36,6 +37,7 @@ from orchestrator.flake_ledger import (
     NEVER_WIDEN_A_TIMEOUT,
     NOT_RECORDED,
     DebtRow,
+    FlakeCallSite,
     FlakeLedgerTaskClient,
     attempt_resolve_debt,
     read_debt,
@@ -148,6 +150,16 @@ class HealthPassReport:
 
 # --- class 1: the gate has gone blind -----------------------------------------
 
+#: What an unconfirmable verdict does at a call site, where verified in code.  At
+#: merge_gate only passes_in_isolation suppresses (verify.py::_CALL_SITE_POLICY).
+_UNCONFIRMABLE_CONSEQUENCE: Final[Mapping[str, str]] = MappingProxyType({
+    FlakeCallSite.merge_gate.value: (
+        ' At merge_gate an unconfirmable verdict fails closed: the red stands and the '
+        'merge is blocked, so flaky failures block merges the rerun could have cleared '
+        'and open no flake debt.'
+    ),
+})
+
 
 def _gate_blind_alarm(call_site: str, gb: GateBlindCounter, now: datetime) -> HealthAlarm:
     bucket = math.floor(now.timestamp() / (gb.window_hours * 3600))
@@ -168,8 +180,9 @@ def _gate_blind_alarm(call_site: str, gb: GateBlindCounter, now: datetime) -> He
             f'{gb.window_hours}h window ending {now.isoformat()}: an unconfirmable rate of '
             f'{rate:.2f} against the threshold {gb.threshold:.2f}, over the floor of '
             f'{gb.min_observations} observations.{truncated} An unconfirmable verdict is a '
-            'failure the isolated rerun could not classify, so at this rate the gate is '
-            'passing or suppressing failures it cannot see.\n\n' + NEVER_WIDEN_A_TIMEOUT
+            'failure the isolated rerun could not classify, so at this rate the call site '
+            'cannot tell a flaky failure from a real one.'
+            f'{_UNCONFIRMABLE_CONSEQUENCE.get(call_site, "")}\n\n' + NEVER_WIDEN_A_TIMEOUT
         ),
         suggested_action=(
             f'Run `orchestrator flake-ledger` and read the unconfirmable occurrences at '
@@ -193,14 +206,16 @@ def gate_blind_alarms(report: FlakeLedgerReport, now: datetime) -> list[HealthAl
     """One class-1 alarm per call site whose unconfirmable rate is over threshold.
 
     The sentinel's window is the epoch-aligned ``window_hours`` bucket holding *now*, so a
-    call site that stays blind files once per window, not once per pass.
+    call site that stays blind files once per window, not once per pass.  A call site the
+    report marks not applicable files nothing; ``orchestrator flake-ledger`` shows it with
+    its reason.
     """
     if not report.measured:
         return []
     return [
         _gate_blind_alarm(call_site, gb, now)
         for call_site, gb in report.gate_blind_by_call_site.items()
-        if gb.exceeds_threshold
+        if gb.raises_alarm
     ]
 
 
@@ -599,9 +614,14 @@ class FlakeHealthSweep:
         task_client: FlakeLedgerTaskClient,
         escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
+        rerun_unreachable_by_call_site: Mapping[str, str],
     ) -> HealthPassReport | None:
         """One harness tick: ``None`` when disabled, not yet due, or the pass failed.
-        Never raises; a cancellation propagates."""
+        Never raises; a cancellation propagates.
+
+        *rerun_unreachable_by_call_site* names the call sites whose isolated rerun cannot run any
+        of the project's tests (``isolated_rerun_reach.py::rerun_unreachable_by_call_site``);
+        class 1 files nothing for them."""
         if not cfg.enabled:
             return None
         now = self._clock()
@@ -614,6 +634,7 @@ class FlakeHealthSweep:
                 task_client=task_client,
                 escalation_queue=escalation_queue,
                 filing_claimant_run_id=filing_claimant_run_id,
+                rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
             )
         except Exception:
             logger.warning('flake_health: the health pass failed', exc_info=True)
@@ -629,8 +650,12 @@ class FlakeHealthSweep:
         task_client: FlakeLedgerTaskClient,
         escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
+        rerun_unreachable_by_call_site: Mapping[str, str],
     ) -> HealthPassReport:
-        report = await asyncio.to_thread(build_configured_report, db_path, cfg, now=now)
+        report = await asyncio.to_thread(
+            build_configured_report, db_path, cfg, now=now,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
+        )
         recent = await asyncio.to_thread(
             build_configured_report, db_path, cfg, now=now, window_hours=systemic_read_hours(cfg),
         )

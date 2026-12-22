@@ -16,10 +16,12 @@ from pathlib import Path
 import pytest
 from _orch_helpers import HermeticMcpSession, wait_responsive
 from _park_test_helpers import make_task
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
@@ -36,19 +38,19 @@ class _Rig:
     release: asyncio.Event
 
 
-def _rig(tmp_path: Path, *tasks: dict, pinned: str | None = None) -> _Rig:
+def _rig(schedulers: Schedulers, tmp_path: Path, *tasks: dict, pinned: str | None = None) -> _Rig:
     config = OrchestratorConfig()
     overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
     if pinned is not None:
         overrides.set_override(str(config.project_root), pinned, pinned=True)
     store = EventStore(tmp_path / 'runs.db', 'run-1')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, store,
         mcp_session=HermeticMcpSession(tasks=list(tasks)),
         override_store=overrides,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
         branch_work_reader=dict,
-    )
+    ))
     scheduler.finish_startup()
     entered, release = asyncio.Event(), asyncio.Event()
     first_call = True
@@ -87,8 +89,8 @@ def _assert_not_passed_over(rig: _Rig, task_id: str) -> None:
     assert all(event['task_id'] != task_id for event in rig.store.fetch_events_by_type(EventType.park_refused))
 
 
-async def test_a_ranked_task_started_meanwhile_is_not_claimed_again(tmp_path):
-    rig = _rig(tmp_path, D, E)
+async def test_a_ranked_task_started_meanwhile_is_not_claimed_again(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, D, E)
 
     a, b = await _race(rig)
 
@@ -98,8 +100,8 @@ async def test_a_ranked_task_started_meanwhile_is_not_claimed_again(tmp_path):
     _assert_not_passed_over(rig, 'D')
 
 
-async def test_a_pinned_task_started_meanwhile_is_not_claimed_again(tmp_path):
-    rig = _rig(tmp_path, D, E, pinned='D')
+async def test_a_pinned_task_started_meanwhile_is_not_claimed_again(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, D, E, pinned='D')
 
     a, b = await _race(rig)
 
@@ -109,8 +111,8 @@ async def test_a_pinned_task_started_meanwhile_is_not_claimed_again(tmp_path):
     _assert_not_passed_over(rig, 'D')
 
 
-async def test_the_only_candidate_started_meanwhile_leaves_nothing_to_claim(tmp_path):
-    rig = _rig(tmp_path, D)
+async def test_the_only_candidate_started_meanwhile_leaves_nothing_to_claim(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, D)
 
     a, b = await _race(rig)
 

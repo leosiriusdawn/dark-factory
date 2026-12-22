@@ -132,6 +132,34 @@ are the test half of
 
 Neither block has a skip guard.
 
+**Task 14277** ported reify task 8635's coverage of the worktrees-dir env
+contract, from reify branch `task/8635` at `dffe35b355` (2026-12-16; not yet on
+reify main when copied). It is the test half of
+[`orchestrator/scripts/warm-lane/README.md`](../../scripts/warm-lane/README.md)
+"Delta 21":
+
+- **`test_warm_lane_gc.sh`** gains A5's extra assert (the missing-option
+  error names `REIFY_WARM_LANE_WORKTREES`) and **A13** (3 asserts), reify's A11
+  renamed because `test_warm_lane_gc_native.sh` already owns A10, A11a-A11n
+  and A12. A13's fixture stages every lib whose guard precedes the new one, so
+  it swaps reify's `lib_lane_lock.sh` for dark-factory's `lib_lane_state.sh`.
+  It also gains **H7-H10**, verbatim: retired names refused before anything is
+  reset; the ambient `REIFY_WARM_LANE_MOUNT` / `REIFY_WARM_LANE_WORKTREES`
+  default; and the no-half-fill rule.
+- **`test_warm_lane_gc_sweep.sh`** gains **Block E** (E1-E5, 18 asserts).
+  E5 stages `lib_live_refs.sh` from `$WARM_LANE_SCRIPTS_DIR`, per Delta 1.
+- Two dark-factory-native cases, **gc A14** and **sweep A5** (3 asserts each),
+  pin that each script's `--help` renders the retired names from the lib's
+  `WARM_LANE_WORKTREES_RETIRED` array rather than typing them out. Each copies
+  the script and its libs into a temp dir, appends a made-up fifth name to the
+  copied lib's array, and asserts `--help` names it.
+- Both ported suites carry reify's six-name ambient-env scrub verbatim, right
+  after their banner line, so they stay diffable against reify.
+  `test_warm_lane_gc_native.sh` gets no scrub of its own: the pytest driver's
+  `_sanitized_env` already strips every `REIFY_*` name before any suite runs.
+
+None of it adds a skip guard.
+
 Six suites carry further dark-factory-native asserts:
 
 - **Task 5940:** `test_provision_warm_lane_fs.sh` N4, `test_warm_lane_disk_guard.sh` A10,

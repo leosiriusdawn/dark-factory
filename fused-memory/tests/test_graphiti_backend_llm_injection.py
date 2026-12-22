@@ -39,7 +39,7 @@ async def test_injected_client_is_the_one_the_backend_uses_and_probes(offline_co
     injected = _injected_client()
     backend = GraphitiBackend(offline_config)
 
-    await backend.initialize(skip_maintenance=True, llm_client=injected)
+    await backend.initialize(llm_client=injected)
     try:
         assert backend.client is not None
         assert backend.client.llm_client is injected
@@ -56,7 +56,7 @@ async def test_injected_client_is_the_one_the_backend_uses_and_probes(offline_co
 async def test_without_injection_the_backend_builds_its_own_client(offline_config):
     backend = GraphitiBackend(offline_config)
 
-    await backend.initialize(skip_maintenance=True)
+    await backend.initialize()
     try:
         assert backend.client is not None
         built = backend.client.llm_client

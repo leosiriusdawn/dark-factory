@@ -5,8 +5,8 @@ Sibling of ``test_roles_wait_pattern.py``, ``test_roles_escalation_ladder.py``,
 family.
 
 THE INCIDENT. The merge queue halts on THREE escalation categories, not two:
-``Harness._rehydrate_merge_halt`` gates on ``{'wip_conflict',
-'unmerged_state', 'stash_failed'}``.  ``stash_failed`` is the
+``Harness._rehydrate_merge_halt`` gates on ``wip_conflict``,
+``unmerged_state`` and ``stash_failed``.  ``stash_failed`` is the
 main-checkout-hygiene halt from task 2758 — ``advance_main`` could not park
 ``project_root``'s dirty tracked WIP.  But the steward's Rule 6, the one
 prompt site that tells the escalation handler NEVER to auto-resolve a
@@ -34,8 +34,14 @@ it passes on prose reworded to say the opposite and fails on a legitimate
 tightening."  Two such literal pins were tried and removed in the task 3607
 review; do not reintroduce them and do not "strengthen" one into a regex.  So
 ``assert 'stash_failed' in STEWARD.system_prompt`` is NOT available, and the
-rule had to be lifted into ``MERGE_HALT_SAFETY_RULE`` / ``MERGE_HALT_
-ESCALATION_CATEGORIES`` to give this file something named to assert against.
+rule had to be lifted into ``MERGE_HALT_SAFETY_RULE`` to give this file
+something named to assert against, beside the membership constant.
+
+THE MEMBERSHIP'S SINGLE HOME is
+``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``,
+derived from ``MERGE_HALT_CATEGORY_BY_STATUS`` (task 4838, which retired
+``roles.MERGE_HALT_ESCALATION_CATEGORIES`` and the harness's inline set
+literal).  The harness gate and every test here import that one object.
 
 Every assertion below is accordingly a containment / identity check against a
 named constant, with NO exception.  Two literal token pins were tried here and
@@ -57,16 +63,17 @@ ONE string constant, and ``test_safety_rule_is_spliced_into_steward_prompt``
 asserts that whole constant reaches the steward.  Splitting them apart is not
 expressible without deleting the constant, which that test already fails on.
 
-THE TWO ANCHORS, added in the task 4130 review.  The prose checks above only
-prove the constants agree with each other; two further tests prove the tuple
-agrees with the SYSTEM.  ``test_safety_rule_categories_match_the_harness_gate``
-reads the gate's set literal out of ``harness.py``'s source, and
-``TestHaltCategoriesAreBehaviourallyLoadBearing`` drives
-``Harness._rehydrate_merge_halt`` once per tuple member (plus one non-member)
-and asserts the halt is actually restored.  The behavioural pair is the
-refactor-proof half: it keeps holding when task 3859 replaces the literal with
-a shared constant, at which point the source-scrape can be retired rather than
-maintained.
+THE COHERENCE ANCHOR.  The prose checks above only prove the rule agrees
+with the constant; coherence with the SYSTEM is held two ways.  First, the
+harness gate and this file share ONE object, ``MERGE_HALT_CATEGORIES``, so the
+two cannot drift apart.  Second, ``TestHaltCategoriesAreBehaviourallyLoadBearing``
+drives ``Harness._rehydrate_merge_halt`` once per member (plus non-member
+controls, ``worktree_rebase_conflict`` among them) and asserts the halt really
+is, or is not, restored.  The task 4130 review's source-scrape anchor
+(``test_safety_rule_categories_match_the_harness_gate``, which read the gate's
+set literal out of ``harness.py``) was retired by task 4838: once the gate
+imports the constant there is no literal to scrape, and keeping it would mean
+a fourth spelling of the membership.
 
 Sites are cited BY NAME, never by line number.  Every line number in this
 task's own brief had already gone stale before the work started, which is the
@@ -75,7 +82,6 @@ same drift class the file exists to end.
 
 from __future__ import annotations
 
-import inspect
 import re
 
 import pytest
@@ -94,20 +100,11 @@ from test_halt_owner import (
 )
 from test_halt_owner import harness as harness
 
-from orchestrator.agents.roles import (
-    MERGE_HALT_ESCALATION_CATEGORIES,
-    MERGE_HALT_SAFETY_RULE,
-    STEWARD,
-)
+from orchestrator.agents.roles import MERGE_HALT_SAFETY_RULE, STEWARD
 from orchestrator.harness import Harness
+from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 
 pytestmark = pytest.mark.medium
-
-# The authoritative gate.  ``Harness._rehydrate_merge_halt`` is cited by name;
-# the set literal is read out of its source rather than restated here, because
-# a hand-written expected set in this file would drift exactly the way the
-# prose drifted three times.
-_GATE_PATTERN = r'esc\.category in \{([^}]*)\}'
 
 # ``escalation.categories.EscalationCategory`` is the registered vocabulary,
 # enforced at ``EscalationQueue.submit``; the REVERSE checks below bind to it.
@@ -116,7 +113,7 @@ _REGISTERED_CATEGORIES: frozenset[str] = frozenset(
 )
 _SNAKE_CASE_TOKEN_PATTERN = r'\b[a-z][a-z0-9_]*_[a-z0-9]+\b'
 _HALT_CATEGORY_SUFFIXES: frozenset[str] = frozenset(
-    c.rsplit('_', 1)[1] for c in MERGE_HALT_ESCALATION_CATEGORIES
+    c.rsplit('_', 1)[1] for c in MERGE_HALT_CATEGORIES
 )
 
 # A category the gate does NOT hold, for the negative behavioural case.  Real
@@ -124,6 +121,10 @@ _HALT_CATEGORY_SUFFIXES: frozenset[str] = frozenset(
 # merge-adjacent: a category that merely *sounds* unrelated would not
 # discriminate a gate that had been widened to "anything merge-ish".
 _NON_HALT_CATEGORY = 'verify_host_unreachable'
+
+# The task-worktree conflict category (task 4838): filed by run()'s
+# WorktreeConflictError branch, and deliberately outside the halt set.
+_WORKTREE_CONFLICT_CATEGORY = 'worktree_rebase_conflict'
 
 
 def _registered_categories_named_in(text: str) -> set[str]:
@@ -139,53 +140,6 @@ def _unregistered_halt_shaped_tokens(text: str) -> set[str]:
         if token.rsplit('_', 1)[1] in _HALT_CATEGORY_SUFFIXES
         and token not in _REGISTERED_CATEGORIES
     }
-
-
-def _scrape_gate_categories() -> set[str]:
-    """Read the authoritative category set out of the harness gate's source.
-
-    Two hardenings over a bare ``re.search`` (task 4130 review), both aimed at
-    the same failure mode -- an anchor that reports a *confusing* divergence
-    rather than a real one:
-
-    * The method's DOCSTRING is stripped first.  That docstring already names
-      all three categories in prose, and an edit that phrased it as
-      ``esc.category in {...}`` would shadow the real gate and produce a bogus
-      "diverged from [...]" failure pointing at a comment.
-    * ``re.findall`` replaces ``re.search``, and anything other than EXACTLY
-      ONE occurrence fails loudly.  ``re.search`` silently takes the first of
-      several, so a second gate added to the method would be checked by
-      nothing at all.
-
-    ``harness.py`` is READ here, never modified.
-    """
-    src = inspect.getsource(Harness._rehydrate_merge_halt)
-    doc = Harness._rehydrate_merge_halt.__doc__
-    if doc:
-        src = src.replace(doc, '')
-
-    matches = re.findall(_GATE_PATTERN, src)
-
-    if len(matches) != 1:
-        pytest.fail(
-            f'Expected exactly ONE `esc.category in {{...}}` set literal in '
-            f'`Harness._rehydrate_merge_halt` (excluding its docstring); found '
-            f'{len(matches)}: {matches}.  This anchor is DELIBERATELY loud '
-            'rather than skipped: a silent skip would quietly restore the '
-            'unanchored state that let this drift recur three times.\n\n'
-            'If there are now TWO gates, the membership has more than one '
-            'authority and this test can no longer name it -- collapse them '
-            'into one.  If there are ZERO, the foreseeable benign trigger is '
-            'task 3859 replacing the literal with a shared '
-            '`MERGE_HALT_CATEGORIES` constant.  If that has landed, REWIRE '
-            'this test and '
-            '`orchestrator.agents.roles.MERGE_HALT_ESCALATION_CATEGORIES` to '
-            'import that constant instead of re-spelling the membership a '
-            'fourth time -- do not delete this anchor, and do not soften it '
-            'into a skip.'
-        )
-
-    return set(re.findall(r"'([^']+)'", matches[0]))
 
 
 def test_merge_halt_constants_are_nonempty() -> None:
@@ -208,8 +162,8 @@ def test_merge_halt_constants_are_nonempty() -> None:
         "so this assertion is the sole guard against the steward's "
         'never-auto-resolve rule being silently dropped in a prompt refactor.'
     )
-    assert MERGE_HALT_ESCALATION_CATEGORIES, (
-        'MERGE_HALT_ESCALATION_CATEGORIES is empty.  The per-category '
+    assert MERGE_HALT_CATEGORIES, (
+        'MERGE_HALT_CATEGORIES is empty.  The per-category '
         'containment test iterates it, so an empty tuple makes that test pass '
         'vacuously while the steward reads a rule naming no categories at all.'
     )
@@ -241,7 +195,7 @@ def test_every_halt_category_is_named_in_the_safety_rule() -> None:
     the constant automatically extends the requirement to the rule text.
     """
     missing = sorted(
-        category for category in MERGE_HALT_ESCALATION_CATEGORIES
+        category for category in MERGE_HALT_CATEGORIES
         if category not in MERGE_HALT_SAFETY_RULE
     )
     assert missing == [], (
@@ -251,38 +205,7 @@ def test_every_halt_category_is_named_in_the_safety_rule() -> None:
         '"recovering" the main checkout with a destructive git command.  This '
         'is the third recurrence of exactly that gap (task 3870 fixed the '
         'prose twice); name the category in the rule rather than narrowing '
-        'MERGE_HALT_ESCALATION_CATEGORIES to match the prose.'
-    )
-
-
-def test_safety_rule_categories_match_the_harness_gate() -> None:
-    """THE COHERENCE ANCHOR: roles.py's tuple equals the authoritative gate.
-
-    This is the only assertion in the file that actually prevents a FOURTH
-    recurrence.  Task 3870 corrected this prose twice and it drifted again
-    because no site was mechanically tied to ``Harness._rehydrate_merge_halt``
-    — a category added to that gate propagated to nothing.  A hand-written
-    expected set here would drift identically, so the set literal is read out
-    of the gate's own source.  ``inspect.getsource`` introspection is already
-    an established technique in this suite (test_merge_queue_frozen_prefix.py,
-    test_merge_queue_lifecycle_registry.py, test_offline_lane_integration.py,
-    and others).
-
-    ``harness.py`` is READ here, never modified.
-    """
-    gate_categories = _scrape_gate_categories()
-    assert gate_categories == set(MERGE_HALT_ESCALATION_CATEGORIES), (
-        f'MERGE_HALT_ESCALATION_CATEGORIES '
-        f'{sorted(MERGE_HALT_ESCALATION_CATEGORIES)} has diverged from the '
-        f'authoritative merge-halt gate in `Harness._rehydrate_merge_halt` '
-        f'{sorted(gate_categories)}.\n\n'
-        'The gate is the authority: it decides which escalation categories own '
-        "a merge-queue halt.  If you added a category there, name it in the "
-        "steward's MERGE_HALT_SAFETY_RULE and in OPERATIONS.md's merge-halt "
-        'section too — the steward must know never to auto-resolve it.  If you '
-        'removed one, drop it from the tuple and the rule.  Do NOT silence this '
-        'by editing the tuple alone; the whole point is that the two cannot '
-        'drift apart unnoticed.'
+        'MERGE_HALT_CATEGORIES to match the prose.'
     )
 
 
@@ -292,8 +215,8 @@ def test_safety_rule_names_no_category_outside_the_tuple() -> None:
     ``test_every_halt_category_is_named_in_the_safety_rule`` is one-directional
     -- it catches a member missing from the prose, but not prose naming a
     member that no longer exists.  Without this test, REMOVING a category from
-    the harness gate (which the gate-match anchor forces you to mirror in the
-    tuple) while leaving its name in the rule passes every other assertion
+    the harness gate (the tuple the gate imports) while leaving its name in
+    the rule passes every other assertion
     here, and the steward reads a prohibition naming a category that no longer
     exists.  That is the same stale-framing class this file exists to end,
     pointed the other way.
@@ -306,12 +229,12 @@ def test_safety_rule_names_no_category_outside_the_tuple() -> None:
     """
     stale = sorted(
         _registered_categories_named_in(MERGE_HALT_SAFETY_RULE)
-        - set(MERGE_HALT_ESCALATION_CATEGORIES)
+        - set(MERGE_HALT_CATEGORIES)
     )
     assert stale == [], (
         f'MERGE_HALT_SAFETY_RULE names registered EscalationCategory value(s) '
-        f'{stale} that are not in MERGE_HALT_ESCALATION_CATEGORIES '
-        f'{sorted(MERGE_HALT_ESCALATION_CATEGORIES)}.  Either the category was '
+        f'{stale} that are not in MERGE_HALT_CATEGORIES '
+        f'{sorted(MERGE_HALT_CATEGORIES)}.  Either the category was '
         'dropped from the harness gate and its name is now stale prose in the '
         "steward's rule -- delete it -- or the rule gained a category the gate "
         'does not actually halt on, which tells the steward to hands-off an '
@@ -327,7 +250,7 @@ def test_safety_rule_names_no_unregistered_halt_shaped_token() -> None:
     """THE MISSPELLING DIRECTION: every halt-shaped token is a real category.
 
     A token is halt-shaped when its final ``_segment`` is the final segment of
-    a ``MERGE_HALT_ESCALATION_CATEGORIES`` member; that suffix set is derived
+    a ``MERGE_HALT_CATEGORIES`` member; that suffix set is derived
     from the tuple, never hand-listed.  A misspelt halt category is otherwise
     invisible to every other check here whenever a correct mention of the same
     category survives elsewhere in the rule.
@@ -336,7 +259,7 @@ def test_safety_rule_names_no_unregistered_halt_shaped_token() -> None:
     assert unregistered == [], (
         f'MERGE_HALT_SAFETY_RULE names token(s) {unregistered} shaped like a '
         'merge-halt category -- each shares a final segment with a member of '
-        f'{sorted(MERGE_HALT_ESCALATION_CATEGORIES)} -- but none is a '
+        f'{sorted(MERGE_HALT_CATEGORIES)} -- but none is a '
         'registered escalation.categories.EscalationCategory value.  It is '
         'most likely a misspelling the steward would copy into '
         'escalate_blocker(..., category=...), which EscalationQueue.submit '
@@ -346,14 +269,14 @@ def test_safety_rule_names_no_unregistered_halt_shaped_token() -> None:
 
 def test_registry_scan_finds_a_registered_category_of_any_suffix() -> None:
     text = (
-        f'`{_NON_HALT_CATEGORY}` then x{MERGE_HALT_ESCALATION_CATEGORIES[0]} '
-        f'and {MERGE_HALT_ESCALATION_CATEGORIES[1]}y'
+        f'`{_NON_HALT_CATEGORY}` then x{MERGE_HALT_CATEGORIES[0]} '
+        f'and {MERGE_HALT_CATEGORIES[1]}y'
     )
     assert _registered_categories_named_in(text) == {_NON_HALT_CATEGORY}
 
 
 def test_halt_shaped_scan_flags_only_unregistered_spellings() -> None:
-    member = MERGE_HALT_ESCALATION_CATEGORIES[0]
+    member = MERGE_HALT_CATEGORIES[0]
     head, tail = member.rsplit('_', 1)
     prefixed, doubled = f'x{member}', f'{head}__{tail}'
     text = f'`{prefixed}` `{doubled}` `{member}` project_root'
@@ -363,13 +286,11 @@ def test_halt_shaped_scan_flags_only_unregistered_spellings() -> None:
 class TestHaltCategoriesAreBehaviourallyLoadBearing:
     """THE BEHAVIOURAL ANCHOR: each tuple member really does own a halt.
 
-    ``test_safety_rule_categories_match_the_harness_gate`` pins the tuple to the
-    TEXTUAL form of ``harness.py``.  That is deliberately loud but brittle:
-    switching the gate to double quotes, hoisting it to a module-level
-    frozenset, or building it from a constant all trip the scrape.  These tests
-    pin the SAME invariant through behaviour, so they survive every one of
-    those refactors -- including task 3859's shared-constant extraction, after
-    which the source-scrape can be deleted and this class kept.
+    The harness gate imports ``MERGE_HALT_CATEGORIES``, the same object this
+    class iterates, and these tests pin through BEHAVIOUR that each member
+    really re-owns a halt on restart and that a non-member does not.  They are
+    the coherence anchor that outlived the task 4130 source-scrape (retired by
+    task 4838, see the module docstring).
 
     Fixtures (``harness``, ``_FakeMergeWorker``, ``_make_wip_esc``) are reused
     from ``test_halt_owner.py``, whose
@@ -377,12 +298,12 @@ class TestHaltCategoriesAreBehaviourallyLoadBearing:
     establishes the pattern.  The difference that earns this class its place:
     those tests enumerate categories by hand, so a fourth category added to the
     gate is covered by nothing there.  This one iterates
-    ``MERGE_HALT_ESCALATION_CATEGORIES``, so a category added to the tuple is
+    ``MERGE_HALT_CATEGORIES``, so a category added to the tuple is
     automatically required to behave like a halt owner.
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('category', MERGE_HALT_ESCALATION_CATEGORIES)
+    @pytest.mark.parametrize('category', MERGE_HALT_CATEGORIES)
     async def test_each_category_restores_the_halt(
         self, harness: Harness, category: str
     ) -> None:
@@ -399,7 +320,7 @@ class TestHaltCategoriesAreBehaviourallyLoadBearing:
         assert result == esc.id, (
             f'A preserved level-1 `{category}` L1 did not re-own the merge '
             f'halt on restart, but `{category}` is in '
-            'MERGE_HALT_ESCALATION_CATEGORIES -- so the steward is told never '
+            'MERGE_HALT_CATEGORIES -- so the steward is told never '
             'to auto-resolve it on the grounds that it halts the queue, while '
             'the queue does not actually halt for it.  Either the tuple '
             'overstates the gate or the gate lost a category.'
@@ -408,17 +329,25 @@ class TestHaltCategoriesAreBehaviourallyLoadBearing:
         assert worker.halt_owner_esc_id == esc.id
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'non_member', [_NON_HALT_CATEGORY, _WORKTREE_CONFLICT_CATEGORY],
+    )
     async def test_a_non_member_category_does_not_restore_the_halt(
-        self, harness: Harness
+        self, harness: Harness, non_member: str,
     ) -> None:
         """The negative half: a non-member L1 leaves the queue running.
 
         Without it the parametrized test above would still pass against a gate
         widened to halt on EVERY level-1 escalation -- which would silently
         turn every unrelated L1 into a full merge-queue stop.
+
+        ``worktree_rebase_conflict`` is the second control (task 4838): a
+        conflict inside one task's worktree owns no merge-queue halt, so a
+        restart must never promote it to the global halt owner, which is the
+        esc-4843-10 trap of 2026-10-21.
         """
-        assert _NON_HALT_CATEGORY not in MERGE_HALT_ESCALATION_CATEGORIES, (
-            f'`{_NON_HALT_CATEGORY}` is this test\'s NON-member control and has '
+        assert non_member not in MERGE_HALT_CATEGORIES, (
+            f'`{non_member}` is this test\'s NON-member control and has '
             'become a real halt category.  Pick a different non-member control '
             'rather than deleting this test -- and make sure the new member is '
             "named in the steward's MERGE_HALT_SAFETY_RULE and in "
@@ -430,16 +359,16 @@ class TestHaltCategoriesAreBehaviourallyLoadBearing:
         queue = harness._escalation_queue
         assert queue is not None
 
-        _make_wip_esc(queue, '4130', category=_NON_HALT_CATEGORY)
+        _make_wip_esc(queue, '4130', category=non_member)
 
         result = await harness._rehydrate_merge_halt()
 
         assert result is None
         assert worker.is_wip_halted is False, (
-            f'A pending level-1 `{_NON_HALT_CATEGORY}` halted the merge queue. '
+            f'A pending level-1 `{non_member}` halted the merge queue. '
             'Either the gate has been widened past the categories the steward '
             'is told about, or this control category was added to it -- in '
-            'both cases MERGE_HALT_ESCALATION_CATEGORIES and '
+            'both cases MERGE_HALT_CATEGORIES and '
             'MERGE_HALT_SAFETY_RULE now understate what stops the queue.'
         )
         assert worker.halt_owner_esc_id is None

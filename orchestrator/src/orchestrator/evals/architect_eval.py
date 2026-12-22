@@ -13,13 +13,18 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from shared.account_reserve import WorkClass, WorkKind
+from shared.backends import parse_backend
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invocation_scope import invocation_scope
-from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.invoke import (
+    WALL_CLOCK_ONLY_BACKENDS,
+    WALL_CLOCK_WIND_DOWN_SECS,
+    invoke_agent,
+)
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
 from orchestrator.agents.token_pricing import TokenUsage
@@ -29,19 +34,14 @@ from orchestrator.agents.write_set import (
     ensure_sandbox_dirs,
     sandbox_tool_env,
 )
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp.plan_tools import deliver_markup_outbox
-from orchestrator.workflow import _inject_plan_tools_mcp, _meta_root_for_worktree
+from orchestrator.workflow import _inject_plan_tools_mcp
 
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig
-from .eval_gate import (
-    GateFactory,
-    InjectedGate,
-    build_eval_usage_gate,
-    owned_usage_gate,
-)
+from .eval_gate import GateFactory, build_eval_usage_gate
 from .judge import PlanQualityVerdict, judge_plan_quality, score_plan_structure
 from .measurement import (
     MeasurementStage,
@@ -74,6 +74,9 @@ from .snapshots import (
     get_diff_between_commits,
 )
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
 logger = logging.getLogger(__name__)
 
 _RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval')
@@ -84,8 +87,16 @@ OpenArtifacts = Callable[[Path], TaskArtifacts]
 BuildPrompt = Callable[[OrchestratorConfig, dict, Path, str], Awaitable[str]]
 InvokeAgent = Callable[..., Awaitable[AgentResult]]
 CapRetry = Callable[..., Awaitable[AgentResult]]
-JudgePlan = Callable[[dict, str, dict], Awaitable[Scored[PlanQualityVerdict] | Unmeasured]]
 ReadDiff = Callable[[Path, str, str], Awaitable[str]]
+
+
+class JudgePlan(Protocol):
+    """The plan judge: scores a plan against the landed diff, riding the cell's gate."""
+
+    def __call__(
+        self, plan: dict, reference_diff: str, task: dict, /, *, usage_gate: UsageGate | None,
+    ) -> Awaitable[Scored[PlanQualityVerdict] | Unmeasured]: ...
+
 
 CANDIDATE_ATTRIBUTABLE_CAUSES = frozenset({UnmeasuredCause.TIMEOUT})
 """Architect causes that still asked the candidate, so they never taint a cell."""
@@ -104,7 +115,7 @@ def architect_eval_mcp_scope(worktree: Path, *, markup_outbox: bool = False) -> 
     *markup_outbox* launches plan-tools with its outbox, which a sandboxed
     architect needs (task 7927).
     """
-    meta_root = _meta_root_for_worktree(worktree)
+    meta_root = meta_root_for_worktree(worktree)
     return {
         'mcp_config': _inject_plan_tools_mcp(
             None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=markup_outbox,
@@ -124,13 +135,14 @@ def architect_eval_isolation(orch_config: OrchestratorConfig, worktree: Path) ->
     scope = invocation_scope(orch_config, ARCHITECT)
     return {
         'sandbox_modules': scope.sandbox_modules,
+        'codex_auth': scope.codex_auth,
         **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
 
 
 def open_eval_artifacts(worktree: Path) -> TaskArtifacts:
     """The artifacts at the relocated meta root the plan-tools server writes to."""
-    return TaskArtifacts(worktree, meta_root=_meta_root_for_worktree(worktree))
+    return TaskArtifacts(worktree, meta_root=meta_root_for_worktree(worktree))
 
 
 async def build_eval_architect_prompt(
@@ -243,10 +255,14 @@ async def invoke_architect(
     deps: ArchitectEvalDeps,
     *,
     build_orch_config: Callable[[], OrchestratorConfig],
-    usage_gate: InjectedGate,
+    usage_gate: UsageGate | None,
     timeout_minutes: float,
 ) -> ArchitectAttempt:
-    """Invoke the architect once in a fresh worktree and record what it left behind."""
+    """Invoke the architect once in a fresh worktree and record what it left behind.
+
+    *usage_gate* is borrowed: its owner, ``runner.py::run_architect_eval``,
+    tears it down.
+    """
     project_root = Path(task['project_root'])
     worktree, run_id = await deps.create_worktree(
         project_root, task['id'], task['pre_task_commit'],
@@ -291,7 +307,7 @@ class _ArchitectCall:
     deps: ArchitectEvalDeps
     worktree: Path
     build_orch_config: Callable[[], OrchestratorConfig]
-    usage_gate: InjectedGate
+    usage_gate: UsageGate | None
     timeout_minutes: float
 
     @property
@@ -338,31 +354,39 @@ class _ArchitectCall:
         )
         prompt = await self.deps.build_prompt(orch_config, task_def, self.worktree, pre)
 
+        ceiling_secs = self.timeout_minutes * 60
+        wall_clock_only = _wall_clock_only(self.config)
+        backstop_secs = ceiling_secs + WALL_CLOCK_WIND_DOWN_SECS if wall_clock_only else ceiling_secs
+
         async def timed_attempt(**kwargs: Any) -> AgentResult:
-            """One attempt bounded by the operator's timeout, its spend banked as it returns."""
-            result = await asyncio.wait_for(
-                self.deps.invoke(**kwargs), timeout=self.timeout_minutes * 60,
-            )
+            """One attempt bounded by the operator's timeout, its spend banked as it returns.
+
+            A wall-clock-only CLI's own timeout is that same ceiling, so it ends
+            the cell as the architect's timeout. This clock waits its wind-down
+            too (``agents/invoke.py::WALL_CLOCK_WIND_DOWN_SECS``), so that
+            watchdog fires first and its spend is banked; this clock is only a
+            backstop for a CLI whose watchdog never returns.
+            """
+            result = await asyncio.wait_for(self.deps.invoke(**kwargs), timeout=backstop_secs)
             progress.spent_usd += coerce_cost_usd(result.cost_usd)
+            if result.timed_out and wall_clock_only:
+                raise TimeoutError
             return result
 
         dispatch = architect_invocation(
-            self.task, self.config, prompt, self.worktree, orch_config,
+            self.task, self.config, prompt, self.worktree, orch_config, ceiling_secs=ceiling_secs,
         )
         if dispatch.write_set is not None:
             _ensure_carve_outs(dispatch.write_set, self.label)
         try:
-            async with owned_usage_gate(
-                self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
-            ) as gate:
-                result = await self.deps.cap_retry(
-                    gate,
-                    f'Architect eval {self.label}',
-                    invoke_fn=timed_attempt,
-                    backend=self.config.backend,
-                    work_class=_RESERVE_CLASS,
-                    **dispatch.kwargs,
-                )
+            result = await self.deps.cap_retry(
+                self.usage_gate,
+                f'Architect eval {self.label}',
+                invoke_fn=timed_attempt,
+                backend=self.config.backend,
+                work_class=_RESERVE_CLASS,
+                **dispatch.kwargs,
+            )
         finally:
             if dispatch.write_set is not None:
                 _deliver_plan_tools_outbox(artifacts, self.label)
@@ -400,7 +424,7 @@ def eval_write_set(worktree: Path, *, task_id: str) -> WriteSet:
 
     The architect's and the shadow steward's confined dispatches share it.
     """
-    return compute_write_set(worktree, task_id=task_id, task_root=_meta_root_for_worktree(worktree))
+    return compute_write_set(worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree))
 
 
 class ArchitectDispatch(NamedTuple):
@@ -410,9 +434,13 @@ class ArchitectDispatch(NamedTuple):
     write_set: WriteSet | None
 
 
+def _wall_clock_only(config: EvalConfig) -> bool:
+    return parse_backend(config.backend) in WALL_CLOCK_ONLY_BACKENDS
+
+
 def architect_invocation(
     task: dict, config: EvalConfig, prompt: str, worktree: Path,
-    orch_config: OrchestratorConfig,
+    orch_config: OrchestratorConfig, *, ceiling_secs: float,
 ) -> ArchitectDispatch:
     """This candidate's architect invocation, scoped to plan-tools alone, under the cell's sandbox.
 
@@ -423,7 +451,9 @@ def architect_invocation(
     ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
     over the one before: the sandbox_tool_env redirect (sandboxed cells only),
     the candidate's env_overrides, then the fixture project's
-    ``role_env_overrides['architect']``.
+    ``role_env_overrides['architect']``. A candidate on a wall-clock-only
+    backend (``agents/invoke.py::WALL_CLOCK_ONLY_BACKENDS``) is handed
+    *ceiling_secs*, the cell's ceiling, as ``timeout_seconds``; a claude one is not.
     """
     isolation = architect_eval_isolation(orch_config, worktree)
     confined = isolation['sandbox_modules'] is not None
@@ -448,6 +478,8 @@ def architect_invocation(
     }
     if write_set is not None:
         invocation['sandbox_extras'] = [str(p) for p in write_set.writable_paths()]
+    if _wall_clock_only(config):
+        invocation['timeout_seconds'] = ceiling_secs
     return ArchitectDispatch(invocation, write_set)
 
 
@@ -625,8 +657,9 @@ async def read_reference_diff(task: dict, deps: ArchitectEvalDeps) -> str:
 
 async def judge_plan(
     plan: dict, reference_diff: str, task: dict, deps: ArchitectEvalDeps,
+    *, usage_gate: UsageGate | None,
 ) -> PlanJudgement:
-    """Ask the plan judge; a raise becomes an ``Unmeasured`` with unknown spend."""
+    """Ask the plan judge on the cell's *usage_gate*; a raise becomes an ``Unmeasured`` with unknown spend."""
     blind = not reference_diff
     if blind:
         logger.warning(
@@ -634,7 +667,7 @@ async def judge_plan(
             f'reference diff — no ground truth to grade against'
         )
     try:
-        outcome = await deps.judge(plan, reference_diff, task)
+        outcome = await deps.judge(plan, reference_diff, task, usage_gate=usage_gate)
     except Exception as e:
         logger.warning(
             f"plan judge raised for {task['id']}; degrading to structural floor",

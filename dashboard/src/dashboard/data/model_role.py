@@ -10,7 +10,7 @@ different DB drivers, so the query is written twice rather than shared — see
 plan.json's design_decisions for task 2534.
 
 It reads every invocation ledger the cost view hands it
-(``dashboard/src/dashboard/project_dbs.py::_cost_sources``): each project's
+(``dashboard/src/dashboard/project_dbs.py::cost_sources``): each project's
 runs.db, plus the curator's CostStore ledger. That ledger has no
 task_results or events table, so it contributes invocation-only cells: zero
 outcomes and no turn-cap saturation.
@@ -37,6 +37,7 @@ import logging
 from datetime import datetime, timedelta
 
 import aiosqlite
+from shared.invocation_attempts import returned_attempt_sql
 
 from dashboard.data.db import with_db
 from dashboard.data.utils import resolve_now
@@ -50,13 +51,15 @@ _OUTCOMES_TABLE = 'task_results'
 _EVENTS_TABLE = 'events'
 _NO_OUTCOMES_RELATION = '(SELECT NULL AS run_id, NULL AS task_id, NULL AS outcome WHERE 0)'
 
+# Counts, caps and outcomes are the returned attempt's; cost covers every
+# attempt ({returned}: shared/src/shared/invocation_attempts.py).
 _MODEL_ROLE_CELLS_SQL = (
     'SELECT i.model, i.role, '
-    '       COUNT(*) AS invocation_count, '
-    '       SUM(i.capped) AS capped_count, '
+    '       COUNT(CASE WHEN {returned} THEN 1 END) AS invocation_count, '
+    '       SUM(CASE WHEN {returned} THEN i.capped ELSE 0 END) AS capped_count, '
     '       SUM(i.cost_usd) AS total_cost_usd, '
-    '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
-    '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
+    '       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
+    '       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
     '       COUNT(DISTINCT CASE WHEN tr.outcome = ? THEN i.task_id END) '
     '           AS distinct_done_tasks '
     '  FROM invocations i '
@@ -116,8 +119,9 @@ async def _query_model_role_cells(
     """
     tables = await _table_names(db)
     outcome_relation = _OUTCOMES_TABLE if _OUTCOMES_TABLE in tables else _NO_OUTCOMES_RELATION
+    returned = await returned_attempt_sql(db, alias='i')
     raw_rows = await db.execute_fetchall(
-        _MODEL_ROLE_CELLS_SQL.format(outcome_relation=outcome_relation),
+        _MODEL_ROLE_CELLS_SQL.format(outcome_relation=outcome_relation, returned=returned),
         (_DONE_OUTCOME, _BLOCKED_OUTCOME, _DONE_OUTCOME, window_start_iso, window_end_iso),
     )
 

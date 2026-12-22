@@ -5,29 +5,27 @@
 is stdlib-only so ``shared.sqlite_sync_base`` loads without aiosqlite.  See
 ``docs/task-recovery-2026-05-13/`` for the production incident behind it.
 
-Production never calls :func:`use_durability`, so :func:`active_triad` is
+:func:`active_triad` follows the process-wide selection in
+``shared/src/shared/durability.py``.  Production never selects, so it is
 :data:`DURABILITY_TRIAD` (guard:
-``shared/tests/test_sqlite_durability_production_callers.py``).  A test
-session selects :attr:`Durability.SCRATCH` so its throwaway stores skip the
-per-commit fsync; the one caller is
-``orchestrator/tests/conftest.py::_scratch_sqlite_durability``.
+``shared/tests/test_durability_production_callers.py``).  A test session
+selects ``Durability.SCRATCH`` so its throwaway stores skip the per-commit
+fsync; the one caller is ``orchestrator/tests/conftest.py::_scratch_durability``.
 """
 
 from __future__ import annotations
 
-import contextlib
-import enum
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import NamedTuple
+
+from shared.durability import Durability, selected_durability
 
 __all__ = [
     'DURABILITY_TRIAD',
     'SCRATCH_TRIAD',
-    'Durability',
     'SqlitePragma',
     'active_triad',
     'require_wal_journal_mode',
-    'use_durability',
 ]
 
 
@@ -54,36 +52,15 @@ SCRATCH_TRIAD: tuple[SqlitePragma, ...] = tuple(
 )
 
 
-class Durability(enum.Enum):
-    FULL = enum.auto()
-    """Production: :data:`DURABILITY_TRIAD`."""
-    SCRATCH = enum.auto()
-    """A test session's throwaway stores: :data:`SCRATCH_TRIAD`."""
-
-
 _TRIADS: dict[Durability, tuple[SqlitePragma, ...]] = {
     Durability.FULL: DURABILITY_TRIAD,
     Durability.SCRATCH: SCRATCH_TRIAD,
 }
 
-_selected: Durability = Durability.FULL
-
 
 def active_triad() -> tuple[SqlitePragma, ...]:
-    """The triad of the selected :class:`Durability`; :data:`DURABILITY_TRIAD` unless selected otherwise."""
-    return _TRIADS[_selected]
-
-
-@contextlib.contextmanager
-def use_durability(level: Durability) -> Iterator[None]:
-    """Select ``level`` for this process until the block exits, then restore the previous selection."""
-    global _selected
-    previous = _selected
-    _selected = level
-    try:
-        yield
-    finally:
-        _selected = previous
+    """The triad of the selected ``Durability``; :data:`DURABILITY_TRIAD` unless selected otherwise."""
+    return _TRIADS[selected_durability()]
 
 
 def require_wal_journal_mode(row: Sequence[object] | None) -> None:

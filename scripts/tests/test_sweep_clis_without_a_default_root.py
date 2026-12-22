@@ -12,9 +12,9 @@ import census_tagger_debris
 import pytest
 import repair_wiped_metadata_files
 from _task_db_scan import (
-    AUDIT_EXIT_NO_ROOT,
     NO_DB_RESOLVED_MESSAGE,
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
+    AuditExit,
 )
 from cli_subprocess_timeout import cli_timeout_from_env
 from linked_worktree_copy import checkout_copy, probe_env
@@ -33,10 +33,10 @@ UNDERIVABLE_DEFAULT_ROOT_REPORT = re.compile(r'default project root could not be
 ROWS = [
     ('scan_task_toolcall_leaks', LEAK_SCANNER_EXIT_NO_DB, NO_DB_RESOLVED_MESSAGE),
     ('scan_provenance_note_log_leaks', LEAK_SCANNER_EXIT_NO_DB, NO_DB_RESOLVED_MESSAGE),
-    ('audit_wiped_metadata_files', AUDIT_EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
-    ('audit_combine_gate_marker_loss', AUDIT_EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
+    ('audit_wiped_metadata_files', AuditExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
+    ('audit_combine_gate_marker_loss', AuditExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
     ('census_tagger_debris', census_tagger_debris.EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
-    ('repair_wiped_metadata_files', repair_wiped_metadata_files.EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
+    ('repair_wiped_metadata_files', repair_wiped_metadata_files.RepairExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
 ]
 
 

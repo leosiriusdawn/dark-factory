@@ -5,7 +5,7 @@ greps with one executed check: ``fetch_tasks``, ``fetch_task_page``,
 ``fetch_statuses``, ``fetch_status_counts``, ``fetch_task`` and
 ``fetch_metadata_projection`` are used
 only where an :class:`AccessGrant` below says so, and the one named exemption
-is ``app.py::_fanout_probe_completion``. The apparatus — a finder, fixture tests
+is ``api/health.py::traverse_task_read``. The apparatus — a finder, fixture tests
 of its matcher, then acceptance tests over a scan set that fails loudly — is
 ``test_clock_discipline.py``'s. A second vocabulary, runs.db's per-landing quality
 sources named in SQL text plus the shared producer's reads, is guarded the same way
@@ -20,6 +20,7 @@ every served script for window exports, or calling the route.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import re
 import subprocess
@@ -32,6 +33,9 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import pytest
+import shared.runs_read.flake
+import shared.runs_read.merge_lane
+import shared.runs_read.quality
 from _dashboard_helpers import node_path
 from _jsx_source_helpers import ScriptTagCollector
 
@@ -311,7 +315,7 @@ _GRANTS: tuple[AccessGrant, ...] = (
         'decision 12)',
     ),
     AccessGrant(
-        'app.py', '_fanout_probe_completion', frozenset({'fetch_task_page'}),
+        'api/health.py', 'traverse_task_read', frozenset({'fetch_task_page'}),
         'the /healthz MCP fan-out liveness probe reads raw and uncached by '
         'design: a stored value would mask the wedge it detects (PRD '
         'decision 17). It reads one row of the snapshot unit\'s row query '
@@ -411,9 +415,42 @@ GUARDED_QUALITY_SOURCES = frozenset({
     'merge_finalized', 'train_merged', 'merge_blocked', 'review_completed', 'merge_verify',
     'workflow_verify', 'flake_occurrence', 'flake_debt', 'flake_debt_due',
 })
+_READ_MODEL_MODULES = (shared.runs_read.quality, shared.runs_read.flake)
+"""The runs_read leaves whose constructors read per-landing quality sources (S22 D3)."""
+
+
+def _read_model_constructors() -> frozenset[str]:
+    """Every public function each read-model leaf defines, so a new constructor is guarded."""
+    return frozenset(
+        name
+        for module in _READ_MODEL_MODULES
+        for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__
+        and not name.startswith('_')
+    )
+
+
+_MERGE_LANE_QUALITY_READS = frozenset({
+    'train_lifecycle_events', 'train_throughput_counts', 'chain_telemetry_in_window',
+})
+"""The shared/src/shared/runs_read/merge_lane.py constructors that read train_merged,
+merge_verify or merge_finalized. Its other constructors read only merge_attempt, which is
+no quality source, so the module is not a whole read-model leaf."""
+
+
 GUARDED_QUALITY_READS = frozenset({
     'landings', 'rows_for', 'recorded_landing_keys', 'recorded_landing_instants',
-})
+}) | _read_model_constructors() | _MERGE_LANE_QUALITY_READS
+
+
+def test_every_guarded_merge_lane_read_is_a_public_function_of_that_module():
+    """A rename in merge_lane.py cannot silently unguard its quality reads."""
+    module = shared.runs_read.merge_lane
+    public = {
+        name for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__ and not name.startswith('_')
+    }
+    assert not _MERGE_LANE_QUALITY_READS - public, sorted(_MERGE_LANE_QUALITY_READS - public)
 
 
 _QUALITY_SOURCE_WORD = re.compile(r'\b(' + '|'.join(sorted(GUARDED_QUALITY_SOURCES)) + r')\b')
@@ -424,17 +461,18 @@ _PRODUCER_DIR = Path(__file__).resolve().parents[2] / 'shared' / 'src' / 'shared
 
 
 def _producer_modules() -> frozenset[str]:
-    """The producer package and every module in it, as an import statement names them."""
+    """The producer package, every module in it, the read-model leaves and merge_lane, as an import names them."""
     stems = {path.stem for path in _PRODUCER_DIR.glob('*.py')} - {'__init__'}
     assert {'landings', 'rows'} <= stems, f'the producer modules are not under {_PRODUCER_DIR}'
-    return frozenset({_PRODUCER_PACKAGE, *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems)})
+    return frozenset({
+        _PRODUCER_PACKAGE,
+        *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems),
+        *(module.__name__ for module in _READ_MODEL_MODULES),
+        shared.runs_read.merge_lane.__name__,
+    })
 
 
 _PRODUCER_MODULES = _producer_modules()
-
-
-def _in_producer_package(module: str) -> bool:
-    return module == _PRODUCER_PACKAGE or module.startswith(f'{_PRODUCER_PACKAGE}.')
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -514,13 +552,13 @@ def find_quality_source_uses(source: str) -> list[AccessUse]:
     """Every quality source named in a string constant that is not a docstring (one use per
     source per constant, whole words only), and every Load of a read the shared producer
     exports: imported by name (reported under its imported name) or reached as an attribute of
-    a module of the producer package that an import binds."""
+    a producer module (the package, its modules, or a read-model leaf) that an import binds."""
     tree = ast.parse(source)
     aliases = {
         alias.asname or alias.name: alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module is not None
-        and _in_producer_package(node.module)
+        and node.module in _PRODUCER_MODULES
         for alias in node.names
         if alias.name in GUARDED_QUALITY_READS
     }
@@ -532,6 +570,13 @@ def find_quality_source_uses(source: str) -> list[AccessUse]:
 _MERGE_QUEUE_TRAINS = (
     "the merge-queue tab's train listing and train throughput over its look-back window: "
     'a merge-queue fact, not a per-landing quality fact'
+)
+
+_MERGE_QUEUE_CHAINS = (
+    "the Merge tab's Deep chains card summarises the window's merge_verify and merge_finalized "
+    'payloads through shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window; '
+    'that is deep-chain telemetry, a merge-queue fact and not a per-landing quality fact '
+    '(task 10621)'
 )
 
 _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
@@ -547,17 +592,17 @@ _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
         'data/quality_sampler.py', '_measure_root', frozenset({'landings', 'rows_for'}),
         'the producer that turns runs.db and git into quality.db rows (decision 14)',
     ),
-    AccessGrant('data/merge_queue.py', 'recent_train_events._query',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
-    AccessGrant('data/merge_queue.py', 'train_throughput_stats._query',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
+    AccessGrant('data/merge_queue.py', 'recent_train_events',
+                frozenset({'train_lifecycle_events'}), _MERGE_QUEUE_TRAINS),
     AccessGrant('data/merge_queue.py', 'train_throughput_stats',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
+                frozenset({'train_throughput_counts'}), _MERGE_QUEUE_TRAINS),
     AccessGrant(
         'data/merge_queue.py', '_landing_instants', frozenset({'recorded_landing_instants'}),
         "the Merge tab's landing-throughput rate counts the landings recorded in its window "
         'through the shared landing read, the one landing definition (task 10620)',
     ),
+    AccessGrant('data/merge_queue.py', 'chains_in_window',
+                frozenset({'chain_telemetry_in_window'}), _MERGE_QUEUE_CHAINS),
 )
 
 
@@ -662,6 +707,62 @@ def test_a_local_or_attribute_named_like_a_read_is_not_a_use():
         'def f(batch):\n'
         '    landings = batch.landings\n'
         '    return rows_for(landings)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_read_model_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.quality import done_merge_landings\n'
+        'def tick(conn):\n'
+        '    return done_merge_landings()\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'done_merge_landings')]
+
+
+def test_a_read_model_flake_constructor_reached_through_an_aliased_module_is_a_use():
+    source = (
+        'from shared.runs_read import flake as rf\n'
+        'def tick(ids):\n'
+        '    return rf.flake_verdicts(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'flake_verdicts')]
+
+
+def test_a_read_model_constructor_reached_through_its_dotted_module_path_is_one_use():
+    source = (
+        'import shared.runs_read.quality\n'
+        'def tick(ids):\n'
+        '    return shared.runs_read.quality.review_results(ids)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'review_results')]
+
+
+def test_a_merge_lane_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import train_lifecycle_events\n'
+        'def recent(store):\n'
+        '    return train_lifecycle_events(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'recent', 'train_lifecycle_events')]
+
+
+def test_a_merge_lane_read_of_merge_attempts_only_is_not_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import merge_attempts_in_window\n'
+        'def attempts(store):\n'
+        '    return merge_attempts_in_window(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == []
+
+
+def test_a_read_model_name_from_another_module_is_not_a_use():
+    source = (
+        'from shared.runs_read.events import done_merge_landings\n'
+        'from elsewhere import flake_verdicts\n'
+        'import shared.runs_read.events as ev\n'
+        'def f(ids):\n'
+        '    return done_merge_landings(), flake_verdicts(ids), ev.review_results(ids)\n'
     )
     assert find_quality_source_uses(source) == []
 
@@ -819,6 +920,14 @@ _RETIRED: tuple[RetiredServedAsset | RetiredClientBinding | RetiredWireKey, ...]
     RetiredClientBinding(
         'DF_TASK_STATUS_COUNTS',
         "PRD decision 16: task_status_counts.js's export",
+    ),
+    *(
+        RetiredClientBinding(
+            name,
+            'task 10621: the speculative hit rate measured adjacent speculation, '
+            'not chains; the Deep chains card replaces it',
+        )
+        for name in ('speculativeOver', 'projectSpeculative', 'hitRateText')
     ),
     RetiredWireKey(
         '/api/v2/dashboard/orchestrators', 'summary',

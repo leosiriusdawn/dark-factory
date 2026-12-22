@@ -17,6 +17,12 @@ import dashboard.data.scheduler as sched
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import TASKS_BUDGET
 from dashboard.data.datum import DatumState
+from dashboard.data.ttl_cache import (
+    SCHEDULER_STATE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
 
 NOW = datetime(2026, 11, 5, 9, 0, tzinfo=UTC)
 FILE_STAMP = NOW - timedelta(hours=3)
@@ -109,9 +115,13 @@ async def test_every_url_failing_is_unknown_naming_the_urls(config):
     assert URL1 in (datum.reason or '') and URL2 in (datum.reason or '')
 
 
-async def test_every_url_failing_after_a_success_serves_the_last_snapshot_stale(config, monkeypatch):
+async def test_every_url_failing_after_a_success_serves_the_last_snapshot_stale(config, fake_clock):
+    ttl = 5.0
+    install_caches(CacheRegistry.build(
+        {'scheduler_state': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+    ))
     await acquire(config, Scheduler(**{URL1: wire}))
-    monkeypatch.setattr(sched, 'SCHEDULER_STATE_TTL_SECONDS', 0.0)
+    fake_clock.advance(ttl)
 
     datum = await acquire(
         config, Scheduler(**{URL1: refused, URL2: refused}), now=NOW + timedelta(seconds=6),
@@ -168,4 +178,4 @@ def test_the_whole_read_bound_sits_above_the_scheduler_tabs_handler_deadline():
     handler_deadline = TASKS_BUDGET.total
 
     assert handler_deadline < sched.SCHEDULER_STATE_READ_TIMEOUT
-    assert sched.SCHEDULER_STATE_TTL_SECONDS < sched.SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS
+    assert SCHEDULER_STATE_POLICY.ttl_seconds < sched.SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS

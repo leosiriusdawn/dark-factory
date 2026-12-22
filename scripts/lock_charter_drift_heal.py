@@ -22,20 +22,19 @@ from __future__ import annotations
 
 import argparse
 import enum
-import functools
-import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 try:
+    import _checkout as _checkout
     import check_lock_charter_drift as drift
-    from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
+    import mcp_servers
+    from mcp_servers import ToolCall
     from shared.elision import elide_at_word
-    from shared.mcp_post import mcp_server_base
-    from shared.mcp_session import SyncMcpSession
+    from shared.mcp_session import McpCallError, tool_records
     from shared.project_layout import default_project_root
     from shared.task_statuses import ACTIVE, TaskStatus
 except ImportError as exc:
@@ -53,22 +52,21 @@ UNAVAILABLE_SLOT = 'lock-charter-drift:unavailable'
 
 HEAL_SITES = (
     'shared/src/shared/locking.py',
-    'fused-memory/src/fused_memory/middleware/lock_charter_guard.py',
     'shared/tests/test_locking.py',
     'fused-memory/tests/test_lock_charter_guard.py',
 )
-"""Every file a mirror edit touches: the two vector copies and their two test vectors."""
+"""Every file a mirror edit touches: the vectors' one Python copy and its two test vectors.
+
+``fused_memory.middleware.lock_charter_guard`` reads ``shared.locking``'s
+vectors and holds no copy (task 9204), so it has nothing to edit.
+"""
 
 CHECK_COMMAND = 'uv run --project shared python scripts/check_lock_charter_drift.py'
 DRY_RUN_COMMAND = 'uv run --project shared python scripts/lock_charter_drift_heal.py --dry-run'
 
 TITLE_CAP = 100
-FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
 FUSED_MEMORY_TIMEOUT_SECS = 120
 ESCALATION_TIMEOUT_SECS = 30
-
-ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
-"""One MCP tool call: tool name and arguments in, the tool's reply out."""
 
 
 class RouteFailure(Exception):
@@ -100,11 +98,15 @@ class Ports:
     escalation: ToolCall
 
 
-def _reply(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+def _answer(port: ToolCall, tool: str, args: dict[str, object]) -> object:
     try:
-        result = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise RouteFailure(f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _reply(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    result = _answer(port, tool, args)
     if not isinstance(result, Mapping):
         raise RouteFailure(f'{tool} answered {result!r}, not a mapping')
     return result
@@ -115,6 +117,14 @@ def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, ob
     if 'error' in result:
         raise RouteFailure(f'{tool} answered an error: {result!r}')
     return result
+
+
+def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """A list-annotated tool's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`RouteFailure`."""
+    try:
+        return tool_records(tool, _answer(port, tool, args))
+    except McpCallError as exc:
+        raise RouteFailure(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -153,8 +163,8 @@ def heal_brief(report: drift.Report) -> tuple[str, str]:
             only_in_dark_factory,
         ),
         '',
-        'Edit these together: the EXTENSIONLESS_FILENAMES / FILE_EXTENSIONS vectors in the two source '
-        'copies, and the _CANONICAL_* / *_ACCEPT_PATHS vectors in their two test copies:',
+        'Edit these together: the EXTENSIONLESS_FILENAMES / FILE_EXTENSIONS vectors in their one source '
+        'copy, and the _CANONICAL_* / *_ACCEPT_PATHS vectors in their two test copies:',
         *[f'  - {site}' for site in HEAL_SITES],
         '',
         f'Re-run `{CHECK_COMMAND}` until it exits 0. Names that drift after this task was filed are '
@@ -229,10 +239,7 @@ def ensure_heal_task(report: drift.Report, ports: Ports, *, project_root: Path) 
 
 def _unavailable_is_pending(escalation: ToolCall) -> bool:
     args: dict[str, object] = {'task_id': UNAVAILABLE_SLOT, 'compact': True}
-    records = _call(escalation, 'get_pending_escalations', args).get('result')
-    if not isinstance(records, list):
-        raise RouteFailure(f'get_pending_escalations answered {records!r}, not a result list')
-    return bool(records)
+    return bool(_records(escalation, 'get_pending_escalations', args))
 
 
 def _unavailable_summary() -> str:
@@ -303,25 +310,25 @@ def dry_run_text(report: drift.Report) -> str:
 
 
 def configured_escalation_url(project_root: Path) -> str:
-    config = DashboardConfig(project_root=project_root)
-    url = config.escalation_urls.get(config.project_root.name)
-    if url is None:
-        raise RouteFailure(f'{config.project_root} configures no escalation server (escalation.port)')
-    return url
-
-
-def _call_tool(base_url: str, tool: str, arguments: dict[str, object], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name=AGENT_ROLE, timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
+    try:
+        return mcp_servers.escalation_url(project_root)
+    except mcp_servers.EscalationUnconfigured as exc:
+        raise RouteFailure(str(exc)) from exc
 
 
 def build_ports(project_root: Path, fused_memory_url: str | None, escalation_url: str | None) -> Ports:
     """Both MCP servers over the real transport; a URL left None takes its default."""
-    fused_memory = fused_memory_url or os.environ.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
-    escalation = escalation_url or configured_escalation_url(project_root)
     return Ports(
-        fused_memory=functools.partial(_call_tool, mcp_server_base(fused_memory), timeout=FUSED_MEMORY_TIMEOUT_SECS),
-        escalation=functools.partial(_call_tool, mcp_server_base(escalation), timeout=ESCALATION_TIMEOUT_SECS),
+        fused_memory=mcp_servers.tool_call(
+            mcp_servers.fused_memory_url(override=fused_memory_url),
+            client_name=AGENT_ROLE,
+            timeout=FUSED_MEMORY_TIMEOUT_SECS,
+        ),
+        escalation=mcp_servers.tool_call(
+            escalation_url or configured_escalation_url(project_root),
+            client_name=AGENT_ROLE,
+            timeout=ESCALATION_TIMEOUT_SECS,
+        ),
     )
 
 
@@ -333,10 +340,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--project-root', type=Path, default=None, help="the main checkout (default: this checkout's)")
     parser.add_argument('--reify-repo', default=None, help='reify checkout to compare against (out-ranks $REIFY_ROOT)')
-    parser.add_argument(
-        '--fused-memory-url', default=None,
-        help=f'fused-memory base URL (default: ${FUSED_MEMORY_URL_ENV} or {DEFAULT_FUSED_MEMORY_URLS[0]})',
-    )
+    mcp_servers.add_fused_memory_url_argument(parser)
     parser.add_argument(
         '--escalation-url', default=None, help="escalation MCP URL (default: from the project's orchestrator config)",
     )

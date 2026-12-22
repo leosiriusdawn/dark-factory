@@ -30,35 +30,30 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
-import httpx
+import _checkout as _checkout
 from _task_db_scan import (
     UNREADABLE_STORE_ERRORS,
     decode_metadata,
     format_kv_line,
     tasks_db_path,
 )
-from migrate_metadata_modules_to_files import FusedMemoryClient, write_failure_reason
-from shared.tasks_db_readonly import connect_ro
-
-# Bind shared/ and fused-memory/ to THIS checkout rather than whichever copy an
-# editable install put on sys.path (scripts/audit_manifest_descriptor_drift.py::_SHARED_SRC).
-# Bare sys.path.insert statements, which ruff's E402 exempts, so the imports below need no noqa.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'fused-memory' / 'src'))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'shared' / 'src'))
 
 # A stdlib-only module under empty package __init__s, so the scripts env can import it.
 from fused_memory.mcp_tools.scheduler_state import (
     SchedulerStateUnreadable,
     read_scheduler_state_strict,
 )
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.task_claimant import (
     DEFAULT_CLAIMANT_HEARTBEAT_TTL,
     is_stale_hygiene_tier_claimant,
     ledger_covers_claimant,
     violates_terminal_claimant_invariant,
 )
+from shared.tasks_db_readonly import connect_ro
 
 
 class Tier(StrEnum):
@@ -188,10 +183,6 @@ def take_census(project_root: str, now: datetime) -> Census:
     return Census(project_root, now, rows_in_store, violations)
 
 
-class ToolClient(Protocol):
-    async def call_tool(self, name: str, arguments: dict) -> dict: ...
-
-
 class Bucket(StrEnum):
     REPAIRED = 'repaired'
     SKIPPED_CHANGED_UNDER_US = 'skipped_changed_under_us'
@@ -261,7 +252,7 @@ def _describe(exc: BaseException) -> str:
     return f'{type(exc).__name__}: {exc}'
 
 
-async def _clear_claimant(client: ToolClient, project_root: str, violation: Violation) -> str | None:
+async def _clear_claimant(client: McpToolCaller, project_root: str, violation: Violation) -> str | None:
     arguments = {
         'id': str(violation.task_id),
         'tag': violation.tag,
@@ -320,7 +311,7 @@ def _read_live_row(project_root: str, key: tuple[str, int]) -> dict[str, Any] | 
 
 
 async def _attempt_repair(
-    client: ToolClient, project_root: str, violation: Violation, now: datetime,
+    client: McpToolCaller, project_root: str, violation: Violation, now: datetime,
 ) -> _Attempt:
     try:
         live = _read_live_row(project_root, violation.key)
@@ -365,7 +356,7 @@ def bucket_outcomes(
 
 async def apply_repairs(
     census: Census,
-    client: ToolClient | None,
+    client: McpToolCaller | None,
     *,
     tiers: frozenset[Tier],
     clock: Callable[[], datetime],
@@ -426,7 +417,7 @@ async def sweep(
     *,
     apply: bool,
     tiers: frozenset[Tier],
-    client: ToolClient | None,
+    client: McpToolCaller | None,
     clock: Callable[[], datetime],
 ) -> SweepResult:
     _require_repairable(tiers)
@@ -680,11 +671,7 @@ def _utcnow() -> datetime:
 CLIENT_NAME = 'clear-leaked-claimants-4625'
 
 
-class ClaimantRepairClient(FusedMemoryClient):
-    _client_name = CLIENT_NAME
-
-
-_HANDSHAKE_ERRORS = (httpx.HTTPError, OSError, RuntimeError)
+_HANDSHAKE_ERRORS = (McpCallError,)
 
 
 async def _applying_sweep(
@@ -692,7 +679,7 @@ async def _applying_sweep(
 ) -> SweepResult | None:
     async with contextlib.AsyncExitStack() as stack:
         try:
-            client = await stack.enter_async_context(ClaimantRepairClient(server_url))
+            client = await stack.enter_async_context(McpToolSession(server_url, client_name=CLIENT_NAME))
         except _HANDSHAKE_ERRORS as exc:
             print(
                 f'error: could not reach the fused-memory MCP server at {server_url}: '

@@ -2,7 +2,7 @@
 
 Lives here rather than in either suite because ``test_queue.py`` and
 ``test_sweep.py`` exercise the SAME helper
-(``escalation.queue.read_escalation_for_scan``) on the SAME 'vanished'
+(``escalation.scan.read_escalation_for_scan``) on the SAME 'vanished'
 channel, from opposite sides.  Two byte-identical copies of the interposition
 — which is what existed before — drift the moment one side needs it to handle
 a keyword-only argument or a ``Path`` subclass, and only one suite notices.

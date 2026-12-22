@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
+import _checkout as _checkout
 from shared.junit_cases import CaseTimingTable, JunitCase, retained
 
 __all__ = [

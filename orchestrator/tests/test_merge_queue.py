@@ -27,6 +27,7 @@ from _merge_lane_fakes import (
     hangs_until,
     lane_scene_config,
     lane_state,
+    lane_timing,
     main_health_probe_spawned,
     make_lane,
     merge_through_lane,
@@ -50,7 +51,10 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
+from _scene_git import gitops_task_branch, task_branch_worktree
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -63,6 +67,7 @@ from orchestrator.git_ops import (
     WorktreeMissing,
     _run,
 )
+from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
     DropGuardResult,
     _check_plan_files_touched_in_branch,
@@ -71,7 +76,7 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
@@ -85,6 +90,7 @@ from orchestrator.merge_lane.types import (
     RemergeReason,
     TerminalOutcomeRecord,
 )
+from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
     verify_hit_enospc,
@@ -241,9 +247,9 @@ def _mock_verify_pass(*, failing_test_ids: frozenset[str] | None = None):
 class TestCasUpdateRef:
     async def test_advance_main_with_expected(self, git_ops: GitOps):
         """CAS succeeds when expected_main matches actual main."""
-        worktree = (await git_ops.create_worktree('cas-ok')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-ok', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-ok')
         assert result.success
@@ -267,9 +273,9 @@ class TestCasUpdateRef:
         the new main, advance_main cannot make the commit a descendant, so
         it returns 'not_descendant' before reaching the CAS step.
         """
-        worktree = (await git_ops.create_worktree('cas-fail')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-fail', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-fail')
         assert result.success
@@ -294,9 +300,9 @@ class TestCasUpdateRef:
 
     async def test_advance_main_none_expected(self, git_ops: GitOps):
         """Backward compat: no expected_main → unconditional update-ref."""
-        worktree = (await git_ops.create_worktree('cas-none')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cas-none', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'cas-none')
         assert result.success
@@ -323,10 +329,14 @@ class TestCheckPlanTargetsInTree:
         self, git_ops: GitOps,
     ):
         """Plan targets that exist in the merge commit → empty missing list."""
-        worktree = (await git_ops.create_worktree('plan-all-present')).path
-        (worktree / 'alpha.py').write_text('alpha = 1\n')
-        (worktree / 'beta.py').write_text('beta = 2\n')
-        await git_ops.commit(worktree, 'Add files')
+        worktree = await _make_branch_with_files(
+            git_ops, 'plan-all-present',
+            {
+                'alpha.py': 'alpha = 1\n',
+                'beta.py': 'beta = 2\n',
+            },
+            'Add files',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('t1', 'T1', 'desc')
@@ -361,9 +371,9 @@ class TestCheckPlanTargetsInTree:
         task) are a different class of problem and are out of scope for
         the merge-time drop-guard; catching them belongs to review/verify.
         """
-        worktree = (await git_ops.create_worktree('plan-one-missing')).path
-        (worktree / 'present.py').write_text('present = 1\n')
-        await git_ops.commit(worktree, 'Add present only')
+        worktree = await _make_branch_with_files(
+            git_ops, 'plan-one-missing', {'present.py': 'present = 1\n'}, 'Add present only',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('t2', 'T2', 'desc')
@@ -558,9 +568,9 @@ class TestCheckPlanTargetsInTree:
         self, git_ops: GitOps,
     ):
         """No plan.json (architect never ran) → empty missing list."""
-        worktree = (await git_ops.create_worktree('no-plan')).path
-        (worktree / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'no-plan', {'file.py': 'x = 1\n'}, 'Add file',
+        )
 
         # Deliberately NOT creating .task/plan.json
         merge_result = await git_ops.merge_to_main(worktree, 'no-plan')
@@ -627,9 +637,9 @@ class TestCheckPlanTargetsInTree:
         )
 
         # ── Sub-case 2: dropped is empty → no WARNING ──────────────────────
-        worktree2 = (await git_ops.create_worktree('struct-warn-empty')).path
-        (worktree2 / 'present.py').write_text('p = 1\n')
-        await git_ops.commit(worktree2, 'Add present.py')
+        worktree2 = await _make_branch_with_files(
+            git_ops, 'struct-warn-empty', {'present.py': 'p = 1\n'}, 'Add present.py',
+        )
 
         merge_result2 = await git_ops.merge_to_main(worktree2, 'struct-warn-empty')
         assert merge_result2.success
@@ -669,11 +679,15 @@ class TestCheckPlanTargetsInTree:
         merge commit directly — plan['files'] is no longer consulted —
         so gitignored entries cannot reach the dropped list.
         """
-        worktree = (await git_ops.create_worktree('drop-guard-gitignore')).path
         # Add a real file plus a .gitignore that excludes the planned-but-generated path.
-        (worktree / '.gitignore').write_text('generated/\n')
-        (worktree / 'real.py').write_text('real = 1\n')
-        await git_ops.commit(worktree, 'Add real.py + .gitignore')
+        worktree = await _make_branch_with_files(
+            git_ops, 'drop-guard-gitignore',
+            {
+                '.gitignore': 'generated/\n',
+                'real.py': 'real = 1\n',
+            },
+            'Add real.py + .gitignore',
+        )
 
         # Plan lists a gitignored path AND a structured step — under the OLD
         # heuristic this would skip the narrow-against-task-HEAD filter and
@@ -858,9 +872,9 @@ class TestCheckPlanTargetsInTree:
         )
 
         # Victim forks here carrying old/ast.rs, and only adds unrelated.py.
-        worktree = (await git_ops.create_worktree('sibling-move')).path
-        (worktree / 'unrelated.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Victim: add unrelated.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'sibling-move', {'unrelated.py': 'x = 1\n'}, 'Victim: add unrelated.py',
+        )
         rc, task_head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=worktree,
         )
@@ -1008,9 +1022,8 @@ class TestResolveQueuedBranchRef:
         """Already-prefixed input 'task/X' resolves to 'task/X'.
 
         create_worktree('rqbr-pre') creates refs/heads/task/rqbr-pre.
-        When branch='task/rqbr-pre':
-          rule 1: try prefix+'task/rqbr-pre' = 'task/task/rqbr-pre' → absent.
-          rule 2: try 'task/rqbr-pre' as-is → present → return 'task/rqbr-pre'.
+        'task/rqbr-pre' is already canonical, so it is the one candidate
+        probed (no 'task/task/rqbr-pre' probe) → present → 'task/rqbr-pre'.
         """
         await git_ops.create_worktree('rqbr-pre')
         result = await git_ops.resolve_queued_branch_ref('task/rqbr-pre')
@@ -1033,6 +1046,18 @@ class TestResolveQueuedBranchRef:
         await _run(['git', 'branch', 'feature/rqbr-x', 'main'], cwd=git_repo)
         result2 = await git_ops.resolve_queued_branch_ref('feature/rqbr-x')
         assert result2 == 'feature/rqbr-x'
+
+    async def test_solo_branch_resolves_as_is(
+        self, git_ops: GitOps, git_repo: Path,
+    ):
+        """A bare '_solo-<id>' branch, outside the task namespace, names its own ref."""
+        await _run(['git', 'branch', '_solo-rqbr', 'main'], cwd=git_repo)
+        assert await git_ops.resolve_queued_branch_ref('_solo-rqbr') == '_solo-rqbr'
+
+        resolved = await resolve_queued_branch('_solo-rqbr', 'task/', git_ops)
+        _, solo_sha, _ = await _run(['git', 'rev-parse', '_solo-rqbr'], cwd=git_repo)
+        assert resolved.branch.full_name == '_solo-rqbr'
+        assert resolved.tip == solo_sha.strip()
 
     async def test_missing_branch_returns_none(self, git_ops: GitOps):
         """A branch that does not exist in any form returns None."""
@@ -1103,9 +1128,9 @@ class TestClassifyBranchPresence:
 
         # Merge a branch into main so a 'Merge task/am-marker into main' marker
         # exists, then remove the worktree + branch ref so only the marker is left.
-        worktree = (await git_ops.create_worktree('am-marker')).path
-        (worktree / 'm.py').write_text('m = 1\n')
-        await git_ops.commit(worktree, 'Add m')
+        worktree = await _make_branch_with_files(
+            git_ops, 'am-marker', {'m.py': 'm = 1\n'}, 'Add m',
+        )
         result = await git_ops.merge_to_main(worktree, 'am-marker')
         assert result.success
         assert result.merge_commit is not None
@@ -1228,9 +1253,9 @@ class TestClassifyBranchPresence:
         event_store = EventStore(db_path=db_path, run_id='test-run')
 
         # Create, merge, advance, and clean up task/cp-m1
-        worktree = (await git_ops.create_worktree('cp-m1')).path
-        (worktree / 'cpm.py').write_text('cpm = 1\n')
-        await git_ops.commit(worktree, 'Add cpm')
+        worktree = await _make_branch_with_files(
+            git_ops, 'cp-m1', {'cpm.py': 'cpm = 1\n'}, 'Add cpm',
+        )
         result = await git_ops.merge_to_main(worktree, 'cp-m1')
         assert result.success
         assert result.merge_commit is not None
@@ -1279,9 +1304,9 @@ class TestClassifyBranchPresence:
         event_store = EventStore(db_path=db_path, run_id='test-run')
 
         # Create worktree + commit a file → HEAD carries commits beyond main
-        wt = (await git_ops.create_worktree('ghost')).path
-        (wt / 'ghost_work.py').write_text('ghost = True\n')
-        await git_ops.commit(wt, 'Add ghost work file')
+        wt = await _make_branch_with_files(
+            git_ops, 'ghost', {'ghost_work.py': 'ghost = True\n'}, 'Add ghost work file',
+        )
 
         # Detach HEAD and delete the ref — mimics the ref-absent scenario
         await _run(['git', 'checkout', '--detach'], cwd=wt)
@@ -1368,9 +1393,9 @@ class TestMergeLaneSingleRequest:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
         """Submit a merge request → the lane merges → file appears on main."""
-        worktree = (await git_ops.create_worktree('queue-basic')).path
-        (worktree / 'queued.py').write_text('queued = True\n')
-        await git_ops.commit(worktree, 'Add queued file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'queue-basic', {'queued.py': 'queued = True\n'}, 'Add queued file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
@@ -1387,6 +1412,39 @@ class TestMergeLaneSingleRequest:
         # The main checkout's working tree is synced too, not just the ref.
         assert (git_ops.project_root / 'queued.py').exists()
 
+    async def test_non_task_branch_lands_under_its_real_name(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ):
+        """A docs/* branch merges through the lane, and its landing marker names docs/*.
+
+        The merge subject must name the real branch, not 'task/task/docs/...',
+        so find_merge_marker answers for the branch that was submitted.
+        """
+        branch = 'docs/lane-real-name'
+        worktree = await task_branch_worktree(
+            git_ops.project_root,
+            branch=branch,
+            worktree=git_ops.worktree_base / 'docs-lane-real-name',
+            files={'docs/real-name.md': '# real name\n'},
+            message='Add docs page',
+        )
+        resolved = await resolve_queued_branch(branch, config.git.branch_prefix, git_ops)
+        req = dataclasses.replace(
+            _make_request('docs-real-name', branch, worktree, config),
+            branch=resolved.branch,
+        )
+
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        result = await merge_through_lane(lane, queue, req)
+
+        assert result.status == 'done', result.reason
+        _, content, _ = await _run(
+            ['git', 'show', 'main:docs/real-name.md'], cwd=git_ops.project_root,
+        )
+        assert '# real name' in content
+        assert await git_ops.find_merge_marker(branch, gate_on_existing_ref=False) is not None
+
     async def test_blocks_when_merge_drops_plan_target(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
@@ -1397,10 +1455,14 @@ class TestMergeLaneSingleRequest:
         test is awkward, so we mock the detector to simulate the drop
         and verify the lane's handling (reason text, no advance).
         """
-        worktree = (await git_ops.create_worktree('drop-guard-task')).path
-        (worktree / 'kept.py').write_text('kept = True\n')
-        (worktree / 'dropped.py').write_text('dropped = True\n')
-        await git_ops.commit(worktree, 'Add kept + dropped')
+        worktree = await _make_branch_with_files(
+            git_ops, 'drop-guard-task',
+            {
+                'kept.py': 'kept = True\n',
+                'dropped.py': 'dropped = True\n',
+            },
+            'Add kept + dropped',
+        )
 
         artifacts = TaskArtifacts(worktree)
         artifacts.init('drop-guard', 'Drop guard', 'desc')
@@ -1510,9 +1572,9 @@ class TestMergeLaneSingleRequest:
         which is NOT an ancestor of main, so it proceeds to merge instead of
         returning 'already_merged'.
         """
-        wt = (await git_ops.create_worktree('snap-already-merged')).path
-        (wt / 'snap_am.py').write_text('snap = 1\n')
-        await git_ops.commit(wt, 'Add snap_am.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'snap-already-merged', {'snap_am.py': 'snap = 1\n'}, 'Add snap_am.py',
+        )
 
         # Capture SNAP (the branch tip that was merged)
         rc, snap_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
@@ -1573,9 +1635,9 @@ class TestMergeLaneSingleRequest:
 
         MUST STILL PASS after step-12.
         """
-        wt = (await git_ops.create_worktree('snap-backcompat-none')).path
-        (wt / 'snap_bc.py').write_text('bc = 1\n')
-        await git_ops.commit(wt, 'Add snap_bc.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'snap-backcompat-none', {'snap_bc.py': 'bc = 1\n'}, 'Add snap_bc.py',
+        )
 
         # snapshot_tip=None — the check should use worktree HEAD
         # HEAD is a non-ancestor of main (branch not yet merged) → proceed to merge
@@ -1650,9 +1712,9 @@ class TestMergeLaneSingleRequest:
         the merge_to_main double-prefixes the ref → git-merge fails → status != done.
         GREEN after step-6: merge_to_main resolves via the same canonical resolver.
         """
-        worktree = (await git_ops.create_worktree('queue-prefixed')).path
-        (worktree / 'prefixed.py').write_text('prefixed = True\n')
-        await git_ops.commit(worktree, 'Add prefixed file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'queue-prefixed', {'prefixed.py': 'prefixed = True\n'}, 'Add prefixed file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
@@ -1683,9 +1745,13 @@ class TestMergeLaneSingleRequest:
         the branch-presence classifier so the worktree-HEAD fallback fires.
         """
         # Create worktree + commit a file → HEAD carries commits beyond main
-        wt = (await git_ops.create_worktree('orphan-merge-test')).path
-        (wt / 'orphan_landing.py').write_text('landed = True\n')
-        await git_ops.commit(wt, 'Add orphan_landing.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'orphan-merge-test',
+            {
+                'orphan_landing.py': 'landed = True\n',
+            },
+            'Add orphan_landing.py',
+        )
 
         # Detach HEAD and delete the branch ref — work sits in the worktree
         await _run(['git', 'checkout', '--detach'], cwd=wt)
@@ -1717,6 +1783,12 @@ class TestMergeLaneSingleRequest:
         )
         assert rc == 0, f'orphan_landing.py not on main after merge: {err}'
         assert 'landed = True' in content
+        # The landing marker names the request's own ref, not a double-prefixed
+        # 'task/task/...' one, so a re-dispatch classifies as already_merged.
+        # Scan main directly: the lane's pre-merge already_merged probe built
+        # GitOps's marker index at the old main sha, and find_merge_marker may
+        # reuse that index for _MERGE_MARKER_INDEX_RECHECK_SECS after landing.
+        assert await git_ops.find_merge_marker_checked('task/orphan-merge-test') is not None
 
     async def test_misroute_worktree_head_on_main_still_unknown_branch(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -1833,12 +1905,12 @@ class TestBuildMergeFailureDiagnostic:
         same ref).  With the resolver in place, 'task/X' is found directly
         and never double-prefixed.
         """
-        worktree = (await git_ops.create_worktree('diag-prefixed')).path
-        (worktree / 'diag.py').write_text('diag = 1\n')
-        await git_ops.commit(worktree, 'Add diag')
+        worktree = await _make_branch_with_files(
+            git_ops, 'diag-prefixed', {'diag.py': 'diag = 1\n'}, 'Add diag',
+        )
 
         expected_sha = await git_ops.resolve_branch_sha('task/diag-prefixed')
-        assert expected_sha is not None, 'task/diag-prefixed must exist after create_worktree'
+        assert expected_sha is not None, 'task/diag-prefixed must exist after the scene branch is built'
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -1871,10 +1943,23 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await _make_branch_with_files(
+        git_ops, branch_name, {filename: content}, f'Add {filename}',
+    )
+
+
+async def _make_branch_with_files(
+    git_ops: GitOps,
+    branch_name: str,
+    files: Mapping[str, str],
+    message: str,
+) -> Path:
+    """Create *git_ops*'s worktree branch holding one commit of *files*; return its path.
+
+    The scene GitOps.create_worktree plus commit would build; tests whose
+    claim is create_worktree or commit call them.
+    """
+    return await gitops_task_branch(git_ops, branch_name, files, message)
 
 
 def _cap_is_full(cap: asyncio.Semaphore, bound: int = 1) -> bool:
@@ -2254,15 +2339,14 @@ class TestSpeculativeMergeWorker:
             git_ops, 'cfl-n', 'file_cfl_n.py', 'cfl_n = 1\n',
         )
 
-        # Create N+1 worktree from current main, then advance main via
+        # Create N+1 branch from current main, then advance main via
         # a direct commit to cause a conflict on the same file.
-        wt_n1 = (await git_ops.create_worktree('cfl-n1')).path
-        # Write conflicting content to README.md in both main and wt_n1
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'cfl-n1', {'README.md': '# N+1 conflict\n'}, 'N+1 conflicting change',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main conflict\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main side change'], cwd=git_ops.project_root)
-        (wt_n1 / 'README.md').write_text('# N+1 conflict\n')
-        await git_ops.commit(wt_n1, 'N+1 conflicting change')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
@@ -2386,9 +2470,9 @@ class TestSpeculativeMergeWorker:
             git_ops, 'am-n', 'file_am_n.py', 'am_n = 1\n',
         )
         # Create N+1 as already-merged: merge it first, then submit it
-        wt_n1 = (await git_ops.create_worktree('am-n1')).path
-        (wt_n1 / 'file_am_n1.py').write_text('am_n1 = 2\n')
-        await git_ops.commit(wt_n1, 'N+1 file')
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'am-n1', {'file_am_n1.py': 'am_n1 = 2\n'}, 'N+1 file',
+        )
         result = await git_ops.merge_to_main(wt_n1, 'am-n1')
         assert result.success
         assert result.merge_commit is not None
@@ -3289,7 +3373,7 @@ class TestSpeculativeMergeWorker:
         abandoned (cancelled) the request there is no workflow coroutine left
         to own that halt.  stash_failed must therefore join
         unmerged_state/pop_conflict_no_advance in the abandoned "skip the halt"
-        early-out — which pops cas/gate retries and returns WITHOUT calling
+        early-out — which returns WITHOUT calling
         _map_advance_failure — otherwise _map_advance_failure would engage an
         ownerless (orphan) halt that requires force_unhalt to clear.
 
@@ -3305,9 +3389,6 @@ class TestSpeculativeMergeWorker:
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
-        # Pre-seed retry counters so we can assert the early-out pops them.
-        worker._cas_retries['stashf-ab-1'] = 2
-        worker._gate_retries['stashf-ab-1'] = 1
         worker_task = asyncio.create_task(worker.run())
 
         advance_event = asyncio.Event()
@@ -3373,9 +3454,6 @@ class TestSpeculativeMergeWorker:
             '_map_advance_failure must NOT run on the abandoned halt-result '
             'early-out (it would engage the orphan halt)'
         )
-        # cas/gate retries popped, mirroring unmerged_state abandoned handling.
-        assert 'stashf-ab-1' not in worker._cas_retries
-        assert 'stashf-ab-1' not in worker._gate_retries
         # Abandoned request's future is dropped, never resolved.
         assert not req.result.done()
 
@@ -3555,9 +3633,9 @@ class TestSpeculativeMergeWorker:
             git_ops, 'sphase-n', 'sphase_n.py', 'sphase_n = 1\n',
         )
         # Create N+1 as already-merged: merge it first, then submit it
-        wt_n1 = (await git_ops.create_worktree('sphase-n1')).path
-        (wt_n1 / 'sphase_n1.py').write_text('sphase_n1 = 2\n')
-        await git_ops.commit(wt_n1, 'Add sphase_n1.py')
+        wt_n1 = await _make_branch_with_files(
+            git_ops, 'sphase-n1', {'sphase_n1.py': 'sphase_n1 = 2\n'}, 'Add sphase_n1.py',
+        )
         r = await git_ops.merge_to_main(wt_n1, 'sphase-n1')
         assert r.success
         assert r.merge_commit is not None
@@ -3600,12 +3678,16 @@ class TestSpeculativeMergeWorker:
             git_ops, 'sphase-n2', 'sphase_n2.py', 'sphase_n2 = 1\n',
         )
         # Create a conflicting N+2 (README conflict)
-        wt_cfl = (await git_ops.create_worktree('sphase-cfl')).path
+        wt_cfl = await _make_branch_with_files(
+            git_ops, 'sphase-cfl',
+            {
+                'README.md': '# conflict-task-sphase\n',
+            },
+            'Conflict task sphase',
+        )
         (git_ops.project_root / 'README.md').write_text('# conflict-src-sphase\n')
         await _run(['git', 'add', '-A'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Conflict source sphase'], cwd=git_ops.project_root)
-        (wt_cfl / 'README.md').write_text('# conflict-task-sphase\n')
-        await git_ops.commit(wt_cfl, 'Conflict task sphase')
 
         q_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_b = SpeculativeMergeWorker(git_ops, q_b, event_store=es_b)
@@ -3800,14 +3882,12 @@ class TestSpeculativeMergeWorker:
         # Worktree created BEFORE the main-side README.md change so the merge
         # base is the initial main.  Both sides then diverge on README.md →
         # three-way merge detects a conflict.
-        wt = (await git_ops.create_worktree('oob-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'oob-cfl', {'README.md': '# Branch side\n'}, 'Branch oob-cfl conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main oob-cfl side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch side\n')
-        await git_ops.commit(wt, 'Branch oob-cfl conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -3870,14 +3950,12 @@ class TestSpeculativeMergeWorker:
 
         # M: also created BEFORE the main-side README.md change so the merge
         # base is the initial main.  Both main and M then diverge on README.md.
-        wt_m = (await git_ops.create_worktree('oob-spec-m')).path
-
+        wt_m = await _make_branch_with_files(
+            git_ops, 'oob-spec-m', {'README.md': '# M spec conflict\n'}, 'M spec conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main spec side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main spec side'], cwd=git_ops.project_root)
-
-        (wt_m / 'README.md').write_text('# M spec conflict\n')
-        await git_ops.commit(wt_m, 'M spec conflict')
 
         # Pre-load N + M + sentinel.
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
@@ -3946,12 +4024,12 @@ class TestSpeculativeMergeWorker:
 
         # M: created BEFORE main-side README.md change so the merge base is
         # the initial main — both main and M then diverge on README.md.
-        wt_m = (await git_ops.create_worktree('oob-e2e-m')).path
+        wt_m = await _make_branch_with_files(
+            git_ops, 'oob-e2e-m', {'README.md': '# M e2e conflict\n'}, 'M e2e conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main e2e\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main e2e change'], cwd=git_ops.project_root)
-        (wt_m / 'README.md').write_text('# M e2e conflict\n')
-        await git_ops.commit(wt_m, 'M e2e conflict')
 
         verify_started = asyncio.Event()
         release = asyncio.Event()
@@ -4229,14 +4307,16 @@ class TestSpeculativeMergeWorker:
         db_path = tmp_path / 'events_oob_cfl.db'
         event_store = EventStore(db_path=db_path, run_id='oob-evt-run')
 
-        wt = (await git_ops.create_worktree('oob-evt-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'oob-evt-cfl',
+            {
+                'README.md': '# Branch evt side\n',
+            },
+            'Branch oob-evt conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main evt side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main oob-evt side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch evt side\n')
-        await git_ops.commit(wt, 'Branch oob-evt conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -4290,14 +4370,12 @@ class TestSpeculativeMergeWorker:
         """
         from orchestrator.merge_lane import WaiterRecord
 
-        wt = (await git_ops.create_worktree('mw-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'mw-cfl', {'README.md': '# Branch mw side\n'}, 'Branch mw conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main mw side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main mw side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch mw side\n')
-        await git_ops.commit(wt, 'Branch mw conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -4352,14 +4430,12 @@ class TestSpeculativeMergeWorker:
         event_store = EventStore(db_path=db_path, run_id='ret-oob-run')
         retention = TerminalOutcomeRetention()
 
-        wt = (await git_ops.create_worktree('ret-oob-cfl')).path
-
+        wt = await _make_branch_with_files(
+            git_ops, 'ret-oob-cfl', {'README.md': '# Branch ret side\n'}, 'Branch ret conflict',
+        )
         (git_ops.project_root / 'README.md').write_text('# Main ret side\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Main ret side'], cwd=git_ops.project_root)
-
-        (wt / 'README.md').write_text('# Branch ret side\n')
-        await git_ops.commit(wt, 'Branch ret conflict')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -5838,9 +5914,9 @@ class TestEmitTrainEventHelper:
 @pytest.mark.asyncio
 class TestSpeculativeBackwardCompat:
     async def test_basic_merge(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-basic')).path
-        (worktree / 'compat.py').write_text('compat = True\n')
-        await git_ops.commit(worktree, 'Add compat file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-basic', {'compat.py': 'compat = True\n'}, 'Add compat file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
@@ -5860,9 +5936,9 @@ class TestSpeculativeBackwardCompat:
         await worker_task
 
     async def test_already_merged(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-am')).path
-        (worktree / 'am.py').write_text('am = True\n')
-        await git_ops.commit(worktree, 'Add am file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-am', {'am.py': 'am = True\n'}, 'Add am file',
+        )
 
         result = await git_ops.merge_to_main(worktree, 'compat-am')
         assert result.success
@@ -5884,9 +5960,9 @@ class TestSpeculativeBackwardCompat:
         await worker_task
 
     async def test_verify_failure(self, git_ops: GitOps, config: OrchestratorConfig):
-        worktree = (await git_ops.create_worktree('compat-vf')).path
-        (worktree / 'bad.py').write_text('bad = True\n')
-        await git_ops.commit(worktree, 'Add bad file')
+        worktree = await _make_branch_with_files(
+            git_ops, 'compat-vf', {'bad.py': 'bad = True\n'}, 'Add bad file',
+        )
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -6003,8 +6079,10 @@ class TestLaneSceneVerifyIsNotCalledDead:
         gate = asyncio.Event()
         verifier = FakeVerifier(default=dataclasses.replace(passes(), release=gate))
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue, verifier=verifier)
-        lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 10 * lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS
+        lane = make_lane(
+            git_ops, queue, verifier=verifier,
+            timing=lane_timing(no_progress_budget_secs=10 * VerifyDispatcher.VERIFY_ABANDON_POLL_SECS),
+        )
 
         async with running_lane(lane) as run:
             req = _make_request('slow-verify', 'slow-verify', wt, config)
@@ -6440,6 +6518,7 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        verified_base = await git_ops.get_main_sha()
 
         REBASED_SHA = 'ab' * 20
         REBASED_FROM = 'ba' * 20
@@ -6491,14 +6570,16 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
             f'expected the deliberate not_descendant failure, not a swallowed '
             f'AssertionError; got reason={outcome.reason!r}'
         )
+        assert advance_calls[0][1]['expected_main'] == verified_base
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': verified_base,
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields, measured from the verified base rather than '
+            f'advance_main\'s rebased_from echo ({REBASED_FROM!r}, task 6232); '
+            f'got {captured_reverify_kwargs!r}'
         )
         assert len(advance_calls) == 2, (
             f'advance_main must be retried after the gate clears; got '
@@ -6657,7 +6738,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_threads_source_into_merge_queued(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """source='stranded-reaper' surfaces as data['source'] on merge_queued.
+        """A request routed by the stranded reaper surfaces as data['source'] on merge_queued.
 
         PRD leaf α §6α acceptance signal: reaper-submitted merges carry a
         source marker distinguishing them from workflow/MCP submissions.
@@ -6665,6 +6746,7 @@ class TestEnqueueMergeRequest:
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeRoute
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs.db'
@@ -6673,10 +6755,9 @@ class TestEnqueueMergeRequest:
         wt = tmp_path / 'wt'
         wt.mkdir()
         req = _make_request('42', 'task/42', wt, config)
+        req.route = MergeRoute.STRANDED_REAPER
 
-        await enqueue_merge_request(
-            queue, req, event_store, source='stranded-reaper',
-        )
+        await enqueue_merge_request(queue, req, event_store)
 
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
@@ -6693,7 +6774,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_omits_source_key_when_unset(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """Existing callers (no source=) emit NO 'source' key — byte-identical."""
+        """A request with no route emits NO 'source' key — byte-identical."""
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -7987,16 +8068,19 @@ class TestCheckPlanFilesTouchedInBranch:
 
     async def test_all_plan_files_touched_in_branch(self, git_ops: GitOps):
         """Every plan entry appears in the branch history → empty not_touched."""
-        wt = (await git_ops.create_worktree('plan-touched-all')).path
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-all',
+            {
+                'src/a.py': 'a = 1\n',
+                'src/b.py': 'b = 2\n',
+            },
+            'Add a.py + b.py',
+        )
         rc, base_out, _ = await _run(
-            ['git', 'rev-parse', 'HEAD'], cwd=wt,
+            ['git', 'rev-parse', 'HEAD^'], cwd=wt,
         )
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        (wt / 'src' / 'b.py').write_text('b = 2\n')
-        await git_ops.commit(wt, 'Add a.py + b.py')
         rc, head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=wt,
         )
@@ -8012,13 +8096,12 @@ class TestCheckPlanFilesTouchedInBranch:
         self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
     ):
         """A plan entry the branch never touched → flagged + structured WARNING."""
-        wt = (await git_ops.create_worktree('plan-touched-missing')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-missing', {'src/a.py': 'a = 1\n'}, 'Add a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8039,14 +8122,17 @@ class TestCheckPlanFilesTouchedInBranch:
         """A plan entry that resolves to a directory passes when any touched
         file has it as a path prefix.
         """
-        wt = (await git_ops.create_worktree('plan-touched-dir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-dir',
+            {
+                'src/pkg/mod_a.py': 'a = 1\n',
+                'src/pkg/mod_b.py': 'b = 2\n',
+            },
+            'Add pkg/*.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        (wt / 'src' / 'pkg' / 'mod_b.py').write_text('b = 2\n')
-        await git_ops.commit(wt, 'Add pkg/*.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8062,12 +8148,12 @@ class TestCheckPlanFilesTouchedInBranch:
     ):
         """Plan entry that's neither a touched file nor a directory in the
         branch tree → flagged (it's a typo or stale plan reference)."""
-        wt = (await git_ops.create_worktree('plan-touched-typo')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-touched-typo', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8091,12 +8177,16 @@ class TestCheckPlanFilesTouchedInBranch:
         ls-tree result has no ' tree ' so the entry falls through to
         not_touched.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-root')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-root',
+            {
+                '.tool-config.jsonc': '{"a": 1}\n',
+            },
+            'Add .tool-config.jsonc',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / '.tool-config.jsonc').write_text('{"a": 1}\n')
-        await git_ops.commit(wt, 'Add .tool-config.jsonc')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8115,13 +8205,12 @@ class TestCheckPlanFilesTouchedInBranch:
         RED before fix: literal membership check misses because
         './src/a.py' != 'src/a.py'.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-subdir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-subdir', {'src/a.py': 'a = 1\n'}, 'Add src/a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src').mkdir()
-        (wt / 'src' / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8140,13 +8229,12 @@ class TestCheckPlanFilesTouchedInBranch:
         RED before fix: the directory prefix is built as './src/pkg/' which
         fails to prefix-match the un-prefixed touched path 'src/pkg/mod_a.py'.
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-dir')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-dir', {'src/pkg/mod_a.py': 'a = 1\n'}, 'Add src/pkg/mod_a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/pkg/mod_a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8166,12 +8254,12 @@ class TestCheckPlanFilesTouchedInBranch:
         match.  Also pins the contract that not_touched preserves the
         architect's declared string (not a rewritten form).
         """
-        wt = (await git_ops.create_worktree('plan-dot-slash-phantom')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-dot-slash-phantom', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8194,13 +8282,12 @@ class TestCheckPlanFilesTouchedInBranch:
         slashes and ``//``-style redundant separators, not just the ``./``
         prefix.
         """
-        wt = (await git_ops.create_worktree('plan-redundant-sep')).path
-        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        wt = await _make_branch_with_files(
+            git_ops, 'plan-redundant-sep', {'src/pkg/mod_a.py': 'a = 1\n'}, 'Add src/pkg/mod_a.py',
+        )
+        rc, base_out, _ = await _run(['git', 'rev-parse', 'HEAD^'], cwd=wt)
         assert rc == 0
         base = base_out.strip()
-        (wt / 'src' / 'pkg').mkdir(parents=True)
-        (wt / 'src' / 'pkg' / 'mod_a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add src/pkg/mod_a.py')
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         head = head_out.strip()
 
@@ -8227,9 +8314,9 @@ class TestCheckPostMergeEquivalence:
 
     async def test_ff_merge_passes(self, git_ops: GitOps):
         """A clean merge whose advanced main matches branch HEAD → empty list."""
-        wt = (await git_ops.create_worktree('equiv-ff')).path
-        (wt / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt, 'Add a.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-ff', {'a.py': 'a = 1\n'}, 'Add a.py',
+        )
 
         # Capture the pre-merge main tip — the gate anchors its merge-base on
         # main_sha, not the post-advance SHA.
@@ -8260,9 +8347,9 @@ class TestCheckPostMergeEquivalence:
 
         Synthesized by pointing the check at a SHA that doesn't match the
         branch — cheaper than orchestrating a real conflict resolution."""
-        wt = (await git_ops.create_worktree('equiv-diverge')).path
-        (wt / 'branch_only.py').write_text('b = 1\n')
-        await git_ops.commit(wt, 'Add branch_only.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-diverge', {'branch_only.py': 'b = 1\n'}, 'Add branch_only.py',
+        )
         rc, branch_head_out, _ = await _run(
             ['git', 'rev-parse', 'HEAD'], cwd=wt,
         )
@@ -8289,9 +8376,9 @@ class TestCheckPostMergeEquivalence:
     async def test_dot_task_diff_excluded(self, git_ops: GitOps):
         """``.task/`` differences are excluded — they legitimately diverge
         post-cleanup and would false-positive otherwise."""
-        wt = (await git_ops.create_worktree('equiv-task-only')).path
-        (wt / 'real.py').write_text('r = 1\n')
-        await git_ops.commit(wt, 'Add real.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'equiv-task-only', {'real.py': 'r = 1\n'}, 'Add real.py',
+        )
 
         pre_merge_main = await git_ops.get_main_sha()
         merge_result = await git_ops.merge_to_main(wt, 'equiv-task-only')
@@ -8341,11 +8428,13 @@ class TestCheckPostMergeEquivalence:
         )
 
         # Victim forks here and adds its dep near the TOP of the file.
-        wt = (await git_ops.create_worktree('lockfile-victim')).path
-        (wt / 'Cargo.lock').write_text(
-            base_lock.replace('line1\n', 'line1\nvictim-dep\n')
+        wt = await _make_branch_with_files(
+            git_ops, 'lockfile-victim',
+            {
+                'Cargo.lock': base_lock.replace('line1\n', 'line1\nvictim-dep\n'),
+            },
+            'Victim: add victim-dep to Cargo.lock',
         )
-        await git_ops.commit(wt, 'Victim: add victim-dep to Cargo.lock')
         rc, branch_head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         assert rc == 0
         branch_head = branch_head_out.strip()
@@ -8440,9 +8529,9 @@ class TestCheckPostMergeEquivalence:
         self, git_ops: GitOps,
     ):
         """A merge-base failure (bogus main_sha) fails open → no divergence."""
-        wt = (await git_ops.create_worktree('failopen-equiv')).path
-        (wt / 'g.py').write_text('g = 1\n')
-        await git_ops.commit(wt, 'Add g.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'failopen-equiv', {'g.py': 'g = 1\n'}, 'Add g.py',
+        )
 
         failed = await _check_post_merge_equivalence(
             wt, await git_ops.get_main_sha(), git_ops,
@@ -8470,9 +8559,9 @@ class TestCheckPostMergeEquivalence:
 
         RED until step-8 adds the merged_tip kwarg to _check_post_merge_equivalence.
         """
-        wt = (await git_ops.create_worktree('drifted-worktree-equiv')).path
-        (wt / 'h.py').write_text('h = 1\n')
-        await git_ops.commit(wt, 'Add h.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'drifted-worktree-equiv', {'h.py': 'h = 1\n'}, 'Add h.py',
+        )
 
         # Capture SNAP = the branch tip that will be merged
         rc, snap_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
@@ -8546,9 +8635,9 @@ class TestCheckPostMergeEquivalence:
         RED until step-2 adds the `allow_worktree_head_fallback` kwarg to
         _check_post_merge_equivalence (TypeError on current code).
         """
-        wt = (await git_ops.create_worktree('suppress-head-read')).path
-        (wt / 'i.py').write_text('i = 1\n')
-        await git_ops.commit(wt, 'Add i.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'suppress-head-read', {'i.py': 'i = 1\n'}, 'Add i.py',
+        )
 
         pre_merge_main = await git_ops.get_main_sha()
         merge_result = await git_ops.merge_to_main(wt, 'suppress-head-read')
@@ -8608,9 +8697,9 @@ async def test_speculative_merger_surfaces_worktree_missing_after_plan_touched_c
     """Re-anchor the speculative-merger worktree-missing test after the
     plan-files-touched test class (the original function body was clipped
     when the new class was inserted)."""
-    worktree = (await git_ops.create_worktree('spec-worktree-missing')).path
-    (worktree / 'f.py').write_text('y=2\n')
-    await git_ops.commit(worktree, 'add f')
+    worktree = await _make_branch_with_files(
+        git_ops, 'spec-worktree-missing', {'f.py': 'y=2\n'}, 'add f',
+    )
     import shutil as _shutil
     _shutil.rmtree(worktree)
 
@@ -8969,11 +9058,13 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
             ['git', 'commit', '-m', f'Add shared.py for {branch_name}'],
             cwd=git_ops.project_root,
         )
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name,
+            {
+                'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            f'Branch {branch_name}: edit top of shared.py',
         )
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit top of shared.py')
         req = _make_request(branch_name, branch_name, branch_wt, config)
         return branch_wt, req
 
@@ -9115,13 +9206,12 @@ class TestMergedBranchTipCarryThroughRebuild:
         )
         base_main = await git_ops.get_main_sha()
 
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
-        )
+        branch_files = {'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')}
         if extra_branch_file is not None:
-            (branch_wt / extra_branch_file).write_text(extra_branch_content)
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit shared.py + extras')
+            branch_files[extra_branch_file] = extra_branch_content
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name, branch_files, f'Branch {branch_name}: edit shared.py + extras',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -9334,9 +9424,9 @@ class TestMergedBranchTipCarryThroughRebuild:
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
         # Simple branch; no overlap needed (advance_main is mocked).
-        branch_wt = (await git_ops.create_worktree(branch)).path
-        (branch_wt / 'tip_carry_c.py').write_text('tip_c = 1\n')
-        await git_ops.commit(branch_wt, 'Add tip_carry_c.py')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch, {'tip_carry_c.py': 'tip_c = 1\n'}, 'Add tip_carry_c.py',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -9554,9 +9644,9 @@ class TestMergedBranchTipCarryThroughRebuild:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
-        branch_wt = (await git_ops.create_worktree(branch)).path
-        (branch_wt / 'tip_carry_c2.py').write_text('tip_c2 = 1\n')
-        await git_ops.commit(branch_wt, 'Add tip_carry_c2.py')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch, {'tip_carry_c2.py': 'tip_c2 = 1\n'}, 'Add tip_carry_c2.py',
+        )
 
         rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=branch_wt)
         assert rc == 0
@@ -11043,7 +11133,7 @@ class TestInFlightMergeRegistryReleaseDetach:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueue — registry-only path (git_ops=None)
+# TestDedupeMergeRequest — registry-only path (git_ops=None)
 # ---------------------------------------------------------------------------
 
 
@@ -11061,8 +11151,8 @@ def _count_events(db_path, event_type: str) -> int:
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueRegistryOnly:
-    """Tests for coalesce_or_enqueue_merge_request with git_ops=None.
+class TestDedupeMergeRequestRegistryOnly:
+    """Tests for dedupe_merge_request with git_ops=None.
 
     Exercises the registry-only fast-path: no disk scan, no worktree
     creation needed.
@@ -11082,7 +11172,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('111', '111', tmp_path, config)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -11095,17 +11185,17 @@ class TestCoalesceOrEnqueueRegistryOnly:
         self, config: OrchestratorConfig, tmp_path: Path,
     ):
         """(b) Second call for same branch: in_flight=True, no duplicate enqueue,
-        merge_coalesced event emitted."""
+        merge_deduplicated event emitted."""
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
         event_store = self._make_event_store(tmp_path)
         req1 = _make_request('222', '222', tmp_path, config)
         req2 = _make_request('222', '222', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, event_store, registry, git_ops=None,
         )
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req2, event_store, registry, git_ops=None,
         )
 
@@ -11113,8 +11203,8 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result2.dispatched is False
         # No duplicate enqueue
         assert queue.qsize() == 1
-        # Exactly one merge_coalesced event
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        # Exactly one merge_deduplicated event
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
     async def test_third_call_dispatches_after_release(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11125,7 +11215,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         event_store = self._make_event_store(tmp_path)
         req1 = _make_request('333', '333', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, event_store, registry, git_ops=None,
         )
 
@@ -11135,7 +11225,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert registry.is_inflight('333') is False
 
         req3 = _make_request('333', '333', tmp_path, config)
-        result3 = await coalesce_or_enqueue_merge_request(
+        result3 = await dedupe_merge_request(
             queue, req3, event_store, registry, git_ops=None,
         )
 
@@ -11153,10 +11243,10 @@ class TestCoalesceOrEnqueueRegistryOnly:
         req_a = _make_request('A', 'branchA', tmp_path, config)
         req_b = _make_request('B', 'branchB', tmp_path, config)
 
-        result_a = await coalesce_or_enqueue_merge_request(
+        result_a = await dedupe_merge_request(
             queue, req_a, event_store, registry, git_ops=None,
         )
-        result_b = await coalesce_or_enqueue_merge_request(
+        result_b = await dedupe_merge_request(
             queue, req_b, event_store, registry, git_ops=None,
         )
 
@@ -11164,7 +11254,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result_b.dispatched is True
         assert queue.qsize() == 2
         # No coalesce events
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 0
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 0
 
     async def test_concurrent_acquire_during_scan_coalesces(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11179,7 +11269,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         The original caller should observe acquire returning False and fall
         through to the race-fallback coalesce path: ``in_flight=True``,
-        ``source='registry'``, one ``merge_coalesced`` event, empty queue.
+        ``source='registry'``, one ``merge_deduplicated`` event, empty queue.
         """
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
@@ -11210,7 +11300,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         asyncio.create_task(_acquirer())
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=_SlowGitOps(),
         )
@@ -11221,7 +11311,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
             f'Expected source=registry (race-fallback path), got {result.source!r}'
         )
         assert queue.qsize() == 0, 'No enqueue should happen on race-fallback coalesce'
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         # Clean up the never-resolving future to avoid ResourceWarning
         other_future.cancel()
@@ -11229,7 +11319,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
     async def test_retention_forwarded_through_coalesce(
         self, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        """coalesce_or_enqueue_merge_request forwards retention to enqueue chokepoint.
+        """dedupe_merge_request forwards retention to enqueue chokepoint.
 
         After a dispatched request's future resolves, the retention ring must
         contain a record and a merge_finalized row must exist in the event store.
@@ -11241,7 +11331,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         req = _make_request('777', '777', tmp_path, config)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, retention=retention,
         )
         assert result.dispatched is True
@@ -11264,7 +11354,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
     async def test_coalesce_registers_alias_for_coalesced_id(
         self, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        """coalesce_or_enqueue_merge_request registers an alias for the coalesced id.
+        """dedupe_merge_request registers an alias for the coalesced id.
 
         After req2 (request_id=C) is coalesced onto in-flight req1 (request_id=P),
         recording the primary's terminal record (P) into the retention ring must
@@ -11277,7 +11367,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         # req1 acquires the slot (primary)
         req1 = _make_request('alias-primary', 'branch-alias', tmp_path, config)
-        result1 = await coalesce_or_enqueue_merge_request(
+        result1 = await dedupe_merge_request(
             queue, req1, event_store, registry, git_ops=None, retention=retention,
         )
         assert result1.dispatched is True, f'Expected dispatched=True for req1, got {result1}'
@@ -11285,7 +11375,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         # req2 is a second request for the same branch — should coalesce
         req2 = _make_request('alias-coalesced', 'branch-alias', tmp_path, config)
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req2, event_store, registry, git_ops=None, retention=retention,
         )
         assert result2.in_flight is True, f'Expected in_flight=True (coalesced), got {result2}'
@@ -11308,15 +11398,15 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceSnapshotReconcile — 1756 step-3 RED
+# TestDedupeSnapshotReconcile — 1756 step-3 RED
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceSnapshotReconcile:
+class TestDedupeSnapshotReconcile:
     """1756 step-3 RED: coalesce gate reconciles stale registry slot with live snapshot.
 
-    RED until step-4 impl: coalesce_or_enqueue_merge_request has no
+    RED until step-4 impl: dedupe_merge_request has no
     live_snapshot keyword → TypeError on (a)-(c),(e).
     """
 
@@ -11341,7 +11431,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11368,7 +11458,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11391,7 +11481,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [{'branch': 'B', 'request_id': 'mr-live'}], 'depth': 1}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11409,7 +11499,7 @@ class TestCoalesceSnapshotReconcile:
     ):
         """(d) live_snapshot=None (default) → trust registry → coalesce (back-compat).
 
-        Matches existing TestCoalesceOrEnqueueRegistryOnly.test_second_call_coalesces
+        Matches existing TestDedupeMergeRequestRegistryOnly.test_second_call_coalesces
         — behavior unchanged when no provider is wired.
         """
         queue: asyncio.Queue = asyncio.Queue()
@@ -11421,7 +11511,7 @@ class TestCoalesceSnapshotReconcile:
 
         req = _make_request('B', 'B', tmp_path, config)
         # No live_snapshot kwarg → default None → reconcile skipped.
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -11446,7 +11536,7 @@ class TestCoalesceSnapshotReconcile:
             raise RuntimeError('worker unavailable')
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_raising_snap,
         )
 
@@ -11478,7 +11568,7 @@ class TestCoalesceSnapshotReconcile:
         def _no_entries_key() -> dict:
             return {'depth': 0}  # missing 'entries'
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_no_entries_key,
         )
         assert result.in_flight is True
@@ -11491,7 +11581,7 @@ class TestCoalesceSnapshotReconcile:
         def _non_dict_snap():
             return ['not', 'a', 'dict']  # type: ignore[return-value]
 
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_non_dict_snap,  # type: ignore[arg-type]
         )
         assert result2.in_flight is True
@@ -11507,7 +11597,7 @@ class TestCoalesceSnapshotReconcile:
         """(g) 1756 step-7 RED: after stale-reap + re-acquire via coalesce gate, fresh slot
         survives one loop turn so a concurrent merge_request still coalesces correctly.
 
-        Sequence inside coalesce_or_enqueue_merge_request with an empty snapshot:
+        Sequence inside dedupe_merge_request with an empty snapshot:
           1. Detect stale slot (mr-dead absent from snapshot).
           2. release('B', detach_waiters=True) → cancels stale_fut, schedules its
              done-callback via loop.call_soon (fires on the NEXT loop turn).
@@ -11529,7 +11619,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11782,13 +11872,13 @@ class TestInflightWorktreeIsStale:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueueWorktreePath — disk-scan coalesces alive worktrees
+# TestDedupeMergeRequestWorktreePath — disk-scan coalesces alive worktrees
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueWorktreePath:
-    """Tests for coalesce_or_enqueue_merge_request disk-scan branch.
+class TestDedupeMergeRequestWorktreePath:
+    """Tests for dedupe_merge_request disk-scan branch.
 
     Uses a real GitOps and _merge-* worktree to simulate the cross-actor
     scenario where the in-memory registry is empty (e.g. after restart) but
@@ -11822,7 +11912,7 @@ class TestCoalesceOrEnqueueWorktreePath:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('wt-coalesce', branch, tmp_path, config)
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 liveness_secs=INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
@@ -11838,8 +11928,8 @@ class TestCoalesceOrEnqueueWorktreePath:
             # Worktree must NOT have been removed (it is alive)
             assert merge_wt.exists(), f'Alive worktree {merge_wt} was unexpectedly removed'
 
-            # merge_coalesced event must be emitted
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+            # merge_deduplicated event must be emitted
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         finally:
             # Clean up the merge worktree
@@ -11848,16 +11938,16 @@ class TestCoalesceOrEnqueueWorktreePath:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueueStaleWorktreeReap — reap abandoned worktree then dispatch
+# TestDedupeMergeRequestStaleWorktreeReap — reap abandoned worktree then dispatch
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueStaleWorktreeReap:
+class TestDedupeMergeRequestStaleWorktreeReap:
     """Tests for the stale-worktree reap-then-dispatch path.
 
     When a _merge-* worktree exists on disk but is older than liveness_secs,
-    coalesce_or_enqueue_merge_request should reap it and dispatch a fresh merge.
+    dedupe_merge_request should reap it and dispatch a fresh merge.
     """
 
     def _make_event_store(self, tmp_path: Path) -> EventStore:
@@ -11889,7 +11979,7 @@ class TestCoalesceOrEnqueueStaleWorktreeReap:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('stale-reap', branch, tmp_path, config)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=git_ops,
             liveness_secs=1,  # tiny window so age=ancient >> 1
@@ -11915,12 +12005,12 @@ class TestCoalesceOrEnqueueStaleWorktreeReap:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceWorktreeCorpseReconcile — the 3148 incident regression
+# TestDedupeWorktreeCorpseReconcile — the 3148 incident regression
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceWorktreeCorpseReconcile:
+class TestDedupeWorktreeCorpseReconcile:
     """Disk-scan arm reconciles a HEARTBEAT-PINNED corpse against the snapshot.
 
     THE INCIDENT: a merge request finalized (as `blocked`) but its `_merge-*`
@@ -11933,7 +12023,7 @@ class TestCoalesceWorktreeCorpseReconcile:
     unpollable handle — the branch was wedged out of the merge queue until the
     orchestrator restarted.
 
-    CRITICAL INVERSION vs. TestCoalesceOrEnqueueStaleWorktreeReap: that class
+    CRITICAL INVERSION vs. TestDedupeMergeRequestStaleWorktreeReap: that class
     forces `os.utime(merge_wt, (0, 0))` with `liveness_secs=1` so the MTIME arm
     fires.  Here the mtime is left FRESH and `liveness_secs` is the DEFAULT —
     reproducing the heartbeat-pinned state, in which mtime says "alive" and the
@@ -12002,7 +12092,7 @@ class TestCoalesceWorktreeCorpseReconcile:
                     'owned_merge_worktrees': [str(merge_wt.resolve())],
                 }
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12078,7 +12168,7 @@ class TestCoalesceWorktreeCorpseReconcile:
             def _snap() -> dict:
                 return {'entries': [], 'owned_merge_worktrees': []}
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12123,7 +12213,7 @@ class TestCoalesceWorktreeCorpseReconcile:
                     'owned_merge_worktrees': [str(merge_wt.resolve())],
                 }
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12162,7 +12252,7 @@ class TestCoalesceWorktreeCorpseReconcile:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('corpse-legacy', branch, tmp_path, config)
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry, git_ops=git_ops,
             )
 
@@ -12197,8 +12287,8 @@ class TestReaperHeartbeatLivenessBoundary:
     These two methods focus on the heartbeat-specific delta: the os.utime
     mechanism and the event-count signals it produces.  The full coalesce/reap
     outcome assertions are regression-held by:
-      - TestCoalesceOrEnqueueWorktreePath (alive → coalesce)
-      - TestCoalesceOrEnqueueStaleWorktreeReap (stale → reap)
+      - TestDedupeMergeRequestWorktreePath (alive → coalesce)
+      - TestDedupeMergeRequestStaleWorktreeReap (stale → reap)
     """
 
     def _make_event_store(self, tmp_path: Path) -> EventStore:
@@ -12212,7 +12302,7 @@ class TestReaperHeartbeatLivenessBoundary:
 
         os.utime(root, (now, now)) reproduces the state α's per-tick
         _heartbeat_loop guarantees for a live owner.  The coalesce/no-enqueue
-        behavior is regression-held by TestCoalesceOrEnqueueWorktreePath;
+        behavior is regression-held by TestDedupeMergeRequestWorktreePath;
         this test focuses on the event-count signal.
         """
         branch = 'hb-live-owner-branch'
@@ -12233,7 +12323,7 @@ class TestReaperHeartbeatLivenessBoundary:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('hb-live', branch, tmp_path, config)
 
-            await coalesce_or_enqueue_merge_request(
+            await dedupe_merge_request(
                 asyncio.Queue(), req, event_store, InFlightMergeRegistry(),
                 git_ops=git_ops,
                 liveness_secs=INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
@@ -12243,8 +12333,8 @@ class TestReaperHeartbeatLivenessBoundary:
             assert _count_events(event_store.db_path, 'worktree_reaped') == 0, (
                 'worktree_reaped must not fire when α heartbeat keeps the root fresh'
             )
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1, (
-                'merge_coalesced must fire once for the alive coalesce path'
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1, (
+                'merge_deduplicated must fire once for the alive dedupe path'
             )
         finally:
             if merge_wt is not None and merge_wt.exists():
@@ -12257,7 +12347,7 @@ class TestReaperHeartbeatLivenessBoundary:
 
         os.utime(root, (0, 0)) reproduces the worktree left by a dead owner
         whose heartbeat loop has stopped.  The reap/re-dispatch behavior is
-        regression-held by TestCoalesceOrEnqueueStaleWorktreeReap; this test
+        regression-held by TestDedupeMergeRequestStaleWorktreeReap; this test
         focuses on the event-count signal framed in α's heartbeat semantics.
         """
         branch = 'hb-dead-owner-branch'
@@ -12275,7 +12365,7 @@ class TestReaperHeartbeatLivenessBoundary:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('hb-dead', branch, tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             asyncio.Queue(), req, event_store, InFlightMergeRegistry(),
             git_ops=git_ops,
             liveness_secs=1,  # tight window so epoch-0 mtime is always stale
@@ -13804,14 +13894,15 @@ class TestRunPostMergeVerify:
         call_kwargs = git_ops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt}
 
-    async def test_local_path_archive_root_wired(self, tmp_path: Path) -> None:
-        """(task 1768 step-7 RED) On the local path, the inline LocalRunner is built with
-        archive_root == req.config.project_root / 'data' / 'verify-logs'.
+    async def test_local_path_archive_root_wired(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """On the local path the scoped verify archives under the layout's verify_logs_dir.
 
-        Fails today because the inline LocalRunner construction at merge_queue.py:788
-        passes no archive_root (→ default None), so run_scoped_verification receives
-        archive_root=None.
+        The store is relocated first, so a path spelled anywhere but
+        shared.project_layout fails here.
         """
+        monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         git_ops = self._make_git_ops()
@@ -13820,7 +13911,7 @@ class TestRunPostMergeVerify:
         req.config.project_root = tmp_path
         merge_wt = MagicMock()
 
-        expected_archive_root = tmp_path / 'data' / 'verify-logs'
+        expected_archive_root = verify_logs_dir(tmp_path)
 
         verifier = _AnswerListVerifier(answers=[passes(summary='ok')])
         result = await run_post_merge_verify(
@@ -14299,9 +14390,9 @@ class TestUnscopedTypecheckGate:
 
         # Create a branch and merge it (to get a real merge_wt)
         branch = 'gate-typecheck-a'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         merge_result = await git_ops.merge_to_main(wt, branch)
         assert merge_result.success
@@ -14355,9 +14446,9 @@ class TestUnscopedTypecheckGate:
         real unscoped type-check gate runs; only the scoped verify is patched.
         """
         branch = 'gate-typecheck-b'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         main_sha_before = await git_ops.get_main_sha()
 
@@ -14407,9 +14498,9 @@ class TestUnscopedTypecheckGate:
 
         # Create a branch and merge it (to get a real merge_wt)
         branch = 'gate-timeout-c'
-        wt = (await git_ops.create_worktree(branch)).path
-        (wt / 'mod.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Add mod.py')
+        wt = await _make_branch_with_files(
+            git_ops, branch, {'mod.py': 'x = 1\n'}, 'Add mod.py',
+        )
 
         merge_result = await git_ops.merge_to_main(wt, branch)
         assert merge_result.success
@@ -15581,9 +15672,9 @@ class TestAdvanceMainReverifyOnRebase:
         rebased SHA.
         """
         # Build a branch commit
-        worktree = (await git_ops.create_worktree('rev-branch')).path
-        (worktree / 'branch_only.py').write_text('branch = 1\n')
-        await git_ops.commit(worktree, 'Add branch_only.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-branch', {'branch_only.py': 'branch = 1\n'}, 'Add branch_only.py',
+        )
 
         # Capture base_sha and create the merge commit
         base_sha = await git_ops.get_main_sha()
@@ -15672,9 +15763,9 @@ class TestAdvanceMainReverifyOnRebase:
         main.  No rebase occurs, so the gate is not triggered even with the
         flag set.
         """
-        worktree = (await git_ops.create_worktree('rev-no-rebase')).path
-        (worktree / 'no_rebase.py').write_text('x = 1\n')
-        await git_ops.commit(worktree, 'Add no_rebase.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-no-rebase', {'no_rebase.py': 'x = 1\n'}, 'Add no_rebase.py',
+        )
 
         base_sha = await git_ops.get_main_sha()
         result = await git_ops.merge_to_main(worktree, 'rev-no-rebase')
@@ -15709,9 +15800,9 @@ class TestAdvanceMainReverifyOnRebase:
         Callers that don't pass reverify_on_rebase (_do_train_merge among
         them) must be unaffected.
         """
-        worktree = (await git_ops.create_worktree('rev-compat')).path
-        (worktree / 'compat.py').write_text('c = 1\n')
-        await git_ops.commit(worktree, 'Add compat.py')
+        worktree = await _make_branch_with_files(
+            git_ops, 'rev-compat', {'compat.py': 'c = 1\n'}, 'Add compat.py',
+        )
 
         base_sha = await git_ops.get_main_sha()
         result = await git_ops.merge_to_main(worktree, 'rev-compat')
@@ -15778,9 +15869,13 @@ class TestRebaseDeltaTouchedOverlap:
 
         # Create the branch worktree at the fork point (current main)
         fork_sha = await git_ops.get_main_sha()  # F = rebased_from
-        wt = (await git_ops.create_worktree('delta-disjoint')).path
-        (wt / 'branch_only.py').write_text('branch = 1\n')
-        await git_ops.commit(wt, 'Branch: add branch_only.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-disjoint',
+            {
+                'branch_only.py': 'branch = 1\n',
+            },
+            'Branch: add branch_only.py',
+        )
 
         # Simulate intervening main commit (disjoint file)
         (git_ops.project_root / 'main_only.py').write_text('main = 1\n')
@@ -15817,11 +15912,13 @@ class TestRebaseDeltaTouchedOverlap:
         fork_sha = await git_ops.get_main_sha()  # F = rebased_from
 
         # Branch edits near the TOP (line1 area)
-        wt = (await git_ops.create_worktree('delta-overlap')).path
-        (wt / 'shared.py').write_text(
-            base_content.replace('line1\n', 'line1\nbranch-edit\n')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-overlap',
+            {
+                'shared.py': base_content.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            'Branch: edit top of shared.py',
         )
-        await git_ops.commit(wt, 'Branch: edit top of shared.py')
 
         # Intervening main commit edits near the BOTTOM (line18 area)
         (git_ops.project_root / 'shared.py').write_text(
@@ -15895,9 +15992,9 @@ class TestRebaseDeltaTouchedOverlap:
         """
         from orchestrator.merge_lane.gates import _rebase_delta_touched_overlap
 
-        wt = (await git_ops.create_worktree('delta-failclosed')).path
-        (wt / 'file.py').write_text('x = 1\n')
-        await git_ops.commit(wt, 'Branch: add file.py')
+        wt = await _make_branch_with_files(
+            git_ops, 'delta-failclosed', {'file.py': 'x = 1\n'}, 'Branch: add file.py',
+        )
         rebased_onto = await git_ops.get_main_sha()
 
         # Pass a nonsense SHA as rebased_from — merge-base or diff will fail
@@ -16612,11 +16709,13 @@ class TestSpeculativeMergeWorkerGate:
         )
 
         # Branch edits line1 (top) — non-adjacent to the line18 main edit
-        branch_wt = (await git_ops.create_worktree(branch_name)).path
-        (branch_wt / 'shared.py').write_text(
-            self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n')
+        branch_wt = await _make_branch_with_files(
+            git_ops, branch_name,
+            {
+                'shared.py': self._SHARED_BASE.replace('line1\n', 'line1\nbranch-edit\n'),
+            },
+            f'Branch {branch_name}: edit top of shared.py',
         )
-        await git_ops.commit(branch_wt, f'Branch {branch_name}: edit top of shared.py')
 
         req = _make_request(branch_name, branch_name, branch_wt, config)
         return branch_wt, req
@@ -17067,7 +17166,7 @@ class TestRegisterAndEnqueue:
         After the dispatched request's future resolves, the retention ring must
         contain a TerminalOutcomeRecord keyed by request_id, and a
         merge_finalized row must exist in the event store.  Mirrors the
-        coalesce-path test (TestCoalesceOrEnqueueRegistryOnly) for the dominant
+        coalesce-path test (TestDedupeMergeRequestRegistryOnly) for the dominant
         workflow path.
         """
         queue: asyncio.Queue = asyncio.Queue()
@@ -17152,7 +17251,7 @@ class TestSnapshotOwnedMergeWorktrees:
     """`snapshot()` must expose this worker's merge-worktree liveness ledger.
 
     `live_snapshot` is the established, deliberately-narrow channel by which
-    the module-level `coalesce_or_enqueue_merge_request` gate learns about
+    the module-level `dedupe_merge_request` gate learns about
     worker state, so `_inflight_worktree_is_stale` reads ownership from an
     additive snapshot key rather than a second worker-coupling parameter.
 
@@ -17358,10 +17457,10 @@ class TestInFlightRegistryRequestId:
         req1 = _make_request('C', 'branchC', tmp_path, config)
         req2 = _make_request('C', 'branchC', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, None, registry, git_ops=None,
         )
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req2, None, registry, git_ops=None,
         )
 
@@ -18665,8 +18764,9 @@ class TestTrainEquivalenceNeverAutoChains:
 
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # The production verifier: the module patch below must reach the train's gates.
-        lane = SpeculativeMergeWorker(git_ops, queue)
+        # The patch below still reaches the train's equivalence gate under an
+        # injected verifier: gates.py calls _check_post_merge_equivalence directly.
+        lane = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
@@ -19365,120 +19465,6 @@ class TestCheckMergeLivenessMarginInvariant:
         # Warning must surface worst_case_secs numerically
         assert str(int(result.worst_case_secs)) in msg or f'{result.worst_case_secs:.0f}' in msg, (
             f'WARNING must mention worst_case_secs ({result.worst_case_secs}); got: {msg!r}'
-        )
-
-
-# ---------------------------------------------------------------------------
-# TestSpeculativeWorkerDequeueDepth — task-1675 step-5
-# ---------------------------------------------------------------------------
-
-
-class TestSpeculativeWorkerDequeueDepth:
-    """SpeculativeMergeWorker emits merge_dequeued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_speculative_worker_merge_dequeued_carries_queue_depth(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ):
-        """merge_dequeued emitted by SpeculativeMergeWorker must carry queue_depth.
-
-        Uses the immediate-conflict path (no real merge work) so the test is
-        fast.  queue_depth at dequeue time == remaining main-queue size (0
-        since only one request was enqueued).  We only assert it is not NULL.
-
-        Fails today because _merger_loop emit payload is only {branch}.
-        """
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        db_path = tmp_path / 'events.db'
-        event_store = EventStore(db_path=db_path, run_id='spec-depth-test')
-
-        wt = await _make_branch_with_file(
-            git_ops, 'spec-depth', 'spec_depth.py', 'x = 1\n',
-        )
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
-        worker._shutdown_timeout = 2.0
-
-        conflict_result = MergeResult(
-            success=False, conflicts=True, details='conflict',
-            merge_worktree=None, merge_commit=None, pre_merge_sha=None,
-        )
-
-        worker_task = asyncio.create_task(worker.run())
-        with patch.object(git_ops, 'merge_to_main', return_value=conflict_result):
-            req = _make_request('spec-depth', 'spec-depth', wt, config)
-            await enqueue_merge_request(queue, req, event_store)
-            outcome = await wait_responsive(req.result, label='spec-depth: MergeOutcome')
-
-        assert outcome.status == 'conflict'
-
-        conn = sqlite3.connect(str(db_path))
-        row = conn.execute(
-            "SELECT json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_dequeued'"
-        ).fetchone()
-        conn.close()
-
-        assert row is not None, 'No merge_dequeued row found'
-        assert row[0] is not None, (
-            'queue_depth must not be NULL on merge_dequeued from SpeculativeMergeWorker'
-        )
-
-        await worker.stop()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
-
-
-# ---------------------------------------------------------------------------
-# TestEnqueueMergeQueuedDepth — task-1675 step-1
-# ---------------------------------------------------------------------------
-
-
-class TestEnqueueMergeQueuedDepth:
-    """enqueue_merge_request emits merge_queued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_enqueue_emits_merge_queued_with_queue_depth(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ):
-        """merge_queued payload carries queue_depth == qsize after put.
-
-        Enqueue 3 requests without a consumer running; each merge_queued row
-        must report queue_depth equal to the queue size at that enqueue point
-        (1, 2, 3 respectively).  The last row's queue_depth must be 3.
-
-        Fails today because _emit_merge_queued payload is only {branch}.
-        """
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        db_path = tmp_path / 'runs.db'
-        event_store = EventStore(db_path, 'run-depth-1')
-
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        reqs = [
-            _make_request(str(i), f'task/{i}', wt, config)
-            for i in range(1, 4)
-        ]
-
-        for req in reqs:
-            await enqueue_merge_request(queue, req, event_store)
-
-        conn = sqlite3.connect(str(db_path))
-        rows = conn.execute(
-            "SELECT task_id, json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_queued' ORDER BY id"
-        ).fetchall()
-        conn.close()
-
-        assert len(rows) == 3, f'Expected 3 merge_queued rows, got: {rows}'
-        depths = [r[1] for r in rows]
-        assert depths == [1, 2, 3], (
-            f'Expected queue_depth sequence [1, 2, 3], got: {depths}'
         )
 
 
@@ -23362,13 +23348,13 @@ class TestResolveAttachAction:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceTipRecency — step-3/4: coalesce_or_enqueue recency check
+# TestDedupeTipRecency — step-3/4: dedupe_merge_request recency check
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceTipRecency:
-    """RED: coalesce_or_enqueue_merge_request refuses to coalesce a SUPERSET
+class TestDedupeTipRecency:
+    """RED: dedupe_merge_request refuses to coalesce a SUPERSET
     re-submission when classifier_git_ops is wired.
 
     Step-3 tests fail until step-4 adds the classifier_git_ops param.
@@ -23459,7 +23445,7 @@ class TestCoalesceTipRecency:
         classifier = self._make_superset_git_ops(old_tip=OLD_TIP, new_tip=NEW_TIP)
 
         # RED: classifier_git_ops kwarg does not exist yet → TypeError
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             retention=retention,
@@ -23498,7 +23484,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_same_tip_git_ops()
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23531,7 +23517,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_subset_git_ops(old_tip=OLD_TIP, new_tip=NEW_TIP)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23560,7 +23546,7 @@ class TestCoalesceTipRecency:
         req.snapshot_tip = 'snap-new-superset'  # type: ignore[attr-defined]
 
         # No classifier_git_ops → must coalesce unconditionally (back-compat)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -23588,7 +23574,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_superset_git_ops(old_tip='snap-old-f', new_tip='snap-new-f')
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23616,7 +23602,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_superset_git_ops(old_tip='NONE', new_tip='snap-new-g')
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,

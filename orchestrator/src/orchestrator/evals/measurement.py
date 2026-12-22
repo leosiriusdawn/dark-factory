@@ -28,6 +28,8 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 
+from orchestrator.zero_work_failure import is_zero_work_failure
+
 if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.usage_gate import UsageGate
@@ -80,12 +82,14 @@ class UnmeasuredCause(StrEnum):
     API_ERROR = 'api_error'
     SERVER_ERROR = 'server_error'
     WEDGE = 'wedge'
+    LAUNCH_FAILED = 'launch_failed'
     TIMEOUT = 'timeout'
     CAP_EXHAUSTED = 'cap_exhausted'
     HARNESS_ERROR = 'harness_error'
     RAISED = 'raised'
     UNPARSEABLE = 'unparseable'
     LEGACY_UNCLASSIFIED = 'legacy_unclassified'
+    MCP_UNREGISTERED = 'mcp_unregistered'
 
 
 class UnmeasuredRecord(TypedDict):
@@ -197,14 +201,40 @@ def coerce_cost_usd(value: object) -> float:
     return v
 
 
+@dataclass
+class SpendTally:
+    """A running sum of the spend of every attempt a retry loop dispatches through ``counting``.
+
+    A resumed attempt reports only its own delta, so the sum is the true total.
+    """
+
+    usd: float = 0.0
+
+    def counting(self, invoke: Callable[..., Awaitable[AgentResult]]) -> Callable[..., Awaitable[AgentResult]]:
+        """*invoke*, wrapped to add each attempt's ``coerce_cost_usd(cost_usd)`` to ``usd``."""
+        async def _attempt(**dispatch: Any) -> AgentResult:
+            result = await invoke(**dispatch)
+            self.usd += coerce_cost_usd(result.cost_usd)
+            return result
+
+        return _attempt
+
+
 def classify_unmeasured(
     result: AgentResult, *, stage: MeasurementStage, backend: str,
 ) -> Unmeasured | None:
-    """The transport refusal behind *result*, or ``None`` if the model answered.
+    """Why *result* carries no answer from the model, or ``None`` if the model answered.
 
     Built on ``classify_invocation(strict_confirm=True)``. Precedence: CapHit,
     AuthFailed, ModelNotFound; an OK result is never a refusal; then a
-    body-less HTTP 429, ServerError, ZeroOutputWedge. Every other outcome is
+    required per-invocation MCP server that never registered
+    (``result.unregistered_mcp_servers``, as ``mcp_unregistered``: it explains
+    every later symptom, mirroring
+    ``shared/agent_failure.py::classify_agent_failure`` rule 2); then a pool
+    backend's body-less HTTP 429 (a non-pool 429 is a CapHit), ServerError,
+    ZeroOutputWedge, then a child that exited before any model turn
+    (``orchestrator/zero_work_failure.py::is_zero_work_failure``) as
+    ``launch_failed``, its reason the last stderr line. Every other outcome is
     ``None``.
     """
     refusal = _transport_refusal(result, backend)
@@ -243,13 +273,33 @@ def _transport_refusal(
         return UnmeasuredCause.MODEL_NOT_FOUND, clip_reason(outcome.reason)
     if isinstance(outcome, OK):
         return None
+    if result.unregistered_mcp_servers:
+        return UnmeasuredCause.MCP_UNREGISTERED, clip_reason(
+            f'MCP server(s) {sorted(result.unregistered_mcp_servers)} never registered',
+        )
     if result.api_error_status == 429:
         return UnmeasuredCause.API_ERROR, 'HTTP 429'
     if isinstance(outcome, ServerError):
         return UnmeasuredCause.SERVER_ERROR, f'HTTP {outcome.status}'
     if isinstance(outcome, ZeroOutputWedge):
         return UnmeasuredCause.WEDGE, 'zero-output timeout (no transcript turns)'
+    if is_zero_work_failure(result):
+        return UnmeasuredCause.LAUNCH_FAILED, _launch_failure_reason(result.stderr)
     return None
+
+
+def _launch_failure_reason(stderr: str) -> str:
+    """The stderr line that names why the child died, or an honest absence.
+
+    The first line mentioning ``error`` wins, because a crashing JS runtime
+    prints the error, then stack frames, then its own version banner; failing
+    that, the last non-empty line.
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return '<no stderr captured>'
+    cause = next((line for line in lines if 'error' in line.lower()), lines[-1])
+    return clip_reason(cause)
 
 
 def json_answer(result: AgentResult) -> dict[str, Any]:
@@ -279,9 +329,16 @@ async def measured_call(
     ``Scored`` iff *parse* returned; otherwise ``Unmeasured`` naming why — a
     transport refusal, cap patience exhausted, or an answer *parse* rejected
     with ``ValueError``/``TypeError``/``KeyError``. Never fabricates a value.
-    ``cost_usd`` is the spend summed over every attempt. With *usage_gate* the
-    call runs through ``invoke_with_cap_retry``, which injects each account's
-    credentials into *invoke_kwargs*. Any other exception propagates. Every
+    ``cost_usd`` is the spend summed over every attempt. With or without a
+    *usage_gate* the call runs through ``invoke_with_cap_retry``, which waits
+    out a cap (``shared/src/shared/cli_invoke.py``'s module docstring); a gate
+    adds account failover, injecting each account's credentials into
+    *invoke_kwargs*. A capped attempt is retried fresh, never resumed: every
+    measured call is a stateless one-shot with no config dir, so a resume
+    could send the cap-hit continuation to a session whose real prompt never
+    ran. ``CAP_EXHAUSTED`` means the loop's patience bound was spent; a
+    caller narrows it through *invoke_kwargs* (``max_cap_retries``,
+    ``cap_wait_sanity_secs``). Any other exception propagates. Every
     call declares the fleet identity ``_eval_spawn_env`` builds for *stage*
     as ``spawn_env``, because the ``/tmp`` cwd the judges run in names no
     project; a caller passing its own ``spawn_env`` gets a ``TypeError``.
@@ -293,33 +350,23 @@ async def measured_call(
         )
     name = label or str(stage)
     spawn_env = _eval_spawn_env(stage)
-    spent = 0.0
-
-    async def _attempt(**dispatch: Any) -> AgentResult:
-        nonlocal spent
-        attempt = await invoke(**dispatch)
-        spent += coerce_cost_usd(attempt.cost_usd)
-        return attempt
+    spend = SpendTally()
 
     try:
-        if usage_gate is None:
-            result = await _attempt(
-                backend=backend, spawn_env=spawn_env, **invoke_kwargs,
-            )
-        else:
-            result = await invoke_with_cap_retry(
-                usage_gate, name, invoke_fn=_attempt, backend=backend,
-                spawn_env=spawn_env,
-                work_class=WorkClass(
-                    kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
-                    role=_eval_role(stage),
-                ),
-                **invoke_kwargs,
-            )
+        result = await invoke_with_cap_retry(
+            usage_gate, name, invoke_fn=spend.counting(invoke), backend=backend,
+            spawn_env=spawn_env,
+            work_class=WorkClass(
+                kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
+                role=_eval_role(stage),
+            ),
+            resume_on_cap_hit=False,
+            **invoke_kwargs,
+        )
     except AllAccountsCappedException as e:
         logger.warning(f'{name}: unmeasured, cap patience exhausted: {e}')
         return Unmeasured(
-            stage, UnmeasuredCause.CAP_EXHAUSTED, clip_reason(str(e)), cost_usd=spent,
+            stage, UnmeasuredCause.CAP_EXHAUSTED, clip_reason(str(e)), cost_usd=spend.usd,
         )
 
     refused = classify_unmeasured(result, stage=stage, backend=backend)
@@ -328,11 +375,11 @@ async def measured_call(
             f'{name}: unmeasured, refused at the transport layer: '
             f'{refused.cause}: {refused.reason}'
         )
-        return dataclasses.replace(refused, cost_usd=spent)
+        return dataclasses.replace(refused, cost_usd=spend.usd)
     try:
         value = parse(result)
     except (ValueError, TypeError, KeyError) as e:
         reason = exception_reason(e)
         logger.warning(f'{name}: unmeasured, unparseable answer: {reason}')
-        return Unmeasured(stage, UnmeasuredCause.UNPARSEABLE, reason, cost_usd=spent)
-    return Scored(value, cost_usd=spent)
+        return Unmeasured(stage, UnmeasuredCause.UNPARSEABLE, reason, cost_usd=spend.usd)
+    return Scored(value, cost_usd=spend.usd)

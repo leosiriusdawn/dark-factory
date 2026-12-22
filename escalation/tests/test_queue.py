@@ -18,38 +18,55 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
 from _scan_race_helpers import (
     deleting_read_text,
     pruning_read_text,
     relocating_read_text,
     unreadable_read_text,
 )
+from shared.durability import Durability, use_durability
+from shared.testing_fsync import record_fsyncs
 
+from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    MAX_LATE_RESOLUTION_CHARS,
+    MAX_LATE_RESOLUTIONS,
     amendment_room,
 )
+from escalation.categories import UnregisteredEscalationCategory
 from escalation.classify import (
     default_resolution_class_for_resolver,
     effective_benign,
     resolver_tier,
 )
-from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation
+from escalation.models import (
+    RESOLUTION_CLASS_REQUIRED_CODE,
+    Escalation,
+    EscalationStatus,
+    ResolutionClassRequired,
+    ResolutionEvent,
+    ResolveAction,
+    UnknownEscalationValue,
+)
 from escalation.queue import (
-    _MAX_LATE_RESOLUTION_CHARS,
-    _MAX_LATE_RESOLUTIONS,
     _MAX_ROOT_CAUSE_VARIANTS,
     AmendmentOutcome,
     EscalationQueue,
-    ResolutionClassRequired,
     ResolveOutcome,
-    iter_all_escalation_paths,
 )
 
 pytestmark = pytest.mark.medium
+
+#: The logger ``escalation/src/escalation/scan.py::read_escalation_for_scan``
+#: emits its vanished / unreadable / unparsable records on; queue.py's own
+#: records (relocation recovery, cross-tier duplicates) stay on 'escalation.queue'.
+_SCAN_LOGGER = 'escalation.scan'
+_QUEUE_AND_SCAN_LOGGERS = ('escalation.queue', _SCAN_LOGGER)
 
 #: "argument not supplied", distinct from an explicitly-passed ``None``.
 #: Needed wherever a helper's default must not collide with a MEANINGFUL
@@ -1077,7 +1094,7 @@ class TestSubmitResolved:
         esc = _make_escalation('esc-1-1')
 
         fired: list[str] = []
-        queue.set_resolve_callback(lambda e: fired.append(e.id))
+        queue.set_resolve_callback(lambda e: fired.append(e.record.id))
 
         queue.submit_resolved(esc, 'auto: terminal', resolved_by='escalation-mcp-pre-submit-check')
 
@@ -1247,7 +1264,7 @@ class TestSubmitResolved:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _make_escalation('esc-1-1')
 
-        def _bad_callback(e: Escalation) -> None:
+        def _bad_callback(event: ResolutionEvent) -> None:
             raise RuntimeError('callback boom')
 
         queue.set_resolve_callback(_bad_callback)
@@ -1969,24 +1986,108 @@ class TestGetPendingParseFailure:
         # Write a syntactically broken JSON file directly into queue_dir
         (queue.queue_dir / 'esc-1-1.json').write_text('not valid json')
 
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+        with caplog.at_level(logging.WARNING, logger=_SCAN_LOGGER):
             results = queue.get_pending()
 
         # (a) Parse failure drops the entry — return value is empty
         assert results == [], f'Expected [] for corrupt file, got {results}'
 
-        # (b) A WARNING must be emitted at logger 'escalation.queue'
+        # (b) A WARNING must be emitted at the scan helper's logger
         warning_records = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name == _SCAN_LOGGER and r.levelno >= logging.WARNING
         ]
         assert warning_records, (
-            f"Expected a WARNING at logger 'escalation.queue'; got records: {caplog.records}"
+            f"Expected a WARNING at logger {_SCAN_LOGGER!r}; got records: {caplog.records}"
         )
         assert any('Failed to parse' in r.message for r in warning_records), (
             f"Expected a WARNING containing 'Failed to parse'; "
             f"got: {[r.message for r in warning_records]}"
         )
+
+
+def _warned_about(caplog, name: str) -> bool:
+    return any(
+        r.levelno >= logging.WARNING and name in r.getMessage() and 'status' in r.getMessage()
+        for r in caplog.records
+    )
+
+
+class TestUnknownStatusRecordIsSkippedByEveryListing:
+    """A record whose status is outside the vocabulary is unparseable (task 9687).
+
+    Every listing skips it per record with a WARNING naming the file and the
+    field; a single-record read answers None rather than raising.
+    """
+
+    @pytest.fixture
+    def seeded(self, tmp_path: Path) -> tuple[EscalationQueue, Path]:
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1')
+        _submit_escalation(queue, valid)
+        bad = write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='superseded')
+        return queue, bad
+
+    def test_get_pending_skips_it(self, seeded, caplog):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_pending()
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize('status', [None, 'pending'])
+    def test_get_by_task_skips_it(self, seeded, caplog, status):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_by_task('1', status=status)
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_dismiss_all_pending_skips_it(self, seeded, caplog):
+        queue, bad = seeded
+        before = bad.read_bytes()
+        with caplog.at_level(logging.WARNING):
+            dismissed = queue.dismiss_all_pending('restart sweep')
+        assert dismissed == 1
+        assert bad.read_bytes() == before
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_get_answers_none(self, seeded):
+        queue, _bad = seeded
+        assert queue.get('esc-1-2') is None
+        assert queue.get('esc-1-1') is not None
+
+    def test_find_terminal_by_citation_reads_past_it(self, tmp_path: Path, caplog):
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1', level=1)
+        valid.category = 'provenance_unattributed'
+        valid.citation_sha = 'b' * 40
+        _submit_escalation(queue, valid)
+        queue.resolve('esc-1-1', 'confirmed benign', resolved_by='escalation-watcher-auto')
+        write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='resolvd')
+
+        with caplog.at_level(logging.WARNING):
+            found = queue.find_terminal_by_citation('1', 'provenance_unattributed', 'b' * 40)
+
+        assert found is not None and found.id == 'esc-1-1'
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+
+class TestSubmitRefusesARehydratedRetiredCategory:
+    """A record read back with an unregistered category keeps it verbatim
+    (escalation/tests/test_models.py pins that), but submit still refuses it
+    before writing anything (task 9687)."""
+
+    def test_submit_refuses_and_writes_nothing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        payload = _make_escalation('esc-1-1').to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        with pytest.raises(UnregisteredEscalationCategory):
+            queue.submit(record)
+
+        assert list(queue.queue_dir.glob('esc-*.json')) == []
 
 
 class TestScanSurvivesRecordArchivedMidScan:
@@ -2021,6 +2122,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         with (
             caplog.at_level(logging.DEBUG, logger='escalation.queue'),
+            caplog.at_level(logging.DEBUG, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status='pending')
@@ -2034,7 +2136,7 @@ class TestScanSurvivesRecordArchivedMidScan:
         # (b) Loud enough to audit: the vanished path is named at DEBUG.
         debug_records = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno == logging.DEBUG
+            if r.name == _SCAN_LOGGER and r.levelno == logging.DEBUG
         ]
         assert any(str(doomed) in r.getMessage() for r in debug_records), (
             f'Expected a DEBUG naming {doomed}; got: '
@@ -2047,7 +2149,7 @@ class TestScanSurvivesRecordArchivedMidScan:
         # definition no longer pending.
         loud = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name in _QUEUE_AND_SCAN_LOGGERS and r.levelno >= logging.WARNING
         ]
         assert not loud, (
             f'Expected no WARNING-or-above for a benign mid-scan archival; '
@@ -2075,6 +2177,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         with (
             caplog.at_level(logging.DEBUG, logger='escalation.queue'),
+            caplog.at_level(logging.DEBUG, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status='pending')
@@ -2087,7 +2190,7 @@ class TestScanSurvivesRecordArchivedMidScan:
 
         loud = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+            if r.name in _QUEUE_AND_SCAN_LOGGERS and r.levelno >= logging.WARNING
         ]
         # (b) A permissions/EIO fault is operator-actionable: stay loud.
         assert any(str(doomed) in r.getMessage() for r in loud), (
@@ -2416,7 +2519,7 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
             return original_read_text(self, *args, **kwargs)
 
         with (
-            caplog.at_level(logging.WARNING, logger='escalation.queue'),
+            caplog.at_level(logging.WARNING, logger=_SCAN_LOGGER),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status=None)
@@ -2427,7 +2530,7 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
         )
         warnings = [
             r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno == logging.WARNING
+            if r.name == _SCAN_LOGGER and r.levelno == logging.WARNING
         ]
         assert any('re-glob after vanish' in r.getMessage() for r in warnings), (
             f'Expected a WARNING naming the re-glob-after-vanish context; got: '
@@ -3014,112 +3117,6 @@ class TestMakeIdCounter:
                 f'Steady state must be scan-free once the counter is durable; '
                 f'_iter_archive_paths called {spy.call_count}x in total'
             )
-
-
-class TestIterAllEscalationPaths:
-    """iter_all_escalation_paths(escalations_dir) yields all esc-*.json paths,
-    scanning queue root first then archive subtree, deduplicating by stem with
-    queue root taking precedence over archive on id collisions.
-    """
-
-    def test_missing_dir_returns_empty(self, tmp_path: Path):
-        """(a) Non-existent escalations_dir -> empty iterator, no raise."""
-        result = list(iter_all_escalation_paths(tmp_path / 'does_not_exist'))
-        assert result == []
-
-    def test_empty_dir_returns_empty(self, tmp_path: Path):
-        """(b) Empty escalations_dir (exists, no files) -> empty iterator."""
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-        result = list(iter_all_escalation_paths(esc_dir))
-        assert result == []
-
-    def test_root_only_yields_matching_files(self, tmp_path: Path):
-        """(c) Root-only: two esc-*.json in root, non-matching file not yielded."""
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        esc1 = _make_escalation('esc-1-1', task_id='1')
-        esc2 = _make_escalation('esc-2-1', task_id='2')
-        (esc_dir / 'esc-1-1.json').write_text(esc1.to_json())
-        (esc_dir / 'esc-2-1.json').write_text(esc2.to_json())
-        (esc_dir / 'other.json').write_text('{"not": "an escalation"}')
-
-        result = list(iter_all_escalation_paths(esc_dir))
-        stems = {p.stem for p in result}
-        assert stems == {'esc-1-1', 'esc-2-1'}, (
-            f'Expected only esc-1-1 and esc-2-1, got: {stems}'
-        )
-        assert all(p.parent == esc_dir for p in result), (
-            'Root-only files should have parent == esc_dir'
-        )
-
-    def test_archive_only_yields_archived_files(self, tmp_path: Path):
-        """(d) archive-only: files under archive/YYYY-MM-DD/ are yielded."""
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        arc1_dir = esc_dir / 'archive' / '2026-04-20'
-        arc2_dir = esc_dir / 'archive' / '2026-04-21'
-        arc1_dir.mkdir(parents=True)
-        arc2_dir.mkdir(parents=True)
-
-        esc1 = _make_escalation('esc-1-1', task_id='1')
-        esc2 = _make_escalation('esc-2-1', task_id='2')
-        (arc1_dir / 'esc-1-1.json').write_text(esc1.to_json())
-        (arc2_dir / 'esc-2-1.json').write_text(esc2.to_json())
-
-        result = list(iter_all_escalation_paths(esc_dir))
-        stems = {p.stem for p in result}
-        assert stems == {'esc-1-1', 'esc-2-1'}, (
-            f'Expected esc-1-1 and esc-2-1 from archive, got: {stems}'
-        )
-
-    def test_dedup_root_wins_over_archive(self, tmp_path: Path):
-        """(e) Same esc id in root and archive: root path is yielded (root wins)."""
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        arc_dir = esc_dir / 'archive' / '2026-04-20'
-        arc_dir.mkdir(parents=True)
-
-        esc = _make_escalation('esc-42-1', task_id='42')
-        (esc_dir / 'esc-42-1.json').write_text(esc.to_json())
-        (arc_dir / 'esc-42-1.json').write_text(esc.to_json())
-
-        result = list(iter_all_escalation_paths(esc_dir))
-        stems = [p.stem for p in result]
-        assert stems.count('esc-42-1') == 1, (
-            f'Expected exactly one esc-42-1 in results, got {stems}'
-        )
-        # The yielded path must be the root copy (its parent is esc_dir)
-        yielded = next(p for p in result if p.stem == 'esc-42-1')
-        assert yielded.parent == esc_dir, (
-            f'Root copy must win; expected parent={esc_dir}, got {yielded.parent}'
-        )
-
-    def test_archive_only_multidate_dedup(self, tmp_path: Path):
-        """(f) Same stem in two archive dated subdirs (no root copy): yielded exactly once."""
-        esc_dir = tmp_path / 'escalations'
-        esc_dir.mkdir()
-
-        arc1_dir = esc_dir / 'archive' / '2026-04-20'
-        arc2_dir = esc_dir / 'archive' / '2026-04-21'
-        arc1_dir.mkdir(parents=True)
-        arc2_dir.mkdir(parents=True)
-
-        esc = _make_escalation('esc-42-1', task_id='42')
-        (arc1_dir / 'esc-42-1.json').write_text(esc.to_json())
-        (arc2_dir / 'esc-42-1.json').write_text(esc.to_json())
-
-        # Confirm no root copy
-        assert not (esc_dir / 'esc-42-1.json').exists()
-
-        result = list(iter_all_escalation_paths(esc_dir))
-        stems = [p.stem for p in result]
-        assert stems.count('esc-42-1') == 1, (
-            f'Archive-only multi-date duplicate must be yielded exactly once, got: {stems}'
-        )
 
 
 class TestPatchResolutionMetadata:
@@ -5382,20 +5379,21 @@ class TestResolveCascade:
         assert r1.resolution == 'Resolved the root cause'
         assert r2.resolution == 'Resolved the root cause'
 
-    def test_members_carry_cascade_resolved_by(self, tmp_path: Path):
-        """(b) members carry resolved_by='l2-cascade:{l2_id}' for audit."""
+    def test_members_carry_the_l2s_resolver_and_name_it_parent(self, tmp_path: Path):
+        """(b) members carry the L2's resolver, and the L2 in cascade_parent_id, for audit."""
         queue = EscalationQueue(tmp_path / 'esc')
         self._make_l1(queue, 'esc-l1-1')
         l2 = self._make_l2_with_members(queue, 'esc-l2-1', ['esc-l1-1'])
 
-        queue.resolve(l2.id, 'Fixed upstream', resolution_class='actionable')
+        queue.resolve(
+            l2.id, 'Fixed upstream', resolved_by='interactive', resolution_class='actionable',
+        )
 
         m = queue.get('esc-l1-1')
         assert m is not None
-        expected_by = f'l2-cascade:{l2.id}'
-        assert m.resolved_by == expected_by, (
-            f"Expected resolved_by={expected_by!r}, got {m.resolved_by!r}"
-        )
+        assert m.resolved_by == 'interactive', f'got {m.resolved_by!r}'
+        assert m.cascade_parent_id == l2.id, f'got {m.cascade_parent_id!r}'
+
 
     def test_dismiss_path_cascades_dismiss_to_members(self, tmp_path: Path):
         """(c) resolve(l2_id, dismiss=True) cascades dismiss to members (status='dismissed')."""
@@ -7277,6 +7275,30 @@ class TestSubmitDurability:
         assert [e.id for e in by_task] == ['esc-2842-1']
 
 
+class TestSubmitFsyncFollowsTheDurabilitySelection:
+    """submit()'s durable write skips fsync under a test session's SCRATCH selection
+    (shared/src/shared/durability.py).
+
+    The other half, that it fsyncs the file and its directory under the production
+    FULL selection this suite runs with, is
+    TestSubmitDurability::test_submit_persists_born_at_l2_record_durably.
+    """
+
+    def test_submit_under_scratch_makes_no_fsync_and_the_record_reads_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        fsyncs = record_fsyncs(monkeypatch)
+
+        with use_durability(Durability.SCRATCH):
+            queue.submit(_make_escalation('esc-13893-1', task_id='13893'))
+
+        assert fsyncs.fds == []
+        record = queue.get('esc-13893-1')
+        assert record is not None
+        assert record.task_id == '13893'
+
+
 class TestResolveGrantedFiles:
     """EscalationQueue.resolve() accepts an optional granted_files grant (task 2505).
 
@@ -8581,49 +8603,64 @@ class TestResolveCapturesLateResolution:
 
 
 class TestLateResolutionCaptureFailsClosed:
-    """The capture WRITE did not land — so nothing may be reported as captured.
+    """The capture did not land — so nothing may be reported as captured.
 
-    `_write_late_resolution` is fail-closed by contract: a missing
-    `_locate_path` or a raising write returns False, and the capture then rolls
-    back FOUR pieces of in-memory state (the entry list, the truncation
-    counter, the elision counter and the corrected stamp) so the record the
-    caller gets back is what is actually on disk.  Nothing else pins that, and
-    every way it can break is silent: a reported capture that never reached
-    disk, a returned record disagreeing with disk on one un-rolled-back field,
-    or the exception escaping and killing the `resolve()` it rode in on — the
-    call whose real business (reporting the record's terminal state) is already
-    done.
+    `resolve()` on a closed record runs two critical sections: the pending
+    mutation that finds the record not pending, then the terminal mutation
+    that captures the late text.  The capture fails closed in two ways:
+
+    - its write raises: the record handed back is the one on disk, on all four
+      fields the capture touches (the entry list, the truncation counter, the
+      elision counter and the stamp), and the call still answers;
+    - the record vanished between the two sections: the call answers None and
+      the text survives in a WARNING.
+
+    Every way this can break is silent: a reported capture that never reached
+    disk, a returned record disagreeing with disk on one field, or the
+    exception escaping and killing the `resolve()` it rode in on.
     """
 
     #: Long enough to be ELIDED, so the elision counter's rollback is
     #: observable, and prefixed so the fail-closed WARNING can be identified.
     LATE_TEXT = 'UNPERSISTABLE FINDING: ' + 'detail. ' * 300
 
-    def _break_the_write(self, monkeypatch, mode: str) -> None:
-        """Install one of the two ways `_write_late_resolution` returns False.
+    @staticmethod
+    def _fail_the_write(monkeypatch) -> None:
+        def _boom(self, path: Path, content: str, *, durable: bool = False) -> None:
+            raise OSError(28, 'No space left on device')
+        monkeypatch.setattr(EscalationQueue, '_atomic_write_path', _boom)
 
-        `missing_path` lets the FIRST `_locate_path` call through — the one
-        `resolve()`'s in-lock `get()` makes to read the record — and loses the
-        file for every call after it, which is exactly the window the
-        fail-closed branch defends: another process moved or removed the
-        archived file between that read and the capture's write.  A blanket
-        None would instead make `get()` itself miss, and `resolve()` would
-        return None long before reaching the code under test.
+    @staticmethod
+    def _closed_record_left_in_the_root(queue: EscalationQueue, escalation_id: str) -> Path:
+        """Put the archived record back in the queue root, as a failed archive move leaves it.
+
+        Only a terminal record the pending section actually READ makes a
+        vanish between the sections a lost capture rather than an unknown id.
         """
-        if mode == 'write_raises':
-            def _boom(self, path: Path, content: str) -> None:
-                raise OSError(28, 'No space left on device')
-            monkeypatch.setattr(EscalationQueue, '_atomic_write_path', _boom)
-            return
+        [archived] = (queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob(f'{escalation_id}.json')
+        root = queue.queue_dir / f'{escalation_id}.json'
+        root.write_bytes(archived.read_bytes())
+        archived.unlink()
+        return root
 
-        real_locate = EscalationQueue._locate_path
-        seen: list[str] = []
+    @staticmethod
+    def _prune_before_the_capture(monkeypatch, queue: EscalationQueue, root: Path) -> None:
+        """Delete the record from disk between `resolve()`'s two critical sections.
 
-        def _vanishing(self, escalation_id: str) -> Path | None:
-            seen.append(escalation_id)
-            return real_locate(self, escalation_id) if len(seen) == 1 else None
+        The deletion is real; only its timing is arranged.  No public hook
+        runs between the pending section and the terminal capture, so the
+        capture's entry point, `_mutate_terminal`, is wrapped on this instance
+        to unlink the file before delegating.  Keyed on the terminal tier
+        rather than on a call count, it lands in that window however many
+        lookups either section makes.
+        """
+        real = queue._mutate_terminal
 
-        monkeypatch.setattr(EscalationQueue, '_locate_path', _vanishing)
+        def _pruned_first(escalation_id, mutate):
+            root.unlink()
+            return real(escalation_id, mutate)
+
+        monkeypatch.setattr(queue, '_mutate_terminal', _pruned_first)
 
     def _at_the_cap(self, tmp_path: Path) -> EscalationQueue:
         """A dismissed record already holding a FULL `late_resolutions` list.
@@ -8642,23 +8679,22 @@ class TestLateResolutionCaptureFailsClosed:
             'esc-3902-1', 'Auto-dismissed: steward interrupted (attempt cap)',
             dismiss=True, resolved_by='auto-dismissed',
         )
-        for i in range(_MAX_LATE_RESOLUTIONS):
+        for i in range(MAX_LATE_RESOLUTIONS):
             queue.resolve(
                 'esc-3902-1', f'earlier finding {i}',
                 resolved_by='claude-task-3902-steward', resolution_class='benign',
             )
         return queue
 
-    @pytest.mark.parametrize('mode', ['write_raises', 'missing_path'])
     def test_a_capture_that_never_reached_disk_is_not_reported_as_one(
-        self, tmp_path: Path, caplog, monkeypatch, mode: str,
+        self, tmp_path: Path, caplog, monkeypatch,
     ):
         queue = self._at_the_cap(tmp_path)
         before = queue.get('esc-3902-1')
         assert before is not None
-        assert len(before.late_resolutions) == _MAX_LATE_RESOLUTIONS, 'setup: at the cap'
+        assert len(before.late_resolutions) == MAX_LATE_RESOLUTIONS, 'setup: at the cap'
         assert before.resolution_class == 'benign', f'setup: {before.resolution_class!r}'
-        self._break_the_write(monkeypatch, mode)
+        self._fail_the_write(monkeypatch)
 
         out: ResolveOutcome = {
             'applied': True, 'prior_status': None, 'prior_resolved_by': None,
@@ -8732,6 +8768,61 @@ class TestLateResolutionCaptureFailsClosed:
         assert not any('CAPTURED in late_resolutions' in m for m in warnings), (
             f'nothing was captured, so no capture may be announced: {warnings}'
         )
+
+    def test_a_record_pruned_before_the_capture_answers_none_and_logs_the_text(
+        self, tmp_path: Path, caplog, monkeypatch,
+    ):
+        queue = self._at_the_cap(tmp_path)
+        root = self._closed_record_left_in_the_root(queue, 'esc-3902-1')
+        self._prune_before_the_capture(monkeypatch, queue, root)
+
+        out: ResolveOutcome = {
+            'applied': True, 'prior_status': 'poison', 'prior_resolved_by': 'poison',
+            'late_resolution_captured': True, 'resolution_class_corrected': 'poison',
+        }
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+            returned = queue.resolve(
+                'esc-3902-1', self.LATE_TEXT,
+                resolved_by='claude-task-3902-steward', outcome=out,
+            )
+        monkeypatch.undo()
+
+        # The capture never read the record, so there is no record to return
+        # and no prior state to report.
+        assert returned is None
+        assert out == {
+            'applied': False, 'prior_status': None, 'prior_resolved_by': None,
+            'late_resolution_captured': False, 'resolution_class_corrected': None,
+        }
+
+        # Nothing was written back: the capture did not recreate the record.
+        assert queue.get('esc-3902-1') is None
+        assert not root.exists()
+        assert list(queue.queue_dir.glob('*.tmp')) == []
+
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+        ]
+        assert any(
+            'esc-3902-1' in m and 'UNPERSISTABLE FINDING' in m for m in warnings
+        ), f'the unpersisted text must survive in a WARNING; got: {warnings}'
+        assert not any('CAPTURED in late_resolutions' in m for m in warnings), warnings
+
+    def test_an_unknown_id_answers_none_without_a_warning(self, tmp_path: Path, caplog):
+        """A resolve of an id that never existed is not a lost capture."""
+        queue = EscalationQueue(tmp_path / 'queue')
+
+        with caplog.at_level(logging.INFO, logger='escalation.queue'):
+            returned = queue.resolve('esc-absent-1', self.LATE_TEXT)
+
+        assert returned is None
+        assert not [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+        ]
+        assert list(queue.queue_dir.glob('esc-*.json')) == []
 
 
 class TestLateResolutionCapturePredicate:
@@ -8877,9 +8968,9 @@ class TestLateResolutionCapturePredicate:
 class TestCascadeForwardIsCapturedButNotReportedAsARace:
     """An L2 member cascade is an ORDINARY close path — capture it, don't cry race.
 
-    `resolve()`'s cascade re-resolves every member of an L2 under
-    `l2-cascade:<id>`, so a member an automated sweep had already dismissed
-    passes the capture predicate.  That is deliberate: the text being forwarded
+    `resolve()`'s cascade re-resolves every member of an L2 under the L2's own
+    resolver, naming the L2 as `cascade_parent`, so a member an automated
+    sweep had already dismissed passes the capture predicate.  That is deliberate: the text being forwarded
     is the L2's own resolution, which can be a human's substantive finding about
     the whole cluster — the same loss the capture exists to prevent, arriving
     through a different door.  What must NOT happen is describing it as a late
@@ -8928,7 +9019,9 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
         )
         entry = record.late_resolutions[0]
         assert entry['resolution'] == 'root cause was a stale lockfile across the whole cluster'
-        assert entry['resolved_by'] == f'l2-cascade:{self.L2}'
+        assert entry['resolved_by'] == 'interactive', (
+            f"the entry names the forwarding resolver, the L2's: {entry['resolved_by']!r}"
+        )
         assert entry['prior_resolution_class'] == 'benign'
         assert record.resolution_class == 'actionable', (
             f'a human resolve cascading onto a swept member corrects the derived '
@@ -8949,16 +9042,16 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
         assert 'arriving after that automated dismissal' not in message, (
             f'no dismissal was beaten here — nothing raced: {message}'
         )
-        assert self.MEMBER in message and f'l2-cascade:{self.L2}' in message, (
-            f'the line must name the member and the cascade it came from: {message}'
+        assert self.MEMBER in message and self.L2 in message, (
+            f'the line must name the member and the L2 it came from: {message}'
         )
 
     def test_a_genuine_late_arrival_still_warns(self, tmp_path: Path, caplog):
         """(b) The race the field exists for keeps its WARNING, unchanged.
 
-        The INFO demotion is scoped to the cascade tier by
-        `classify_resolver_tier`; a direct resolve from an agent session is the
-        esc-3902-1 shape and must stay loud.
+        The INFO demotion is scoped to the explicit `cascade_parent` the member
+        cascade passes; a direct resolve from an agent
+        session is the esc-3902-1 shape and must stay loud.
         """
         queue = self._l2_over_an_auto_dismissed_member(tmp_path)
 
@@ -8979,6 +9072,56 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
             f'the line must name the race it is reporting: {message}'
         )
         assert 'CASCADE' not in message, f'nothing cascaded here: {message}'
+
+    def test_the_cascade_flag_not_the_resolver_string_makes_a_forward(
+        self, tmp_path: Path, caplog,
+    ):
+        """(c) Boundary row 7: a forward whose resolver string names no cascade (β2 shape)."""
+        queue = self._l2_over_an_auto_dismissed_member(tmp_path)
+        parent = queue.get(self.L2)
+        assert parent is not None
+
+        with caplog.at_level(logging.INFO, logger='escalation.queue'):
+            queue.resolve(
+                self.MEMBER, 'cluster finding',
+                resolved_by='interactive:coordinator', cascade_parent=parent,
+            )
+
+        record = queue.get(self.MEMBER)
+        assert record is not None
+        assert [e['resolution'] for e in record.late_resolutions] == ['cluster finding']
+        lines = self._capture_lines(caplog)
+        assert len(lines) == 1, f'expected exactly one capture line: {lines}'
+        level, message = lines[0]
+        assert level == logging.INFO, f'{logging.getLevelName(level)} — {message}'
+        assert 'CASCADE forward' in message, message
+        assert self.L2 in message, message
+
+
+class TestACascadeCloseTakesNoSweepDefault:
+    """The stamp site reads the cascade parent the close carries."""
+
+    def test_a_cascade_dismissal_is_left_unstamped(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_make_escalation('esc-9-2', task_id='9', level=1))
+        parent = _make_escalation('esc-9-1', task_id='9', status='dismissed', level=2)
+        parent.members = ['esc-9-2']
+
+        queue.resolve(
+            'esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed', cascade_parent=parent,
+        )
+
+        stored = queue.get('esc-9-2')
+        assert stored is not None and stored.resolution_class is None
+
+    def test_a_direct_sweep_dismissal_still_stamps_benign(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_make_escalation('esc-9-2', task_id='9', level=1))
+
+        queue.resolve('esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed')
+
+        stored = queue.get('esc-9-2')
+        assert stored is not None and stored.resolution_class == 'benign'
 
 
 class TestLateResolutionCorrectsResolutionClass:
@@ -9155,8 +9298,9 @@ class TestLateResolutionCorrectsResolutionClass:
         """(d) The same shape, driven end-to-end rather than via an explicit kwarg.
 
         Resolving a reaper-sweep L2 forwards its OWN derived 'benign' stamp to
-        each member (queue.py:1476) under `resolved_by='l2-cascade:<id>'`, whose
-        tier is 'cascade' — so the incoming side of the capture predicate passes
+        each member (`EscalationQueue.resolve`'s member cascade) under the L2's
+        own resolver and `cascade_parent`, whose closing seat is 'cascade' — so
+        the incoming side of the capture predicate passes
         and a member already auto-dismissed 'benign' gets a candidate identical
         to its stored stamp.  This is how the no-op arises in production, with
         no caller ever typing `resolution_class='benign'`.
@@ -9314,22 +9458,22 @@ class TestLateResolutionBounds:
         overshoot = 3
 
         with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            for i in range(_MAX_LATE_RESOLUTIONS + overshoot):
+            for i in range(MAX_LATE_RESOLUTIONS + overshoot):
                 queue.resolve(
                     'esc-3902-1', f'finding number {i}',
                     resolved_by='claude-task-3902-steward',
                 )
                 on_disk = queue.get('esc-3902-1')
                 assert on_disk is not None
-                assert len(on_disk.late_resolutions) <= _MAX_LATE_RESOLUTIONS, (
+                assert len(on_disk.late_resolutions) <= MAX_LATE_RESOLUTIONS, (
                     f'an over-cap list existed on disk after call {i}: '
-                    f'{len(on_disk.late_resolutions)} > {_MAX_LATE_RESOLUTIONS} — '
+                    f'{len(on_disk.late_resolutions)} > {MAX_LATE_RESOLUTIONS} — '
                     'the trim must share the append\'s single write'
                 )
 
         record = queue.get('esc-3902-1')
         assert record is not None
-        assert len(record.late_resolutions) == _MAX_LATE_RESOLUTIONS
+        assert len(record.late_resolutions) == MAX_LATE_RESOLUTIONS
         assert record.late_resolutions_truncated == overshoot, (
             f'every drop must be counted on the record: '
             f'{record.late_resolutions_truncated!r} != {overshoot}'
@@ -9339,10 +9483,10 @@ class TestLateResolutionBounds:
         kept = [e['resolution'] for e in record.late_resolutions]
         assert kept == [
             f'finding number {i}'
-            for i in range(overshoot, _MAX_LATE_RESOLUTIONS + overshoot)
+            for i in range(overshoot, MAX_LATE_RESOLUTIONS + overshoot)
         ], f'expected the most-recent window, got {kept}'
         assert len(record.late_resolutions) + record.late_resolutions_truncated == (
-            _MAX_LATE_RESOLUTIONS + overshoot
+            MAX_LATE_RESOLUTIONS + overshoot
         ), 'the TRUE total must keep climbing past the cap'
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -9360,7 +9504,7 @@ class TestLateResolutionBounds:
         """
         queue = self._auto_dismissed(tmp_path)
         overshoot = 250
-        long_text = 'x' * (_MAX_LATE_RESOLUTION_CHARS + overshoot)
+        long_text = 'x' * (MAX_LATE_RESOLUTION_CHARS + overshoot)
 
         with caplog.at_level(logging.WARNING, logger='escalation.queue'):
             queue.resolve(
@@ -9371,7 +9515,7 @@ class TestLateResolutionBounds:
         assert record is not None
         stored = record.late_resolutions[0]['resolution']
         assert stored != long_text, 'an over-long resolution must be elided'
-        assert stored.startswith('x' * _MAX_LATE_RESOLUTION_CHARS), (
+        assert stored.startswith('x' * MAX_LATE_RESOLUTION_CHARS), (
             'the HEAD of the finding must be what is kept'
         )
         assert 'elided' in stored, (
@@ -9395,7 +9539,7 @@ class TestLateResolutionBounds:
 
         for i in range(3):
             queue.resolve(
-                'esc-3902-1', f'{i}' + 'y' * (_MAX_LATE_RESOLUTION_CHARS + overshoot - 1),
+                'esc-3902-1', f'{i}' + 'y' * (MAX_LATE_RESOLUTION_CHARS + overshoot - 1),
                 resolved_by='claude-task-3902-steward',
             )
 
@@ -9577,7 +9721,8 @@ class TestLevel2ResolutionClassRequired:
             member = queue.get(member_id)
             assert member is not None
             assert member.status == 'resolved'
-            assert member.resolved_by == 'l2-cascade:esc-2-1'
+            assert member.resolved_by == 'escalation-watcher'
+            assert member.cascade_parent_id == 'esc-2-1'
             assert member.resolution_class == head.resolution_class
             assert member.ruled_by_human is True
 
@@ -9616,3 +9761,59 @@ class TestLevel2ResolutionClassRequired:
 
         assert esc.to_dict() == before
         assert queue.get('esc-2-1') is None
+
+
+class TestQueueWritersWriteMembers:
+    """The queue's writers never persist an unparseable record and write members (task 9687)."""
+
+    def test_resolve_refuses_an_unknown_action_before_writing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+        path = queue.queue_dir / 'esc-1-1.json'
+        before = path.read_bytes()
+
+        with pytest.raises(UnknownEscalationValue) as excinfo:
+            queue.resolve(esc.id, 'r', resolution_action='bogus')
+
+        assert excinfo.value.field == 'resolution_action'
+        assert path.read_bytes() == before
+        stored = queue.get(esc.id)
+        assert stored is not None and stored.status is EscalationStatus.PENDING
+
+    def test_dismiss_writes_members(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r', dismiss=True, resolution_action='close_only')
+
+        assert closed is not None
+        assert closed.status is EscalationStatus.DISMISSED
+        assert closed.resolution_action is ResolveAction.CLOSE_ONLY
+
+    def test_plain_resolve_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r')
+
+        assert closed is not None and closed.status is EscalationStatus.RESOLVED
+
+    def test_park_writes_the_park_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1', level=1)
+        queue.submit(esc)
+
+        parked = queue.park(esc.id, 'p')
+
+        assert parked is not None and parked.resolution_action is ResolveAction.PARK
+
+    def test_submit_resolved_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+
+        filed = queue.submit_resolved(esc, 'closed at filing', resolved_by='interactive')
+
+        assert filed.status is EscalationStatus.RESOLVED

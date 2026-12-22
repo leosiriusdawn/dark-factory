@@ -8,7 +8,9 @@ case observes only what that surface reports back: the buffers, the park, the
 registry the port recorded into, request futures and stored events.
 
 Boundary row 4b then drives the worker's coalesce-train pass, which now reads
-the lane buffers only through ``MergeIntake``, on a real repository.
+the lane buffers only through ``MergeIntake``, on a real repository; rows 19
+and 46 of ``plans/start-on-queued-work-prd.md`` drive the real worker to show
+which arrivals keep their place in line.
 """
 from __future__ import annotations
 
@@ -16,20 +18,30 @@ import asyncio
 import dataclasses
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import RecordingLifecycle
-from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from _merge_lane_fakes import (
+    FakeVerifier,
+    RecordingEscalations,
+    hangs_until,
+    lane_scene_config,
+    make_lane,
+    pinned_batch_size,
+    running_lane,
+)
 from _merge_pool_fixtures import PriorityTable, drain_picks
+from _orch_helpers import wait_responsive
 from test_merge_lane_coalesce_admission import _TrainHooks
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.intake import MERGE_LANES, enqueue_merge_request
 from orchestrator.merge_lane.intake_buffers import (
     MergeIntake,
     RelaneRefused,
@@ -39,6 +51,7 @@ from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
+    GroupMergeRequest,
     ItemLifecycleState,
     MergeLaneName,
     MergeOutcome,
@@ -88,6 +101,7 @@ def scene(tmp_path: Path) -> Scene:
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
     merge_store: MergeQueueStore | None = None,
+    escalation_queue: Any = None,
     **pool: Any,
 ) -> Scene:
     """*pool* passes merge_pool, task_priority, now and note_pick through to the intake."""
@@ -107,7 +121,7 @@ def build_scene(
         admission_halted=lambda: admission[0],
         merge_store=merge_store,
         event_store=events,
-        escalation_queue=None,
+        escalation_queue=escalation_queue,
         git_ops=lambda: git_ops,
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda sha: sha,
@@ -147,10 +161,10 @@ def parked(req: MergeRequest) -> DecidedItem:
     )
 
 
-def coalesced_sources(scene: Scene) -> list[str]:
+def deduplicated_sources(scene: Scene) -> list[str]:
     return [
         event['data']['source']
-        for event in scene.events.fetch_events_by_type(EventType.merge_coalesced)
+        for event in scene.events.fetch_events_by_type(EventType.merge_deduplicated)
     ]
 
 
@@ -234,6 +248,75 @@ async def test_the_pick_holds_everything_while_admission_is_halted(scene: Scene)
 
 
 # ---------------------------------------------------------------------------
+# (c1b) The halted-lane waiter read (task 12013)
+# ---------------------------------------------------------------------------
+
+
+async def test_a_request_buffered_in_a_halted_lane_is_its_tasks_halted_lane_waiter(
+    scene: Scene,
+) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+
+    assert scene.intake.halted_lane_waiter('101') is req
+
+
+async def test_a_coalesced_train_is_each_members_halted_lane_waiter(scene: Scene) -> None:
+    """A member holding locks is reported with the group's request (task 12013)."""
+    tip = request(scene, '102')
+
+    async def no_statuses(_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def mark_none(_tid: str, _sha: str) -> None:
+        return None
+
+    group = GroupMergeRequest(
+        **{f.name: getattr(tip, f.name) for f in dataclasses.fields(MergeRequest) if f.init},
+        train_id='train-102', member_task_ids=['101', '102'], tip_branch=tip.branch,
+        tip_task_id='102', status_check=no_statuses, mark_member_done=mark_none,
+    )
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(group)
+
+    assert scene.intake.halted_lane_waiter('101') is group
+    assert scene.intake.halted_lane_waiter('102') is group
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_request_in_an_unhalted_lane_is_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '102', lane='high'))
+
+    assert scene.intake.halted_lane_waiter('102') is None
+
+
+async def test_an_unknown_task_has_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_decided_request_is_no_halted_lane_waiter(scene: Scene) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+    req.result.set_result(MergeOutcome('done'))
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+async def test_unhalting_the_lane_ends_the_halted_lane_wait(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+    scene.halt.unhalt_lane('normal')
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+# ---------------------------------------------------------------------------
 # (c2) A deep chain's reserved links are invisible to the pick (task 7720)
 # ---------------------------------------------------------------------------
 
@@ -303,7 +386,7 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.current(original.request_id) is State.VERIFYING
-    assert coalesced_sources(scene) == ['duplicate_submission']
+    assert deduplicated_sources(scene) == ['duplicate_submission']
 
 
 async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
@@ -337,7 +420,46 @@ async def test_a_redrain_of_the_live_original_leaves_its_future_pending(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.hops == []
-    assert coalesced_sources(scene) == ['live_original_redrain']
+    assert deduplicated_sources(scene) == ['live_original_redrain']
+
+
+# The alarm dedupes on the sentinel task id it stores on the escalation, so
+# open L1s filed before a rename keep matching only if the stored value stays.
+LIVE_ORIGINAL_SENTINEL = '__merge_coalesce_live_original__'
+
+
+async def test_a_redrain_of_the_live_original_files_one_escalation_under_its_sentinel(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations(open_once_filed=True)
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+    scene.intake.buffer_owned_request(original)
+
+    sentinel = LIVE_ORIGINAL_SENTINEL + original.request_id
+    assert [(esc.task_id, esc.category) for esc in escalations.filed] == [
+        (sentinel, 'merge_coalesce_live_original'),
+    ]
+
+
+async def test_a_redrain_of_the_live_original_files_nothing_while_its_sentinel_is_open(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations(open_once_filed=True)
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    filed_before_the_rename = SimpleNamespace(
+        task_id=LIVE_ORIGINAL_SENTINEL + original.request_id, level=1,
+    )
+    escalations.filed.append(filed_before_the_rename)
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+
+    assert escalations.filed == [filed_before_the_rename]
 
 
 # ---------------------------------------------------------------------------
@@ -542,21 +664,46 @@ async def test_a_docs_request_moved_to_high_and_back_rejoins_the_docs_lane_by_ag
     assert task_ids(scene.intake.buffered('docs')) == ['101', '102', '103']
 
 
-async def test_a_request_returned_from_docs_is_buffered_at_its_aging_position(scene: Scene) -> None:
+@pytest.mark.parametrize(
+    'keeper',
+    [
+        {'lane_assignment': LaneAssignment(
+            submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED,
+        )},
+        {'submitted_by_settle': True},
+    ],
+    ids=['returned-from-docs', 'submitted-by-settle'],
+)
+async def test_an_arrival_that_keeps_its_place_is_buffered_at_its_aging_position(
+    scene: Scene, keeper: dict[str, Any],
+) -> None:
+    """A request the docs lane returned, and a settle's first submission, each
+    join the lane ahead of the first younger request; the ordinary arrival
+    after them joins at the back however old it is."""
     older_normal = request(scene, '101', merge_first_enqueued_at=100.0)
     younger_normal = request(scene, '102', merge_first_enqueued_at=300.0)
     for req in (older_normal, younger_normal):
         scene.intake.buffer_owned_request(req)
-    returned = request(
-        scene, '103', merge_first_enqueued_at=200.0,
-        lane_assignment=LaneAssignment(submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED),
-    )
+    kept = request(scene, '103', merge_first_enqueued_at=200.0, **keeper)
     arrival = request(scene, '104', merge_first_enqueued_at=50.0)
 
-    scene.intake.buffer_owned_request(returned)
+    scene.intake.buffer_owned_request(kept)
     scene.intake.buffer_owned_request(arrival)
 
     assert task_ids(scene.intake.buffered('normal')) == ['101', '103', '102', '104']
+
+
+async def test_a_settled_request_already_at_queued_joins_at_the_back(scene: Scene) -> None:
+    """A settled request back on the queue after a requeue site left it at
+    QUEUED is not a first sighting, so it joins behind a younger request."""
+    younger = request(scene, '101', merge_first_enqueued_at=300.0)
+    settled = request(scene, '102', merge_first_enqueued_at=100.0, submitted_by_settle=True)
+    scene.lifecycle.register(settled, State.QUEUED)
+
+    scene.intake.buffer_owned_request(younger)
+    scene.intake.buffer_owned_request(settled)
+
+    assert task_ids(scene.intake.buffered('normal')) == ['101', '102']
 
 
 async def test_a_halted_docs_lane_is_skipped_until_unhalted(scene: Scene) -> None:
@@ -754,3 +901,116 @@ async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> 
     drain_picks(scene.intake)
 
     assert heard == [LOW, HIGH_TIER]
+
+
+# ---------------------------------------------------------------------------
+# The place in line (PRD plans/start-on-queued-work-prd.md 5.7, rows 19 and 46)
+# ---------------------------------------------------------------------------
+
+
+class PlaceInLine:
+    """A real merge worker over a real repository, under ``merge_pool.order``
+    'arrival' with deep chains and coalescing off: each request commits its own
+    root-level file, so no two share a footprint and buffer position alone
+    decides which is served first."""
+
+    def __init__(self, root: Path, verifier: FakeVerifier | None = None) -> None:
+        repo = seed_repo(root / 'repo', README_SEED)
+        self.git_ops = GitOps(_GIT, repo)
+        self.config = lane_scene_config(
+            repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0), merge_train_coalesce_enabled=False,
+        )
+        self.events = EventStore(db_path=root / 'lane-events.db', run_id='place-in-line')
+        self.queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.lane = make_lane(
+            self.git_ops, self.queue, verifier=verifier, event_store=self.events,
+            merge_pool=MergePoolConfig(order='arrival'), merge_evidence=pinned_batch_size(1),
+        )
+
+    async def request(self, task_id: str, **identity: Any) -> MergeRequest:
+        worktree = (await self.git_ops.create_worktree(task_id)).path
+        (worktree / f'{task_id}.txt').write_text(f'{task_id}\n')
+        await self.git_ops.commit(worktree, f'{task_id}: own work')
+        return MergeRequest(
+            task_id=task_id, branch=QueuedBranch.parse(task_id, _GIT.branch_prefix),
+            worktree=worktree, pre_rebased=False, task_files=None, module_configs=[],
+            config=self.config, result=asyncio.get_running_loop().create_future(),
+            **identity,
+        )
+
+    async def submit(self, req: MergeRequest) -> None:
+        await enqueue_merge_request(self.queue, req, self.events)
+
+    def served(self) -> list[str]:
+        """The task id of every ``merge_dequeued`` row, in the order the merger picked."""
+        return [event['task_id'] for event in self.events.fetch_events_by_type(EventType.merge_dequeued)]
+
+
+@pytest.mark.parametrize(
+    ('submitted_by_settle', 'served'),
+    [(True, ['n', 'r']), (False, ['r', 'n'])],
+    ids=['settled-keeps-its-place', 'resubmission-joins-the-back'],
+)
+async def test_only_a_settled_submission_is_served_at_its_first_enqueue_age(
+    tmp_path: Path, submitted_by_settle: bool, served: list[str],
+) -> None:
+    """Row 19: once S has landed, N (first enqueued at 2000, submitted after R)
+    is served before R (first enqueued at 3000) when the settle submitted it.
+    Row 46: the same N as an ordinary resubmission joins behind R."""
+    place = PlaceInLine(tmp_path)
+    s = await place.request('s')
+    lane = place.lane
+
+    async with running_lane(lane) as run:
+        await place.submit(s)
+        assert (await run.outcome(s)).status == 'done'
+        # Cut on the main S landed on, so neither branch's footprint names s.txt.
+        r = await place.request('r', merge_first_enqueued_at=3000.0)
+        n = await place.request('n', merge_first_enqueued_at=2000.0, submitted_by_settle=submitted_by_settle)
+        lane.halt_admission('task 12592: hold the pool until R and N both wait')
+        await place.submit(r)
+        await place.submit(n)
+        await run.until(lambda: len(lane.unfrozen_suffix()) == 2, label='R and N buffered', unresolved=(r, n))
+        buffered = lane.unfrozen_suffix()
+        lane.resume_admission()
+        outcomes = [await run.outcome(req) for req in (r, n)]
+
+    by_id = {r.request_id: 'r', n.request_id: 'n'}
+    assert [by_id[rid] for rid in buffered] == served
+    assert [o.status for o in outcomes] == ['done', 'done'], outcomes
+    assert place.served() == ['s', *served]
+
+
+async def test_a_settled_request_the_worker_puts_back_joins_at_the_back(tmp_path: Path) -> None:
+    """Row 46: P, submitted by a settle with an old first-enqueue time, is put
+    back by an operator halt mid-verify and joins behind R, which arrived
+    while P was verifying."""
+    first_verify = asyncio.Event()
+    verifier = FakeVerifier(sequence=[hangs_until(first_verify)])
+    place = PlaceInLine(tmp_path, verifier)
+    p = await place.request('p', merge_first_enqueued_at=1000.0, submitted_by_settle=True)
+    r = await place.request('r', merge_first_enqueued_at=3000.0)
+    lane = place.lane
+
+    async with running_lane(lane) as run:
+        try:
+            await place.submit(p)
+            await wait_responsive(verifier.await_entry(1), label='P verify entered')
+            lane.halt_admission('task 12592: hold the pool while P is put back')
+            await place.submit(r)
+            await run.until(lambda: lane.unfrozen_suffix() == (r.request_id,), label='R buffered')
+            lane.operator_halt('task 12592: put P back mid-verify')
+            await run.until(
+                lambda: set(lane.unfrozen_suffix()) == {r.request_id, p.request_id},
+                label='P put back', unresolved=(p, r),
+            )
+            buffered = lane.unfrozen_suffix()
+            lane.unhalt_wip()
+            lane.resume_admission()
+        finally:
+            first_verify.set()
+        outcomes = [await run.outcome(req) for req in (p, r)]
+
+    assert buffered == (r.request_id, p.request_id)
+    assert [o.status for o in outcomes] == ['done', 'done'], outcomes
+    assert place.served() == ['p', 'r', 'p']

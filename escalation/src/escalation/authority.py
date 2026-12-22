@@ -17,12 +17,13 @@ _DISMISS_ACTIONS convention in ``escalation.server`` and
 
 Layer direction: ``escalation`` is the lower fleet-wide package and must NOT
 module-level import ``orchestrator`` (the existing orchestrator imports in
-``escalation.server`` are deliberately lazy/in-function, optional). So the
-canonical watcher identity string below is DUPLICATED — not imported — from
-``orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']``,
-and pinned in lockstep by a cross-layer TEST import in
-``tests/test_authority.py``. If either string changes, update both sides
-together.
+``escalation.server`` are deliberately lazy/in-function, optional). A string
+both layers need and that only the orchestrator defines is therefore
+duplicated here and pinned by a cross-layer TEST import in
+``tests/test_authority.py``. The supervised watcher's identity is not one of
+them: it lives in ``escalation/src/escalation/models.py::WATCHER_AUTO_IDENTITY``,
+which the orchestrator imports, and :func:`watcher_connection_headers` builds
+the headers the harness sends from it and the watcher's ceiling below.
 
 Task 2630 adds a second, narrower policy on top of the above: an
 above-ceiling ``close_only`` carve-out for the auto-watcher at L2 (see
@@ -74,8 +75,10 @@ every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
 auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
 directly or through an L2's cascade, enforced by
-``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
-for the executor's claim, ``claim_policy_class``.
+``escalation/src/escalation/policy_gate.py::RESIDUE_CLOSE_POLICY`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``. Task 14655 adds ``MERGE_HALT_CATEGORIES``,
+``HALT_CLOSE_FORBIDDEN`` and :func:`halt_close_blockers`, the same rule for a pending
+merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``.
 """
 
 from __future__ import annotations
@@ -89,14 +92,14 @@ from types import MappingProxyType
 
 from escalation.action_effects import ACTION_EFFECTS
 from escalation.categories import EscalationCategory, require_registered_category
-from escalation.models import Escalation
+from escalation.models import (
+    IDENTITY_HEADER,
+    LEVELS_HEADER,
+    WATCHER_AUTO_IDENTITY,
+    Escalation,
+)
 from escalation.store_identity import QueueKind
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
-
-# Must equal orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity'].
-# Duplicated (not imported) to preserve the escalation -> orchestrator layer
-# direction; pinned in lockstep by tests/test_authority.py.
-_WATCHER_AUTO_IDENTITY = 'orchestrator-escalation-watcher-auto'
 
 # The escalation executor rotation (PRD plans/decision-stream-prd.md §3
 # decision 3): levels {0,1,2}, every act class-gated by executor_refusal below.
@@ -111,13 +114,23 @@ COORDINATOR_IDENTITY = 'interactive:coordinator'
 # never widen it (see escalation.server resolve_issue). Identities absent
 # from this mapping fall back to the 2041 header-opt-in behaviour.
 ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
-    _WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
+    WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
+
+def watcher_connection_headers() -> Mapping[str, str]:
+    """The supervised escalation watcher's connection headers, derived from its ceiling."""
+    return MappingProxyType({
+        LEVELS_HEADER: ','.join(
+            str(level) for level in sorted(ROLE_LEVEL_ALLOWLIST[WATCHER_AUTO_IDENTITY])
+        ),
+        IDENTITY_HEADER: WATCHER_AUTO_IDENTITY,
+    })
+
 # The identified automated seats. The policies below that refuse them are
 # denylists and fail open, so a new rotation identity must join this set.
-AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+AUTOMATED_SEATS: frozenset[str] = frozenset({WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
 
 # Identities refused when they assert ruled_by_human=True: no automated seat is
 # a human (plans/instruments-honesty-prd.md decision 9).
@@ -137,13 +150,40 @@ def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) 
         return ()
     return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
 
+
+# The categories that own (or, after a restart, rehydrate) the merge-queue halt. Must equal
+# orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES; duplicated per
+# the module docstring's layer rule and pinned in lockstep by tests/test_authority.py.
+MERGE_HALT_CATEGORIES: frozenset[str] = frozenset({
+    EscalationCategory.WIP_CONFLICT,
+    EscalationCategory.UNMERGED_STATE,
+    EscalationCategory.STASH_FAILED,
+})
+
+# Resolving a halt record unhalts the merge queue
+# (orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved): a human ruling.
+HALT_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def halt_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending merge-halt records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in HALT_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(
+        record for record in records
+        if record.status == 'pending' and record.category in MERGE_HALT_CATEGORIES
+    )
+
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
 # callers not in this set. The coordinator is a member because PRD §3
 # decision 3 gives it full levels, denied only on a fresh executor claim;
 # refusing it promote_to_l2 would be a second, unstated denial.
 PROMOTE_ALLOWED: frozenset[str] = frozenset({
-    _WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY, COORDINATOR_IDENTITY,
+    WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY, COORDINATOR_IDENTITY,
 })
 
 # MEMBER agent_roles (not caller identities — disjoint from PROMOTE_ALLOWED)
@@ -230,9 +270,24 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
     'orchestrator-watchdog', 'harness-dashboard-watchdog',
 })
 
-# The executor's deny roles: the sentinel role above plus the host alarms.
-# Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
-EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+# The roles a rotation supervisor's alarms file under. The watcher role's home is
+# orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_SUPERVISOR_ROLE,
+# which every watcher-supervisor alarm files under, the outage alarm
+# Harness._WATCHER_OUTAGE_ALARM included; the executor role is task 8423's
+# orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
+# The executor must never claim an alarm saying its own or a sibling rotation's
+# supervisor is down: the host resolves each on recovery. Like
+# 'orchestrator-watchdog', the executor role is reserved until its filer lands;
+# tests/test_authority.py pins the watcher role in lockstep.
+SUPERVISOR_OUTAGE_ROLES: frozenset[str] = frozenset({
+    'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+})
+
+# The executor's deny roles: the sentinel role above, the host alarms and the
+# supervisor outage alarms. Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
+EXECUTOR_DENY_ROLES: frozenset[str] = (
+    L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
+)
 
 # How long an executor claim stays fresh: it expires with the triage-ack
 # freshness window (plans/decision-stream-prd.md §3 decision 4).
@@ -729,7 +784,7 @@ def l2_auto_close_class(
     rotation-digest line) or ``None`` when no class matches — the caller
     (``resolve_issue``) treats ``None`` as "stay forbidden".
     """
-    if identity != _WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
+    if identity != WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
         return None
     if category in L2_AUTO_CLOSE_DENY_CATEGORIES or agent_role in L2_AUTO_CLOSE_DENY_ROLES:
         return None

@@ -71,7 +71,7 @@ from dashboard.data.quality_store import (
     record_snapshot_failure,
     write_snapshot_scan,
 )
-from dashboard.loops import _quality_loop, _QualityStore
+from dashboard.loops import QualityStore, quality_loop
 
 pytestmark = pytest.mark.medium
 
@@ -528,7 +528,7 @@ BOUND = 1200
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    async with _QualityStore(tmp_path / 'quality.db') as store:
+    async with QualityStore(tmp_path / 'quality.db') as store:
         yield store.connection
 
 
@@ -802,16 +802,16 @@ async def test_the_quality_loop_scans_snapshots_before_it_derives_markers_on_its
     project = build_quality_project(tmp_path / 'dark_factory',
                                     first_landed_at=datetime(2026, 11, 2, 9, 0, tzinfo=UTC))
     config = DashboardConfig(project_root=project.root)
-    initial = GitRepo(project.root).git('rev-parse', f'{project.plain_sha}^1')
+    initial = project.initial_sha
     write_snapshot(project.root / BASELINE_HOME / 'review-all-dark_factory-20261008.json',
                    snapshot_doc(2, as_of_sha=initial, run_id='r1'))
     write_snapshot(config.quality_metrics_dir / 'dark_factory' / f'{project.plain_sha}.json',
                    snapshot_doc(3, as_of_sha=project.plain_sha, run_id='r2'))
     path = tmp_path / 'quality.db'
-    store = _QualityStore(path)
+    store = QualityStore(path)
     await store.open()
     pool = DbPool()
-    loop = asyncio.create_task(_quality_loop(store, config))
+    loop = asyncio.create_task(quality_loop(store, config))
     try:
         reader = await pool.get(path)
         assert reader is not None

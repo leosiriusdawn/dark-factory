@@ -21,8 +21,12 @@ Letting either through would exempt the commonest shape: a subject-less
 filing passes trivially, and an unkeyable one reads back as "not preserved".
 
 THE DISCRIMINATOR.  A submission requests a reset when two readings agree.
-Stage 1's ``flag_asserts_stranded``, over the title read as
-``suggested_action`` and the description read as ``description``, bounds the
+Both read the texts the gate is persisted from, the title and the description,
+as ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``
+makes them: a title-less submission's prompt supplies its title and, absent a
+description, its description; a titled submission's prompt is never persisted
+and is not read.  Stage 1's ``flag_asserts_stranded``, over that title read as
+``suggested_action`` and that description read as ``description``, bounds the
 class, so the vocabulary has one home; no ``flag_type`` is passed, because a
 title is not a flag type.  Inside that bound this layer also requires
 :data:`_MOVE_OUT_OF_IN_PROGRESS`: a stranded-action verb that
@@ -37,7 +41,7 @@ mode; at this layer a false positive is not a dropped flag but a gate no
 human ever sees.
 
 ESCALATING GATES ONLY.  The scope is whatever ``inject_operational_routing``
-stamps ``always_escalates=True``, at admission.  Three named residuals are not
+stamps ``always_escalates=True``, at admission.  Four named residuals are not
 covered here:
 
 1. a recon filing that does not become an escalating gate;
@@ -47,7 +51,11 @@ covered here:
 3. a request worded outside Stage 1's verb family: "move ... to pending",
    "set ... to pending" and "cancel" are not read as a reset.  The recon
    prompt tells the stage a refused gate must not be re-filed in other
-   words; nothing here enforces it.
+   words; nothing here enforces it;
+4. a request worded only in ``details``, which is persisted but not read:
+   the discriminator has a slot for a title and one for a description, and
+   reading ``details`` would mean displacing one of them or joining two
+   texts.
 
 FAILS OPEN.  A degraded read, a timeout or any other failure logs a WARNING and
 lets the submission through.  Refusing on a backend blip would block every
@@ -75,6 +83,7 @@ import logging
 import re
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
@@ -208,15 +217,38 @@ def _requests_nothing(text: str, move: re.Match[str]) -> bool:
     )
 
 
-def submission_requests_reset(title: str | None, description: str | None) -> bool:
+def _persisted_title_and_description(
+    title: str | None, description: str | None, prompt: str | None
+) -> tuple[str | None, str | None]:
+    """The (title, description) the gate is persisted from.
+
+    The rule is ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``'s,
+    copied rather than imported;
+    ``fused-memory/tests/test_preserved_specimen_gate_guard.py::TestPersistedTextsLockstep``
+    fails if the two drift apart.
+    """
+    if title:
+        return title, description
+    return prompt, description or prompt
+
+
+def submission_requests_reset(
+    title: str | None, description: str | None, prompt: str | None
+) -> bool:
     """True when the submission asks for a task to be moved out of ``in-progress``.
 
     The module docstring's DISCRIMINATOR paragraph states the rule.  Total
     over ``None``.  Pure, sync, no I/O.
     """
+    persisted_title, persisted_description = _persisted_title_and_description(
+        title, description, prompt
+    )
     return flag_asserts_stranded(
-        {'suggested_action': title, 'description': description}
-    ) and any(_moves_a_task_out_of_in_progress(text) for text in (title, description))
+        {'suggested_action': persisted_title, 'description': persisted_description}
+    ) and any(
+        _moves_a_task_out_of_in_progress(text)
+        for text in (persisted_title, persisted_description)
+    )
 
 
 def _reset_gate_task_ids(subject: str | None) -> tuple[str, ...]:
@@ -341,22 +373,24 @@ async def preserved_specimen_gate_error(
     *,
     title: str | None,
     description: str | None,
+    prompt: str | None,
     memory_service: Any,
     timeout_seconds: float = PRESERVED_SPECIMEN_GATE_TIMEOUT_SECONDS,
     log: logging.Logger = logger,
 ) -> dict[str, Any] | None:
     """Refuse a recon reset gate that names no task id or names a preserved specimen.
 
-    Gates run cheapest-first, so a non-recon caller costs one ``startswith``
-    and memory is read only on the narrow recon reset-gate path.  Returns
+    Gates run cheapest-first, so a non-recon caller (judged by
+    ``shared/agent_identity.py::AgentIdentity.is_recon_stage``) costs one
+    parse, and memory is read only on the narrow recon reset-gate path.  Returns
     ``None`` whenever the submission may proceed, including every fail-open
     outcome.  ``asyncio.CancelledError`` propagates.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
     if not files_an_escalating_gate(metadata):
         return None
-    if not submission_requests_reset(title, description):
+    if not submission_requests_reset(title, description, prompt):
         return None
 
     subject = extract_gate_subject(metadata, aliases=GATE_SUBJECT_SUBMISSION_ALIASES)

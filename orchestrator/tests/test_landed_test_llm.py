@@ -2,7 +2,7 @@
 
 Each reader is driven through its public constructor with a recording
 ``invoke`` that answers with ``_eval_refusal.answered`` or
-``refused_agent_result``; no real CLI runs.
+``server_refused_agent_result``; no real CLI runs.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _eval_refusal import answered, refused_agent_result
+from _eval_reader_doubles import RecordingRunner
+from _eval_refusal import answered, server_refused_agent_result
 from _landed_test_rig import (
     CANDIDATE,
     CANDIDATE_CELL,
@@ -21,8 +22,9 @@ from _landed_test_rig import (
     TEST_MUL,
     TEST_PATH,
 )
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.landed_test_llm import (
     AdapterAnswer,
@@ -35,7 +37,6 @@ from orchestrator.evals.landed_test_llm import (
     OfferedTest,
     TestFileView,
     apply_edits,
-    chatgpt_login_runner,
 )
 from orchestrator.evals.landed_test_records import (
     AdapterVerdict,
@@ -173,7 +174,7 @@ class TestClaudeTestAdapter:
         assert outcome.stage is MeasurementStage.LANDED_TEST_ADAPTER
 
     async def test_a_transport_refusal_is_unmeasured_never_a_ruling(self, tree: Path):
-        invoke, _calls = _recording_invoke(refused_agent_result())
+        invoke, _calls = _recording_invoke(server_refused_agent_result())
 
         outcome = await ClaudeTestAdapter(invoke=invoke).adapt(_request(tree))
 
@@ -190,15 +191,6 @@ def _audit_request() -> AuditRequest:
 
 def _marks(*entries: tuple[str, str]) -> dict[str, Any]:
     return {'marks': [{'node_id': node_id, 'verdict': verdict, 'reason': 'r'} for node_id, verdict in entries]}
-
-
-class _RecordingRunner:
-    def __init__(self) -> None:
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def __call__(self, cmd, cwd, env, **kwargs: Any) -> SubprocessResult:
-        self.calls.append(((cmd, cwd, env), kwargs))
-        return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
 
 @pytest.mark.asyncio
@@ -221,15 +213,14 @@ class TestCodexTestAuditor:
         assert set(entries) <= {'.git'}
         assert not Path(cwd).exists()
 
-    async def test_the_runner_strips_codex_credentials(self):
-        inner = _RecordingRunner()
+    async def test_the_auditor_dispatches_on_the_chatgpt_login(self):
+        inner = RecordingRunner()
         invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))
 
         await CodexTestAuditor(invoke=invoke, cli_runner=inner).audit(_audit_request())
-        await calls[0]['runner'](['codex'], Path('/x'), {'OPENAI_API_KEY': 'k', 'KEEP': '1'}, backend='codex', model='m')
 
-        ((_cmd, _cwd, env), _kwargs) = inner.calls[0]
-        assert env == {'KEEP': '1'}
+        assert calls[0]['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+        assert calls[0]['runner'] is inner
 
     async def test_the_prompt_holds_originals_and_adaptations_and_no_arm_identity(self):
         invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))
@@ -282,22 +273,6 @@ class TestCodexTestAuditor:
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.stage is MeasurementStage.LANDED_TEST_AUDITOR
-
-
-@pytest.mark.asyncio
-async def test_chatgpt_login_runner_drops_only_the_codex_credentials_and_forwards_the_rest():
-    inner = _RecordingRunner()
-    env = {'OPENAI_API_KEY': 'k1', 'CODEX_API_KEY': 'k2', 'CODEX_ACCESS_TOKEN': 'k3', 'HOME': '/home/x'}
-
-    await chatgpt_login_runner(inner)(
-        ['codex', 'exec', '-'], Path('/w'), env, backend='codex', model='m', timeout_seconds=9.0, stdin_data=b'in',
-    )
-
-    ((cmd, cwd, forwarded), kwargs) = inner.calls[0]
-    assert forwarded == {'HOME': '/home/x'}
-    assert (cmd, cwd) == (['codex', 'exec', '-'], Path('/w'))
-    assert kwargs == {'backend': 'codex', 'model': 'm', 'timeout_seconds': 9.0, 'stdin_data': b'in'}
-    assert 'OPENAI_API_KEY' in env
 
 
 def test_each_reader_declares_its_own_measurement_stage():

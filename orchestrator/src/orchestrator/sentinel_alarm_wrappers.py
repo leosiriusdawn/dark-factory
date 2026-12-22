@@ -26,9 +26,10 @@ holds another task's live alarm would resolve that alarm silently through
 the L2 cascade.  The LAST recovering member-task therefore closes a shared
 wrapper.
 
-Caller precondition: resolve your own alarms FIRST.  They then keep the
-detector's ``resolved_by`` rather than ``l2-cascade:<id>``, and "none still
-pending" already holds for this task's members when a wrapper is judged.
+Caller precondition: resolve your own alarms FIRST.  The detector then
+closes them directly (no ``cascade_parent_id``) rather than the wrapper's
+cascade, and "none still pending" already holds for this task's members
+when a wrapper is judged.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ def discharge_sentinel_wrappers(
     """
     discharged = 0
     try:
-        from escalation.declared_pins import (  # optional dep
+        from escalation.declared_pins import (
             blocking_pin_declarations,
         )
 

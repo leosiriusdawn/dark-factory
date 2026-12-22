@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,11 +49,14 @@ from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_lane import (
     AUTO_OFF_TASK_ID,
     ESCALATION_TASK_ID,
+    UNSETTLED_STREAK,
+    AbandonReason,
     CulpritScanRunner,
     EntryVerdict,
     ScanEnd,
     ScanProbe,
     ScanQueue,
+    ScanTreeRecord,
     read_merge_scan,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
@@ -566,13 +569,52 @@ class TestTheMergeScanRow:
         assert (record.observation_id, record.outcome, record.tree_secs) == ('obs1', ScanEnd.APPLIED, (1.0,) * 6)
         assert record.verdict is not None
         assert record.verdict.members['B2'] is MemberVerdict.CULPRIT
+        assert (record.request_ids, record.reason, record.waited_secs, record.probe) == (_OWN, None, 0.0, False)
+
+        def passed(tree: str) -> ScanTreeRecord:
+            return ScanTreeRecord(tree=tree, statuses={T: PASS}, confirm={}, secs=1.0, problem=None)
+
+        def failed(tree: str) -> ScanTreeRecord:
+            return ScanTreeRecord(tree=tree, statuses={T: FAIL}, confirm={T: FAIL}, secs=1.0, problem=None)
+        assert record.trees == (passed('root'), failed('tip'), passed('S'), passed('B1'), failed('B2'), passed('B3'))
+        assert record.tree_secs == tuple(tree.secs for tree in record.trees)
+
+    async def test_an_abandoned_row_reads_back_with_its_reason(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene.runner.die = RuntimeError('scan worktree exploded')
+
+        await scene.scanned(entry_verdict())
+
+        [row] = scene.scan_rows()
+        record = read_merge_scan(row)
+        assert (record.outcome, record.reason, record.verdict, record.trees) == (
+            ScanEnd.ABANDONED, AbandonReason.DIED, None, (),
+        )
+
+    def _row(self, *trees: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'observation_id': 'o', 'request_ids': ['a'], 'outcome': 'abandoned', 'reason': 'died', 'verdict': None,
+            'waited_secs': None, 'probe': False, 'trees': list(trees),
+        }
+
+    def _tree_row(self, **fields: object) -> dict[str, Any]:
+        return {
+            'tree': 'root', 'statuses': [{'check': T.to_event_data(), 'status': 'pass'}], 'confirm': [],
+            'secs': 1.0, 'problem': None, **fields,
+        }
 
     @pytest.mark.parametrize('secs', [float('nan'), float('inf'), -1.0, None, True])
     async def test_a_tree_without_finite_seconds_is_refused_naming_its_field(self, secs: object) -> None:
-        row = {'observation_id': 'o', 'outcome': 'abandoned', 'verdict': None, 'trees': [{'secs': 1.0}, {'secs': secs}]}
+        row = self._row(self._tree_row(), self._tree_row(secs=secs))
         with pytest.raises(MergeEvidenceDecodeError) as raised:
             read_merge_scan(row)
         assert raised.value.field == 'trees[1].secs'
+
+    async def test_an_unknown_status_is_refused_naming_its_field(self) -> None:
+        row = self._row(self._tree_row(statuses=[{'check': T.to_event_data(), 'status': 'maybe'}]))
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_scan(row)
+        assert raised.value.field == 'trees[0].statuses[0].status'
 
 
 class TestTheQueue:
@@ -848,6 +890,25 @@ class FirstSpawnRaises:
             raise RuntimeError('spawning the main-health probe failed')
 
 
+class AlwaysSpawnRaises:
+    """A main-health probe spawner recording every probe it is handed and raising on each."""
+
+    def __init__(self) -> None:
+        self.calls: list[ScanProbe] = []
+
+    def __call__(self, probe: ScanProbe) -> None:
+        self.calls.append(probe)
+        raise RuntimeError('spawning the main-health probe failed')
+
+
+def _settle_failure_scans(scene: Scene, scans: Sequence[str]) -> list[str]:
+    """The ids among *scans*, in filing order, that a filed settle-failure L1 names."""
+    return [
+        obs for e in scene.escalations.filed if e.level == 1 and e.task_id == ESCALATION_TASK_ID
+        for obs in scans if f'scan {obs}:' in e.summary
+    ]
+
+
 class TestASettleThatRaises:
 
     async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
@@ -880,10 +941,52 @@ class TestASettleThatRaises:
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
         assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
+        assert 'applied' in l1.detail
+        assert 'fallback' not in l1.detail
+        [row] = scene.scan_rows()
+        assert (row['observation_id'], row['outcome'], row['request_ids']) == ('obs1', 'applied', list(_OWN))
+        assert row['probe'] is True
+        assert read_merge_scan(row).verdict is not None
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         assert len(spawner.calls) == 2
+        assert [r['observation_id'] for r in scene.scan_rows()] == ['obs1', 'obs2']
+
+    async def test_a_spawn_that_always_raises_still_writes_each_row_and_counts_the_streak(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        spawner = AlwaysSpawnRaises()
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=spawner)
+
+        for i in range(UNSETTLED_STREAK):
+            await scene.scanned(entry_verdict((f'a{i}', f'b{i}'), observation_id=f'obs{i}'))
+
+        rows = scene.scan_rows()
+        assert [(r['observation_id'], r['outcome'], r['probe']) for r in rows] == [
+            (f'obs{i}', 'applied', True) for i in range(UNSETTLED_STREAK)
+        ]
+        assert len(spawner.calls) == UNSETTLED_STREAK
+        assert scene.state.open_scans() == ()
+        l1s = [e for e in scene.escalations.filed if e.level == 1]
+        assert any(f'{UNSETTLED_STREAK} scans in a row' in e.summary for e in l1s)
+        assert len(l1s) == 2
+        assert _settle_failure_scans(scene, [f'obs{i}' for i in range(UNSETTLED_STREAK)]) == ['obs0']
+
+    async def test_repeated_settle_failures_file_one_l1_per_start(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=AlwaysSpawnRaises())
+        scans = [f'obs{i}' for i in range(4)]
+
+        for i in range(3):
+            await scene.scanned(entry_verdict((f'a{i}', f'b{i}'), observation_id=f'obs{i}'))
+
+        assert _settle_failure_scans(scene, scans) == ['obs0']
+
+        await scene.queue.stop()
+        scene.queue.start()
+        await scene.scanned(entry_verdict(('a3', 'b3'), observation_id='obs3'))
+
+        assert _settle_failure_scans(scene, scans) == ['obs0', 'obs3']
 
     async def test_a_settle_that_raises_before_the_verdict_commits_abandons_the_scan(
         self, make_scene: Callable[..., Scene], tmp_path: Path,
@@ -904,10 +1007,89 @@ class TestASettleThatRaises:
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
         assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
+        assert 'abandoned' in l1.detail
+        assert 'fallback' in l1.detail
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         assert scene.where('C2') == 'convicted'
+
+
+class AbandonRaises(BatchState):
+    """A batch state whose abandon raises a full disk, as ``BatchState._write``'s unguarded L1 filing does at the write-failure streak."""
+
+    def abandon_scan(self, observation_id: str) -> None:
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+async def _a_drain_that_dies(scene: Scene) -> asyncio.Task[Any]:
+    """Rebuild *scene*'s queue over an ``AbandonRaises`` state, begin a scan whose run dies, and return the drain."""
+    await scene.queue.stop()
+    scene.state = AbandonRaises(
+        store=scene.store, escalations=escalation_port(scene.escalations), settings=scene.settings,
+        now=lambda: _NOW,
+    )
+    scene.queue = scene.make_queue(scene.state, scene.runner)
+    scene.queue.start()
+    [drain] = scene.background
+    scene.runner.die = RuntimeError('scan worktree exploded')
+    scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+    await wait_responsive(asyncio.wait([drain]), label='the scan drain to die')
+    return drain
+
+
+class TestADrainThatDies:
+
+    def _takes_the_fallback(self, scene: Scene) -> None:
+        began = scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert began is False
+        assert (scene.where('C1'), scene.where('C2')) == ('alone:unscannable', 'alone:unscannable')
+        assert [e for e in scene.escalations.filed if e.task_id == AUTO_OFF_TASK_ID] == []
+
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_raising_abandon_turns_scanning_off_and_the_next_red_batch_takes_the_fallback(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+
+        await _a_drain_that_dies(scene)
+
+        assert scene.queue.scanning is False
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
+        assert 'OSError' in l1.detail
+        self._takes_the_fallback(scene)
+
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_death_l1_that_cannot_be_filed_still_turns_scanning_off(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+        scene.escalations = FullDiskEscalations()
+
+        await _a_drain_that_dies(scene)
+
+        assert scene.queue.scanning is False
+        assert scene.wakes == 1
+        self._takes_the_fallback(scene)
+
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_restart_after_a_death_scans_again_and_runs_the_scan_left_open(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+        await _a_drain_that_dies(scene)
+        scene.runner.die = None
+
+        await scene.queue.stop()
+        scene.queue.start()
+
+        assert scene.queue.scanning is True
+        await scene.wakes_reach(2)
+        assert scene.runner.calls.count('run:obs1') == 2
+        assert scene.where('B2') == 'convicted'
+        assert len([e for e in scene.escalations.filed if e.level == 1]) == 1
 
 
 @pytest.mark.large

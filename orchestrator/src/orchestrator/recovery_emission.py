@@ -1079,7 +1079,7 @@ def emit_recovery_veto_streak_escalation(
                 filed_at[task_id] = streak
             return False
 
-        from escalation.models import Escalation  # optional dep
+        from escalation.models import Escalation
 
         ids = _flatten_ids(escalation_ids)
         span_str = _fmt_duration(span_seconds)
@@ -1121,6 +1121,7 @@ def emit_recovery_veto_streak_escalation(
         esc = Escalation(
             id=escalation_queue.make_id(sentinel),
             task_id=sentinel,
+            target_task_id=task_id,
             agent_role=RECOVERY_VETO_STREAK_ROLE,
             severity='blocking',
             level=1,
@@ -1198,9 +1199,10 @@ def resolve_recovery_veto_streak_escalation(
     3. then L2 WRAPPERS, under ANY task id, judged by MEMBERSHIP alone; the
        full rule is ``sentinel_alarm_wrappers.py``'s module docstring.
 
-    Own alarms go first so they keep this detector's ``resolved_by`` rather
-    than ``l2-cascade:<id>``, and so "none still pending" already holds for
-    this task's members when a wrapper is judged.
+    Own alarms go first so this detector closes them directly (no
+    ``cascade_parent_id``) rather than the wrapper's cascade, and so "none
+    still pending" already holds for this task's members when a wrapper is
+    judged.
 
     Returns ``True`` when at least one record was resolved.
     """

@@ -5,9 +5,12 @@ permit census and durable-tier readers that the deep integration gate, deep
 landing, deep dispatch (γ) and build-chain (β) modules used to carry as clones:
 test_merge_queue_deep_integration_gate.py, test_merge_queue_deep_landing.py,
 test_merge_queue_deep_dispatch.py and test_merge_queue_build_chain.py.
-Membership is decided by comparing their ASTs, docstrings stripped and the
-worker-module alias normalised: a helper lives here when its consumers' copies
-were one body, or had drifted apart only by accident.
+Membership has two grounds.  A CLONE lives here when its consumers' copies,
+compared as ASTs with docstrings stripped and the worker-module alias
+normalised, were one body or had drifted apart only by accident.  A SCENE
+BUILDER lives here when several deep modules build their scenes through it:
+the batched branch writer (``BranchEdit``/``create_branches``) and the
+live-lane scene the reservation, dispatch and unchained-mark modules drive.
 test_merge_deep_scene_dedup.py guards the single-sourcing.  Greek letters
 (β, γ, δ, η1) and "PRD decision #N" refer to plans/deep-merge-ahead-prd.md.
 
@@ -35,21 +38,38 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
-from collections.abc import Sequence
+import tempfile
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import lane_scene_config, pinned_batch_size
+from _lane_scene_reads import landed_task_files
+from _merge_lane_fakes import (
+    FakeClock,
+    FakeRemoteRunner,
+    FakeVerifier,
+    LaneRun,
+    healthy_verify_clock,
+    lane_scene_config,
+    make_lane,
+    pinned_batch_size,
+    running_lane,
+)
 from _merge_queue_harness import finalize_through_gate
+from _orch_helpers import MERGE_RESULT_TIMEOUT
+from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
@@ -189,12 +209,14 @@ def _make_req(
     git_repo: Path,
     *,
     lane: Literal['normal', 'high'] = 'normal',
+    **identity: Any,
 ) -> MergeRequest:
     """Build a minimal MergeRequest with a fresh event-loop future.
 
     CAUTION: builds its future via ``asyncio.get_running_loop()``, so this can
     ONLY be called from inside an async test — never at module/fixture scope.
-    *branch* is the BARE suffix (``'101'``), not the prefixed name.
+    *branch* is the BARE suffix (``'101'``), not the prefixed name; *identity*
+    passes any further MergeRequest field through.
     """
     return MergeRequest(
         task_id=task_id,
@@ -206,6 +228,7 @@ def _make_req(
         config=config,
         result=asyncio.get_running_loop().create_future(),
         lane=lane,
+        **identity,
     )
 
 
@@ -320,6 +343,68 @@ class _CapturingEventStore(EventStore):
 # ── git helpers ──────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class BranchEdit:
+    """One branch's single commit: *filename* set to *content*, with *message*."""
+
+    filename: str
+    content: str
+    message: str
+
+    @classmethod
+    def editing(cls, branch: str, filename: str, content: str) -> BranchEdit:
+        """The edit :func:`_create_branch_editing` commits, message included."""
+        return cls(filename, content, f'Edit {filename} in {branch}')
+
+
+async def create_branches(
+    repo: Path, edits: Mapping[str, BranchEdit], *, base: str = 'main',
+) -> dict[str, str]:
+    """Create each FULL branch name in *edits* as one commit on *base*; return their SHAs.
+
+    Two git spawns for the whole batch, and HEAD, the index and the working
+    tree are left alone.  The ``for-each-ref`` check comes first because
+    ``fast-import`` silently fast-forwards an existing branch whose tip *base*
+    contains; any existing branch raises before anything is written.
+    """
+    refs = [f'refs/heads/{branch}' for branch in edits]
+    rc, listed, err = await _run(['git', 'for-each-ref', '--format=%(refname)', *refs], cwd=repo)
+    if rc != 0:
+        raise RuntimeError(f'create_branches: for-each-ref {refs} rc={rc}: {err}')
+    existing = sorted(set(listed.split()) & set(refs))
+    if existing:
+        raise RuntimeError(f'create_branches: branches already exist: {existing}')
+    stamp = f'Test <test@test.com> {int(time.time())} +0000'
+    stream = ''.join(
+        f'commit refs/heads/{branch}\nmark :{mark}\ncommitter {stamp}\n'
+        f'data {len(edit.message.encode())}\n{edit.message}\nfrom {base}\n'
+        f'M 100644 inline {edit.filename}\n'
+        f'data {len(edit.content.encode())}\n{edit.content}\n\n'
+        for mark, (branch, edit) in enumerate(edits.items(), start=1)
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        marks_file = Path(scratch) / 'marks'
+        rc, _, err = await _run(
+            ['git', 'fast-import', '--quiet', f'--export-marks={marks_file}'],
+            cwd=repo, input_text=stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f'create_branches({list(edits)}): fast-import rc={rc}: {err}')
+        marks = dict(line.split() for line in marks_file.read_text().splitlines())
+    return {branch: marks[f':{mark}'] for mark, branch in enumerate(edits, start=1)}
+
+
+async def create_editing_branches(
+    repo: Path, edits: Iterable[tuple[str, str, str]], *, base: str = 'main',
+) -> dict[str, str]:
+    """:func:`create_branches` over ``(branch, filename, content)`` triples, each
+    committed as :meth:`BranchEdit.editing` writes it."""
+    return await create_branches(
+        repo, {branch: BranchEdit.editing(branch, fn, body) for branch, fn, body in edits},
+        base=base,
+    )
+
+
 async def _create_branch_editing(
     repo: Path,
     branch_name: str,
@@ -327,18 +412,15 @@ async def _create_branch_editing(
     content: str,
     base_branch: str = 'main',
 ) -> str:
-    """Create a branch that edits *filename* with *content*; return its SHA.
+    """Create a branch off HEAD that edits *filename* with *content*; return its SHA.
 
     Callers pass the FULL prefixed branch name (``'task/101'``), while
-    ``_make_req`` takes the bare suffix (``'101'``).
+    ``_make_req`` takes the bare suffix (``'101'``).  Ends with *base_branch*
+    checked out.
     """
-    await _run(['git', 'checkout', '-b', branch_name], cwd=repo)
-    (repo / filename).write_text(content)
-    await _run(['git', 'add', filename], cwd=repo)
-    await _run(['git', 'commit', '-m', f'Edit {filename} in {branch_name}'], cwd=repo)
-    _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
+    shas = await create_editing_branches(repo, [(branch_name, filename, content)], base='HEAD')
     await _run(['git', 'checkout', base_branch], cwd=repo)
-    return sha.strip()
+    return shas[branch_name]
 
 
 async def _rev_parse(cwd: Path, rev: str = 'HEAD') -> str:
@@ -985,7 +1067,8 @@ def _vouching(row: dict) -> tuple[object, object, object]:
 
 
 def _canary_predicate_items_per(
-    merge_verify_data: list[dict], merge_finalized_data: list[dict],
+    merge_verify_data: Sequence[Mapping[str, Any]],
+    merge_finalized_data: Sequence[Mapping[str, Any]],
 ) -> float | None:
     """η1's ``items_per`` statistic, transcribed from the SHIPPED predicate.
 
@@ -1011,3 +1094,137 @@ def _canary_predicate_items_per(
         if isinstance(d.get('landed_via_chain'), int) and d['landed_via_chain'] >= 1
     ]
     return (sum(landed) / n_deep) if n_deep else None  # items landed per deep verify run
+
+
+# ── live-lane scenes (reservation, dispatch, unchained mark) ────────────────
+
+
+_LANE_GIT = GitConfig(
+    main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
+    push_after_advance=False,
+)
+_LANE_SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='Initial commit')
+_LANE_POLL_SECS = 0.005
+
+
+@dataclass
+class LiveLaneScene:
+    git_ops: GitOps
+    config: OrchestratorConfig
+    events: EventStore
+    lane_releases: list[tuple]
+
+
+def live_lane_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    merge_deep: MergeDeepConfig, **overrides: Any,
+) -> LiveLaneScene:
+    """A scene whose batches are pinned at *merge_deep*'s chain cap (at least two),
+    unless *overrides* name ``merge_evidence``."""
+    repo = seed_repo(tmp_path / 'repo', _LANE_SEED)
+    size = pinned_batch_size(max(merge_deep.chain_cap, 2))
+    config = lane_scene_config(
+        repo, _LANE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
+        merge_deep=merge_deep, **{'merge_evidence': size, **overrides},
+    )
+    assert config.merge_deep.model_dump() == merge_deep.model_dump(), (
+        'the operational yaml merged into the scene config: '
+        f'{config.merge_deep!r} != {merge_deep!r}'
+    )
+    return LiveLaneScene(
+        git_ops=GitOps(_LANE_GIT, repo),
+        config=config,
+        events=EventStore(db_path=tmp_path / 'events.db', run_id='deep-reservation'),
+        lane_releases=_spy_chain_lane_release(monkeypatch),
+    )
+
+
+def deep_config(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
+    """Deep chains switched on by *chain_cap* and bounded at that many items by
+    the one-row depth table ``[(0.0, chain_cap)]``."""
+    return MergeDeepConfig(
+        chain_cap=chain_cap, chain_build_timeout_secs=300.0,
+        chain_reservation_timeout_secs=reservation_timeout,
+    )
+
+
+async def lane_requests(scene: LiveLaneScene, *names: str, **identity: Any) -> dict[str, MergeRequest]:
+    """A request per name, its branch one commit on main adding ``<name>.txt``.
+
+    Every request gets a registered worktree at the path ``GitOps.create_worktree``
+    uses, since the live lane reads ``req.worktree``; *identity* reaches each request.
+    """
+    repo = scene.git_ops.project_root
+    prefix = _LANE_GIT.branch_prefix
+    await create_branches(repo, {
+        f'{prefix}{name}': BranchEdit(f'{name}.txt', f'{name}\n', f'{name}: own work')
+        for name in names
+    })
+    requests: dict[str, MergeRequest] = {}
+    for name in names:
+        worktree = scene.git_ops.worktree_base / name
+        rc, _, err = await _run(['git', 'worktree', 'add', str(worktree), f'{prefix}{name}'], cwd=repo)
+        if rc != 0:
+            raise RuntimeError(f'lane_requests: worktree add {name!r} rc={rc}: {err}')
+        requests[name] = _make_req(name, name, scene.config, worktree, **identity)
+    return requests
+
+
+async def lane_request(scene: LiveLaneScene, name: str, **identity: Any) -> MergeRequest:
+    """One :func:`lane_requests` request, for a request made mid-scene."""
+    return (await lane_requests(scene, name, **identity))[name]
+
+
+async def lane_until(
+    predicate: Callable[[], bool], *, label: str, timeout: float = MERGE_RESULT_TIMEOUT,
+) -> None:
+    await poll_responsive(predicate, timeout=timeout, label=label, interval=_LANE_POLL_SECS)
+
+
+def _reservations(lane: MergeLane) -> list[dict[str, Any]]:
+    return lane.snapshot()['chain_reservations']
+
+
+async def _landed_task_files(scene: LiveLaneScene) -> list[str]:
+    return await landed_task_files(scene.git_ops.project_root)
+
+
+def _verify_events_for(scene: LiveLaneScene, task_ids: set[str]) -> list[dict[str, Any]]:
+    return [
+        event for event in scene.events.fetch_events_by_type(EventType.merge_verify)
+        if event.get('task_id') in task_ids
+    ]
+
+
+@dataclass
+class LiveLane:
+    lane: MergeLane
+    queue: asyncio.Queue[Any]
+    clock: FakeClock
+    lane_run: LaneRun
+
+    def put(self, *requests: MergeRequest) -> None:
+        for request in requests:
+            self.queue.put_nowait(request)
+
+
+@contextlib.asynccontextmanager
+async def running_live_lane(
+    scene: LiveLaneScene, *, verifier: FakeVerifier, remotes: list[FakeRemoteRunner],
+    speculation_depth: int, stop_timeout: float = 60.0, clock: FakeClock | None = None,
+) -> AsyncIterator[LiveLane]:
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    clock = healthy_verify_clock() if clock is None else clock
+    lane = make_lane(
+        scene.git_ops, queue, verifier=verifier, clock=clock,
+        speculation_depth=speculation_depth, remote_runners=remotes,
+        event_store=scene.events, merge_evidence=scene.config.merge_evidence,
+    )
+    async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
+        yield LiveLane(lane, queue, clock, lane_run)
+
+
+async def _lane_time_passes(run: LiveLane, secs: float) -> None:
+    """Let the running lane's loops carry its clock *secs* on."""
+    start = run.clock.monotonic()
+    await lane_until(lambda: run.clock.monotonic() > start + secs, label=f'{secs}s of lane time')

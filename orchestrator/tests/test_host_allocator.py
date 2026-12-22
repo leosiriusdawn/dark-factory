@@ -1156,6 +1156,43 @@ class TestHostAllocatorStrandAccessors:
             alloc.local_name = 'somewhere-else'  # type: ignore[misc]
 
 
+class TestHostAllocatorHealthProbe:
+    """health_probe(name): the probe of the RemoteRunner held under *name*, else None."""
+
+    def _laptop_runner(self):
+        from _gate_fixtures import gated_remote_runner
+
+        return gated_remote_runner(
+            name='laptop', ssh_host='leo-laptop', git_remote='laptop', cwd='/repo',
+        )
+
+    def test_a_held_remote_runner_answers_with_its_own_probe(self):
+        from orchestrator.verify_runner import HostAllocator, SshHealthProbe
+
+        runner = self._laptop_runner()
+        alloc = HostAllocator([runner], quarantine=set())
+        assert alloc.health_probe('laptop') == runner.health_probe
+        assert alloc.health_probe('laptop') == SshHealthProbe('leo-laptop')
+
+    def test_a_remote_that_is_not_a_remote_runner_has_no_probe(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('remoteA')], quarantine=set())
+        assert alloc.health_probe('remoteA') is None
+
+    def test_the_local_host_has_no_probe(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([self._laptop_runner()], quarantine=set())
+        assert alloc.health_probe(alloc.local_name) is None
+
+    def test_an_unknown_name_has_no_probe(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([self._laptop_runner()], quarantine=set())
+        assert alloc.health_probe('no-such-host') is None
+
+
 # ---------------------------------------------------------------------------
 # 3043/step-3 RED: readmit() — the full re-engagement primitive
 # ---------------------------------------------------------------------------
@@ -2434,12 +2471,15 @@ class TestAcquireLocalWhenFree:
         remote = alloc.acquire_remote()
         assert local is not None and remote is not None
         claimant = await _parked(alloc)
+        try:
+            await alloc.release(remote)
+            await asyncio.sleep(0)
 
-        await alloc.release(remote)
-        await asyncio.sleep(0)
-
-        assert not claimant.done()
-        assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+            assert not claimant.done()
+            assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+        finally:
+            claimant.cancel()
+            await asyncio.wait({claimant})
 
     async def test_a_released_local_slot_goes_to_the_waiter_and_never_reads_free(self):
         from orchestrator.merge_verify_facts import RunnerReason

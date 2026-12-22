@@ -24,22 +24,25 @@ from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_tags import DEFAULT_TAG
+from shared.testing_fake_clock import FakeClock
 
 import dashboard.data.escalation_corpus as escalation_corpus
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum, validate_datum
 from dashboard.data.escalation_corpus import (
     CORPUS_FRESHNESS_BOUND_SECONDS,
-    CORPUS_TTL_SECONDS,
     HUMAN_LEVEL,
     EscalationCorpus,
     EscalationView,
     Location,
+    MissKind,
     PendingEscalations,
     QueueKind,
     QueueRef,
+    RecordMiss,
     acquire_corpus,
     corpus_queues,
+    live_record,
     measure_corpus,
     pending_escalation_ids,
     pending_level2_by_task,
@@ -47,6 +50,22 @@ from dashboard.data.escalation_corpus import (
     views_over,
     walk_corpus,
 )
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
+
+_CORPUS_TTL = 60.0
+"""The corpus walk's TTL in the policies these tests install on their fake clock."""
+
+
+def _corpus_on(clock: FakeClock, ttl: float = _CORPUS_TTL) -> None:
+    """Install a registry whose corpus cache and analytics memo are *ttl* long on *clock*."""
+    policy = CachePolicy(ttl_seconds=ttl, clock=clock)
+    install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
+
 
 NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every corpus datum here is stamped against."""
@@ -401,6 +420,110 @@ class TestPendingEscalationIds:
 
 
 
+class TestLiveRecord:
+    """One live-queue escalation's full record, looked up in the corpus walk (task 13886).
+
+    The /escalations list serves only root-location records, so the record the
+    sidebar asks for is the one at that queue's root; ids are unique only
+    within a queue.
+    """
+
+    def _heavy(self, esc_id: str) -> dict:
+        return {
+            **_record(esc_id),
+            'detail': 'the whole story',
+            'dedupe_children': ['esc-7-8', 'esc-7-9'],
+            'dedupe_count': 2,
+            'triage_note': 'verified on main',
+        }
+
+    def test_the_root_record_with_that_id_is_the_answer(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, self._heavy('esc-7-1'))
+        _write(queue_dir, _record('esc-7-2'))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, Escalation)
+        assert found.to_dict() == Escalation.from_dict(self._heavy('esc-7-1')).to_dict()
+        assert (found.detail, found.dedupe_children, found.triage_note) == (
+            'the whole story', ['esc-7-8', 'esc-7-9'], 'verified on main',
+        )
+
+    def test_an_id_only_in_the_archive_is_a_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-mem0-write-retry-backlog-1'), archived=True)
+        refiled = queue_dir / 'archive' / '2026-09-02'
+        refiled.mkdir(parents=True)
+        (refiled / 'esc-mem0-write-retry-backlog-1.json').write_text(
+            json.dumps(_record('esc-mem0-write-retry-backlog-1', status='resolved')),
+        )
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-mem0-write-retry-backlog-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.ABSENT
+        assert 'live queue' in found.reason
+
+    def test_an_unknown_id_is_a_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-99')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.ABSENT
+        assert 'esc-7-99' in found.reason
+
+    def test_a_queue_the_corpus_does_not_carry_is_a_miss_naming_it(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        queue = _queue(queue_dir)
+        other = str(tmp_path / 'other')
+
+        found = live_record(walk_corpus((queue,)), other, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.UNKNOWN_QUEUE
+        assert other in found.reason
+
+    def test_an_unreached_queue_is_a_miss(self, tmp_path):
+        queue = _queue(tmp_path / 'never-escalated')
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.UNREACHED
+        assert str(tmp_path / 'never-escalated') in found.reason
+
+    def test_several_root_records_carrying_the_id_are_an_ambiguous_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        (queue_dir / 'esc-7-1-copy.json').write_text(json.dumps(_record('esc-7-1')))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.AMBIGUOUS
+        assert found.reason.startswith('2 records')
+
+    def test_an_id_at_another_queues_root_is_a_miss_for_this_one(self, tmp_path):
+        first_dir = tmp_path / 'a' / 'escalations'
+        second_dir = tmp_path / 'b' / 'escalations'
+        _write(first_dir, _record('esc-7-1'))
+        _write(second_dir, _record('esc-3-1', task_id='3'))
+        first = _queue(first_dir, 'a')
+        second = _queue(second_dir, 'b')
+        corpus = walk_corpus((first, second))
+
+        assert isinstance(live_record(corpus, first.id, 'esc-3-1'), RecordMiss)
+        assert isinstance(live_record(corpus, second.id, 'esc-3-1'), Escalation)
+
+
 @pytest.fixture(autouse=True)
 def _corpus_cache():
     """No corpus walk may cross a test."""
@@ -433,7 +556,7 @@ class TestAcquireCorpus:
         assert corpus_datum.as_of == NOW
         assert corpus_datum.state is DatumState.FRESH
         assert corpus_datum.reason is None
-        assert corpus_datum.freshness_bound_seconds == 2 * CORPUS_TTL_SECONDS
+        assert corpus_datum.freshness_bound_seconds == 2 * ESCALATION_CORPUS_POLICY.ttl_seconds
         validate_datum(corpus_datum, NOW)
 
     async def test_a_partial_walk_is_a_lower_bound_naming_the_queue(self, tmp_path):
@@ -460,16 +583,17 @@ class TestAcquireCorpus:
         assert _counts(second, queue) == (2, 5)
 
     async def test_a_record_written_before_the_ttl_expires_is_seen_after(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, fake_clock,
     ):
         queue_dir = tmp_path / 'escalations'
         _sketch_10(queue_dir)
         queue = _queue(queue_dir)
         later = NOW + timedelta(seconds=1)
+        _corpus_on(fake_clock)
 
         await acquire_corpus((queue,), now=NOW)
         _write(queue_dir, _record('esc-1-7'))
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+        fake_clock.advance(_CORPUS_TTL)
         refreshed = await acquire_corpus((queue,), now=later)
 
         assert refreshed.as_of == later
@@ -502,13 +626,12 @@ class TestAcquireCorpus:
         assert _corpus(second).scan(missing.id).reached is False
 
     @pytest.mark.parametrize('ttl_seconds', [0.001, 3600.0])
-    async def test_sketch_10_counts_do_not_depend_on_the_ttl(
-        self, tmp_path, monkeypatch, ttl_seconds,
-    ):
+    async def test_sketch_10_counts_do_not_depend_on_the_ttl(self, tmp_path, ttl_seconds):
         queue_dir = tmp_path / 'escalations'
         _sketch_10(queue_dir)
         queue = _queue(queue_dir)
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl_seconds)
+        policy = CachePolicy(ttl_seconds=ttl_seconds)
+        install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
 
         corpus_datum = await acquire_corpus((queue,), now=NOW)
 
@@ -525,6 +648,26 @@ class TestAcquireCorpus:
         )
 
         assert first is second
+
+    async def test_the_corpus_is_walked_once_per_installed_ttl(
+        self, tmp_path, monkeypatch, fake_clock,
+    ):
+        queue_dir = tmp_path / 'escalations'
+        _sketch_10(queue_dir)
+        queue = _queue(queue_dir)
+        walk = _CountedWalk()
+        monkeypatch.setattr(escalation_corpus, 'walk_corpus', walk)
+        ttl = 7.0
+        _corpus_on(fake_clock, ttl)
+
+        await acquire_corpus((queue,), now=NOW)
+        fake_clock.advance(ttl - 1)
+        await acquire_corpus((queue,), now=NOW)
+        assert walk.calls == 1, 'inside the installed TTL the walk must be served from cache'
+
+        fake_clock.advance(1)
+        await acquire_corpus((queue,), now=NOW + timedelta(seconds=ttl))
+        assert walk.calls == 2, "past the installed TTL, on its own clock, the queues are walked again"
 
 
 class _CountedWalk:
@@ -570,11 +713,12 @@ class TestServeCorpus:
         assert served.freshness_bound_seconds == CORPUS_FRESHNESS_BOUND_SECONDS
 
     async def test_a_walk_that_raises_after_a_good_one_serves_the_last_good_walk(
-        self, queue, monkeypatch,
+        self, queue, monkeypatch, fake_clock,
     ):
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+        _corpus_on(fake_clock)
         good = await serve_corpus((queue,), now=NOW, wait_seconds=None)
         monkeypatch.setattr(escalation_corpus, 'walk_corpus', _unreadable_walk())
+        fake_clock.advance(_CORPUS_TTL)
 
         served = await serve_corpus((queue,), now=NOW + timedelta(seconds=1), wait_seconds=None)
 

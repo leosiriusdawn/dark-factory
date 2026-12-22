@@ -1,7 +1,7 @@
 """C3 submit-path request-identity gate tests (PRD merge-worktree-lifecycle-integrity §4 C3 / §5 D1-D3).
 
 Covers the SHA-sensitive merge_request submit gate enforced at
-``coalesce_or_enqueue_merge_request`` and surfaced through the escalation
+``dedupe_merge_request`` and surfaced through the escalation
 ``merge_request`` MCP tool:
 
 - same branch + same SHA → COALESCE (never a second work item, even mid-verify — D1)
@@ -318,13 +318,13 @@ class TestDecideC3SubmitAction:
 
 
 # ---------------------------------------------------------------------------
-# TestC3SubmitGateInVerify — step-3 RED: coalesce_or_enqueue in-verify reject
+# TestC3SubmitGateInVerify — step-3 RED: dedupe_merge_request in-verify reject
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestC3SubmitGateInVerify:
-    """step-3 RED: coalesce_or_enqueue_merge_request IN-VERIFY reject (D3) and
+    """step-3 RED: dedupe_merge_request IN-VERIFY reject (D3) and
     the same-SHA-while-verifying coalesce contrast (D1).
 
     Real-git fixture so classify_tip_relation runs against real commits
@@ -348,7 +348,7 @@ class TestC3SubmitGateInVerify:
         test — the reject must actually fire.  The live in-flight entry must be
         left UNDISTURBED (still registered, primary future not cancelled).
         """
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         sha1 = await _commit(git_repo, 'c1')
         sha2 = await _commit(git_repo, 'c2')  # strict descendant of sha1 → SUPERSET
@@ -364,7 +364,7 @@ class TestC3SubmitGateInVerify:
 
         req = _make_request('task-new', '900', tmp_path, config, request_id='mr-new', snapshot_tip=sha2)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             live_snapshot=_verify_snapshot('mr-old', '900', verify_age_secs=42.0),
@@ -392,7 +392,7 @@ class TestC3SubmitGateInVerify:
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, tmp_path: Path,
     ) -> None:
         """(b) SAME SHA while IN VERIFY → coalesce, NOT reject (D1)."""
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         sha1 = await _commit(git_repo, 'c1')
 
@@ -407,7 +407,7 @@ class TestC3SubmitGateInVerify:
 
         req = _make_request('task-new', '901', tmp_path, config, request_id='mr-new', snapshot_tip=sha1)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             live_snapshot=_verify_snapshot('mr-old', '901'),
@@ -424,7 +424,7 @@ class TestC3SubmitGateInVerify:
 
 
 # ---------------------------------------------------------------------------
-# TestC3SubmitGateQueued — step-5 RED: coalesce_or_enqueue queued replace/coalesce
+# TestC3SubmitGateQueued — step-5 RED: dedupe_merge_request queued replace/coalesce
 # ---------------------------------------------------------------------------
 
 
@@ -448,7 +448,7 @@ class TestC3SubmitGateQueued:
     ) -> None:
         """(a) REPLACE: NEW descendant SHA while QUEUED → drop old entry, dispatch
         fresh, clean the dropped scratch via the C1 guarded primitive (D2)."""
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         sha1 = await _commit(git_repo, 'c1')
         sha2 = await _commit(git_repo, 'c2')  # strict descendant → SUPERSET
@@ -468,7 +468,7 @@ class TestC3SubmitGateQueued:
 
         req = _make_request('task-new', '910', tmp_path, config, request_id='mr-new', snapshot_tip=sha2)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=spy,
             live_snapshot=_queued_snapshot('mr-old', '910'),  # verify NOT started
@@ -498,7 +498,7 @@ class TestC3SubmitGateQueued:
     ) -> None:
         """(b) SUBSET stale retry: an ancestor SHA → coalesce, old entry retained,
         scratch NOT cleaned."""
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         sha1 = await _commit(git_repo, 'c1')
         sha2 = await _commit(git_repo, 'c2')  # sha1 is ancestor of sha2
@@ -519,7 +519,7 @@ class TestC3SubmitGateQueued:
         # Submit the OLDER SHA1 (ancestor of in-flight sha2) → SUBSET.
         req = _make_request('task-new', '911', tmp_path, config, request_id='mr-new', snapshot_tip=sha1)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=spy,
             live_snapshot=_queued_snapshot('mr-old', '911'),
@@ -539,7 +539,7 @@ class TestC3SubmitGateQueued:
     ) -> None:
         """(c) Patch-id-equivalent DIVERGENT (rebased twin) → coalesce (amendment):
         resolve_divergent folds it to SUBSET, so genuine content is never lost."""
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         tip_old, tip_new = await _make_patch_equivalent_twin(git_repo)
 
@@ -558,7 +558,7 @@ class TestC3SubmitGateQueued:
 
         req = _make_request('task-new', '912', tmp_path, config, request_id='mr-new', snapshot_tip=tip_new)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=spy,
             live_snapshot=_queued_snapshot('mr-old', '912'),
@@ -580,7 +580,7 @@ class TestC3SubmitGateQueued:
     ) -> None:
         """(d) Genuine force-push DIVERGENT (new content) while QUEUED → REPLACE
         and log a divergence WARNING (D2)."""
-        from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+        from orchestrator.merge_lane.intake import dedupe_merge_request
 
         tip_old, tip_new = await _make_divergent_forcepush(git_repo)
 
@@ -600,7 +600,7 @@ class TestC3SubmitGateQueued:
         req = _make_request('task-new', '913', tmp_path, config, request_id='mr-new', snapshot_tip=tip_new)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=spy,
                 live_snapshot=_queued_snapshot('mr-old', '913'),

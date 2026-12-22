@@ -18,13 +18,14 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, TypeVar
 
+import _checkout as _checkout
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     DecisionCloseRefused,
     refuse_unclosable_arguments,
 )
-from shared.project_id import fold_project_token
 from sitting.inventory import OpenItem, queue_tag
 
 from orchestrator import session_registry
@@ -230,7 +231,7 @@ def append_details_payload(task_id: str, project_root: str, finding: Finding) ->
         'id': task_id,
         'project_root': project_root,
         'details': f'\n\nSitting finding ({finding.escalation_id}): {finding.summary}\n{finding.detail}',
-        'append': True,
+        'text_mode': 'append',
     })
 
 

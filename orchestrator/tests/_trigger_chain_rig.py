@@ -395,6 +395,7 @@ class TriggerChainRig:
                 id=task_id,
                 project_root=str(self.root),
                 metadata={'trigger_chain': {**chain, 'superseded_by': new_run_id}},
+                metadata_mode='merge',
             )
         await self._retire_human_gate(old.human_id, new_run_id, launched_from)
         await self._retire_completion_gate(old.completion_id, new_run_id)

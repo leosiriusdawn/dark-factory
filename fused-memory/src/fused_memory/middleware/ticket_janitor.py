@@ -8,10 +8,13 @@ plan), tickets would otherwise sit or terminalise silently in
 0. **Drain.** Every due ``awaiting_curation`` ticket, oldest first, is handed
    back to curation through the injected ``requeue_ticket``. It runs first
    because a requeue registers worker intent, which the reaper must see. It is
-   the only retrier of parked tickets.
+   the only retrier of parked tickets, and so also replays the tickets a
+   restart or a dead worker orphaned.
 1. **Reap.** The ``pending`` tickets of a project whose curator worker is gone
-   are recovered by the store's one rule (re-parked if already deferred, else
-   ``failed/worker_dead``) and their waiters woken.
+   are recovered by the store's one rule
+   (:meth:`TicketStore.recover_pending_for_dead_worker`): re-parked, due now,
+   for the next drain to replay, or, past the replay bound,
+   ``failed/worker_dead_retries_exhausted``. Their waiters are woken.
 2. **Dedup outage.** A blocking ``infra_issue`` when enough of a project's
    curated tickets in the window were created with no curator verdict behind
    them (``tickets.fail_open_mode``; see §10 of
@@ -57,9 +60,10 @@ signature after a model-verdict combine re-arms it
 (:func:`dedup_outage_evidence_start`).
 
 Notes:
-    * ``failed/server_restart`` rows from
-      :meth:`TicketStore.flush_pending_on_startup` are picked up the same
-      way as any other failure.
+    * ``failed/server_restart_retries_exhausted`` rows from
+      :meth:`TicketStore.recover_pending_on_startup` and
+      ``failed/worker_dead_retries_exhausted`` rows from the reaper are
+      picked up the same way as any other failure.
     * ``failed/bad_candidate_json`` falls back to the ``_unparseable_``
       pseudo-group; still emits one escalation.
     * ``combined/idempotency_hit`` is happy-path; the SQL filter excludes
@@ -269,11 +273,12 @@ class TicketJanitor:
         self._primary_root = primary_project_root
         # Worker-liveness reaper: when set, ``tick()`` asks this probe whether
         # each project with pending tickets has a live curator worker; rows
-        # for projects whose worker is dead are terminalised as
-        # ``failed/worker_dead``. None disables the reaper (legacy behaviour).
+        # for projects whose worker is dead are re-parked for replay, or
+        # failed ``worker_dead_retries_exhausted`` past the replay bound.
+        # None disables the reaper (legacy behaviour).
         self._liveness_probe = liveness_probe
         # Optional callback invoked once per reaped ticket id after the
-        # terminalising UPDATE commits.  Mirrors the liveness_probe injection
+        # recovering UPDATE commits.  Mirrors the liveness_probe injection
         # pattern.  Wired in server/main.py to
         # task_interceptor._signal_ticket_event so blocked resolve_ticket
         # waiters are woken promptly instead of waiting for their own timeout.
@@ -665,9 +670,7 @@ class TicketJanitor:
                     self._probe_failures.pop(pid, None)
                 if not alive:
                     try:
-                        recovery = await self._store.recover_pending_for_dead_worker(
-                            pid, reason='worker_dead',
-                        )
+                        recovery = await self._store.recover_pending_for_dead_worker(pid)
                     except Exception:
                         logger.exception(
                             'ticket_janitor: recover_pending_for_dead_worker '
@@ -677,13 +680,14 @@ class TicketJanitor:
                     reaped_ids = recovery.failed_ids + recovery.reparked_ids
                     if reaped_ids:
                         logger.warning(
-                            'ticket_janitor: reaped %d pending ticket(s) for '
-                            'dead worker on project %s', len(reaped_ids), pid,
+                            'ticket_janitor: dead worker on project %s: re-parked %d '
+                            'pending ticket(s) for replay, failed %d as replays exhausted',
+                            pid, len(recovery.reparked_ids), len(recovery.failed_ids),
                         )
                         # Signal blocked resolve_ticket waiters so they wake
-                        # promptly with failed/worker_dead (or
-                        # awaiting_curation, if re-parked) instead of waiting
-                        # for their own timeout.  Strictly after the
+                        # promptly with awaiting_curation (re-parked for
+                        # replay) or failed/worker_dead_retries_exhausted
+                        # instead of waiting for their own timeout.  Strictly after the
                         # recovering UPDATE so the woken caller re-reads a
                         # row that is no longer pending.  Best-effort:
                         # a buggy callback must not crash the janitor loop.

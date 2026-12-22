@@ -139,11 +139,12 @@ checked against GIT rather than against its own arithmetic.
 
 RESIDUAL GAP — the remote-green cross-check is OFF on every deep round here
 ----------------------------------------------------------------------------
-``config.verify_cross_check_remote_green`` (default True) is pinned False on
-every ``remote=True`` scene in this file — rows 1, 4 and 7 and the capstone,
-which between them are every deep round the gate drives (the capstone re-pins
-it after ``reload_cap``, whose comparison config carries stock defaults and
-turns it back on).  The reason is determinism, not scope: the cross-check runs
+``config.verify_cross_check_remote_green`` (opt-in, default False since task
+5291) is pinned False on every ``remote=True`` scene in this file — rows 1, 4
+and 7 and the capstone, which between them are every deep round the gate
+drives (the capstone re-pins it after ``reload_cap``, whose comparison config
+carries stock defaults; those now leave it off, so the explicit False pins stay
+as deliberate determinism pins).  The reason is determinism, not scope: the cross-check runs
 a full LOCAL trust-anchor suite over the merge worktree and, MEASURED, emits
 ``verdict_parity_ok`` on one run of the same fixture scene and nothing on the
 next, so leaving it on would make every golden and every event-stream
@@ -193,12 +194,11 @@ elsewhere, or original to this file:
   _capture_verify_timeouts       | the ``_run_cmd`` recorder is the shape of
                                  |   test_verify.py::
                                  |   TestRunVerificationColdFirstUse::
-                                 |   _make_success_mock.  The second patch it
-                                 |   installs (restoring the REAL
-                                 |   run_scoped_verification over conftest's
-                                 |   autouse stub) is ORIGINAL here — no
+                                 |   _make_success_mock.  The REAL scoped
+                                 |   leg it relies on (_scene_verifier's
+                                 |   real_local= arm) is ORIGINAL here — no
                                  |   merge-queue test had needed to reach
-                                 |   BELOW that stub before.
+                                 |   BELOW the scoped verify before.
   _timed_out_verify_result       | ORIGINAL; the timed_out=True verdict shape
                                  |   is test_merge_queue.py::
                                  |   _mock_verify_timeout's, narrowed to a
@@ -208,9 +208,9 @@ elsewhere, or original to this file:
                                  |   POSITIONAL pass/fail script, which is
                                  |   blind to which items were in the tree and
                                  |   therefore cannot state Row 3's isolation
-                                 |   claim.  Installed over the same public
-                                 |   `run_scoped_verification` name conftest's
-                                 |   autouse stub uses.
+                                 |   claim.  Supplied as the scene port's
+                                 |   scoped leg, the slot production's
+                                 |   `run_scoped_verification` fills.
   -------------------------------+-------------------------------------------
   _conflicting_branch_content,   | ORIGINAL.  Every follower in both upstream
   _make_gate_scene(              |   deep modules edits a DISJOINT file, so no
@@ -287,13 +287,18 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
 from _merge_deep_scene import (
+    DEEP_SCENE_SEED,
     StackedFrontier,
     _abort_hook_at,
+    _add_recording_seed_to_repo,
     _canary_predicate_items_per,
     _create_branch_editing,
     _drain_residue,
@@ -314,6 +319,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _StubRemoteAllocator,
+    create_editing_branches,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import lanes_by_task, queued_in_lane
@@ -329,6 +335,7 @@ from _orch_helpers import (
     count_git_spawns,
     spawn_budget_violation,
 )
+from _shared_scenes import SHARED_SCENES, frozen_record
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
@@ -399,8 +406,8 @@ def _verifier_with_scoped(scoped) -> ProductionVerifier:
     ``ProductionVerifier`` holds one zero-argument RESOLVER per leg, so
     replacing ``scoped`` states a scene's verdict through the port the worker
     already takes — rather than rebinding
-    ``orchestrator.merge_lane.worker.run_scoped_verification`` out from under
-    conftest's autouse stub — and leaves the other six legs (unscoped
+    ``orchestrator.merge_lane.worker.run_scoped_verification`` by dotted
+    path — and leaves the other six legs (unscoped
     typechecks, the disk guard, post-merge pyright and equivalence, cold
     shadow, dry-run) genuinely production.
     """
@@ -493,11 +500,10 @@ def _verdict_from_tree(bad_file: str):
         the item's OWN merge commit, so the file is present iff the culprit is
         the dispatching item itself.
 
-    SEAM.  ``orchestrator.merge_lane.worker.run_scoped_verification`` — the same name
-    conftest's autouse ``_mock_merge_queue_verification`` replaces with a
-    ``passed=True`` stub, so this is a documented, public patch point and not a
-    ``merge_queue.<private>`` reach-back (which
-    test_merge_queue_reachback_patch_guard.py freezes).  Patching HERE rather
+    SEAM.  The SCOPED leg of the scene's ``VerifyPort`` (:func:`_scene_verifier`'s
+    ``verdict=`` arm, through :func:`_verifier_with_scoped`), the slot that
+    ``orchestrator.merge_lane.worker.run_scoped_verification`` fills on the
+    production port, so no lane module is patched.  Supplying it HERE rather
     than replacing ``run_post_merge_verify`` is what keeps the row honest:
     the real ``run_post_merge_verify`` still runs, so a red on the ordinary
     arm is rendered into a genuine blocked :class:`MergeOutcome` by production
@@ -563,13 +569,11 @@ def _capture_verify_timeouts(monkeypatch) -> list[float]:
         test_verify.py::TestRunVerificationColdFirstUse.
       * the scene's injected ``VerifyPort``, whose SCOPED leg is the REAL
         ``verify.run_scoped_verification`` — wired by ``real_local=True``
-        (:func:`_scene_verifier`), not here.  The conftest autouse
-        ``_mock_merge_queue_verification`` replaces the module-level name with
-        a passed=True stub for every test in the suite, and that stub sits
-        ABOVE ``run_verification`` — i.e. above ``_resolve_verify_timeout``.
-        Without the injection the recorder is never called at all and the
-        assertion passes on an empty list.  (Hence the ``assert captured``
-        vacuity guard every caller carries.)
+        (:func:`_scene_verifier`), not here.  A scene scripted with
+        ``verdict=`` instead answers ABOVE ``run_verification`` — i.e. above
+        ``verify_budget.resolve_verify_timeout`` — so on that arm the recorder
+        is never called at all and the assertion passes on an empty list.
+        (Hence the ``assert captured`` vacuity guard every caller carries.)
 
     Returns the live list, appended to as commands dispatch.
     """
@@ -1045,7 +1049,7 @@ def _assert_two_way_quiescent(
       (c) ``worktree_ledger_violations() == []`` — I6, the on-disk
           ``_merge-*`` worktree ledger.  Silent when not ``_running`` (guarded
           above), and additionally exempts trees younger than
-          ``RESOURCE_AUDIT_WORKTREE_GRACE_SECS`` by design.
+          ``LaneTimingBudgets.worktree_grace_secs`` by design.
       (d) the request-liveness ledger is empty AFTER sweeping resolved
           entries.  Resolution is detected PASSIVELY — RequestLedger has no
           on-resolve hook, so a resolved request stays armed until
@@ -1988,12 +1992,12 @@ def _scene_verifier(verdict, real_local: bool, log: list[dict]) -> VerifyPort:
     the caller's content-keyed callable, recording every call on *log*
     (which becomes ``scene.verdicts``); ``real_local=`` injects the REAL
     ``verify.run_scoped_verification`` so the whole stack beneath it — down to
-    ``verify._resolve_verify_timeout``, which is the only reason that arm
+    ``verify_budget.resolve_verify_timeout``, which is the only reason that arm
     exists — genuinely runs.
 
-    Every other seam leaves the production port in place, which is what keeps
-    conftest's autouse ``_mock_merge_queue_verification`` stub in charge of the
-    rounds that state no verdict of their own.
+    Every other seam leaves the production port in place, whose scoped leg runs
+    the REAL ``run_scoped_verification``: a round that states no verdict of its
+    own and reaches that leg runs a real verify.
     """
     if verdict is not None:
         async def _recording_verdict(worktree, *args, **kwargs):
@@ -2047,7 +2051,7 @@ async def _make_gate_scene(
         the real ``run_post_merge_verify``, its real ``LocalRunner``, and —
         through the INJECTED port (:func:`_scene_verifier`) — the real
         ``run_scoped_verification`` → ``run_verification``.  The ONLY seam that
-        reaches ``verify._resolve_verify_timeout``, so the only one a BUDGET
+        reaches ``verify_budget.resolve_verify_timeout``, so the only one a BUDGET
         claim can be made at.  The caller supplies the recorder
         (:func:`_capture_verify_timeouts`); *script* is ignored on this arm
         (the verdict is whatever the real stack produces — a pass, since the
@@ -2099,9 +2103,10 @@ async def _make_gate_scene(
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap)
     content = branch_content or {}
-    for tid in (*heads, *followers):
-        filename, body = content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n'))
-        await _create_branch_editing(repo, f'task/{tid}', filename, body)
+    await create_editing_branches(repo, [
+        (f'task/{tid}', *content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n')))
+        for tid in (*heads, *followers)
+    ])
     db_path = tmp_path / db_name
     store = EventStore(db_path, f'run-{db_name}')
     # The scoped verdict is stated through the INJECTED port, so the seam has
@@ -2149,9 +2154,12 @@ async def _make_gate_scene(
             'head_merge_commit': head_merge_commit, **kw,
         }
         scene.built.append(record)
-        record['result'] = await real_build(
-            git_ops_, members, head_merge_commit, **kw,
-        )
+        with pytest.MonkeyPatch.context() as build_mp:
+            spawned = count_git_spawns(build_mp)
+            record['result'] = await real_build(
+                git_ops_, members, head_merge_commit, **kw,
+            )
+            record['spawns'] = spawned()
         return record['result']
 
     monkeypatch.setattr(merge_queue, 'build_chain', _recording_build)
@@ -2200,6 +2208,72 @@ async def _make_gate_scene(
     return scene
 
 
+_DEEP16_REMOTE_ROUND = pytest.mark.xdist_group('deep16-remote-round')
+
+#: build_chain's git spawns per link: the depth-16 remote build measured 78 for
+#: 15 links (5.2 each), so 10 lets a linear build pass and a quadratic one fail.
+_CHAIN_BUILD_SPAWNS_PER_LINK = 10
+
+
+@dataclasses.dataclass(frozen=True)
+class _Deep16RemoteRound:
+    """What one cap-32, 15-follower remote round on head 101 did, read at build time."""
+
+    links: tuple[tuple[str, str], ...]
+    truncated_at: str | None
+    truncated_reason: str | None
+    tip: str
+    lane_name: str | None
+    lane_warm: bool | None
+    build_ms: int | None
+    head_mc: str
+    built_members: tuple[tuple[str, ...], ...]
+    build_spawns: int
+    tip_descends_from_head_rc: int
+    lane_acquires: tuple[tuple, ...]
+    lane_releases: tuple[tuple, ...]
+    verify_rows: tuple[Mapping[str, Any], ...]
+    chain_build_timeout_secs: float
+
+
+async def _deep16_remote_round(scratch: Path, mp: pytest.MonkeyPatch) -> _Deep16RemoteRound:
+    """The depth-16 remote round TestDeepScaleBuild and TestRow11TimeoutMargin read."""
+    repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
+    await _add_recording_seed_to_repo(repo)
+    scene = await _make_gate_scene(
+        repo, scratch, mp,
+        chain_cap=32, n_followers=15, db_name='gate-deep16-remote.db', remote=True,
+    )
+    rec = await scene.round_(tag='scale', head_tid='101')
+    chain = rec['chain']
+    assert chain is not None, 'cap=32 with 16 queued items must chain'
+    rc, _o, _e = await _run(
+        ['git', 'merge-base', '--is-ancestor', rec['head_mc'], chain.tip], cwd=repo,
+    )
+    return _Deep16RemoteRound(
+        links=tuple(chain.links),
+        truncated_at=chain.truncated_at,
+        truncated_reason=chain.truncated_reason,
+        tip=chain.tip,
+        lane_name=None if chain.lane is None else chain.lane.name,
+        lane_warm=chain.lane_warm,
+        build_ms=chain.build_ms,
+        head_mc=rec['head_mc'],
+        built_members=tuple(tuple(r.task_id for r in b['members']) for b in scene.built),
+        build_spawns=sum(b['spawns'] for b in scene.built),
+        tip_descends_from_head_rc=rc,
+        lane_acquires=tuple(scene.lane_acquires),
+        lane_releases=tuple(scene.lane_releases),
+        verify_rows=tuple(frozen_record(row) for row in _verify_rows(scene.db_path)),
+        chain_build_timeout_secs=scene.config.merge_deep.chain_build_timeout_secs,
+    )
+
+
+@pytest_asyncio.fixture
+async def deep16_remote_round(tmp_path_factory: pytest.TempPathFactory) -> _Deep16RemoteRound:
+    return (await SHARED_SCENES.get(_deep16_remote_round, tmp_path_factory)).outcome
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # -- step-03 RED: Row 11 (part 1) — the gate must reach PRD DEPTH 16 --
 #
@@ -2214,11 +2288,12 @@ async def _make_gate_scene(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@_DEEP16_REMOTE_ROUND
 class TestDeepScaleBuild:
     """A real 16-item chain at ``chain_cap=32`` — the PRD's stated maximum."""
 
     async def test_sixteen_queued_items_build_one_fifteen_link_chain(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
         """16 queued items at cap=32 → ONE chain of 15 links in ONE spec lane.
 
@@ -2233,63 +2308,51 @@ class TestDeepScaleBuild:
         given is complete, not truncated; ``truncated_at`` is reserved for the
         member that did not chain.
         """
-        scene = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-scale-16.db',
-            remote=True,
-        )
-        rec = await scene.round_(tag='scale', head_tid='101')
-
-        chain = rec['chain']
-        assert chain is not None, 'cap=32 with 16 queued items must chain'
-        assert len(chain.links) == 15, (
+        round_ = deep16_remote_round
+        assert len(round_.links) == 15, (
             f'expected a 15-LINK chain (16 items incl. the head), got '
-            f'{len(chain.links)}: {[t for t, _ in chain.links]!r}'
+            f'{len(round_.links)}: {[t for t, _ in round_.links]!r}'
         )
-        assert chain.truncated_at is None, (
+        assert round_.truncated_at is None, (
             f'every member merged, so nothing truncated, but truncated_at is '
-            f'{chain.truncated_at!r} (reason {chain.truncated_reason!r})'
+            f'{round_.truncated_at!r} (reason {round_.truncated_reason!r})'
         )
 
         # ── the members, pinned at the build_chain boundary ─────────────────
-        assert len(scene.built) == 1, (
-            f'exactly one build for the round, got {len(scene.built)}'
+        assert len(round_.built_members) == 1, (
+            f'exactly one build for the round, got {len(round_.built_members)}'
         )
-        assert len(scene.built[0]['members']) == 15, (
+        assert len(round_.built_members[0]) == 15, (
             f'the build is handed the 15 members beyond the head; got '
-            f'{[r.task_id for r in scene.built[0]["members"]]!r}'
+            f'{list(round_.built_members[0])!r}'
         )
 
         # ── the tip is a real descendant of the head's merge commit ──────────
-        assert chain.tip != rec['head_mc'], (
+        assert round_.tip != round_.head_mc, (
             'a 15-link chain whose tip equals its base built nothing'
         )
-        rc, _o, _e = await _run(
-            ['git', 'merge-base', '--is-ancestor', rec['head_mc'], chain.tip],
-            cwd=git_repo,
-        )
-        assert rc == 0, (
-            f'the chain tip {chain.tip[:8]} must descend from the head merge '
-            f'commit {rec["head_mc"][:8]}'
+        assert round_.tip_descends_from_head_rc == 0, (
+            f'the chain tip {round_.tip[:8]} must descend from the head merge '
+            f'commit {round_.head_mc[:8]}'
         )
 
         # ── ONE scratch lane for the whole build (PRD decision #1) ───────────
         # A remote lease's tip never reads a local target/, so the build takes
         # a plain ephemeral and no pooled _spec- lane (task 7721).
-        assert chain.lane is not None and chain.lane.name.startswith('_merge-'), (
-            f'a remote-lease build must use an ephemeral _merge- lane, got {chain.lane!r}'
+        assert round_.lane_name is not None and round_.lane_name.startswith('_merge-'), (
+            f'a remote-lease build must use an ephemeral _merge- lane, got {round_.lane_name!r}'
         )
-        assert chain.lane_warm is False
-        assert scene.lane_acquires == [], (
-            f'a remote-lease build claims no _spec- lane; got {scene.lane_acquires!r}'
+        assert round_.lane_warm is False
+        assert round_.lane_acquires == (), (
+            f'a remote-lease build claims no _spec- lane; got {list(round_.lane_acquires)!r}'
         )
-        assert len(scene.lane_releases) == 1, (
+        assert len(round_.lane_releases) == 1, (
             f'the chain lane is released EXACTLY once per build; got '
-            f'{scene.lane_releases!r}'
+            f'{list(round_.lane_releases)!r}'
         )
 
         # ── η1's reader sees a 16-item deep verify ───────────────────────────
-        verify_rows = _verify_rows(scene.db_path)
+        verify_rows = round_.verify_rows
         assert len(verify_rows) == 1, (
             f'ONE merge_verify paid for the whole 16-item tree, got '
             f'{len(verify_rows)}'
@@ -2316,8 +2379,9 @@ class TestDeepScaleBuild:
 #       verify are handed the SAME merge-verify cold budget; deep chaining
 #       does not silently reprice the verify in either direction.
 #   (b) MARGIN  — the build that produces that tree finishes inside its own
-#       (much smaller) deadline with orders of magnitude to spare, and stamps
-#       what it cost where η1's build-time reader can find it.
+#       (much smaller) deadline, pinned by its git spawns per link rather
+#       than by wall clock, and stamps what it cost where η1's build-time
+#       reader can find it.
 #   (c) CLEAN TIMEOUT — when a deep tip verify DOES time out, it degrades
 #       through the EXISTING timeout path and no new one: the loop-breaker
 #       counter advances, nothing lands, no blocked outcome is rendered for
@@ -2343,7 +2407,7 @@ class TestRow11TimeoutMargin:
         """(a) Every command in a 16-item tip verify gets the 7200 s cold budget.
 
         The resolution being pinned is
-        ``verify._resolve_verify_timeout``'s cascade **step 0**: with
+        ``verify_budget.resolve_verify_timeout``'s cascade **step 0**: with
         ``is_merge_verify=True`` (which ``run_scoped_verification`` also forces
         ``is_cold=True`` for, merge worktrees having no warm cargo cache and no
         ``.task/`` marker to detect one by) the merge-specific knob wins BEFORE
@@ -2361,9 +2425,9 @@ class TestRow11TimeoutMargin:
 
         This runs the REAL ``run_post_merge_verify`` → ``LocalRunner`` →
         ``run_scoped_verification`` → ``run_verification`` stack, with only the
-        subprocess launcher stubbed.  Nothing else reaches the resolver: the
-        conftest autouse ``_mock_merge_queue_verification`` short-circuits at
-        ``run_scoped_verification``, which is above it.
+        subprocess launcher stubbed.  A ``verdict=`` scene never reaches the
+        resolver: its verdict answers in place of ``run_scoped_verification``,
+        which is above it.
         """
         captured = _capture_verify_timeouts(monkeypatch)
         scene = await _make_gate_scene(
@@ -2393,8 +2457,8 @@ class TestRow11TimeoutMargin:
 
         assert captured, (
             'no verify command was dispatched at all — the capture is vacuous '
-            '(the autouse run_scoped_verification stub was probably still in '
-            'place, short-circuiting above the resolver)'
+            '(the scene\'s scoped leg was probably a verdict answering above '
+            'the resolver, not the real run_scoped_verification)'
         )
         assert set(captured) == {merge_budget}, (
             f'every command in a merge verify is handed the merge-verify cold '
@@ -2437,50 +2501,47 @@ class TestRow11TimeoutMargin:
             f'{sorted(set(captured))!r}'
         )
 
+    @_DEEP16_REMOTE_ROUND
     async def test_the_sixteen_item_build_finishes_far_inside_its_deadline(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
-        """(b) A real 15-link build costs milliseconds against the 1800 s deadline.
+        """(b) A real 15-link build does work linear in its depth, far inside the 1800 s deadline.
 
         ``merge_deep.chain_build_timeout_secs`` bounds the WHOLE build, and the build is a
         synchronous stall on the dispatch path — no other item can dispatch
-        while it runs — so the margin is the claim, not the wall clock.  The
-        assertion is deliberately an ORDER-OF-MAGNITUDE one (30 s against a
-        1800 s deadline, for a build the replay study measured at ~1–2 s per
-        6-chain): a tight bound here would be a flake generator on a loaded
-        box, while a loose one still catches the regression that matters — a
-        build that went superlinear in depth and started eating the deadline.
+        while it runs — so the margin is the claim.  The regression that eats
+        it is a build that went superlinear in depth, and that is pinned by
+        COUNTING the build's git spawns per link rather than by timing it:
+        wall clock on a loaded box measures the box, not the build.
 
         ``build_ms`` is stamped by the builder itself, so this is also the
         assertion that the stamp EXISTS on a real deep build rather than being
         dropped somewhere between the build and the ChainResult.
         """
-        scene = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-row11-margin.db',
-            remote=True,
+        round_ = deep16_remote_round
+        assert len(round_.links) == 15, (
+            f'expected a 15-link build, got {len(round_.links)}'
         )
-        rec = await scene.round_(tag='margin', head_tid='101')
-
-        chain = rec['chain']
-        assert chain is not None and len(chain.links) == 15, (
-            f'expected a 15-link build, got '
-            f'{None if chain is None else len(chain.links)}'
-        )
-        deadline = scene.config.merge_deep.chain_build_timeout_secs
+        deadline = round_.chain_build_timeout_secs
         assert deadline == 1800.0, f'the build deadline moved: {deadline!r}'
-        assert isinstance(chain.build_ms, int) and chain.build_ms > 0, (
+        assert isinstance(round_.build_ms, int) and round_.build_ms > 0, (
             f'a real build must stamp a positive integer build_ms, got '
-            f'{chain.build_ms!r}'
+            f'{round_.build_ms!r}'
         )
-        assert chain.build_ms < 30_000, (
-            f'a 15-link build took {chain.build_ms} ms against a '
-            f'{deadline} s deadline — the margin '
-            f'this row asserts is gone'
+        assert round_.build_spawns > 0, (
+            'the 15-link build counted NO git spawns, so the per-link bound below '
+            'checks nothing: the counting seam around build_chain has gone blind'
+        )
+        bound = len(round_.links) * _CHAIN_BUILD_SPAWNS_PER_LINK
+        assert round_.build_spawns <= bound, (
+            f'a 15-link build made {round_.build_spawns} git spawns: its per-link '
+            f'cost rose above {_CHAIN_BUILD_SPAWNS_PER_LINK} (bound {bound}). '
+            f'Re-measure it; superlinear growth in depth is the regression this guards'
         )
 
+    @_DEEP16_REMOTE_ROUND
     async def test_chain_build_ms_is_stamped_on_the_deep_row(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
         """(b) A deep verify stamps the stall it paid for, with the chain's own ms.
 
@@ -2498,13 +2559,7 @@ class TestRow11TimeoutMargin:
         the arms cannot coexist in one round (a round either chained or it did
         not) and because a failure should name WHICH half broke.
         """
-        deep = await _make_gate_scene(
-            git_repo, tmp_path, monkeypatch,
-            chain_cap=32, n_followers=15, db_name='gate-row11-stampd.db',
-            remote=True,
-        )
-        await deep.round_(tag='stamp16', head_tid='101')
-        deep_rows = _verify_rows(deep.db_path)
+        deep_rows = deep16_remote_round.verify_rows
         assert len(deep_rows) == 1, f'one row per verify, got {len(deep_rows)}'
         assert deep_rows[0]['chain_items'] == 16, (
             f'expected a 16-item row, got {deep_rows[0]["chain_items"]!r}'
@@ -2513,10 +2568,10 @@ class TestRow11TimeoutMargin:
             'a deep verify paid for a build and must stamp what it cost; row '
             f'is {deep_rows[0]!r}'
         )
-        assert deep_rows[0]['chain_build_ms'] == deep.rounds[0]['chain'].build_ms, (
+        assert deep_rows[0]['chain_build_ms'] == deep16_remote_round.build_ms, (
             f'the emitted stall stamp must be the ChainResult\'s own, not a '
             f're-derivation: row {deep_rows[0]["chain_build_ms"]!r} vs chain '
-            f'{deep.rounds[0]["chain"].build_ms!r}'
+            f'{deep16_remote_round.build_ms!r}'
         )
 
     async def test_a_one_item_verify_stamps_no_build_cost(
@@ -3588,8 +3643,8 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # is what proves the cap=0 transcript is a kill switch and not a broken fixture.
 #
 # One deliberate scene choice, and it is NOT about the deep path: the remote
-# cross-check of a remote green (``verify_cross_check_remote_green``, default
-# True) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
+# cross-check of a remote green (``verify_cross_check_remote_green``, opt-in
+# since task 5291) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
 # that produces ``verdict_parity_ok``, ``verify_cross_check_inconclusive`` or
 # nothing at all varies run to run in a fixture repo.  Measured: the same
 # scene emitted ``verdict_parity_ok`` on one run and not on the next.  That
@@ -4916,7 +4971,8 @@ class TestDeepGateCapstone:
         )
         # Off for the reason Row 1 documents (run-to-run nondeterminism in a
         # fixture repo).  Re-pinned after the reload below, which rebuilds the
-        # comparison config from defaults and therefore turns it back on.
+        # comparison config from defaults; those leave it off since task 5291,
+        # so the pin is a deliberate determinism pin.
         scene.config.verify_cross_check_remote_green = False
         worker = scene.worker
         permits_before = _permit_census(worker)

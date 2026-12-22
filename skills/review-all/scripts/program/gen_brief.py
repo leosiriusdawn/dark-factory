@@ -33,10 +33,9 @@ import sitting_sections
 import state
 import triage
 from brief_sections import Section
+from shared.session import records as session_records
 
-sys.path.insert(0, str(state.CHECKOUT_ROOT / 'orchestrator' / 'src'))
-
-from orchestrator import session_records
+from shared import merge_carrier_hold
 
 
 class Exit(enum.IntEnum):
@@ -195,6 +194,7 @@ class _Seat(_Briefed):
     pass_: state.Pass
     item: str | None
     session: state.Session
+    landing: Path | None
 
     @property
     def spawned(self) -> bool:
@@ -362,15 +362,51 @@ def _refuse_out_of_order(seat: _Seat) -> None:
             )
 
 
-def _decompose_section(seat: _Seat) -> tuple[Section, list[str]]:
-    program = seat.run.program
+def _landing_worktree(seat: _Seat) -> Path:
+    """The stream's landing worktree, refused unless the published PRD is there to take the stamp.
+
+    This checks only what the lead's publish owns: a directory, not the checkout, holding the PRD.
+    Whether the path is a worktree of project_root's repository is commit_planning's to judge
+    (fused-memory/src/fused_memory/server/manifest_root.py::resolve_manifest_root), so the seat
+    can still meet ManifestRootRefused there.
+    """
+    landing, program = seat.landing, seat.run.program
+    if landing is None or not landing.is_dir():
+        raise state.StateError(f'--landing {landing} is not a directory: the decompose seat stamps '
+                               'the sidecar in the stream\'s landing worktree')
+    if landing == Path(program.project_root).resolve():
+        raise state.StateError(f'--landing {landing} is the program\'s project_root checkout; the seat '
+                               'stamps in the stream\'s landing worktree, never in the checkout')
+    if not (landing / _prd_path(seat)).is_file():
+        raise state.StateError(
+            f'{landing / _prd_path(seat)} is absent: publish into it first with '
+            f'program_doc.py --run {program.run_id} --publish --into {landing}')
+    return landing
+
+
+def _decompose_section(seat: _Seat, landing: Path) -> tuple[Section, list[str]]:
+    program, prd_path = seat.run.program, _prd_path(seat)
+    sidecar = return_contract.family_path(prd_path, return_contract.SIDECAR_SUFFIX)
+    home_sidecar = program_doc.draft_copy(seat.run, seat.stream, Path(sidecar).name).source
     return Section.DECOMPOSE, [
-        f'- Decompose the PRD at `{Path(program.project_root) / _prd_path(seat)}` into tasks.',
+        f'- Decompose the PRD at `{landing / prd_path}`, published into your stream\'s landing '
+        'worktree; it reaches main only with the carrier.',
         '- Immediately before filing, re-run docs/quality-findings-contract.md §8 step 1 for every '
         'key, whatever the filings rows below say.',
-        f'- Stamp every task you file with `x_finding_key` and `x_finding_run` = `{program.run_id}`.',
-        '- File under `planning_mode`, run `commit_planning` on your own batch, and never commit.',
-        f'- The procedure and its gotchas are {LAUNCHING} step 3.',
+        f'- Stamp every task you file but the carrier with `x_finding_key` and `x_finding_run` = '
+        f'`{program.run_id}`; the carrier is no program task.',
+        '- File the carrier in the same planning batch, in the shape of '
+        'skills/prd/references/decompose-mode.md Step 3. Park it `merge-deferred` under '
+        f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}` by OPERATIONS.md §"Abandoned merge-deferred members (task 4737)" → '
+        '"Parking a carrier before you submit it", before any root task depends on it; then wire '
+        'every root task of your batch onto it.',
+        f'- Run `commit_planning` on every batch id but the carrier and the held leaves, with '
+        f'`manifest_root="{landing}"`, so the sidecar is stamped there.',
+        f'- Copy the stamped sidecar `{landing / sidecar}` back over `{home_sidecar}`, so a later '
+        '`--publish` cannot overwrite the stamp.',
+        '- Return the carrier\'s id as `carrier`. Never commit and never land: the lead lands the '
+        'PRD family under the carrier.',
+        f'- The procedure and its gotchas are {LAUNCHING} steps 3 and 5.',
     ]
 
 
@@ -438,11 +474,12 @@ def _release_duties_section(seat: _Seat, store: program_facts.StoreFacts) -> tup
 
 def _decompose_brief(seat: _Seat) -> _Built:
     _refuse_out_of_order(seat)
+    landing = _landing_worktree(seat)
     record = _run_record(seat.run.program)
     store = program_facts.read_store(state.open_reader(seat.run.program), seat.home)
     stream, rulings, filings, xrefs = _seat_sections(seat, record)
     return _Built([
-        _decompose_section(seat), stream, rulings, _upstream_section(seat, store),
+        _decompose_section(seat, landing), stream, rulings, _upstream_section(seat, store),
         _gate_section(seat, store), _release_duties_section(seat, store), filings, xrefs,
         _return_section(seat, _identity(seat)),
     ], store.measured_at)
@@ -550,7 +587,9 @@ def _seat(args: argparse.Namespace) -> _Seat:
         session = state.Session(state.SessionKind.AGENT, SEAT_TITLE)
     else:
         session = state.Session(state.SessionKind.SPAWN, args.spawn)
-    return _Seat(home=home, stream=stream, pass_=pass_, item=args.item, session=session)
+    landing = None if args.landing is None else args.landing.resolve()
+    return _Seat(home=home, stream=stream, pass_=pass_, item=args.item, session=session,
+                 landing=landing)
 
 
 def _spawned_session(seat: _Seat) -> sessions.SpawnedSession:
@@ -720,6 +759,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument('--item', metavar='Q', help='the recorded question an investigate pass probes')
     parser.add_argument('--spawn', metavar='TITLE',
                         help='record a spawned session under TITLE and print its spawn command')
+    parser.add_argument('--landing', type=Path, metavar='WORKTREE',
+                        help="with the decompose pass, the stream's landing worktree the lead "
+                             'published into, which the seat passes as manifest_root')
     parser.add_argument('--round', type=int, metavar='K',
                         help=f'the sitting round a {SITTING} brief writes for (default 1)')
     return parser
@@ -727,7 +769,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _sitting_usage_errors(args: argparse.Namespace) -> list[str]:
     errors = [f'{flag} does not go with a {SITTING} brief: its writer is an agent seat for one stream'
-              for flag, value in (('--item', args.item), ('--spawn', args.spawn)) if value is not None]
+              for flag, value in (('--item', args.item), ('--spawn', args.spawn), ('--landing', args.landing))
+              if value is not None]
     if args.round is not None and args.round < 1:
         errors.append(f'--round {args.round} is not a positive integer')
     return errors
@@ -742,6 +785,11 @@ def _usage_errors(args: argparse.Namespace) -> list[str]:
         errors.append('--item goes only with the investigate pass')
     if investigate and args.item is None:
         errors.append('the investigate pass needs --item')
+    decompose = args.kind == state.Pass.DECOMPOSE
+    if args.landing is not None and not decompose:
+        errors.append('--landing goes only with the decompose pass')
+    if decompose and args.landing is None:
+        errors.append(f"the decompose pass needs --landing, the stream's landing worktree ({LAUNCHING} step 5)")
     if args.spawn is not None and args.kind == state.Pass.DECOMPOSE:
         errors.append(f'--spawn goes only with author or investigate: a decompose runs as an agent '
                       f'seat ({LAUNCHING})')

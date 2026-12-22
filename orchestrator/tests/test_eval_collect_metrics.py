@@ -14,7 +14,8 @@ from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _review_fixtures import review_aggregation, review_issue
 from _terminal_report_doubles import ended
 from _zcode_fixture import refused_stderr
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, SubprocessResult
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.agents.zcode_backend import parse_zcode_output
@@ -403,16 +404,19 @@ class TestFalseGreenAtTheEnforcedCap:
 
 def _dispatched(
     role: str, model: str, source_layer: str, rule_id: str | None, served: str,
-    *, rejected: tuple[str, ...] = (),
+    *, rejections: tuple[RouteRejection, ...] = (),
 ) -> DispatchedRoute:
     decision = RoutingDecision(
         model=model, effort='high', budget_usd=5.0, max_turns=120,
-        source_layer=source_layer, rule_id=rule_id, rejected=rejected,
+        source_layer=source_layer, rule_id=rule_id, rejections=rejections,
     )
     return DispatchedRoute(role, decision, served)
 
 
 _CAPACITY_EXHAUSTED = 'config:model-capacity-exhausted'
+_SONNET_CAPACITY_EXHAUSTED = RouteRejection(
+    RejectionLayer.CONFIG, RejectionReason.CAPACITY_EXHAUSTED, 'sonnet',
+)
 
 _PINNED_SONNET = {
     'model': 'sonnet', 'served_model_id': 'claude-sonnet-5-5',
@@ -511,7 +515,7 @@ class TestCollectMetricsRecordsDispatchedModels:
         wf = _seated_workflow([
             _dispatched(
                 'implementer', 'opus', 'role_default', None, 'claude-opus-5-5',
-                rejected=(_CAPACITY_EXHAUSTED,),
+                rejections=(_SONNET_CAPACITY_EXHAUSTED,),
             ),
         ])
 
@@ -794,7 +798,7 @@ class TestRefusalsTaintTheCell:
         record = m.to_dict()
         assert record['cap_tainted'] is True
         assert [(r['stage'], r['cause']) for r in record['invocation_errors']] == [
-            ('workflow', 'api_error'),
+            ('workflow', 'cap_hit'),
         ]
 
     async def test_an_ordinary_failure_leaves_the_cell_untainted(self, tmp_path: Path):

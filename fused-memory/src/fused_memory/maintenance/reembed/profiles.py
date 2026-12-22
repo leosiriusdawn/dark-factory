@@ -1,7 +1,8 @@
 """Re-embed run profiles: which stores and config a run targets, and whose project registry it uses.
 
 A tracked profile lives in fused-memory/config/reembed-profiles/<name>.yaml. Every run's output
-opens with the registry header, so a reader always sees which registry scoped it.
+opens with the registry header, so a reader always sees which registry scoped it. A profile's
+``artifacts_dir`` is where its run's backups and caches live.
 """
 
 from __future__ import annotations
@@ -16,12 +17,17 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from fused_memory.config.checkout_anchor import CHECKOUT_ROOT
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import ProjectRegistry
 
 PROFILES_DIR = Path(__file__).resolve().parents[4] / 'config' / 'reembed-profiles'
 
+DEFAULT_ARTIFACTS_DIR = CHECKOUT_ROOT / 'data' / 'embedding-cutover'
+"""The one definition of where cutover artifacts live: the checkout's untracked ``data/`` dir."""
+
 _REGISTRY_PATH = ('embedder', 'scope', 'registry')
+_FILE_RELATIVE_FIELDS = ('config_path', 'artifacts_dir')
 
 FetchStatus = Callable[[str], Awaitable[Mapping[str, Any]]]
 
@@ -59,10 +65,14 @@ class ReembedProfile(_Frozen):
     qdrant_url: str = Field(min_length=1)
     mcp_endpoint: str = Field(min_length=1)
     registry: Annotated[LiveStatusRegistry | InlineRegistry, Field(discriminator='source')]
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR
 
 
 def load_profile(name_or_path: str) -> ReembedProfile:
-    """A profile by tracked name, or by path when the value ends in .yaml/.yml or contains a slash."""
+    """A profile by tracked name, or by path when the value ends in .yaml/.yml or contains a slash.
+
+    A relative ``config_path`` or ``artifacts_dir`` resolves against the profile file's own directory.
+    """
     is_path = name_or_path.endswith(('.yaml', '.yml')) or '/' in name_or_path
     path = Path(name_or_path) if is_path else PROFILES_DIR / f'{name_or_path}.yaml'
     if not path.is_file():
@@ -71,8 +81,9 @@ def load_profile(name_or_path: str) -> ReembedProfile:
     data = yaml.safe_load(path.read_text())
     if not isinstance(data, dict):
         raise ProfileInvalid(f'profile {path} is not a mapping')
-    if isinstance(data.get('config_path'), str):
-        data['config_path'] = (path.parent / data['config_path']).resolve()
+    for field in _FILE_RELATIVE_FIELDS:
+        if isinstance(data.get(field), str):
+            data[field] = (path.parent / data[field]).resolve()
     try:
         return ReembedProfile.model_validate(data)
     except ValidationError as exc:

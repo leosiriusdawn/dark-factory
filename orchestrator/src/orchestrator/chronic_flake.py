@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol, TypeGuard
 
-from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, tool_error_text
+from shared.mcp_envelope import EnvelopeParseError, McpErrorType, parse_tool_result, tool_error_text
 from shared.status_paging import (
     StatusPage,
     StatusPagingError,
@@ -35,7 +35,6 @@ from shared.status_paging import (
     status_page_arguments,
     walk_status_pages,
 )
-from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
 from orchestrator.flake_ledger import (
@@ -357,7 +356,7 @@ def _extract_task(result: object) -> tuple[dict | None, Exception | None]:
 
     - ``(task, None)`` — a dict carrying ``status``, after descending one ``data``
       layer (the wrapper ``scheduler.py::Scheduler.get_task`` also unwraps);
-    - ``(None, None)`` — :data:`TASK_NOT_FOUND_ERROR_TYPE`, a CORROBORATED ABSENCE;
+    - ``(None, None)`` — :data:`McpErrorType.TASK_NOT_FOUND`, a CORROBORATED ABSENCE;
     - ``(None, exc)`` — any other ``error``, or an answer with no task in it.
 
     Construct-don't-raise.  ``metadata`` is deliberately left as the tool sent it: the
@@ -365,7 +364,7 @@ def _extract_task(result: object) -> tuple[dict | None, Exception | None]:
     dict, a JSON string or ``None``.
     """
     envelope = _unwrap_dispatch_envelope(result)
-    if envelope.get('error_type') == TASK_NOT_FOUND_ERROR_TYPE:
+    if envelope.get('error_type') == McpErrorType.TASK_NOT_FOUND:
         return None, None
     if 'error' in envelope:
         return None, _response_error('get_task answered with an error', envelope)

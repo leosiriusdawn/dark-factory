@@ -24,6 +24,7 @@ from _fm_git_repos import _init_git_repo, git_stdout
 from shared import task_deferral
 from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DeferralWriteAuthorityError
@@ -695,6 +696,23 @@ async def _stamped_at(stack: Stack, task_id: str) -> str:
 
 
 @pytest.mark.asyncio
+async def test_a_moved_record_refusal_says_how_to_recover(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'row 9 remedy')
+    await _enter(stack, task_id, _until_condition('row 9 remedy first'))
+    s1 = await _stamped_at(stack, task_id)
+    await _enter(stack, task_id, _until_condition('row 9 remedy second'))
+
+    moved = await stack.call(
+        'set_task_status', id=task_id, status='pending', expected_stamped_at=s1,
+    )
+
+    assert moved['error'] == 'deferral_changed', moved
+    hint = moved.get('hint', '')
+    assert 'get_task' in hint, moved
+    assert 'expected_stamped_at' in hint and 'current_stamped_at' in hint, moved
+
+
+@pytest.mark.asyncio
 async def test_cas_refuses_a_moved_record_and_replays_success(stack: Stack) -> None:
     task_id = await stack.seed('pending', 'row 9 cas')
     await _enter(stack, task_id, _until_condition('row 9 first'))
@@ -876,6 +894,7 @@ async def test_commit_refuses_a_non_planning_hold(stack: Stack, target_status: s
 
     assert result['success'] is False, result
     _assert_invalid(_per_id(result)[held], held, 'not_planning_hold', 'deferral.kind')
+    assert 'set_task_status' in _per_id(result)[held]['hint'], result
     held_row = await stack.read(held)
     assert held_row['status'] == 'deferred'
     assert held_row['metadata']['deferral'] == stored
@@ -1028,7 +1047,7 @@ async def test_update_task_echo_of_stored_record_is_accepted(stack: Stack, mode:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', _MODES)
-async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: str) -> None:
+async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: MetadataMode) -> None:
     carrier = await stack.seed('pending', f'row 8 retype carrier {mode}')
     task_id = await stack.seed('pending', f'row 8 retype {mode}')
     await _enter(stack, task_id, {'kind': 'carried_by', 'carrier_task_id': int(carrier)})

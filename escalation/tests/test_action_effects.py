@@ -22,10 +22,15 @@ from shared.task_statuses import TaskStatus
 from escalation.action_effects import (
     ACTION_EFFECTS,
     ANY,
+    RESOLVE_ACTIONS,
     WORKFLOW_DISPOSITIONS,
+    ActionPrecondition,
+    RecordDisposition,
     TaskEffect,
+    default_action,
     effect_for,
 )
+from escalation.models import EscalationStatus, ResolveAction
 
 # Table B's expected target statuses, written out independently of
 # ACTION_EFFECTS so that an edit to the table must also edit this pin.
@@ -38,6 +43,16 @@ _EXPECTED_TARGET_STATUS: dict[str, str | None] = {
 }
 
 _VALID_ACTIONS = tuple(_EXPECTED_TARGET_STATUS)
+
+# Table B's record side (PRD C2), written out independently of ACTION_EFFECTS
+# so that an edit to the table's record column must also edit this pin.
+_EXPECTED_RECORD_DISPOSITION: dict[str, RecordDisposition] = {
+    'resume': RecordDisposition.ARCHIVE_RESOLVED,
+    'restart': RecordDisposition.ARCHIVE_RESOLVED,
+    'park': RecordDisposition.KEEP_OPEN_AT_L2,
+    'abandon': RecordDisposition.ARCHIVE_DISMISSED,
+    'close_only': RecordDisposition.ARCHIVE_DISMISSED,
+}
 
 # Categories outside the original agent set (G6 archive check found these —
 # and more — occurring live).
@@ -123,3 +138,67 @@ class TestActionEffectsTableShape:
     def test_action_effects_values_are_task_effects(self) -> None:
         for effect in ACTION_EFFECTS.values():
             assert isinstance(effect, TaskEffect)
+
+
+class TestTypedActionVocabulary:
+    """ACTION_EFFECTS is keyed by ResolveAction and carries the record side (PRD C2)."""
+
+    def test_every_key_action_is_a_resolve_action_member(self) -> None:
+        for action, _, _ in ACTION_EFFECTS:
+            assert type(action) is ResolveAction, f'{action!r} is not a ResolveAction member'
+        assert {action for action, _, _ in ACTION_EFFECTS} == set(ResolveAction)
+
+    def test_resolve_actions_is_the_enum_in_order(self) -> None:
+        assert tuple(ResolveAction) == RESOLVE_ACTIONS
+
+    @pytest.mark.parametrize('action', _VALID_ACTIONS)
+    def test_record_disposition_per_row(self, action: str) -> None:
+        effect = ACTION_EFFECTS[(ResolveAction(action), ANY, ANY)]
+        assert effect.record_disposition is _EXPECTED_RECORD_DISPOSITION[action]
+
+    def test_only_park_keeps_the_record_open(self) -> None:
+        open_rows = [
+            action for (action, _, _), effect in ACTION_EFFECTS.items()
+            if effect.record_disposition is RecordDisposition.KEEP_OPEN_AT_L2
+        ]
+        assert open_rows == [ResolveAction.PARK]
+
+    @pytest.mark.parametrize('action', list(ResolveAction))
+    def test_preconditions_per_row(self, action: ResolveAction) -> None:
+        effect = ACTION_EFFECTS[(action, ANY, ANY)]
+        if action is ResolveAction.PARK:
+            assert effect.preconditions == frozenset({ActionPrecondition.NOT_INFO_SEVERITY})
+        else:
+            assert effect.preconditions == frozenset()
+
+
+class TestDefaultAction:
+    """default_action maps a terminal status to the action a bare close implies."""
+
+    @pytest.mark.parametrize(
+        ('status', 'expected'),
+        [
+            (EscalationStatus.RESOLVED, ResolveAction.RESUME),
+            (EscalationStatus.DISMISSED, ResolveAction.CLOSE_ONLY),
+            ('resolved', ResolveAction.RESUME),
+            ('dismissed', ResolveAction.CLOSE_ONLY),
+        ],
+    )
+    def test_terminal_status_default(self, status: str, expected: ResolveAction) -> None:
+        assert default_action(status) is expected
+
+    def test_open_status_has_no_default(self) -> None:
+        with pytest.raises(ValueError, match='pending'):
+            default_action(EscalationStatus.PENDING)
+
+
+class TestPlainStrLookup:
+    """effect_for keeps answering a plain-str action (it hashes equal to its member)."""
+
+    def test_plain_str_resume_answers_the_resume_row(self) -> None:
+        assert effect_for('resume', 1, 'design_concern') is ACTION_EFFECTS[
+            (ResolveAction.RESUME, ANY, ANY)
+        ]
+
+    def test_plain_str_bogus_is_none(self) -> None:
+        assert effect_for('bogus', 1, 'design_concern') is None

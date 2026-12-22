@@ -141,12 +141,12 @@ async def test_a_client_sent_ctx_is_refused_because_it_is_framework_injected(
 @pytest.mark.asyncio
 async def test_a_call_naming_only_declared_arguments_runs_unchanged(server, task_interceptor):
     result = await server._tool_manager.call_tool(
-        'update_task', {'id': '7', 'project_root': _PROJECT_ROOT, 'metadata': {'owner': 'x'}},
+        'update_task', {'id': '7', 'project_root': _PROJECT_ROOT, 'metadata': {'owner': 'x'}, 'metadata_mode': 'merge'},
     )
 
     assert result == {'success': True}
     task_interceptor.update_task.assert_awaited_once()
-    assert task_interceptor.update_task.call_args.kwargs['metadata'] == '{"owner": "x"}'
+    assert task_interceptor.update_task.call_args.kwargs['metadata'] == {'owner': 'x'}
 
 
 @pytest.mark.asyncio

@@ -11,23 +11,45 @@ import logging
 import os
 import stat
 import subprocess
+import sys
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _fake_stdio_mcp_server import fake_server_entry
 from _operator_home_fixture import OPERATOR_EMAIL, OPERATOR_IGNORED_FILE, write_operator_home
 from _orch_helpers import build_usage_gate
 from _plan_tools_mcp_fixture import plan_tools_mcp
-from _zcode_fixture import BASE_URL, measured_output, refused_stderr
-from shared.cli_invoke import SubprocessResult, invoke_with_cap_retry, is_timed_out_with_progress
+from _zcode_fixture import (
+    BASE_URL,
+    measured_output,
+    on_time_log_events,
+    race_log_events,
+    refused_stderr,
+    write_zcode_log,
+    zcode_log_event,
+)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_invoke import AttemptFacts, RetryPolicy, Wait, decide, invoke_with_cap_retry
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult, is_timed_out_with_progress
 from shared.config_models import AccountConfig
+from shared.invocation_outcome import classify_invocation
 from shared.process_cost import ProcessCostBasis
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict, Decision
 
+from orchestrator.agents.mcp_prestart import RELAY_SCRIPT, McpServersNotReady, stdio_relays
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
     ZCodeEndpointMissing,
     ZCodeRunHome,
+    mcp_not_ready_result,
     parse_zcode_output,
+    required_mcp_servers,
+    run_zcode_with_mcp,
+    unregistered_mcp_servers,
+    with_unregistered_mcp_servers,
     zcode_argv,
     zcode_cli_config,
     zcode_provider_config,
@@ -146,18 +168,54 @@ class TestZCodeCliConfig:
             **declared_type, 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
             'env': {'PLAN_PATH': '/wt/.task/plan.json'},
         }}}
-        doc = zcode_cli_config(mcp_config)
+        doc = zcode_cli_config(mcp_config, relays=())
         assert doc['features'] == {'mcp': True}
         assert doc['mcp']['servers'] == {'plan-tools': {
             'type': 'stdio', 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
             'env': {'PLAN_PATH': '/wt/.task/plan.json'}, 'enabled': True,
+            'protocolVersion': 'legacy',
         }}
+
+    def test_a_relayed_server_is_written_as_its_relay_entry(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': {
+                'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
+                'env': {'PLAN_PATH': '/wt/.task/plan.json'},
+            },
+            'other-stdio': {'command': 'srv', 'args': ['a']},
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        relays = stdio_relays(mcp_config, tmp_path)
+        doc = zcode_cli_config(mcp_config, relays=relays)
+        assert doc['mcp']['servers'] == {
+            'plan-tools': {
+                'type': 'stdio', 'command': sys.executable,
+                'args': ['-I', str(RELAY_SCRIPT), str(tmp_path / '0.sock')],
+                'env': {}, 'enabled': True, 'protocolVersion': 'legacy',
+            },
+            'other-stdio': {
+                'type': 'stdio', 'command': 'srv', 'args': ['a'], 'env': {}, 'enabled': True,
+                'protocolVersion': 'legacy',
+            },
+            'fused-memory': {
+                'type': 'http', 'url': 'http://127.0.0.1:8002/mcp', 'enabled': True,
+            },
+        }
 
     def test_a_stdio_server_without_args_or_env_gets_empty_ones(self):
         doc = zcode_cli_config({'mcpServers': {'bare': {'command': 'srv'}}})
         assert doc['mcp']['servers']['bare'] == {
             'type': 'stdio', 'command': 'srv', 'args': [], 'env': {}, 'enabled': True,
+            'protocolVersion': 'legacy',
         }
+
+    def test_a_relayed_server_skips_zcode_s_discover_probe(self, tmp_path):
+        mcp_config = {'mcpServers': {'plan-tools': {
+            'type': 'stdio', 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
+        }}}
+        relays = stdio_relays(mcp_config, tmp_path)
+        doc = zcode_cli_config(mcp_config, relays=relays)
+        assert doc['mcp']['servers']['plan-tools']['protocolVersion'] == 'legacy'
 
     @pytest.mark.parametrize('transport', ['http', 'sse'])
     def test_a_url_server_keeps_its_transport_and_headers(self, transport):
@@ -192,7 +250,8 @@ class TestZCodeCliConfig:
 def _home_at(path: Path) -> ZCodeRunHome:
     return ZCodeRunHome(
         root=path, provider_config_path=path / 'provider_config.json',
-        operator_home=OPERATOR_HOME, workspace=path / 'workspace',
+        operator_home=OPERATOR_HOME, workspace=path / 'workspace', relays=(),
+        log_dir=path / '.zcode' / 'cli' / 'log',
     )
 
 
@@ -269,7 +328,7 @@ class TestParseZCodeOutput:
             _subprocess_result(stdout=json.dumps(measured_output())), cost_of=cost_of,
         )
         assert result.success is True
-        assert result.subtype == 'success'
+        assert result.subtype is CliSubtype.SUCCESS
         assert result.output == 'probe complete'
         assert result.session_id == 'sess-123'
         assert result.turns == 2
@@ -302,6 +361,7 @@ class TestParseZCodeOutput:
             cost_of=cost_of,
         )
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
         assert 'boom' in result.output
         assert 'partial reply text' not in result.output
         assert result.stderr == 'Error: boom'
@@ -340,18 +400,20 @@ class TestParseZCodeOutput:
             cost_of=cost_of,
         )
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
         assert result.api_error_status == 529
 
     def test_empty_stdout_is_an_empty_output_failure(self):
         cost_of, _ = _recording_cost_of()
         result = parse_zcode_output(_subprocess_result(stdout='  \n'), cost_of=cost_of)
         assert result.success is False
-        assert result.subtype == 'error_empty_output'
+        assert result.subtype is CliSubtype.ERROR_EMPTY_OUTPUT
 
     def test_non_json_stdout_on_a_clean_exit_is_a_failure(self):
         cost_of, _ = _recording_cost_of()
         result = parse_zcode_output(_subprocess_result(stdout='not json'), cost_of=cost_of)
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
 
     @pytest.mark.parametrize('timed_out', [False, True])
     @pytest.mark.parametrize(('stdout', 'stderr', 'returncode'), [
@@ -382,6 +444,72 @@ class TestParseZCodeOutput:
         assert result.transcript_turns is None
         assert result.turns == 0
         assert is_timed_out_with_progress(result) is False
+
+    # -- provider_retry_at: the retry-after of the refusal's own dump (task 14767) --
+
+    NOW = datetime(2026, 11, 13, 18, 18, tzinfo=UTC)
+
+    def _refused(self, stderr: str, **kwargs) -> AgentResult:
+        return parse_zcode_output(
+            _subprocess_result(stdout='', stderr=stderr, returncode=1),
+            cost_of=_recording_cost_of()[0], **kwargs,
+        )
+
+    def test_a_refusal_carries_its_retry_after_from_the_completion_time(self):
+        result = self._refused(refused_stderr(429), now=self.NOW)
+        assert result.provider_retry_at == self.NOW + timedelta(seconds=9827)
+
+    def test_a_dump_without_a_retry_after_carries_none(self):
+        result = self._refused(refused_stderr(429, retry_after=None), now=self.NOW)
+        assert result.provider_retry_at is None
+
+    def test_an_earlier_dump_s_retry_after_is_never_lent_to_the_last(self):
+        stderr = refused_stderr(503, retry_after='60') + refused_stderr(429, retry_after=None)
+        assert self._refused(stderr, now=self.NOW).provider_retry_at is None
+
+    def test_the_last_dump_s_retry_after_is_read(self):
+        stderr = refused_stderr(503, retry_after=None) + refused_stderr(429)
+        result = self._refused(stderr, now=self.NOW)
+        assert result.provider_retry_at == self.NOW + timedelta(seconds=9827)
+
+    def test_an_http_date_retry_after_is_not_read(self):
+        stderr = refused_stderr(429, retry_after='Wed, 21 Dec 2026 07:00:00 GMT')
+        assert self._refused(stderr, now=self.NOW).provider_retry_at is None
+
+    def test_a_timed_out_run_carries_the_retry_after(self):
+        result = parse_zcode_output(
+            _subprocess_result(stderr=refused_stderr(429), returncode=-9, timed_out=True),
+            cost_of=_recording_cost_of()[0], now=self.NOW,
+        )
+        assert result.provider_retry_at == self.NOW + timedelta(seconds=9827)
+
+    def test_a_successful_run_carries_none(self):
+        result = parse_zcode_output(
+            _subprocess_result(stdout=json.dumps(measured_output())),
+            cost_of=_recording_cost_of()[0], now=self.NOW,
+        )
+        assert result.provider_retry_at is None
+
+    @pytest.mark.parametrize('retry_after', ['400000000000', '99999999999999'])
+    def test_a_retry_after_past_any_datetime_carries_none(self, retry_after):
+        """An absurd header in untrusted stderr is an unknown reset, never a crash:
+        the first overflows the datetime, the second the timedelta itself."""
+        result = self._refused(refused_stderr(429, retry_after=retry_after), now=self.NOW)
+        assert result.api_error_status == 429
+        assert result.provider_retry_at is None
+
+    def test_a_naive_now_is_refused_by_name(self):
+        naive = self.NOW.replace(tzinfo=None)
+        with pytest.raises(ValueError, match='tz-aware now'):
+            self._refused(refused_stderr(429), now=naive)
+
+    def test_without_now_the_retry_after_is_taken_from_the_wall_clock(self):
+        before = datetime.now(UTC)
+        result = self._refused(refused_stderr(429))
+        after = datetime.now(UTC)
+        assert result.provider_retry_at is not None
+        window = timedelta(seconds=9827)
+        assert before + window <= result.provider_retry_at <= after + window
 
 
 class TestZCodeRejectionThroughCapRetry:
@@ -417,6 +545,81 @@ class TestZCodeRejectionThroughCapRetry:
         assert gate.auth_failed_account_names == ()
         assert gate.active_account_name == 'max-a'
 
+    @pytest.mark.defect('followup:14766:bfae64840cf7e511')
+    @pytest.mark.asyncio
+    async def test_a_plan_refusal_is_waited_out_and_redispatched(self):
+        """A Z.ai 429 is the plan's cap: the loop waits it out and redispatches
+        instead of returning the refusal, and the Claude pool stays untouched."""
+        got, answered, dispatches, fake, gate = await _refused_then_answered(refused_stderr(429))
+
+        assert len(dispatches) == 2
+        assert got is answered
+        assert len(fake.sleeps) == 1
+        assert gate.active_account_name == 'max-a'
+        assert gate.is_paused is False
+        assert gate.auth_failed_account_names == ()
+
+    def test_the_wait_lasts_the_providers_retry_after(self):
+        """A refusal parsed at zcode's completion and observed at that same
+        moment waits exactly its retry-after (decide's row for a non-pool cap)."""
+        refused = parse_zcode_output(
+            _subprocess_result(stdout='', stderr=refused_stderr(429), returncode=1),
+            cost_of=_recording_cost_of()[0], now=_COMPLETION,
+        )
+        outcome = classify_invocation(refused, strict_confirm=False, backend='zcode')
+        step = decide(
+            Decision(outcome, AccountVerdict.NOT_ACCOUNT, '', None),
+            AttemptFacts(
+                result=refused, backend='zcode', leases_account=False, armed=False,
+                cli_rejections_used=0, cap_hits=0, elapsed_secs=0.0, observed_at=_COMPLETION,
+            ),
+            RetryPolicy(
+                resume_on_cap_hit=False, cap_wait_sanity_secs=None, max_cap_retries=None,
+                num_accounts=2,
+            ),
+        )
+
+        assert isinstance(step, Wait)
+        assert step.seconds == 9827
+
+
+_COMPLETION = datetime(2026, 11, 13, 18, 18, tzinfo=UTC)
+
+
+async def _refused_then_answered(stderr: str):
+    """Run invoke_with_cap_retry for zcode against a two-account Claude gate,
+    with a first dispatch the provider refused (*stderr*) and an answered second.
+
+    Returns (got, answered, dispatches, fake clock, gate).
+    """
+    refused = parse_zcode_output(
+        _subprocess_result(stdout='', stderr=stderr, returncode=1),
+        cost_of=_recording_cost_of()[0],
+    )
+    answered = parse_zcode_output(
+        _subprocess_result(stdout=json.dumps(measured_output())),
+        cost_of=_recording_cost_of()[0],
+    )
+    gate = build_usage_gate(
+        [
+            AccountConfig(name='max-a', oauth_token_env='CLAUDE_OAUTH_A'),
+            AccountConfig(name='max-b', oauth_token_env='CLAUDE_OAUTH_B'),
+        ],
+        ['tok-a', 'tok-b'],
+    )
+    dispatches: list[dict] = []
+
+    async def invoke_fn(**kwargs):
+        dispatches.append(kwargs)
+        return refused if len(dispatches) == 1 else answered
+
+    fake, clock = fake_retry_clock()
+    got = await invoke_with_cap_retry(
+        gate, 'zcode-cap', invoke_fn=invoke_fn, backend='zcode',
+        park_on_frozen_pool=False, prompt='hi', clock=clock,
+    )
+    return got, answered, dispatches, fake, gate
+
 
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
@@ -450,9 +653,38 @@ class TestZCodeRunHome:
             )
             assert _mode(home.provider_config_path) == 0o600
             cli_config = home.root / '.zcode' / 'cli' / 'config.json'
-            assert json.loads(cli_config.read_text()) == zcode_cli_config(plan_tools_mcp())
+            assert json.loads(cli_config.read_text()) == zcode_cli_config(
+                plan_tools_mcp(), relays=home.relays,
+            )
             assert (home.root / '.zcode' / 'AGENTS.md').read_text() == 'SYS PROMPT'
             assert (home.root / 'tmp').is_dir()
+
+    def test_the_home_relays_its_per_invocation_servers_over_sockets_inside_it(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': fake_server_entry('plan-tools', tmp_path),
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        with zcode_run_home(
+            system_prompt='SYS', model='glm-5.3', endpoint=ENDPOINT, mcp_config=mcp_config,
+            operator_home=OPERATOR_HOME, worktree=WORKTREE,
+        ) as home:
+            socket_dir = home.root / 'mcp'
+            assert home.relays == stdio_relays(mcp_config, socket_dir)
+            assert [relay.name for relay in home.relays] == ['plan-tools']
+            assert all(relay.socket_path.parent == socket_dir for relay in home.relays)
+            assert _mode(socket_dir) == 0o700
+            servers = json.loads(
+                (home.root / '.zcode' / 'cli' / 'config.json').read_text(),
+            )['mcp']['servers']
+            [relay] = home.relays
+            assert servers['plan-tools']['args'] == relay.relay_entry()['args']
+            assert servers['plan-tools']['protocolVersion'] == 'legacy'
+            assert servers['fused-memory']['url'] == 'http://127.0.0.1:8002/mcp'
+            assert 'protocolVersion' not in servers['fused-memory']
+
+    def test_the_home_holds_zcode_s_log_dir(self):
+        with _run_home() as home:
+            assert home.log_dir == home.root / '.zcode' / 'cli' / 'log'
 
     def test_the_home_carries_the_operator_home(self, tmp_path):
         with _run_home(operator_home=tmp_path / 'op') as home:
@@ -522,6 +754,7 @@ class TestZCodeSpawnEnv:
             assert env['USERPROFILE'] == str(home.root)
             assert env['ZCODE_DATA_BASE_DIR'] == str(home.root)
             assert env['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE'] == str(home.provider_config_path)
+            assert env['ZCODE_LOG_DIR'] == str(home.log_dir)
             assert env['TMPDIR'] == str(home.root / 'tmp')
         assert env['PATH'] == '/usr/local/bin:/usr/bin'
         for name in ('ZAI_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'SOME_TOKEN',
@@ -599,3 +832,214 @@ class TestZCodeSpawnEnvGit:
         with _run_home(operator_home=op) as home:
             status = _git(repo, zcode_spawn_env(_operator_env(op), home), 'status')
         assert status.returncode == 0, status.stderr
+
+
+class TestRequiredMcpServers:
+
+    def test_the_configured_per_invocation_servers_whatever_their_transport(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': fake_server_entry('plan-tools', tmp_path),
+            'verdict-tools': {'type': 'http', 'url': 'http://127.0.0.1:9000/mcp'},
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        assert required_mcp_servers(mcp_config) == frozenset({'plan-tools', 'verdict-tools'})
+
+    @pytest.mark.parametrize('mcp_config', [None, {}, {'mcpServers': {}}])
+    def test_no_servers_require_nothing(self, mcp_config):
+        assert required_mcp_servers(mcp_config) == frozenset()
+
+
+PLAN_TOOLS = frozenset({'plan-tools'})
+BOTH = frozenset({'plan-tools', 'verdict-tools'})
+
+
+class TestUnregisteredMcpServers:
+
+    def test_the_measured_startup_window_miss_is_unregistered(self, tmp_path):
+        write_zcode_log(tmp_path, race_log_events())
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == PLAN_TOOLS
+
+    def test_a_server_connected_before_the_first_registration_is_registered(self, tmp_path):
+        write_zcode_log(tmp_path, on_time_log_events('plan-tools'))
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_only_the_server_that_missed_the_snapshot_is_returned(self, tmp_path):
+        write_zcode_log(tmp_path, [
+            *on_time_log_events('plan-tools'),
+            zcode_log_event('mcp.server.connected', mcpServerName='verdict-tools'),
+        ])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=True) == frozenset(
+            {'verdict-tools'},
+        )
+
+    def test_no_registration_event_flags_every_server_of_a_successful_run(self, tmp_path):
+        write_zcode_log(tmp_path, [zcode_log_event('mcp.server.connected', mcpServerName='plan-tools')])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=True) == BOTH
+
+    def test_no_registration_event_flags_nothing_on_a_failed_run(self, tmp_path):
+        write_zcode_log(tmp_path, [zcode_log_event('mcp.server.connect.started', mcpServerName='plan-tools')])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=False) == frozenset()
+
+    @pytest.mark.parametrize(('run_succeeded', 'expected'), [(True, BOTH), (False, frozenset())])
+    def test_a_missing_log_dir_reads_as_no_registration_event(self, tmp_path, run_succeeded, expected):
+        missing = tmp_path / 'never-written'
+        assert unregistered_mcp_servers(missing, BOTH, run_succeeded=run_succeeded) == expected
+
+    def test_a_run_spanning_midnight_is_read_across_both_files_in_name_order(self, tmp_path):
+        write_zcode_log(
+            tmp_path, [zcode_log_event('mcp.server.connected', mcpServerName='plan-tools')],
+            date='2026-12-20',
+        )
+        write_zcode_log(
+            tmp_path, [zcode_log_event('mcp.tools.registered', registeredToolCount=3)],
+            date='2026-12-21',
+        )
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_blank_non_json_and_non_object_lines_are_skipped(self, tmp_path):
+        write_zcode_log(tmp_path, [
+            '', 'not json {', '[1, 2]', '"a string"',
+            *on_time_log_events('plan-tools'),
+        ])
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_nothing_required_reads_nothing(self, tmp_path):
+        write_zcode_log(tmp_path, race_log_events())
+        assert unregistered_mcp_servers(tmp_path, frozenset(), run_succeeded=True) == frozenset()
+        assert unregistered_mcp_servers(
+            tmp_path / 'absent', frozenset(), run_succeeded=True,
+        ) == frozenset()
+
+
+def _measured_success():
+    return parse_zcode_output(
+        _subprocess_result(stdout=json.dumps(measured_output())),
+        cost_of=lambda uncached, output, cached: 0.4,
+    )
+
+
+class TestWithUnregisteredMcpServers:
+
+    def test_no_servers_leave_the_result_unchanged(self):
+        result = _measured_success()
+        assert with_unregistered_mcp_servers(result, frozenset()) is result
+
+    def test_a_missing_server_fails_the_run_and_keeps_its_usage(self):
+        result = _measured_success()
+        stamped = with_unregistered_mcp_servers(result, BOTH)
+        assert stamped.success is False
+        assert stamped.subtype is CliSubtype.ERROR
+        assert stamped.unregistered_mcp_servers == BOTH
+        assert stamped.cost_usd == result.cost_usd == 0.4
+        assert stamped.turns == result.turns == 2
+        assert stamped.input_tokens == result.input_tokens
+        assert stamped.output_tokens == result.output_tokens
+        first_line = stamped.output.splitlines()[0]
+        assert "['plan-tools', 'verdict-tools']" in first_line
+        assert 'snapshot' in first_line
+        assert result.output in stamped.output
+
+    def test_the_stamped_run_classifies_as_an_unregistered_mcp_server(self):
+        stamped = with_unregistered_mcp_servers(_measured_success(), PLAN_TOOLS)
+        assert classify_agent_failure(stamped).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+
+
+class TestMcpNotReadyResult:
+
+    def test_a_server_that_never_became_ready_is_a_zero_cost_failure_naming_it(self):
+        error = McpServersNotReady({
+            'plan-tools': 'closed its stdout before answering a ping (exit rc=3); stderr: boom',
+            'verdict-tools': 'no reply to a ping within 60 s',
+        })
+        result = mcp_not_ready_result(error, duration_ms=4321)
+        assert result.success is False
+        assert result.cost_usd == 0.0
+        assert result.turns == 0
+        assert result.duration_ms == 4321
+        assert result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
+        assert result.unregistered_mcp_servers == error.servers
+        assert 'boom' in result.output
+        assert 'no reply to a ping within 60 s' in result.output
+        assert 'boom' in result.stderr
+        assert classify_agent_failure(result).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+
+
+ZCODE_ARGV = ['zcode', '--prompt=x']
+
+
+def _recording_run():
+    timeouts: list[float] = []
+
+    async def run(cmd: list[str], env: dict[str, str], timeout: float) -> SubprocessResult:
+        timeouts.append(timeout)
+        return _subprocess_result(stdout=json.dumps(measured_output()))
+
+    return run, timeouts
+
+
+def _home_relaying(tmp_path: Path, entry: dict):
+    # The prestarted server runs in the home's workspace link, so it must name a real dir.
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
+    return zcode_run_home(
+        system_prompt='SYS', model='glm-5.3', endpoint=ENDPOINT,
+        mcp_config={'mcpServers': {'plan-tools': entry}},
+        operator_home=OPERATOR_HOME, worktree=worktree,
+    )
+
+
+@pytest.mark.asyncio
+class TestRunZCodeWithMcp:
+    """The prestart's wall time is charged to zcode's bound, read off an injected clock."""
+
+    async def test_the_prestart_wait_is_charged_to_zcode_s_bound(self, tmp_path, fake_clock):
+        entry = fake_server_entry('plan-tools', tmp_path)
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            if argv != ZCODE_ARGV:
+                fake_clock.advance(7.0)
+            return list(argv), dict(env)
+
+        with _home_relaying(tmp_path, entry) as home:
+            await run_zcode_with_mcp(
+                home, ZCODE_ARGV, dict(os.environ), mcp_config={'mcpServers': {'plan-tools': entry}},
+                wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+                clock=fake_clock,
+            )
+        assert timeouts == [23.0]
+
+    async def test_with_nothing_to_prestart_zcode_gets_the_whole_bound(self, tmp_path, fake_clock):
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            fake_clock.advance(7.0)
+            return list(argv), dict(env)
+
+        await run_zcode_with_mcp(
+            _home_at(tmp_path), ZCODE_ARGV, dict(os.environ), mcp_config=None,
+            wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+            clock=fake_clock,
+        )
+        assert timeouts == [30.0]
+
+    async def test_a_server_that_never_became_ready_reports_the_prestart_s_duration(
+        self, tmp_path, fake_clock,
+    ):
+        entry = {'command': sys.executable, 'args': ['-c', 'import sys; sys.exit(3)']}
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            if argv != ZCODE_ARGV:
+                fake_clock.advance(4.5)
+            return list(argv), dict(env)
+
+        with _home_relaying(tmp_path, entry) as home:
+            result = await run_zcode_with_mcp(
+                home, ZCODE_ARGV, dict(os.environ), mcp_config={'mcpServers': {'plan-tools': entry}},
+                wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+                clock=fake_clock,
+            )
+        assert result.duration_ms == 4500
+        assert result.success is False
+        assert timeouts == []

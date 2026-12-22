@@ -50,24 +50,18 @@ class TestHarnessKFromConfig:
 
     Patching strategy
     -----------------
-    _start_merge_worker does a LOCAL import:
-        from orchestrator.merge_lane.worker import (
-            _MERGE_AHEAD_BOUND, SpeculativeMergeWorker,
-            enforce_merge_liveness_margin, enforce_persistent_worktree_serial_lane,
-        )
-    Patching the SOURCE module attribute (``orchestrator.merge_lane.worker.*``) is
-    what the local import picks up at call time; patching ``orchestrator.harness.*``
-    would have no effect because no module-level binding exists there.
+    harness.py imports SpeculativeMergeWorker and the two liveness guards at module
+    level, so the patches target harness's own bindings (``orchestrator.harness.*``).
     """
 
     async def _run_start_worker(self, h: Harness):
         """Helper: patch, call *h*._start_merge_worker, return mocks."""
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()), \
-             patch('orchestrator.merge_lane.liveness.enforce_merge_liveness_margin') as mock_liveness, \
-             patch('orchestrator.merge_lane.liveness.enforce_persistent_worktree_serial_lane') as mock_serial:
+             patch('orchestrator.harness.enforce_merge_liveness_margin') as mock_liveness, \
+             patch('orchestrator.harness.enforce_persistent_worktree_serial_lane') as mock_serial:
 
             mock_smw = MagicMock()
             mock_smw_cls.return_value = mock_smw
@@ -221,7 +215,7 @@ class TestStartMergeWorkerK2LivenessRepro:
 
         h = _build_harness(config)
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()), \

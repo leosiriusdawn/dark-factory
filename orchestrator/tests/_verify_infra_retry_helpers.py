@@ -109,8 +109,9 @@ def make_infra_retry_workflow(
     # Set up a fake worktree and artifacts so the loop doesn't crash on None
     wf.worktree = Path('/tmp/fake-worktree-1883')
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
+    wf.artifacts.read_plan = MagicMock(return_value={})
 
     # Stub _mark_blocked — the loop must NOT call this on transient retry
     wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)

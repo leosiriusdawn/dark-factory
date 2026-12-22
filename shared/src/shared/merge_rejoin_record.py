@@ -10,12 +10,22 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 __all__ = [
     'MAX_REJOINS_BETWEEN_LANDINGS',
     'MERGE_REJOIN_METADATA_KEY',
     'MergeRejoinRecord',
+    'RecordedVerifyFailure',
     'RejoinKind',
     'RejoinStamp',
 ]
@@ -29,6 +39,16 @@ class RejoinKind(StrEnum):
     RED_VERIFY = 'red_verify'
 
 
+class RecordedVerifyFailure(BaseModel):
+    """A red merge verify's typed identity: the merge lane's failure_category, failure_cause_hint and disposition value."""
+
+    model_config = ConfigDict(frozen=True, extra='allow')
+
+    category: str = ''
+    cause_hint: str = ''
+    disposition: str = ''
+
+
 class RejoinStamp(BaseModel):
     """Why a recovered merge request sent its task back to its workflow, and which files it held."""
 
@@ -40,6 +60,23 @@ class RejoinStamp(BaseModel):
     tip: str | None
     stamped_at: str
     files: tuple[str, ...]
+    verify_failure: RecordedVerifyFailure | None = None
+
+    @model_validator(mode='after')
+    def _verify_failure_belongs_to_a_red_verify(self) -> Self:
+        if self.verify_failure is not None and self.outcome_kind is not RejoinKind.RED_VERIFY:
+            raise ValueError(
+                f'verify_failure is recorded only on a {RejoinKind.RED_VERIFY.value!r} stamp, '
+                f'not on outcome_kind {self.outcome_kind.value!r}'
+            )
+        return self
+
+    @model_serializer(mode='wrap')
+    def _omit_an_unrecorded_failure(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        rendered = handler(self)
+        if 'verify_failure' in rendered and rendered['verify_failure'] is None:
+            del rendered['verify_failure']
+        return rendered
 
     @field_validator('stamped_at')
     @classmethod

@@ -54,6 +54,7 @@ from _verify_config_corpus import (
 
 from orchestrator import verify_plan as verify_plan_module
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.pytest_markers import LocatedPytestConfig, NoPytestConfig
 from orchestrator.verify import (
     _FALLBACK_UV_PROJECT,
     _executed_fallback_plan,
@@ -65,6 +66,8 @@ from orchestrator.verify import _is_conftest as _legacy_is_conftest
 from orchestrator.verify import _is_test_file as _legacy_is_test_file
 from orchestrator.verify_cmd import (
     ToolKind,
+    applied_worker_count,
+    apply_pytest_numprocesses,
     parse_config_command,
     render,
     with_junitxml,
@@ -3430,7 +3433,7 @@ class TestVersionPinSurvivesPrefixScoping:
     ``test_verify.py::TestVersionPinSurvivesScoping``, which pins the same
     property on ``verify._scope_to_keyword``, this function's rendering.
 
-    Its own docstring states that *raw* "is ALWAYS truncated to everything up
+    Its docstring then stated that *raw* "is ALWAYS truncated to everything up
     to and including the first occurrence of *keyword* before being
     (re-)parsed", and that truncation was the byte-offset slice
     ``retained = head[: idx + len(keyword)]``, so it stripped a version pin.
@@ -3472,6 +3475,71 @@ class TestVersionPinSurvivesPrefixScoping:
         assert render(cmd) == f'npx pyright {_ESC_3805_FILE}'
 
 
+_ROOT_RUN_XDIST_TEST_COMMAND = (
+    'uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300 -n auto --dist loadgroup'
+)
+_ROOT_RUN_XDIST_FLAGS = ('--tb=short', '-q', '--timeout=300', '-n', 'auto', '--dist', 'loadgroup')
+_ROOT_RUN_FILES = ['tests/scripts/test_a.py', 'tests/scripts/test_b.py']
+
+
+class TestPytestScopingKeepsTheModulesFlags:
+    """Task 14032: a FILE_SCOPED pytest run is the module's own command, retargeted.
+
+    A root-run module whose pyproject addopts carry no ``-n`` gets its xdist
+    flags from argv alone, so truncating at ``pytest`` ran it serially.
+    """
+
+    def test_a_root_run_command_keeps_every_flag(self):
+        cmd = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        assert (cmd.raw, cmd.tool, cmd.uv_project, cmd.cwd_rel) == (None, ToolKind.PYTEST, 'shared', None)
+        assert cmd.base_flags == _ROOT_RUN_XDIST_FLAGS
+        assert cmd.targets == tuple(_ROOT_RUN_FILES)
+        assert render(cmd) == (
+            'uv run --project shared pytest --tb=short -q --timeout=300 -n auto --dist loadgroup '
+            'tests/scripts/test_a.py tests/scripts/test_b.py'
+        )
+
+    def test_a_cwd_shifted_command_keeps_its_flags_and_promotes_its_project(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ --tb=short -q --timeout=300', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest --tb=short -q --timeout=300 mymod/tests/test_x.py'
+
+    def test_the_task_role_worker_cap_wins_and_loadgroup_survives(self):
+        scoped = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        capped = apply_pytest_numprocesses(scoped, '8')
+        assert ('--dist', 'loadgroup') in zip(capped.base_flags, capped.base_flags[1:], strict=False)
+        assert applied_worker_count(capped.base_flags) == '8'
+
+    def test_the_task_role_production_floor_keeps_the_modules_flags(self):
+        mc = ModuleConfig(
+            prefix='orchestrator',
+            test_command='uv run --directory orchestrator pytest tests/ -n auto --dist loadgroup',
+            lint_command='uv run --directory orchestrator ruff check src/',
+        )
+        reader, list_py_under = _guard_family_seams()
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'orchestrator', 'pytest:')
+        assert run is not None
+        assert run.scope_kind is ScopeKind.FILE_SCOPED
+        assert run.cmd is not None
+        assert run.cmd.base_flags == ('-n', 'auto', '--dist', 'loadgroup')
+
+    def test_a_target_that_may_be_an_unbound_flags_value_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword('uv run --project shared pytest tests/ --durations 10', 'pytest', ['a/test_x.py'])
+        assert render(cmd) == 'uv run --project shared pytest a/test_x.py'
+        assert cmd.targets == ('a/test_x.py',)
+        assert '10' not in render(cmd)
+
+    def test_a_cwd_shifted_config_file_flag_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ -c pyproject.toml', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest mymod/tests/test_x.py'
+
+
 #: A repo-shaped tree: the root and two subprojects each carry pytest config.
 _CONFIG_TREE = {
     'pyproject.toml': ROOT_SHAPED_PYPROJECT,
@@ -3490,6 +3558,22 @@ class _RecordingTreeReader:
     def __call__(self, path: str) -> str | None:
         self.paths.append(path)
         return self.contents.get(path)
+
+
+#: Commands whose config lookup is refused before any read: one copy, shared by
+#: the path projection's and the structured lookup's tests.
+_REFUSED_CONFIG_COMMANDS = [
+    pytest.param('', id='empty'),
+    pytest.param('cargo test --workspace', id='cargo'),
+    pytest.param('npm test', id='npm'),
+    pytest.param('cd orchestrator && pytest tests/ && cd ../cockpit && pytest tests/', id='raw-chain'),
+    pytest.param('pytest -c x.ini tests/', id='dash-c'),
+    pytest.param('pytest --config-file x.ini tests/', id='config-file'),
+    pytest.param('pytest --config-file=x.ini tests/', id='config-file-attached'),
+    pytest.param('pytest /abs/tests/', id='absolute-target'),
+    pytest.param('pytest ../x/tests/', id='escaping-target'),
+    pytest.param('cd orchestrator && pytest ../../x/', id='escaping-under-cd'),
+]
 
 
 class TestPytestConfigPathForCommand:
@@ -3567,25 +3651,62 @@ class TestPytestConfigPathForCommand:
         }
         assert self._resolve(f'pytest {target}', contents)[0] == 'pkg/tests/v1.2/pyproject.toml'
 
-    @pytest.mark.parametrize(
-        'command',
-        [
-            pytest.param('', id='empty'),
-            pytest.param('cargo test --workspace', id='cargo'),
-            pytest.param('npm test', id='npm'),
-            pytest.param('cd orchestrator && pytest tests/ && cd ../cockpit && pytest tests/', id='raw-chain'),
-            pytest.param('pytest -c x.ini tests/', id='dash-c'),
-            pytest.param('pytest --config-file x.ini tests/', id='config-file'),
-            pytest.param('pytest --config-file=x.ini tests/', id='config-file-attached'),
-            pytest.param('pytest /abs/tests/', id='absolute-target'),
-            pytest.param('pytest ../x/tests/', id='escaping-target'),
-            pytest.param('cd orchestrator && pytest ../../x/', id='escaping-under-cd'),
-        ],
-    )
+    @pytest.mark.parametrize('command', _REFUSED_CONFIG_COMMANDS)
     def test_refused_commands_resolve_to_none_without_a_read(self, command):
         path, reader = self._resolve(command)
         assert path is None
         assert reader.paths == []
+
+
+class TestPytestConfigLookupForCommand:
+    """``pytest_config_lookup_for_command(cmd, worktree_reader)``: the structured lookup.
+
+    ``pytest_config_path_for_command`` is its path projection (pinned by
+    :class:`TestPytestConfigPathForCommand`); this tells apart the absences the
+    projection's None conflates (task 10240 review fix).
+    """
+
+    @staticmethod
+    def _resolve(command: str, contents: dict[str, str] = _CONFIG_TREE):
+        reader = _RecordingTreeReader(contents)
+        return verify_plan_module.pytest_config_lookup_for_command(parse_config_command(command), reader), reader
+
+    @pytest.mark.parametrize('command', _REFUSED_CONFIG_COMMANDS)
+    def test_refused_commands_are_refused_without_a_read(self, command):
+        lookup, reader = self._resolve(command)
+        assert lookup is NoPytestConfig.REFUSED
+        assert reader.paths == []
+
+    @pytest.mark.parametrize(
+        ('command', 'expected_path'),
+        [
+            pytest.param(
+                'uv run --directory orchestrator pytest tests/ --tb=short -q --timeout=300',
+                'orchestrator/pyproject.toml',
+                id='module-directory',
+            ),
+            pytest.param(
+                'uv run --project orchestrator pytest '
+                'orchestrator/tests/test_x.py::TestA::test_b --tb=short -q',
+                'orchestrator/pyproject.toml',
+                id='scoped-cwd-stripped',
+            ),
+        ],
+    )
+    def test_a_found_config_carries_its_path_and_text(self, command, expected_path):
+        lookup, _ = self._resolve(command)
+        assert lookup == LocatedPytestConfig(path=expected_path, text=_CONFIG_TREE[expected_path])
+
+    def test_no_declaring_config_in_the_tree_is_none_in_tree(self):
+        lookup, _ = self._resolve('pytest tests/', {'pyproject.toml': '[tool.ruff]\n'})
+        assert lookup is NoPytestConfig.NONE_IN_TREE
+
+    def test_a_malformed_governing_pyproject_is_malformed(self):
+        lookup, _ = self._resolve(
+            'uv run --directory orchestrator pytest tests/',
+            {**_CONFIG_TREE, 'orchestrator/pyproject.toml': '[tool.pytest.ini_options\naddopts = '},
+        )
+        assert lookup is NoPytestConfig.MALFORMED
 
 
 class TestGoverningAddopts:

@@ -164,7 +164,8 @@ r = submit_task(project_root=project_root, planning_mode=True,
                 title="Accepted gap: <what>", description="<what is incomplete>",
                 details="Accepted by <who> on <date>. Revisit when <condition>.",
                 metadata={"source": "review-briefing", "x_acceptance_reason": "<why>"})
-set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
 ```
 
 The reason goes in at submit because a cancelled task's metadata is frozen; never record an acceptance by deferring a task.

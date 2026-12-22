@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
+from shared.declared_files import declared_files, declared_paths
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.defects import (
     DEFECTS_METADATA_KEY,
@@ -25,6 +26,7 @@ from shared.followup_items import (
     read_items,
 )
 from shared.task_complexity import SIMPLE_COMPLEXITY
+from shared.task_priorities import DEFAULT_TIER
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import (
@@ -37,6 +39,14 @@ from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
+
+CURATOR_FILES_FIELD: Final = 'files_to_modify'
+"""The curator's own files field: its LLM schema, ``CandidateTask``/``RewrittenTask``, vector payloads and ``search_tasks`` hits.
+
+It is the curator's internal wire name, not task metadata: a task declares its
+files in ``metadata.files`` (:func:`shared.declared_files.declared_files`),
+and the metadata key of the same name is retired.
+"""
 
 
 class CuratorFailureError(RuntimeError):
@@ -126,8 +136,6 @@ Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', '
 _MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
-DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
-
 # Every status but cancelled: what a dedupe lookup treats as existing work.
 NON_CANCELLED_STATUSES: Final[tuple[str, ...]] = tuple(
     sorted(status.value for status in TaskStatus if status is not TaskStatus.CANCELLED),
@@ -155,7 +163,7 @@ class CandidateTask:
     description: str = ''
     details: str = ''
     files_to_modify: list[str] = field(default_factory=list)
-    priority: str = DEFAULT_PRIORITY
+    priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
     # metadata.execution_class ('code_tdd' | 'operational' | 'decision' | None) —
@@ -762,20 +770,17 @@ def stored_task_title(task: Mapping[str, Any]) -> str:
 def stored_task_files(task: Mapping[str, Any]) -> list[str]:
     """The files a stored task dict declares.
 
-    Priority: top-level ``files_to_modify`` (curator wire shape) →
-    ``metadata.files`` (canonical orchestrator field) →
-    ``metadata.files_to_modify`` (legacy curator-internal name).
+    Two arms, one path-list rule (:func:`shared.declared_files.declared_paths`:
+    a str is one path, a list or tuple its non-blank str entries, any other
+    value none). A task in the curator's wire shape carries
+    :data:`CURATOR_FILES_FIELD` at top level, and that value is read. Otherwise
+    the task's metadata is read through
+    :func:`shared.declared_files.declared_files`.
     """
-    files = task.get('files_to_modify')
+    files = task.get(CURATOR_FILES_FIELD)
     if files is None:
-        meta = task.get('metadata') or {}
-        if isinstance(meta, dict):
-            files = meta.get('files') or meta.get('files_to_modify')
-    if not files:
-        return []
-    if isinstance(files, str):
-        return [files]
-    return [str(f) for f in files if f]
+        return list(declared_files(task.get('metadata')))
+    return list(declared_paths(files))
 
 
 def stored_task_embedding_text(task: Mapping[str, Any]) -> str | None:

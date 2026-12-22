@@ -60,6 +60,7 @@ _READS: list[tuple[str, tuple, dict[str, Any]]] = [
     ('get_memory', ('edge-2', 'graphiti', _PROJECT), {}),
     ('get_episodes', (), {'project_id': _PROJECT, 'last_n': 3}),
     ('get_episode_content', ('ep-1', _PROJECT), {}),
+    ('get_episode', ('ep-1', _PROJECT), {}),
     ('count_memories_by_metadata', (_PROJECT, {'kind': 'marker', 'task_id': 7}), {}),
     ('get_memories_by_metadata', (_PROJECT, {'kind': 'marker'}), {'limit': 2}),
     ('get_memory_by_id', (_PROJECT, 'mem-1'), {}),

@@ -42,9 +42,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from shared.mcp_envelope import error_envelope
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from fused_memory.config.schema import ProceduralTopicCluster
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.server.near_duplicate_guard import can_share_one_occurrence
 
 __all__ = [
@@ -485,12 +487,7 @@ def seed_topic_cluster(
             project_id,
             exc_info=True,
         )
-        return {
-            'outcome': 'failed',
-            'topic_id': topic,
-            'error': str(exc),
-            'error_type': type(exc).__name__,
-        }
+        return {'outcome': 'failed', 'topic_id': topic, **error_envelope(exc)}
     return {'outcome': 'seeded', 'topic_id': cluster.topic_id, 'phrases': list(cluster.phrases)}
 
 
@@ -511,7 +508,7 @@ def _consolidated_topic_hint(canonical_id: str) -> str:
         f'(2) It duplicates or extends that entry -- SKIP the write. Only '
         f'recon-stage- / curator- agent_ids may fold it in, with '
         f"update_memory(memory_id='{canonical_id}', store='mem0', project_id=..., "
-        f'content=<merged text>, reason=...). '
+        f'content=<merged text>, reason=...). {PARENT_CONTENT_FROZEN_NOTE} '
         f'(3) It CONTRADICTS that entry, or you are unsure -- escalate with '
         f'escalate_blocker (or escalate_info if you are merely unsure).'
     )

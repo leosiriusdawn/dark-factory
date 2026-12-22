@@ -374,9 +374,10 @@ yaml and never carried in `verify_env`, which the workstation copies to the lapt
 
 - **Verify legs.** The leg is a shell string run by `/bin/bash -c` inside `verify.py::run_verification`
   (its nested `_run_leg_command`). When `build_canon.root` is set and the worktree holds
-  `scripts/canon_run.py`, the process is started as `<python> <worktree>/scripts/canon_run.py exec --
-  /bin/bash -c <string>`, composed where the nice prefix is applied, after the command rewriters. The same
-  for `offline_lane_runs.py::launch`. Otherwise unchanged.
+  `scripts/canon_run.py`, the process is started as `<worktree>/scripts/canon_run.py exec --
+  /bin/bash -c <string>`, composed where the nice prefix is applied, after the command rewriters. The
+  primitive is run by its own shebang, never under dark-factory's interpreter, so the project chooses the
+  Python it needs. The same for `offline_lane_runs.py::launch`. Otherwise unchanged.
 - **Unprefixed leg in a stamped directory.** If a leg is about to run unprefixed (root unset, or the
   worktree has no primitive) and one of the project's `git.reap_build_artifact_dirs` carries the stamp
   file, that directory is removed first and the fact is logged.

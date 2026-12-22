@@ -18,7 +18,7 @@ tasks:
       - orchestrator/src/orchestrator/
       expect: present
   - name: plan-event-type-registered
-    binding: capability→producer (wired) — orchestrator/src/orchestrator/event_store.py::EventType
+    binding: capability→producer (wired) — shared/src/shared/run_events.py::EventType
       is a StrEnum; α adds the member and run_scoped_verification (which already takes
       event_store) emits it
     verdict: PASS
@@ -26,7 +26,7 @@ tasks:
       kind: grep
       pattern: verify_admission_plan
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: order-knob-hot-reloadable
     binding: capability→producer (wired) — orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS

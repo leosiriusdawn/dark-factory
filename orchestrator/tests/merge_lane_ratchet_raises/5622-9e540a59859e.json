@@ -1,0 +1,24 @@
+{
+  "task_id": "5622",
+  "reason": "net-additive: harness merge-worker wiring tests set h._merge_worker to put a worker on the harness, the seam the recovery and stranded-reaper paths read (task 5622)",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_merge_store_wiring.py",
+      "baseline": 12,
+      "current": 13
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_stranded_verified_green.py",
+      "baseline": 48,
+      "current": 49
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6102,
+      "current": 6104
+    }
+  ]
+}

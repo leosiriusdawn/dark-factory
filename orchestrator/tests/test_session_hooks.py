@@ -28,9 +28,10 @@ from _session_hook_fixtures import (
     owner_ppid_env,
     stdin_json,
 )
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_reaper, session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium

@@ -50,12 +50,16 @@ if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
+from shared.chain_telemetry import ChainTelemetry
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc
+from shared.runs_read import merge_lane as merge_lane_reads
+from shared.runs_read.events import MalformedEventRow
+from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db_async
 from shared.task_statuses import TaskStatus
 
-from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
@@ -584,51 +588,52 @@ def merge_disposition_counts(
 
 # ---------------------------------------------------------------------------
 # Deep merge-ahead chain telemetry (task 3188, PRD ε of
-# plans/deep-merge-ahead-prd.md).  This module owns the window;
-# orchestrator/src/orchestrator/chain_telemetry.py owns the arithmetic.
+# plans/deep-merge-ahead-prd.md).  This module owns the digest window's bounds
+# and its fail-open mapping; shared/src/shared/runs_read/merge_lane.py owns the
+# read and shared/src/shared/chain_telemetry.py the arithmetic.
 # ---------------------------------------------------------------------------
 
 
-def _parse_payload(raw: str | None) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def chain_telemetry_in_window(
+async def chain_telemetry_in_window(
     events_db: Path,
     window_start_iso: str,
     window_end_iso: str,
 ) -> ChainTelemetry:
-    """Summarise merge_verify and merge_finalized events inside the window.
+    """Summarise merge_verify and merge_finalized events inside the half-open window.
 
-    Both event types are windowed over the same run-agnostic
-    ``timestamp BETWEEN`` bounds, so the items-landed numerator and the
-    deep-verify denominator cover the same span across fleet redeploys.
-    A row whose ``data`` is not a JSON object is skipped.
+    The read is shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window,
+    the windowed reader the dashboard's Merge Queue tab shares: both event types
+    over one run-agnostic ``window_start <= timestamp < window_end`` window, so
+    the items-landed numerator and the deep-verify denominator cover the same
+    span across fleet redeploys. Half-open because harness passes the previous
+    window's end as the next start, so consecutive digests tile and a boundary
+    row counts once.
 
-    Uses sqlite3 directly (read-only).  Fail-open: any exception returns
-    ``ChainTelemetry()``.
+    Fail-open to ``ChainTelemetry()``: a missing DB logs at DEBUG and creates
+    no file; an unreadable store, or a row the read model names as malformed
+    (:class:`~shared.runs_read.events.MalformedEventRow`), logs one WARNING.
+    The read runs on a worker thread, off the event loop (INV-8).
     """
-    def _payloads(conn: sqlite3.Connection, event_type: EventType) -> list[dict[str, Any]]:
-        rows = conn.execute(
-            'SELECT data FROM events '
-            'WHERE event_type = ? AND timestamp BETWEEN ? AND ? ORDER BY id',
-            (event_type.value, window_start_iso, window_end_iso),
-        ).fetchall()
-        return [_parse_payload(raw) for (raw,) in rows]
-
-    def _query(conn: sqlite3.Connection) -> ChainTelemetry:
-        return summarize_chain_telemetry(
-            _payloads(conn, EventType.merge_verify),
-            _payloads(conn, EventType.merge_finalized),
-        )
-
-    return _query_events_ro(
-        events_db, 'chain_telemetry_in_window', ChainTelemetry(), _query,
+    query = merge_lane_reads.chain_telemetry_in_window(
+        since=parse_utc(window_start_iso), until=parse_utc(window_end_iso),
     )
+    try:
+        result = await read_runs_db_async(None, query, path=events_db)
+    except MalformedEventRow as exc:
+        logger.warning('chain_telemetry_in_window: malformed row (fail-open): %s', exc)
+        return ChainTelemetry()
+    match result:
+        case Read(value=telemetry):
+            return telemetry
+        case Absent(path=path):
+            logger.debug('chain_telemetry_in_window: DB not found (fail-open): %s', path)
+            return ChainTelemetry()
+        case Unreadable(path=path, reason=reason, error_type=error_type):
+            logger.warning(
+                'chain_telemetry_in_window: %s unreadable (fail-open): %s (%s)',
+                path, reason, error_type,
+            )
+            return ChainTelemetry()
 
 
 # ---------------------------------------------------------------------------
@@ -887,16 +892,20 @@ def query_model_role_rollup(
     tasks. Cost per landing is the quality dashboard's series
     (plans/quality-dashboard-prd.md), not this one.
 
+    Counts, caps and outcomes are each invocation's returned attempt's; cost
+    covers every attempt (``shared/src/shared/invocation_attempts.py``).
+
     sqlite3.Error propagates, and *conn* is neither opened nor closed here;
     model_role_rollup is the fail-open form.
     """
+    returned = returned_attempt_sql_sync(conn, alias='i')
     raw_rows = conn.execute(
         'SELECT i.model, i.role, '
-        '       COUNT(*) AS invocation_count, '
-        '       SUM(i.capped) AS capped_count, '
+        f'       COUNT(CASE WHEN {returned} THEN 1 END) AS invocation_count, '
+        f'       SUM(CASE WHEN {returned} THEN i.capped ELSE 0 END) AS capped_count, '
         '       SUM(i.cost_usd) AS total_cost_usd, '
-        '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
-        '       SUM(CASE WHEN tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
+        f'       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS done_count, '
+        f'       SUM(CASE WHEN {returned} AND tr.outcome = ? THEN 1 ELSE 0 END) AS blocked_count, '
         '       COUNT(DISTINCT CASE WHEN tr.outcome = ? THEN i.task_id END) '
         '           AS distinct_done_tasks '
         'FROM invocations i '

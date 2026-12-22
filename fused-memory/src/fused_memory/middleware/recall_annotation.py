@@ -1,4 +1,8 @@
-"""Bind recalled results to tasks and render their live facts: plans/live-task-facts-at-recall-prd.md C2 and C4."""
+"""Bind recalled results to tasks and render their live facts.
+
+Contracts: plans/live-task-facts-at-recall-prd.md C2 and C4, and the declared
+relations' readings of plans/fused-recall-relations-and-routes-prd.md C3.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +11,17 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
+
+from shared.task_statuses import TaskStatus
 
 from fused_memory.memory_metadata import is_completion_record
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.canonical_labels import Referent, parse_node_name, scan_content
 from fused_memory.utils.clip_disclosure import fit_at_word
+from fused_memory.utils.referent_resolution import Relation
 from fused_memory.utils.validation import canonicalize_project_id
 
 __all__ = [
@@ -22,8 +30,11 @@ __all__ = [
     'Binding',
     'BoundTask',
     'FactsUnavailable',
+    'Reading',
+    'ResultLink',
     'TaskBindings',
     'bind_tasks',
+    'relation_reading',
     'render_task_facts',
 ]
 
@@ -36,21 +47,84 @@ class Binding(StrEnum):
     MENTIONED = 'mentioned'
 
 
+class Reading(StrEnum):
+    """What a declared relation means now, given the task's live status."""
+
+    BLOCKER_CLEARED = 'blocker cleared'
+    BLOCKER_WITHDRAWN = 'blocker withdrawn'
+    BLOCKER_OPEN = 'blocker open'
+    FIX_LANDED = 'fix landed'
+    FIX_ABANDONED = 'fix abandoned'
+    FIX_NOT_LANDED = 'fix not landed'
+
+
+#: Relation -> (reading when done, when cancelled, at any other status).
+_READINGS: Mapping[Relation, tuple[Reading, Reading, Reading]] = MappingProxyType({
+    Relation.BLOCKER: (Reading.BLOCKER_CLEARED, Reading.BLOCKER_WITHDRAWN, Reading.BLOCKER_OPEN),
+    Relation.FIX: (Reading.FIX_LANDED, Reading.FIX_ABANDONED, Reading.FIX_NOT_LANDED),
+})
+
+
+def relation_reading(relation: Relation | None, facts: TaskFacts) -> Reading | None:
+    """The reading of *relation* on a task whose live facts are *facts*; None when there is none."""
+    row = _READINGS.get(relation) if relation is not None else None
+    if row is None or facts.lookup is not Lookup.FOUND:
+        return None
+    done, cancelled, other = row
+    if facts.status == TaskStatus.DONE:
+        return done
+    if facts.status == TaskStatus.CANCELLED:
+        return cancelled
+    return other
+
+
+@dataclass(frozen=True)
+class ResultLink:
+    """How one result ties to a task: its binding, and the relation its writer declared.
+
+    ``result_id`` is '' only for a write echo whose reply named no id.
+    """
+
+    result_id: str
+    binding: Binding
+    relation: Relation | None
+
+    def __post_init__(self) -> None:
+        if self.relation is not None and self.binding is not Binding.STRUCTURAL:
+            raise ValueError(
+                'ResultLink carries a relation only on a STRUCTURAL link '
+                f'(result_id={self.result_id!r}, binding={self.binding.value}, relation={self.relation.value})'
+            )
+
+
 @dataclass(frozen=True)
 class BoundTask:
     ref: TaskRef
-    binding: Binding
-    result_ids: tuple[str, ...]
+    links: tuple[ResultLink, ...]
 
     def __post_init__(self) -> None:
         broken = _bound_task_defect(self)
         if broken is not None:
             raise ValueError(f'BoundTask for {self.ref!r} breaks an invariant: {broken}')
 
+    @property
+    def binding(self) -> Binding:
+        """STRUCTURAL if any result ties structurally, else MENTIONED."""
+        if any(link.binding is Binding.STRUCTURAL for link in self.links):
+            return Binding.STRUCTURAL
+        return Binding.MENTIONED
+
+    @property
+    def result_ids(self) -> tuple[str, ...]:
+        return tuple(link.result_id for link in self.links)
+
 
 def _bound_task_defect(bound: BoundTask) -> str | None:
-    if not bound.result_ids:
-        return f'result_ids is non-empty (got {bound.result_ids!r})'
+    if not bound.links:
+        return f'links is non-empty (got {bound.links!r})'
+    repeated = [result_id for result_id, seen in Counter(bound.result_ids).items() if seen > 1]
+    if repeated:
+        return f'each result id appears once among links (repeated: {repeated!r})'
     return None
 
 
@@ -106,7 +180,8 @@ def _is_mentioned(binding: Binding) -> bool:
     return binding is Binding.MENTIONED
 
 
-_Link = tuple[TaskRef, Binding]
+#: One source's tie of a result to a task; a relation only from a declared link.
+_Link = tuple[TaskRef, Binding, Relation | None]
 
 
 def bind_tasks(
@@ -142,12 +217,14 @@ def _result_links(result: MemoryResult, mentions: Sequence[Referent], project: s
     for name in result.entities:
         referent = parse_node_name(name)
         if referent is not None:
-            yield _task_ref(referent, project), Binding.STRUCTURAL
+            yield _task_ref(referent, project), Binding.STRUCTURAL, None
     completed = _completion_task_id(result.metadata)
     if completed is not None:
-        yield TaskRef(project, completed), Binding.STRUCTURAL
+        yield TaskRef(project, completed), Binding.STRUCTURAL, None
+    for declared in result.declared_links:
+        yield _task_ref(declared.referent, project), Binding.STRUCTURAL, declared.relation
     for referent in mentions:
-        yield _task_ref(referent, project), Binding.MENTIONED
+        yield _task_ref(referent, project), Binding.MENTIONED, None
 
 
 def _task_ref(referent: Referent, project: str) -> TaskRef:
@@ -164,20 +241,24 @@ def _completion_task_id(metadata: Mapping[str, Any]) -> str | None:
 
 
 def _merge(links: Sequence[tuple[str, _Link]]) -> list[BoundTask]:
-    """One entry per ref: STRUCTURAL if any link says so, result ids de-duplicated in rank order."""
-    result_ids: dict[TaskRef, dict[str, None]] = {}
-    structural: set[TaskRef] = set()
-    for result_id, (ref, binding) in links:
-        result_ids.setdefault(ref, {})[result_id] = None
-        if binding is Binding.STRUCTURAL:
-            structural.add(ref)
-    ordered = sorted(result_ids, key=lambda ref: ref not in structural)
-    return [
-        BoundTask(
-            ref, Binding.STRUCTURAL if ref in structural else Binding.MENTIONED, tuple(result_ids[ref]),
+    """One entry per ref, one link per (ref, result) in rank order: STRUCTURAL if any
+    of that result's sources says so, carrying the relation that result declared."""
+    ties: dict[TaskRef, dict[str, tuple[Binding, Relation | None]]] = {}
+    for result_id, (ref, binding, relation) in links:
+        per_result = ties.setdefault(ref, {})
+        kept_binding, kept_relation = per_result.get(result_id, (Binding.MENTIONED, None))
+        per_result[result_id] = (
+            Binding.STRUCTURAL if Binding.STRUCTURAL in (binding, kept_binding) else Binding.MENTIONED,
+            kept_relation if relation is None else relation,
         )
-        for ref in ordered
+    tasks = [
+        BoundTask(ref, tuple(
+            ResultLink(result_id, binding, relation)
+            for result_id, (binding, relation) in per_result.items()
+        ))
+        for ref, per_result in ties.items()
     ]
+    return sorted(tasks, key=lambda bound: _is_mentioned(bound.binding))
 
 
 @dataclass(frozen=True)
@@ -240,7 +321,7 @@ def _group_lines(
         elif fact.lookup is Lookup.COULD_NOT_CHECK:
             unchecked.append(f'{label} ({fact.reason})')
         elif bound.binding is Binding.STRUCTURAL:
-            by_status.setdefault(str(fact.status), []).append(_found_item(fact, project))
+            by_status.setdefault(str(fact.status), []).append(_found_item(bound, fact, project))
         else:
             mentioned.append(f'{_titled(label, fact.title)} ({fact.status})')
     for status, items in by_status.items():
@@ -254,8 +335,8 @@ def _group_lines(
             yield _line(heading, items)
 
 
-def _found_item(fact: TaskFacts, project: str) -> str:
-    item = _titled(_label(fact.ref, project), fact.title) + _finished(fact)
+def _found_item(bound: BoundTask, fact: TaskFacts, project: str) -> str:
+    item = _titled(_label(fact.ref, project), fact.title) + _finished(fact) + _declared(bound.links, fact)
     if fact.waits_on:
         waits = ', '.join(f'{_label(ref, project)} ({status})' for ref, status in fact.waits_on)
         item += f', waits on {waits}'
@@ -269,6 +350,16 @@ def _finished(fact: TaskFacts) -> str:
     if fact.finished_commit:
         parts.append(fact.finished_commit[:10])
     return f' ({" ".join(parts)})' if parts else ''
+
+
+def _declared(links: Sequence[ResultLink], fact: TaskFacts) -> str:
+    """' (declared R: reading)' or ' (declared R)' per distinct relation, in link order."""
+    relations = dict.fromkeys(link.relation for link in links if link.relation is not None)
+    parts: list[str] = []
+    for relation in relations:
+        reading = relation_reading(relation, fact)
+        parts.append(f' (declared {relation}: {reading})' if reading is not None else f' (declared {relation})')
+    return ''.join(parts)
 
 
 def _titled(label: str, title: str | None) -> str:

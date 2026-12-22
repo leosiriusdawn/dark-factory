@@ -11,12 +11,15 @@ import asyncio
 import copy
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import disk_lines
 from _replanning_review_stub import ReplanningReviewStub
+from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
     PLAN,
     AgentStub,
@@ -33,14 +36,20 @@ from _workflow_helpers import (
     fixed_prompt,
 )
 from escalation.queue import EscalationQueue
+from shared.account_state import SessionBudgetExhausted
+from shared.session import records as session_records
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
-from shared.usage_gate import SessionBudgetExhausted
 
-from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.architect_phase_verdict import read_exit_reports
+from orchestrator.artifacts import (
+    ImplementerIteration,
+    IterationEntry,
+    JudgeEarlyExit,
+    TaskArtifacts,
+)
 from orchestrator.config import (
     CpuGovernConfig,
     CpuPriorityConfig,
@@ -231,143 +240,151 @@ def task_assignment() -> TaskAssignment:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _HappyPathFacts:
+    """What one PLAN -> DONE happy-path run left behind, as plain data."""
+
+    outcome: WorkflowOutcome
+    state: WorkflowState
+    statuses: tuple[str, ...]
+    agent_calls: tuple[str, ...]
+    main_lib_py: str
+    worktree_exists: bool
+    agent_invocations: int
+    total_cost_usd: float
+    execute_iterations: int
+    session_id: str
+    plan: dict
+    plan_at_cleanup: dict
+    iteration_log_at_cleanup: list[IterationEntry]
+    plan_locked_at_cleanup: tuple[bool, ...]
+
+
+_HAPPY_PATH: SharedOutcome[_HappyPathFacts] = SharedOutcome()
+_HAPPY_PATH_GROUP = 'workflow-e2e-happy-path'
+
+
+async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _HappyPathFacts:
+    """The facts of the one happy-path run its sharers assert on, run by the first test to ask under its own fixtures.
+
+    A read-only spy on cleanup_worktree captures the worktree's artifacts before the real cleanup removes them.
+    """
+
+    async def run_scene() -> _HappyPathFacts:
+        stub = AgentStub()
+        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, test_output='', lint_output='',
+                type_output='', summary='All checks passed',
+            )),
+        )
+
+        plan_at_cleanup: dict = {}
+        iteration_log_at_cleanup: list[IterationEntry] = []
+        plan_locked_at_cleanup: list[bool] = []
+        original_cleanup = git_ops.cleanup_worktree
+
+        async def capture_then_cleanup(worktree, branch):
+            nonlocal plan_at_cleanup, iteration_log_at_cleanup
+            artifacts = TaskArtifacts(worktree)
+            plan_at_cleanup = artifacts.read_plan()
+            iteration_log_at_cleanup, _ = artifacts.read_iteration_entries()
+            plan_locked_at_cleanup.append(artifacts.is_plan_locked())
+            await original_cleanup(worktree, branch)
+
+        git_ops.cleanup_worktree = capture_then_cleanup
+
+        outcome = (await workflow.run()).outcome
+
+        # update-ref doesn't update the working tree, so read main's lib.py via git show
+        _, main_lib_py, _ = await _run(
+            ['git', 'show', 'main:lib.py'], cwd=config.project_root,
+        )
+        return _HappyPathFacts(
+            outcome=outcome,
+            state=workflow.state,
+            statuses=tuple(scheduler.statuses['42']),
+            agent_calls=tuple(stub.calls),
+            main_lib_py=main_lib_py,
+            worktree_exists=(git_ops.worktree_base / '42').exists(),
+            agent_invocations=workflow.metrics.agent_invocations,
+            total_cost_usd=workflow.metrics.total_cost_usd,
+            execute_iterations=workflow.metrics.execute_iterations,
+            session_id=workflow.session_id,
+            plan=workflow.plan,
+            plan_at_cleanup=plan_at_cleanup,
+            iteration_log_at_cleanup=iteration_log_at_cleanup,
+            plan_locked_at_cleanup=tuple(plan_locked_at_cleanup),
+        )
+
+    return await _HAPPY_PATH.get(run_scene)
+
+
 @pytest.mark.asyncio
+@pytest.mark.xdist_group(_HAPPY_PATH_GROUP)
 class TestHappyPath:
-    """Full PLAN → EXECUTE → VERIFY → REVIEW → MERGE → DONE."""
+    """Full PLAN → EXECUTE → VERIFY → REVIEW → MERGE → DONE.
+
+    The first six tests assert facets of one identical run, shared through _HAPPY_PATH.
+    """
 
     async def test_single_task_completes(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
-        # Patch invoke_agent and run_verification
-        monkeypatch.setattr(
-            'orchestrator.workflow.invoke_agent', stub.invoke_agent
-        )
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='OK', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
-
-        assert outcome == WorkflowOutcome.DONE
-        assert workflow.state == WorkflowState.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
+        assert facts.state == WorkflowState.DONE
 
     async def test_status_transitions(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Scheduler saw: in-progress → done
-        assert scheduler.statuses['42'] == ['in-progress', 'done']
+        assert facts.statuses == ('in-progress', 'done')
 
     async def test_agent_invocation_order(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Expected: architect, implementer, 1 comprehensive reviewer
-        assert stub.calls[0] == 'architect'
-        assert stub.calls[1] == 'implementer'
-        assert stub.calls[2] == 'reviewer_comprehensive'
+        assert facts.agent_calls[0] == 'architect'
+        assert facts.agent_calls[1] == 'implementer'
+        assert facts.agent_calls[2] == 'reviewer_comprehensive'
 
     async def test_code_appears_on_main_after_merge(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
-        assert outcome == WorkflowOutcome.DONE
-
+        assert facts.outcome == WorkflowOutcome.DONE
         # Verify the farewell function is in main's git tree
-        # (update-ref doesn't update the working tree, so check via git show)
-        _, lib_content, _ = await _run(
-            ['git', 'show', 'main:lib.py'], cwd=config.project_root,
-        )
-        assert 'def farewell' in lib_content
-        assert 'Goodbye' in lib_content
+        assert 'def farewell' in facts.main_lib_py
+        assert 'Goodbye' in facts.main_lib_py
 
     async def test_worktree_cleaned_up_on_success(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Worktree should be cleaned up
-        worktree_dir = git_ops.worktree_base / '42'
-        assert not worktree_dir.exists()
+        assert not facts.worktree_exists
 
     async def test_metrics_tracked(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # 1 architect + 1 implementer + 1 reviewer = 3
-        assert workflow.metrics.agent_invocations == 3
-        assert workflow.metrics.total_cost_usd > 0
-        assert workflow.metrics.execute_iterations == 1
+        assert facts.agent_invocations == 3
+        assert facts.total_cost_usd > 0
+        assert facts.execute_iterations == 1
 
     async def test_workflow_success_path_passes_merge_sha_as_done_provenance(
         self, config, git_ops, task_assignment, monkeypatch
@@ -391,28 +408,31 @@ class TestHappyPath:
                 req = await merge_queue.get()
                 req.result.set_result(MergeOutcome('done', merge_sha='FEEDFACE'))
 
-        asyncio.create_task(_stub_merge_worker(), name='test-stub-merge-worker')
+        stub_task = asyncio.create_task(_stub_merge_worker(), name='test-stub-merge-worker')
+        try:
+            workflow = TaskWorkflow(
+                assignment=task_assignment,
+                config=config,
+                git_ops=git_ops,
+                scheduler=scheduler,  # type: ignore[arg-type]
+                briefing=FakeBriefing(),  # type: ignore[arg-type]
+                mcp=FakeMcp(),  # type: ignore[arg-type]
+                merge_queue=merge_queue,
+            )
 
-        workflow = TaskWorkflow(
-            assignment=task_assignment,
-            config=config,
-            git_ops=git_ops,
-            scheduler=scheduler,  # type: ignore[arg-type]
-            briefing=FakeBriefing(),  # type: ignore[arg-type]
-            mcp=FakeMcp(),  # type: ignore[arg-type]
-            merge_queue=merge_queue,
-        )
+            monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+            monkeypatch.setattr(
+                'orchestrator.workflow.run_scoped_verification',
+                AsyncMock(return_value=VerifyResult(
+                    passed=True, test_output='OK', lint_output='',
+                    type_output='', summary='All checks passed',
+                )),
+            )
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='OK', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
+            outcome = (await workflow.run()).outcome
+        finally:
+            stub_task.cancel()
+            await asyncio.gather(stub_task, return_exceptions=True)
 
         assert outcome == WorkflowOutcome.DONE
         # After step-15: merge_sha 'FEEDFACE' from MergeOutcome must be recorded.
@@ -500,11 +520,12 @@ class TestCompletionJudge:
         await workflow.run()
 
         assert workflow.artifacts is not None
-        entries, _ = workflow.artifacts.read_iteration_log()
-        [early_exit] = [
-            e for e in entries if e.get('agent') == 'judge' and e.get('event') == 'early_exit'
-        ]
-        assert early_exit['summary'] == reasoning
+        entries, _ = workflow.artifacts.read_iteration_entries()
+        [early_exit] = [e for e in entries if isinstance(e, JudgeEarlyExit)]
+        assert early_exit.summary == reasoning
+        assert early_exit.is_work is True
+        [line] = disk_lines(workflow.artifacts, 'judge_early_exit')
+        assert (line['is_work'], line['substantive_work']) == (True, True)
 
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(
         self, config, git_ops, task_assignment, monkeypatch
@@ -662,10 +683,13 @@ class TestCompletionJudge:
         judge_env = stub.env_overrides_by_role.get('judge')
         assert set(judge_cfg.env_overrides).isdisjoint(judge_env or {})
 
-    async def test_implementer_receives_reify_debug_port(
+    async def test_every_invoked_role_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Implementer env includes REIFY_DEBUG_PORT when setup script is present."""
+        """Every invoked role's env includes the lane's REIFY_DEBUG_PORT when
+        the setup script is present: any session in the lane may load its
+        .mcp.json, whose reify-debug URL reify templates on that variable
+        (reify task 12230)."""
         # Commit a fake setup-worktree-debug-port.sh into the repo so
         # _provision_reify_debug_port picks it up during worktree creation.
         scripts_dir = config.project_root / 'scripts'
@@ -691,12 +715,13 @@ class TestCompletionJudge:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.DONE
-        # Implementer must receive REIFY_DEBUG_PORT in its env.
-        impl_env = stub.env_overrides_by_role.get('implementer') or {}
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
-        # Architect must NOT receive REIFY_DEBUG_PORT.
-        arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert 'architect' in stub.env_overrides_by_role
+        assert 'implementer' in stub.env_overrides_by_role
+        ports = {
+            role: (env or {}).get('REIFY_DEBUG_PORT')
+            for role, env in stub.env_overrides_by_role.items()
+        }
+        assert ports == dict.fromkeys(ports, '39411')
 
     async def test_judge_invocation_recorded_with_role_judge(
         self, config, git_ops, task_assignment, monkeypatch
@@ -789,10 +814,10 @@ class TestVerifyDebugfixLoop:
     async def test_debugger_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Debugger (as well as implementer) must receive REIFY_DEBUG_PORT.
-
-        Architect must NOT receive REIFY_DEBUG_PORT — only the implementer/
-        debugger pair that runs inside the provisioned worktree needs the port.
+        """Debugger (as well as implementer and architect) must receive
+        REIFY_DEBUG_PORT: every session in the lane may load its .mcp.json,
+        whose reify-debug URL reify templates on that variable (reify task
+        12230).
         """
         # Commit a fake setup-worktree-debug-port.sh so _provision_reify_debug_port
         # populates reify_debug_port during worktree creation.
@@ -840,9 +865,8 @@ class TestVerifyDebugfixLoop:
         debugger_env = stub.env_overrides_by_role.get('debugger') or {}
         assert debugger_env.get('REIFY_DEBUG_PORT') == '39411'
 
-        # Architect must NOT receive REIFY_DEBUG_PORT.
         arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert arch_env.get('REIFY_DEBUG_PORT') == '39411'
 
     @pytest.mark.large
     async def test_verify_exhaustion_blocks(
@@ -1221,37 +1245,15 @@ class TestBlastRadiusExpansion:
 
 
 @pytest.mark.asyncio
+@pytest.mark.xdist_group(_HAPPY_PATH_GROUP)
 class TestArtifactsIntegrity:
-    """Verify plan.json and iteration log are correct after workflow."""
+    """Verify plan.json and iteration log are correct after workflow (the shared _HAPPY_PATH run)."""
 
     async def test_plan_steps_all_done(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        # We need to capture the worktree path before cleanup
-        original_cleanup = git_ops.cleanup_worktree
-        plan_after: dict = {}
-
-        async def capture_then_cleanup(worktree, branch):
-            nonlocal plan_after
-            artifacts = TaskArtifacts(worktree)
-            plan_after = artifacts.read_plan()
-            await original_cleanup(worktree, branch)
-
-        git_ops.cleanup_worktree = capture_then_cleanup
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
+        plan_after = facts.plan_at_cleanup
 
         # All steps should be done
         for step in plan_after.get('steps', []):
@@ -1261,6 +1263,43 @@ class TestArtifactsIntegrity:
     async def test_iteration_log_populated(
         self, config, git_ops, task_assignment, monkeypatch
     ):
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
+        iteration_log = facts.iteration_log_at_cleanup
+
+        assert len(iteration_log) >= 1
+        first = iteration_log[0]
+        assert isinstance(first, ImplementerIteration)
+        assert first.source == 'orchestrator'
+        assert len(first.steps_completed) > 0
+        assert first.is_work is True
+
+
+# ---------------------------------------------------------------------------
+# Tests: Plan Lock and Provenance
+# ---------------------------------------------------------------------------
+
+
+_ORIGINAL_PLAN_OWNER = 'original-owner-session'
+
+
+@dataclass(frozen=True)
+class _DuplicateWorkflowFacts:
+    """What a second workflow did on a worktree whose plan another session already locked."""
+
+    outcome: WorkflowOutcome
+    session_id: str
+    agent_calls: tuple[str, ...]
+    plan_after: dict
+
+
+_DUPLICATE_WORKFLOW: SharedOutcome[_DuplicateWorkflowFacts] = SharedOutcome()
+_DUPLICATE_WORKFLOW_GROUP = 'workflow-e2e-duplicate-plan-lock'
+
+
+async def _duplicate_workflow_facts(config, git_ops, task_assignment, monkeypatch) -> _DuplicateWorkflowFacts:
+    """The facts of the one duplicate-workflow run its sharers assert on, run by the first test to ask under its own fixtures."""
+
+    async def run_scene() -> _DuplicateWorkflowFacts:
         stub = AgentStub()
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
 
@@ -1273,28 +1312,25 @@ class TestArtifactsIntegrity:
             )),
         )
 
-        iteration_log: list = []
-        original_cleanup = git_ops.cleanup_worktree
+        # Pre-create the worktree with plan.json (valid steps) locked by a DIFFERENT session
+        worktree_info = await git_ops.create_worktree(task_assignment.task_id)
+        workflow.worktree = worktree_info.path
 
-        async def capture_then_cleanup(worktree, branch):
-            nonlocal iteration_log
-            artifacts = TaskArtifacts(worktree)
-            iteration_log, _ = artifacts.read_iteration_log()
-            await original_cleanup(worktree, branch)
+        arts = TaskArtifacts(worktree_info.path)
+        arts.init(task_assignment.task_id, 'Add farewell function', 'desc', base_commit=worktree_info.base_commit)
+        arts.write_plan(PLAN)
+        arts.stamp_plan_provenance(_ORIGINAL_PLAN_OWNER)
+        arts.lock_plan(_ORIGINAL_PLAN_OWNER)
 
-        git_ops.cleanup_worktree = capture_then_cleanup
+        outcome = (await workflow.run()).outcome
+        return _DuplicateWorkflowFacts(
+            outcome=outcome,
+            session_id=workflow.session_id,
+            agent_calls=tuple(stub.calls),
+            plan_after=arts.read_plan(),
+        )
 
-        await workflow.run()
-
-        assert len(iteration_log) >= 1
-        assert iteration_log[0]['agent'] == 'implementer'
-        assert iteration_log[0]['source'] == 'orchestrator'
-        assert len(iteration_log[0]['steps_completed']) > 0
-
-
-# ---------------------------------------------------------------------------
-# Tests: Plan Lock and Provenance
-# ---------------------------------------------------------------------------
+    return await _DUPLICATE_WORKFLOW.get(run_scene)
 
 
 @pytest.mark.asyncio
@@ -1311,30 +1347,20 @@ class TestPlanLockAndProvenance:
         assert workflow.session_id.startswith('42-')
         assert len(workflow.session_id) > 4  # more than just task_id
 
+    @pytest.mark.xdist_group(_HAPPY_PATH_GROUP)
     async def test_plan_phase_creates_lock_and_stamps_provenance(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """After _plan() completes, plan.lock exists and plan.json has provenance."""
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        """After _plan() completes, plan.lock exists and plan.json has provenance (the shared _HAPPY_PATH run)."""
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
-        assert outcome == WorkflowOutcome.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
 
         # Worktree is cleaned up on success — capture artifacts before run
         # We can check via the workflow's plan (stamped in-memory)
-        assert '_session_id' in workflow.plan
-        assert '_created_at' in workflow.plan
-        assert workflow.plan['_session_id'] == workflow.session_id
+        assert '_session_id' in facts.plan
+        assert '_created_at' in facts.plan
+        assert facts.plan['_session_id'] == facts.session_id
 
     async def test_execute_restamps_after_plan_overwrite(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
@@ -1409,6 +1435,7 @@ class TestPlanLockAndProvenance:
         # Architect should never have been called (plan was already locked)
         assert 'architect' not in stub.calls
 
+    @pytest.mark.xdist_group(_DUPLICATE_WORKFLOW_GROUP)
     async def test_duplicate_workflow_returns_requeued_when_plan_locked(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1417,40 +1444,18 @@ class TestPlanLockAndProvenance:
         This prevents the duplicate workflow from hijacking ownership and entering
         the execute loop. The original lock-holder retains ownership.
         """
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        # Pre-create the worktree with plan.json (valid steps) stamped with a DIFFERENT session
-        worktree_info = await git_ops.create_worktree(task_assignment.task_id)
-        workflow.worktree = worktree_info.path
-
-        from orchestrator.artifacts import TaskArtifacts
-        arts = TaskArtifacts(worktree_info.path)
-        arts.init(task_assignment.task_id, 'Add farewell function', 'desc', base_commit=worktree_info.base_commit)
-        arts.write_plan(PLAN)
-        original_session = 'original-owner-session'
-        arts.stamp_plan_provenance(original_session)
-        arts.lock_plan(original_session)
+        facts = await _duplicate_workflow_facts(config, git_ops, task_assignment, monkeypatch)
+        original_session = _ORIGINAL_PLAN_OWNER
 
         # This is the second (duplicate) workflow — it has a different session_id
-        assert workflow.session_id != original_session
-
-        outcome = (await workflow.run()).outcome
+        assert facts.session_id != original_session
 
         # Duplicate workflow must REQUEUE, not continue executing
-        assert outcome == WorkflowOutcome.REQUEUED
+        assert facts.outcome == WorkflowOutcome.REQUEUED
         # Architect must not have been invoked
-        assert 'architect' not in stub.calls
+        assert 'architect' not in facts.agent_calls
 
+    @pytest.mark.xdist_group(_DUPLICATE_WORKFLOW_GROUP)
     async def test_duplicate_workflow_does_not_restamp_provenance(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1460,80 +1465,33 @@ class TestPlanLockAndProvenance:
         workflow's subsequent validate_plan_owner() checks will fail with a spurious
         BLOCKED outcome. The original session_id must be preserved.
         """
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        facts = await _duplicate_workflow_facts(config, git_ops, task_assignment, monkeypatch)
+        original_session = _ORIGINAL_PLAN_OWNER
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        # Pre-create the worktree with plan.json owned by a different session
-        worktree_info = await git_ops.create_worktree(task_assignment.task_id)
-        workflow.worktree = worktree_info.path
-
-        from orchestrator.artifacts import TaskArtifacts
-        arts = TaskArtifacts(worktree_info.path)
-        arts.init(task_assignment.task_id, 'Add farewell function', 'desc', base_commit=worktree_info.base_commit)
-        arts.write_plan(PLAN)
-        original_session = 'original-owner-session'
-        arts.stamp_plan_provenance(original_session)
-        arts.lock_plan(original_session)
-
-        # Run the duplicate workflow
-        outcome = (await workflow.run()).outcome
-        assert outcome == WorkflowOutcome.REQUEUED
+        assert facts.outcome == WorkflowOutcome.REQUEUED
 
         # plan.json's _session_id must still be the original owner's session
-        plan_after = arts.read_plan()
+        plan_after = facts.plan_after
         assert plan_after.get('_session_id') == original_session, (
             f"Duplicate workflow must not overwrite _session_id. "
             f"Expected {original_session!r}, got {plan_after.get('_session_id')!r}"
         )
 
+    @pytest.mark.xdist_group(_HAPPY_PATH_GROUP)
     async def test_plan_phase_creates_lock_and_stamps_provenance_captured(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Capture plan before cleanup to verify lock file and provenance."""
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        """Capture plan before cleanup to verify lock file and provenance (the shared _HAPPY_PATH run)."""
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
+        captured_plan = facts.plan_at_cleanup
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        captured_plan: dict = {}
-        lock_existed: list[bool] = []
-
-        original_cleanup = git_ops.cleanup_worktree
-
-        async def capture_then_cleanup(worktree, branch):
-            nonlocal captured_plan
-            from orchestrator.artifacts import TaskArtifacts
-            arts = TaskArtifacts(worktree)
-            captured_plan = arts.read_plan()
-            lock_existed.append(arts.is_plan_locked())
-            await original_cleanup(worktree, branch)
-
-        git_ops.cleanup_worktree = capture_then_cleanup
-
-        outcome = (await workflow.run()).outcome
-        assert outcome == WorkflowOutcome.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
 
         # plan.lock must have been created
-        assert lock_existed == [True]
+        assert facts.plan_locked_at_cleanup == (True,)
 
         # plan.json must contain provenance matching workflow session_id
-        assert captured_plan.get('_session_id') == workflow.session_id
+        assert captured_plan.get('_session_id') == facts.session_id
         assert '_created_at' in captured_plan
 
 
@@ -2452,6 +2410,7 @@ class TestGhostLoopGuard:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -2807,8 +2766,9 @@ class TestPlanFinalizeMarker:
     async def test_block_unfinalized_plan_on_cap(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
-        """A non-finalized plan is NOT salvaged on a failed run — the task blocks
-        and the partial is preserved on disk for the completion pass."""
+        """A non-finalized plan is NOT salvaged on a capped run: it gets one
+        in-process completion pass, then the task blocks planning_stalled and
+        the partial is preserved on disk for the next session."""
 
         class CappedBeforeFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2841,8 +2801,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        # The capped run, then its completion pass (capped again).
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
-        assert l0 and 'Planning failed' in l0[0].summary
+        assert l0 and 'Planning stalled' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
         # The partial is left on disk so the next session can finish it.
         assert workflow.worktree is not None
         assert TaskArtifacts(workflow.worktree).read_plan().get('steps')
@@ -2851,7 +2814,8 @@ class TestPlanFinalizeMarker:
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
         """An architect that exits success but never called confirm_plan leaves a
-        plan with no _finalized_at — the workflow treats it as incomplete."""
+        plan with no _finalized_at — the workflow treats it as incomplete: one
+        completion pass, then a planning_stalled block."""
 
         class SuccessNoFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2881,9 +2845,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
         assert l0
-        assert 'not finalized' in (l0[0].summary + (l0[0].detail or '')).lower()
+        assert 'still partial' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
 
     async def test_partial_plan_routes_to_completion(
         self, config, git_ops, task_assignment, monkeypatch
@@ -4185,14 +4151,17 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({'task_id': task_assignment.task_id, 'base_commit': base_sha})
         )
 
-        # steps_completed must be non-empty: the task 2372 Layer A classifier
-        # (_iteration_entry_is_work) excludes implementer entries with no
-        # steps_completed as the zero-work signature, so a genuine-prior-work
-        # fixture must carry real steps_completed to be classified as work.
+        # steps_completed must be non-empty: an ImplementerIteration with no
+        # steps_completed is the task 2372 Layer A zero-work signature and
+        # derives is_work=False, so a genuine-prior-work fixture must carry
+        # real steps_completed. It must also carry the orchestrator's
+        # 'source' stamp: an unstamped line parses as AgentAuthored and is
+        # never work (task 9178).
         (task_dir / 'iterations.jsonl').write_text(
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -4784,7 +4753,7 @@ class TestRecoverIfAlreadyMerged:
         """Artifacts-layer exception must log DISTINCTLY from git-layer exceptions.
 
         Set up a worktree where wt_head is an ancestor of main (is_ancestor=True
-        so the git layer passes), then force workflow.artifacts.read_iteration_log
+        so the git layer passes), then force workflow.artifacts.read_iteration_entries
         to raise RuntimeError.  The artifacts-layer try/except must catch it,
         log a WARNING containing 'artifacts read failed during merge-check'
         (distinct from the git-layer 'merge-check failed' message), and return None.
@@ -4808,11 +4777,11 @@ class TestRecoverIfAlreadyMerged:
         workflow.worktree = wt
         workflow.artifacts = TaskArtifacts(wt)
 
-        # 3. Force read_iteration_log to raise — simulates corrupted iterations.jsonl
+        # 3. Force read_iteration_entries to raise — simulates corrupted iterations.jsonl
         def _raise_artifacts():
             raise RuntimeError('simulated artifacts failure')
 
-        workflow.artifacts.read_iteration_log = _raise_artifacts  # type: ignore[method-assign]
+        workflow.artifacts.read_iteration_entries = _raise_artifacts
 
         # 4. Call _recover_if_already_merged, capturing WARNING logs
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
@@ -4882,6 +4851,7 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'provenance_check.py').write_text('def impl():\n    return 1\n')
@@ -4988,7 +4958,7 @@ class TestRecoverBeforeExecuteGhostLoop:
         signature behind the task 2125 false-DONE recurrence.
 
         Seeding goes through the real ``TaskArtifacts`` object (``.init()`` /
-        ``.append_iteration_log()``) rather than hand-written files under
+        ``.append_iteration_entry()``) rather than hand-written files under
         ``wt/.task`` — this file's autouse ``_derive_meta_root_like_production``
         fixture redirects ``TaskArtifacts(wt)`` to the sibling
         ``.task-meta/<name>`` root, so hand-written legacy-path files would be
@@ -5011,13 +4981,11 @@ class TestRecoverBeforeExecuteGhostLoop:
             task_assignment.task['description'], base_commit=base_sha,
         )
 
-        # 3. Seed the EXACT task-2125 poison entry: zero-work implementer,
-        #    no 'source' key.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': base_sha, 'summary': 'No new steps completed',
-        })
+        # 3. Seed the EXACT task-2125 poison entry: a zero-work implementer
+        #    round.
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=base_sha, summary='No new steps completed',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5068,11 +5036,10 @@ class TestRecoverBeforeExecuteGhostLoop:
         #    survives from a prior, orphaned worktree for this same task id.
         #    This entry legitimately classifies as work under Layer A; only
         #    the branch-diff gate can catch it on THIS fresh worktree.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 3, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'orphaned-worktree-sha', 'summary': 'Implemented step 1',
-        })
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=3, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='orphaned-worktree-sha', summary='Implemented step 1',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5180,7 +5147,11 @@ class TestRedispatchIterationLogHygiene:
     """e2e regression tests for Layer B (task 2372): ``_setup_worktree_and_artifacts``
     wipes a stale ``iterations.jsonl`` inherited from a prior dispatch when
     re-dispatch lands on a NEW fork point, and preserves it when the fork
-    point is unchanged (same-base crash-resume).
+    point is unchanged (same-base crash-resume). The same predicate clears
+    every architect exit report (task 5763, SCP task 202 / esc-202-5): a
+    report written against the old base must not win a dispatch on the new
+    one, while a same-base resume keeps the report a raising handler left on
+    disk on purpose for the next attempt to file again.
 
     Each test pre-seeds the sibling ``.task-meta/<task_id>`` root — the exact
     location a prior, since-abandoned dispatch would have left behind — via
@@ -5191,7 +5162,7 @@ class TestRedispatchIterationLogHygiene:
     (eval mode) branch.
     """
 
-    async def test_redispatch_clears_stale_iteration_log_when_base_changed(
+    async def test_redispatch_clears_stale_iteration_log_and_exit_reports_when_base_changed(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit != NEW base_commit (re-dispatch onto a new fork
@@ -5213,11 +5184,11 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=old_base,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': old_base, 'summary': 'No new steps completed',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=old_base, summary='No new steps completed',
+        ))
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
+        stale_artifacts.write_blocking_dependency('202', 'needs it', old_base)
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree — a genuinely fresh
@@ -5238,13 +5209,14 @@ class TestRedispatchIterationLogHygiene:
         # 4. The stale log must be gone — not merely unread, but wiped, so
         #    a subsequent append starts from a clean slate.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert entries == [] and corrupted == [], (
             f'Expected iterations.jsonl to be wiped on re-dispatch onto a new '
             f'base, but found entries={entries!r} corrupted={corrupted!r}'
         )
+        assert read_exit_reports(workflow.artifacts) == {}
 
-    async def test_redispatch_preserves_iteration_log_when_base_unchanged(
+    async def test_redispatch_preserves_iteration_log_and_exit_reports_when_base_unchanged(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit == NEW base_commit (same-base crash-resume) must
@@ -5263,11 +5235,11 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=main_sha,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['step-1'], 'steps_completed': ['step-1'],
-            'commit': main_sha, 'summary': 'Completed step-1',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('step-1',), steps_completed=('step-1',),
+            commit=main_sha, summary='Completed step-1',
+        ))
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree.
@@ -5284,13 +5256,15 @@ class TestRedispatchIterationLogHygiene:
 
         # 4. The in-flight log must survive untouched.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert corrupted == []
         assert len(entries) == 1, (
             f'Expected the seeded entry to survive a same-base re-dispatch, '
             f'got entries={entries!r}'
         )
-        assert entries[0]['steps_completed'] == ['step-1']
+        assert isinstance(entries[0], ImplementerIteration)
+        assert entries[0].steps_completed == ('step-1',)
+        assert workflow.artifacts.read_false_premise() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -5373,6 +5347,7 @@ class TestRunPrePlanRecovery:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'pre_plan_recovery.py').write_text('def work():\n    return 42\n')
@@ -5418,6 +5393,7 @@ class TestRunPrePlanRecovery:
             f'(task 2372, Layer C accepted trade-off): {stub.calls}'
         )
 
+    @pytest.mark.xdist_group(_HAPPY_PATH_GROUP)
     async def test_run_proceeds_to_plan_when_recovery_returns_none(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -5435,26 +5411,17 @@ class TestRunPrePlanRecovery:
         """
         # Fresh worktree — workflow.run() creates it; no pre-create needed.
         # wt_head == base_commit (no commits), no iterations.jsonl → recovery None.
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
+        # This is the shared _HAPPY_PATH run.
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
+        outcome = facts.outcome
 
         # Outcome should be DONE via the normal PLAN → EXECUTE → MERGE path
         assert outcome == WorkflowOutcome.DONE, (
             f'Expected DONE via normal flow but got {outcome!r}'
         )
         # PLAN phase was entered — architect was called
-        assert 'architect' in stub.calls, (
-            f'Expected architect to be called (PLAN entered) but stub.calls={stub.calls!r}'
+        assert 'architect' in facts.agent_calls, (
+            f'Expected architect to be called (PLAN entered) but stub.calls={facts.agent_calls!r}'
         )
 
 
@@ -8319,24 +8286,6 @@ class TestBuildAgentEnvJobserver:
         workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
 
         assert workflow._build_agent_env(JUDGE) is None
-
-    async def test_architect_no_reify_debug_port(self, config, git_ops, task_assignment, tmp_path):
-        """ARCHITECT carries CARGO_MAKEFLAGS but NOT REIFY_DEBUG_PORT."""
-        fifo = tmp_path / 'task.fifo'
-        os.mkfifo(fifo)
-        workflow = self._make_workflow(config, git_ops, task_assignment)
-        workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
-        workflow._reify_debug_port = 39411
-
-        arch_env = workflow._build_agent_env(ARCHITECT)
-        assert arch_env is not None
-        assert 'CARGO_MAKEFLAGS' in arch_env
-        assert 'REIFY_DEBUG_PORT' not in arch_env
-
-        impl_env = workflow._build_agent_env(IMPLEMENTER)
-        assert impl_env is not None
-        assert 'CARGO_MAKEFLAGS' in impl_env
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
 
     async def test_fifo_absent_architect_no_cargo_makeflags(self, config, git_ops, task_assignment, tmp_path):
         """FIFO-absent → ARCHITECT env has no CARGO_MAKEFLAGS (jobserver not injected).

@@ -19,12 +19,14 @@ from unittest.mock import AsyncMock
 import pytest
 from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.starvation_state import StarvationStateStore
 
@@ -90,6 +92,7 @@ class _Rig:
 
 
 def _rig(
+    schedulers: Schedulers,
     tmp_path: Path,
     *,
     pinned: tuple[str, ...] = (),
@@ -101,7 +104,7 @@ def _rig(
         overrides.set_override(str(config.project_root), task_id, pinned=True)
     store = EventStore(tmp_path / 'runs.db', 'run-1')
     watchdog_db = tmp_path / 'scheduler_eligibility.db'
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         store,
         override_store=overrides,
@@ -109,7 +112,7 @@ def _rig(
         branch_work_reader=dict,
         eligibility_clock_store=EligibilityClockStore(watchdog_db),
         time_source=time_source,
-    )
+    ))
     scheduler.finish_startup()
     return _Rig(scheduler, store, watchdog_db, str(config.project_root))
 
@@ -168,8 +171,8 @@ P = make_task('P', 'high', ['p.py'])
 T = _open_pure_gate('500')
 
 
-async def test_a_dependency_added_mid_tick_holds_the_winner_until_it_is_done(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_dependency_added_mid_tick_holds_the_winner_until_it_is_done(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     dep = make_task('9', 'high', ['n.py'])
     board = _Board(
         rig.scheduler,
@@ -189,8 +192,8 @@ async def test_a_dependency_added_mid_tick_holds_the_winner_until_it_is_done(tmp
     assert result is not None and result.task_id == 'A'
 
 
-async def test_the_dispatched_row_is_the_store_s_row(tmp_path):
-    rig = _rig(tmp_path)
+async def test_the_dispatched_row_is_the_store_s_row(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     _Board(rig.scheduler, snapshot=[A], rows=[_stamped(A)])
 
     result = await rig.scheduler.acquire_next()
@@ -199,8 +202,8 @@ async def test_the_dispatched_row_is_the_store_s_row(tmp_path):
     assert result.task['metadata']['gate_escalated_at'] == STAMP
 
 
-async def test_fresh_dependency_statuses_outrank_the_snapshot_s(tmp_path):
-    rig = _rig(tmp_path)
+async def test_fresh_dependency_statuses_outrank_the_snapshot_s(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     dep = make_task('9', 'high', ['n.py'], status='done')
     waiting = _with(A, dependencies=['9'])
     _Board(rig.scheduler, snapshot=[waiting, dep], rows=[waiting, dep], statuses={'9': 'pending'})
@@ -209,8 +212,8 @@ async def test_fresh_dependency_statuses_outrank_the_snapshot_s(tmp_path):
     assert _unclaimed(rig, 'A')
 
 
-async def test_a_top_dropped_at_confirmation_frees_its_claim_and_is_not_passed_over(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_top_dropped_at_confirmation_frees_its_claim_and_is_not_passed_over(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     _Board(rig.scheduler, snapshot=[A, B], rows=[_with(A, status='blocked'), B])
 
     result = await rig.scheduler.acquire_next()
@@ -218,10 +221,11 @@ async def test_a_top_dropped_at_confirmation_frees_its_claim_and_is_not_passed_o
     assert result is not None and result.task_id == 'B'
     assert _unclaimed(rig, 'A')
     assert not _skipped(rig, 'A')
+    assert 'A' not in rig.scheduler.get_state_snapshot().passed_over_counts
 
 
-async def test_a_winner_the_store_no_longer_holds_yields_to_the_next_candidate(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_winner_the_store_no_longer_holds_yields_to_the_next_candidate(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     _Board(rig.scheduler, snapshot=[A, B], rows=[B])
 
     result = await rig.scheduler.acquire_next()
@@ -230,8 +234,8 @@ async def test_a_winner_the_store_no_longer_holds_yields_to_the_next_candidate(t
     assert _unclaimed(rig, 'A')
 
 
-async def test_an_unreadable_store_stops_dispatch_for_the_tick(tmp_path):
-    rig = _rig(tmp_path)
+async def test_an_unreadable_store_stops_dispatch_for_the_tick(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     board = _Board(rig.scheduler, snapshot=[A, C], rows=[A, C])
     board.unreadable = True
 
@@ -246,8 +250,8 @@ async def test_an_unreadable_store_stops_dispatch_for_the_tick(tmp_path):
     assert {first and first.task_id, second and second.task_id} == {'A', 'C'}
 
 
-async def test_a_pin_the_store_has_blocked_yields_to_an_unpinned_candidate(tmp_path):
-    rig = _rig(tmp_path, pinned=('P',))
+async def test_a_pin_the_store_has_blocked_yields_to_an_unpinned_candidate(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, pinned=('P',))
     board = _Board(rig.scheduler, snapshot=[P, C], rows=[_with(P, status='blocked'), C])
 
     result = await rig.scheduler.acquire_next()
@@ -255,11 +259,14 @@ async def test_a_pin_the_store_has_blocked_yields_to_an_unpinned_candidate(tmp_p
     assert result is not None and result.task_id == 'C'
     assert _unclaimed(rig, 'P')
     assert not _skipped(rig, 'P')
+    assert 'P' not in rig.scheduler.get_state_snapshot().passed_over_counts, (
+        'a pin dropped at confirmation is not passed over'
+    )
     assert _reads(board, 'P') == 1, 'a pin dropped at confirmation is not re-read by the scored phase'
 
 
-async def test_a_pin_on_an_unreadable_store_stops_dispatch_for_the_tick(tmp_path):
-    rig = _rig(tmp_path, pinned=('P',))
+async def test_a_pin_on_an_unreadable_store_stops_dispatch_for_the_tick(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, pinned=('P',))
     board = _Board(rig.scheduler, snapshot=[P, C], rows=[P, C])
     board.unreadable = True
 
@@ -268,8 +275,8 @@ async def test_a_pin_on_an_unreadable_store_stops_dispatch_for_the_tick(tmp_path
     assert _unclaimed(rig, 'P', 'C')
 
 
-async def test_a_timed_gate_that_gained_a_pending_dependency_is_not_dispatched(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_timed_gate_that_gained_a_pending_dependency_is_not_dispatched(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     _Board(
         rig.scheduler,
         snapshot=[T],
@@ -281,8 +288,8 @@ async def test_a_timed_gate_that_gained_a_pending_dependency_is_not_dispatched(t
     assert _unclaimed(rig, T['id'])
 
 
-async def test_a_pure_gate_that_gained_a_pending_dependency_leaves_no_claim(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_pure_gate_that_gained_a_pending_dependency_leaves_no_claim(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     gate = _pure_gate('600')
     _Board(
         rig.scheduler,
@@ -295,8 +302,8 @@ async def test_a_pure_gate_that_gained_a_pending_dependency_leaves_no_claim(tmp_
     assert _unclaimed(rig, '600')
 
 
-async def test_a_pin_dispatch_hands_out_the_store_s_row(tmp_path):
-    rig = _rig(tmp_path, pinned=('P',))
+async def test_a_pin_dispatch_hands_out_the_store_s_row(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, pinned=('P',))
     _Board(rig.scheduler, snapshot=[P, C], rows=[_stamped(P), C])
 
     result = await rig.scheduler.acquire_next()
@@ -305,8 +312,8 @@ async def test_a_pin_dispatch_hands_out_the_store_s_row(tmp_path):
     assert result.task['metadata']['gate_escalated_at'] == STAMP
 
 
-async def test_a_timed_gate_dispatch_hands_out_the_store_s_row(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_timed_gate_dispatch_hands_out_the_store_s_row(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     _Board(rig.scheduler, snapshot=[T], rows=[_stamped(T)])
 
     result = await rig.scheduler.acquire_next()
@@ -322,6 +329,7 @@ def _acquired(rig: _Rig, task_id: str) -> int:
 def _assert_not_passed_over(rig: _Rig, task_id: str) -> None:
     snapshot = rig.scheduler.get_state_snapshot()
     assert task_id not in snapshot.skip_counts
+    assert task_id not in snapshot.passed_over_counts
     assert task_id not in snapshot.parks
     assert all(event['task_id'] != task_id for event in rig.store.fetch_events_by_type(EventType.park_refused))
 
@@ -340,8 +348,8 @@ async def _race(
     return (a.task_id if a else None), (b.task_id if b else None)
 
 
-async def test_a_top_started_while_the_scan_was_confirming_is_not_passed_over(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_top_started_while_the_scan_was_confirming_is_not_passed_over(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     holder = make_task('H', 'critical', ['m1.py'])
     top, confirming, last = (
         make_task('X', 'high', ['m1.py']),
@@ -364,8 +372,24 @@ async def test_a_top_started_while_the_scan_was_confirming_is_not_passed_over(tm
     _assert_not_passed_over(rig, 'X')
 
 
-async def test_a_pin_started_while_an_earlier_pin_was_confirming_is_not_lock_blocked(tmp_path):
-    rig = _rig(tmp_path, pinned=('P1', 'P2'))
+async def test_an_unreadable_confirmation_records_no_pass_over(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
+    holder = make_task('H', 'critical', ['m1.py'])
+    top, confirming = make_task('X', 'high', ['m1.py']), make_task('T', 'medium', ['m2.py'])
+    board = _Board(rig.scheduler, snapshot=[holder], rows=[holder, top, confirming])
+    held = await rig.scheduler.acquire_next()
+    assert held is not None and held.task_id == 'H', 'premise: H holds m1.py'
+    board.snapshot = [_with(holder, status='in-progress'), top, confirming]
+    board.unreadable = True
+
+    assert await rig.scheduler.acquire_next() is None, 'X is lock-refused; T is claimed, then its re-read fails'
+    assert rig.scheduler.get_state_snapshot().passed_over_counts == {}, (
+        'a scan the unreadable store ended has no winner, so it passes nobody over'
+    )
+
+
+async def test_a_pin_started_while_an_earlier_pin_was_confirming_is_not_lock_blocked(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, pinned=('P1', 'P2'))
     first, second = make_task('P1', 'high', ['p1.py']), make_task('P2', 'high', ['p2.py'])
     board = _Board(rig.scheduler, snapshot=[first, second], rows=[_with(first, status='blocked'), second])
 
@@ -380,8 +404,8 @@ async def test_a_pin_started_while_an_earlier_pin_was_confirming_is_not_lock_blo
     assert all(event['task_id'] != 'P2' for event in rig.store.fetch_events_by_type(EventType.pin_blocked))
 
 
-async def test_a_candidate_started_below_the_confirming_winner_is_neither_claimed_nor_counted_refused(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_candidate_started_below_the_confirming_winner_is_neither_claimed_nor_counted_refused(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     confirming, below, last = (
         make_task('T', 'high', ['m1.py']),
         make_task('Y', 'medium', ['m2.py']),
@@ -397,8 +421,8 @@ async def test_a_candidate_started_below_the_confirming_winner_is_neither_claime
     _assert_not_passed_over(rig, 'Y')
 
 
-async def test_a_confirmation_cancelled_mid_read_leaves_no_claim(tmp_path):
-    rig = _rig(tmp_path)
+async def test_a_confirmation_cancelled_mid_read_leaves_no_claim(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path)
     board = _Board(rig.scheduler, snapshot=[A], rows=[A])
     entered, _release = board.hold_next_read()
     pass_a = asyncio.create_task(rig.scheduler.acquire_next())
@@ -428,8 +452,8 @@ def _frozen_clock() -> float:
     return 1000.0
 
 
-async def test_a_cooldown_signal_the_store_s_row_gained_arms_the_cooldown(tmp_path):
-    rig = _rig(tmp_path, time_source=_frozen_clock)
+async def test_a_cooldown_signal_the_store_s_row_gained_arms_the_cooldown(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, time_source=_frozen_clock)
     board = _Board(rig.scheduler, snapshot=[A], rows=[_cooldown_signalled(A)])
 
     result = await rig.scheduler.acquire_next()
@@ -438,8 +462,8 @@ async def test_a_cooldown_signal_the_store_s_row_gained_arms_the_cooldown(tmp_pa
     assert not await _redispatched_after_release(rig, board, 'A')
 
 
-async def test_a_cooldown_signal_the_store_s_row_dropped_does_not_arm_the_cooldown(tmp_path):
-    rig = _rig(tmp_path, time_source=_frozen_clock)
+async def test_a_cooldown_signal_the_store_s_row_dropped_does_not_arm_the_cooldown(schedulers: Schedulers, tmp_path):
+    rig = _rig(schedulers, tmp_path, time_source=_frozen_clock)
     board = _Board(rig.scheduler, snapshot=[_cooldown_signalled(A)], rows=[A])
 
     result = await rig.scheduler.acquire_next()

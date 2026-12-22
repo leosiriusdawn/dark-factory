@@ -54,7 +54,7 @@ pytestmark = pytest.mark.medium
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
     """Rewrite one dotted leaf on the YAML file at *path*, preserving the rest.
 
-    Ported from escalation/tests/test_reload_config_integration.py._edit_yaml.
+    Ported from orchestrator/tests/test_ops_tools.py::_edit_yaml.
     """
     data = yaml.safe_load(path.read_text()) or {}
     node = data
@@ -771,6 +771,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 1_200),
             ('judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 0.0),
         ],
     )
     def test_a_changed_judge_leaf_lands_in_applied_candidates(self, field, new_value):
@@ -799,6 +801,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 'resolve_judge_field_chars', 1_200),
             ('judge_api_url', 'resolve_judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'resolve_judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 'resolve_judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 'resolve_judge_retry_base_delay', 0.0),
         ],
     )
     def test_an_applied_reload_is_observed_by_the_live_resolver(
@@ -974,6 +978,43 @@ class TestIdentityLockLeafIsGreenTier:
 
         assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
         assert path not in d.restart_required
+
+
+class TestCancelReasonEnforceLeafIsGreenTier:
+    """cancel_reason.enforce (task 8264) is green tier: cancel_reason_gate.enforce_reader
+    reads it per call off the interceptor's config, so a reload binds the next cancel.
+
+    This module pins CONFIG_PATH away from the tracked YAML, so it reads the schema default;
+    tests/test_shipped_cancel_reason_config.py pins the shipped value (on since task 14073)."""
+
+    PATH = 'cancel_reason.enforce'
+
+    def test_the_leaf_is_allowlisted(self):
+        assert self.PATH in RELOADABLE_FIELDS
+
+    def test_the_code_default_leaves_it_off(self):
+        assert FusedMemoryConfig().cancel_reason.enforce is False
+
+    def test_a_flip_on_lands_in_applied_candidates(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_reason, 'enforce', True)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[self.PATH] == {'old': False, 'new': True}
+        assert self.PATH not in d.restart_required
+
+    def test_apply_reload_flips_the_live_leaf_in_place(self):
+        live = FusedMemoryConfig()
+        leaf_owner = live.cancel_reason
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_reason, 'enforce', True)
+
+        apply_reload(live, fresh)
+
+        assert live.cancel_reason is leaf_owner
+        assert live.cancel_reason.enforce is True
 
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:
@@ -1593,29 +1634,3 @@ class TestOverlayReloadNeverHalfApplies:
         assert result['applied'] == {}
         assert svc.config == before
 
-
-class TestCancelChildrenEnforceLeaf:
-    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
-
-    ζ (task 8147) flipped it on in the tracked YAML, pinned by
-    tests/test_shipped_cancel_children_config.py; it is green-tier so a running server takes
-    the flip on reload rather than waiting for the next redeploy.
-    """
-
-    @pytest.mark.usefixtures('code_default_config')
-    def test_schema_default_is_observe_mode(self):
-        assert FusedMemoryConfig().cancel_children.enforce is False
-
-    def test_flip_is_applied_in_place_on_the_held_submodel(self):
-        live = FusedMemoryConfig()
-        held = live.cancel_children
-        fresh = FusedMemoryConfig()
-        object.__setattr__(fresh.cancel_children, 'enforce', True)
-
-        report = apply_reload(live, fresh)
-
-        assert report['reloaded'] is True, report['error']
-        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
-        assert 'cancel_children.enforce' not in report['restart_required']
-        assert live.cancel_children is held
-        assert held.enforce is True

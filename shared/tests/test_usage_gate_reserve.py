@@ -21,6 +21,8 @@ import pytest
 import yaml
 from _usage_gate_test_helpers import (
     SCOPE,
+    cap_banner,
+    cap_result,
     make_mock_cost_store,
     ok_result,
     scripted_invoke,
@@ -34,14 +36,16 @@ from shared.account_reserve import (
     WorkClassSource,
     WorkKind,
 )
+from shared.account_state import AccountPhase, AccountState, PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
-from shared.invocation_outcome import OK, AuthFailed, CapHit
-from shared.testing import make_gate_mock
+from shared.invocation_outcome import OK
+from shared.testing import drive_to, make_gate_mock, observe_alone
 from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
-from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
+from shared.usage_gate import AccountVerdict, Decision, InvokeSlot, SlotAlreadySettled, UsageGate
 from shared.wait_ledger import TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
@@ -55,10 +59,23 @@ DEFAULT_BLOCK: dict[str, object] = {
     'admit_tiers': {'default': ['critical', 'high']},
 }
 
-WEDNESDAY = datetime(2026, 11, 11, 12, tzinfo=UTC)
-RELEASE_AT = datetime(2026, 11, 15, 9, tzinfo=UTC)
-NEXT_RESET = datetime(2026, 11, 16, 21, tzinfo=UTC)
-IN_RELEASE = datetime(2026, 11, 15, 12, tzinfo=UTC)
+
+
+def wednesday_noon_a_week_out() -> datetime:
+    """Noon UTC on the first Wednesday at least 7 days after the wall clock now."""
+    earliest = datetime.now(UTC) + timedelta(days=7)
+    day = earliest.replace(hour=12, minute=0, second=0, microsecond=0)
+    while day < earliest or day.weekday() != 2:
+        day += timedelta(days=1)
+    return day
+
+
+# The reserve calendar for DEFAULT_BLOCK (weekly reset Monday 21:00, released 36 h before it),
+# every instant an offset of one Wednesday noon in the real future.
+WEDNESDAY = wednesday_noon_a_week_out()
+RELEASE_AT = WEDNESDAY + timedelta(days=3, hours=21)  # Sunday 09:00
+NEXT_RESET = WEDNESDAY + timedelta(days=5, hours=9)  # Monday 21:00
+IN_RELEASE = WEDNESDAY + timedelta(days=4)  # Sunday 12:00
 
 LOW = WorkClass(
     kind=WorkKind.TASK, project_id='dark_factory', tier='low', task_id='7', role='implementer'
@@ -72,8 +89,10 @@ ESSENTIAL = WorkClass(kind=WorkKind.ESSENTIAL, role='steward')
 class FakeClock:
     """The reserve clock: an aware UTC instant that moves only when told to.
 
-    WEDNESDAY is deliberately in the real past, so a banner reset placed on this calendar is
-    already due on the wall clock the gate's cap sweep reads.
+    The calendar (WEDNESDAY and its offsets) lies in the real future, so a dated cap banner
+    names a calendar reset exactly: ``drive_to`` carries only a future reset. A test reopens a
+    cap with ``to_probing`` (``drive_to`` to PROBING), which stands in for the wall clock
+    reaching the reset; the gate's cap sweep never reads this clock.
     """
 
     def __init__(self, now: datetime = WEDNESDAY) -> None:
@@ -141,29 +160,43 @@ def make_reopening_gate(
     return gate
 
 
-def lease_only(gate: UsageGate, name: str) -> AccountLease:
-    lease = gate.try_lease(
-        exclude=[other for other in ACCOUNTS if other != name], work_class=ESSENTIAL
+def cap(gate: UsageGate, name: str, *, resets_at: datetime | None = None) -> None:
+    """Cap account *name* until *resets_at* (None: no known reset) through the public seam."""
+    drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
+
+
+def to_probing(gate: UsageGate, name: str) -> None:
+    """Drive *name* to PROBING, as the clock reaching its reset does.
+
+    A capped account is reopened at its own reset. An AVAILABLE one is first capped until
+    now through ``drive_to``'s AVAILABLE -> PROBING route, which leases it and observes a
+    real cap before the reopen: that cap writes a ``cap_hit`` row, and the lease moves the
+    gate's last-leased (failover) account, though the test never capped it.
+    """
+    drive_to(gate, name, AccountPhase.PROBING)
+
+
+def cap_scope(gate: UsageGate, name: str, resets_in: timedelta) -> None:
+    """Cap only account *name*'s SCOPE, resetting *resets_in* from now (whole minutes)."""
+    observe_alone(
+        gate, name, cap_result(cap_banner(resets_in)), scope=SCOPE, work_class=ESSENTIAL,
     )
-    assert lease is not None and lease.name == name, f'{name} is not open: {lease!r}'
-    return lease
-
-
-def cap(
-    gate: UsageGate, name: str, *, resets_at: datetime | None = None, scope: str | None = None
-) -> None:
-    slot = InvokeSlot(gate, lease_only(gate, name), scope=scope)
-    slot.report(CapHit(reason='test cap', resets_at=resets_at))
 
 
 def auth_fail(gate: UsageGate, name: str) -> None:
-    InvokeSlot(gate, lease_only(gate, name)).report(AuthFailed(status=401))
+    drive_to(gate, name, AccountPhase.AUTH_FAILED)
 
 
 def cap_all_but(gate: UsageGate, *keep: str) -> None:
     for name in ACCOUNTS:
         if name not in keep:
             cap(gate, name)
+
+
+def whole_minutes_until(instant: datetime) -> timedelta:
+    """The whole minutes from now to *instant*: a relative banner reset that lands within a
+    minute before it."""
+    return (instant - datetime.now(UTC)) // timedelta(minutes=1) * timedelta(minutes=1)
 
 
 def leased_name(gate: UsageGate, *, work_class: WorkClassSource | None = None) -> str | None:
@@ -254,14 +287,55 @@ class TestRefusalQuery:
         assert gate.capped_account_names == ACCOUNTS
 
 
+RECONCILIATION = WorkClass(kind=WorkKind.BACKGROUND, role='reconciliation')
+ADMITTING_BLOCK: dict[str, object] = {**DEFAULT_BLOCK, 'admit_background_roles': ['reconciliation']}
+
+
+class TestAdmittedBackgroundRole:
+    """A background role the block lists leases the reserve; every other caller is as before.
+
+    Each test also asserts that the reserve is active and still refuses a low task: a block the
+    gate cannot read is inert, and would admit the listed role vacuously.
+    """
+
+    def test_the_listed_role_leases_the_reserve_and_is_not_refused(self, tmp_path: Path) -> None:
+        gate = make_reserve_gate(tmp_path, block=ADMITTING_BLOCK, clock=FakeClock())
+        cap_all_but(gate, RESERVE)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert gate.reserve_refusal(RECONCILIATION) is None
+        assert leased_name(gate, work_class=RECONCILIATION) == RESERVE
+        assert gate.reserve_refusal(LOW) == ReserveRefusal(RESERVE, RELEASE_AT)
+        assert leased_name(gate, work_class=LOW) is None
+
+    @pytest.mark.parametrize(
+        'work_class',
+        [
+            pytest.param(
+                WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval'), id='unlisted-role'
+            ),
+            pytest.param(None, id='unclassified'),
+        ],
+    )
+    def test_other_background_work_is_still_refused(
+        self, tmp_path: Path, work_class: WorkClass | None
+    ) -> None:
+        gate = make_reserve_gate(tmp_path, block=ADMITTING_BLOCK, clock=FakeClock())
+        cap_all_but(gate, RESERVE)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert gate.reserve_refusal(work_class) == ReserveRefusal(RESERVE, RELEASE_AT)
+        assert leased_name(gate, work_class=work_class) is None
+        assert gate.reserve_refusal(LOW) == ReserveRefusal(RESERVE, RELEASE_AT)
+
+
 class TestProbingReserve:
     """B17 (selection): a refused caller never takes a probing reserve's one probe slot."""
 
     async def test_only_an_admitted_caller_claims_the_probe_slot(self, tmp_path: Path) -> None:
         gate = make_reserve_gate(tmp_path, clock=FakeClock())
         cap_all_but(gate, RESERVE)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        to_probing(gate, RESERVE)
 
         assert gate.try_lease(work_class=LOW) is None
         assert gate.probe_in_flight_account_names == ()
@@ -367,6 +441,7 @@ class TestAttachCostStore:
                     'next_reset': NEXT_RESET.isoformat(),
                     'release_at': RELEASE_AT.isoformat(),
                     'admit_tiers': {'default': ['critical', 'high']},
+                    'admit_background_roles': [],
                 },
             )
         ]
@@ -519,11 +594,11 @@ class TestScheduleDrift:
         ]
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        assert await gate.wait_for_open(timeout=0) is True
+        to_probing(gate, RESERVE)
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(minutes=50))
         assert await events(store, 'reserve_schedule_drift') == expected
 
-        assert await gate.wait_for_open(timeout=0) is True
+        to_probing(gate, RESERVE)
         refused = gate.reserve_refusal(LOW)
         assert refused is not None
         assert refused.release_at == RELEASE_AT
@@ -544,7 +619,7 @@ class TestScheduleDrift:
         store = make_mock_cost_store()
         gate = make_reserve_gate(tmp_path, clock=FakeClock(), cost_store=store)
 
-        cap(gate, RESERVE, scope=SCOPE, resets_at=NEXT_RESET + timedelta(hours=1))
+        cap_scope(gate, RESERVE, whole_minutes_until(NEXT_RESET + timedelta(hours=1)))
 
         assert len(await events(store, 'cap_hit')) == 1
         assert await events(store, 'reserve_schedule_drift') == []
@@ -558,7 +633,7 @@ class TestWithoutAStore:
 
         cap(gate, RESERVE, resets_at=NEXT_RESET + timedelta(hours=1))
         cap_all_but(gate, RESERVE)
-        assert await gate.wait_for_open(timeout=0) is True
+        to_probing(gate, RESERVE)
         auth_fail(gate, RESERVE)
 
         assert gate.capped_account_names == ACCOUNTS[:-1]
@@ -805,8 +880,7 @@ class TestReserveWaitRouting:
         self, tmp_path: Path
     ) -> None:
         gate, _ = refused_state(tmp_path)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        to_probing(gate, RESERVE)
 
         with pytest.raises(PoolFrozen) as raised:
             await asyncio.wait_for(gate.before_invoke(work_class=LOW, park=False), timeout=1)
@@ -835,7 +909,7 @@ class TestReserveWaitRouting:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path)
-        cap(gate, RESERVE, scope=SCOPE, resets_at=datetime.now(UTC) + timedelta(hours=1))
+        cap_scope(gate, RESERVE, timedelta(hours=1))
 
         with pytest.raises(PoolFrozen) as raised:
             await asyncio.wait_for(
@@ -847,7 +921,7 @@ class TestReserveWaitRouting:
         assert await events(store, 'reserve_wait_started') == []
 
 
-SUNDAY_10 = datetime(2026, 11, 15, 10, tzinfo=UTC)
+SUNDAY_10 = WEDNESDAY + timedelta(days=3, hours=22)
 NEXT_WEEK_RELEASE_AT = RELEASE_AT + timedelta(days=7)
 
 
@@ -928,8 +1002,7 @@ class TestReserveWaitWakes:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path, probe_slot_hold_secs=3600)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        to_probing(gate, RESERVE)
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()
 
@@ -1029,15 +1102,14 @@ class TestTransitionsWakeTheWait:
         self, tmp_path: Path
     ) -> None:
         gate, store = refused_state(tmp_path)
-        cap(gate, RESERVE, resets_at=WEDNESDAY)
-        await gate.wait_for_open(timeout=0)
+        to_probing(gate, RESERVE)
 
         waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
         await let_run()
         lease = await asyncio.wait_for(gate.before_invoke(work_class=HIGH), timeout=1)
         assert lease is not None and lease.name == RESERVE
         await let_run()
-        InvokeSlot(gate, lease).confirm()
+        InvokeSlot(gate, lease).observe(ok_result())
         await let_run()
 
         assert not waiter.done()
@@ -1053,7 +1125,7 @@ class TestTransitionsWakeTheWait:
         store = make_mock_cost_store()
         gate = make_reopening_gate(tmp_path, 'max-d', cost_store=store)
         cap_all_but(gate, 'max-d', RESERVE)
-        cap(gate, 'max-d', scope=SCOPE, resets_at=datetime.now(UTC) + timedelta(hours=1))
+        cap_scope(gate, 'max-d', timedelta(hours=1))
         cap(gate, 'max-d')
 
         waiter = asyncio.create_task(gate.before_invoke(SCOPE, work_class=LOW))
@@ -1102,7 +1174,7 @@ class TestTransitionsWakeTheWait:
 
         lease = await asyncio.wait_for(high, timeout=3)
         assert lease is not None and lease.name == RESERVE
-        InvokeSlot(gate, lease).confirm()
+        InvokeSlot(gate, lease).observe(ok_result())
         await eventually(lambda: gate.reserve_waiters == 1)
 
         assert not low.done()
@@ -1115,6 +1187,11 @@ class TestTransitionsWakeTheWait:
 
 
 CAP_BANNER = "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours."
+def succeeded(cost_usd: float) -> AgentResult:
+    """A successful attempt costing *cost_usd*."""
+    return AgentResult(success=True, output='done', cost_usd=cost_usd)
+
+
 HIGH_SERVED: dict[str, object] = {
     'kind': 'task',
     'role': 'implementer',
@@ -1133,7 +1210,7 @@ class TestReserveServed:
         async with gate.invoke_slot(work_class=HIGH) as slot:
             assert slot.account_name == RESERVE
             assert slot.work_class is HIGH
-            slot.confirm(1.25)
+            slot.observe(succeeded(1.25))
 
         assert await events(store, 'reserve_served') == [
             (RESERVE, {**HIGH_SERVED, 'cost_usd': 1.25})
@@ -1143,7 +1220,7 @@ class TestReserveServed:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=ESSENTIAL) as slot:
-            slot.confirm(0.75)
+            slot.observe(succeeded(0.75))
 
         [(_, served)] = await events(store, 'reserve_served')
         assert served['kind'] == 'essential'
@@ -1156,7 +1233,7 @@ class TestReserveServed:
 
         async with gate.invoke_slot(work_class=LOW) as slot:
             assert slot.account_name == RESERVE
-            slot.confirm(0.5)
+            slot.observe(succeeded(0.5))
 
         assert await events(store, 'reserve_served') == []
 
@@ -1166,19 +1243,20 @@ class TestReserveServed:
 
         async with gate.invoke_slot(work_class=LOW) as slot:
             assert slot.account_name == 'max-d'
-            slot.confirm(0.5)
+            slot.observe(succeeded(0.5))
 
         assert await events(store, 'reserve_served') == []
 
-    async def test_one_verdict_one_row_and_a_report_has_no_cost(self, tmp_path: Path) -> None:
+    async def test_one_observe_per_slot_writes_one_row(self, tmp_path: Path) -> None:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=HIGH) as slot:
-            slot.report(OK())
-            slot.confirm(2.0)
+            slot.observe(succeeded(2.0))
+            with pytest.raises(SlotAlreadySettled):
+                slot.observe(succeeded(3.0))
 
         assert await events(store, 'reserve_served') == [
-            (RESERVE, {**HIGH_SERVED, 'cost_usd': None})
+            (RESERVE, {**HIGH_SERVED, 'cost_usd': 2.0})
         ]
 
     async def test_a_slot_left_without_a_verdict_is_not_recorded(self, tmp_path: Path) -> None:
@@ -1189,14 +1267,15 @@ class TestReserveServed:
 
         assert await events(store, 'reserve_served') == []
 
-    async def test_a_detected_cap_is_recorded_without_a_cost(self, tmp_path: Path) -> None:
+    async def test_a_cap_is_recorded_with_its_cost(self, tmp_path: Path) -> None:
         gate, store = refused_state(tmp_path)
 
         async with gate.invoke_slot(work_class=HIGH) as slot:
-            assert slot.detect_cap_hit('', CAP_BANNER) is True
+            decision = slot.observe(AgentResult(success=False, output=CAP_BANNER, cost_usd=0.4))
 
+        assert decision.verdict is AccountVerdict.CAPPED
         assert await events(store, 'reserve_served') == [
-            (RESERVE, {**HIGH_SERVED, 'cost_usd': None})
+            (RESERVE, {**HIGH_SERVED, 'cost_usd': 0.4})
         ]
 
     async def test_the_keyword_reaches_selection(self, tmp_path: Path) -> None:
@@ -1213,21 +1292,28 @@ def double_slot() -> MagicMock:
     slot = MagicMock()
     slot.account_name = 'double'
     slot.token = None
-    slot.detect_cap_hit = MagicMock(return_value=False)
+    slot.observe = MagicMock(return_value=Decision(OK(), AccountVerdict.SERVED, 'double', None))
     return slot
 
 
 @contextlib.asynccontextmanager
 async def todays_invoke_slot(
-    scope: str | None = None, *, park: bool = True, max_wait_secs: float | None = None
+    *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
+    park: bool = True,
+    max_wait_secs: float | None = None,
 ) -> AsyncIterator[MagicMock]:
     yield double_slot()
 
 
 @contextlib.asynccontextmanager
 async def reserve_aware_invoke_slot(
-    scope: str | None = None,
     *,
+    model: str | None = None,
+    backend: str = 'claude',
+    leases_account: bool = True,
     park: bool = True,
     max_wait_secs: float | None = None,
     work_class: WorkClassSource | None = None,
@@ -1263,7 +1349,9 @@ class TestTheKeywordIsForwardedOnlyWhenGiven:
         assert result.success
         double.invoke_slot.assert_called_once()
         assert double.invoke_slot.call_args.args == ()
-        assert set(double.invoke_slot.call_args.kwargs) == {'scope', 'park', 'max_wait_secs'}
+        assert set(double.invoke_slot.call_args.kwargs) == {
+            'model', 'backend', 'leases_account', 'park', 'max_wait_secs',
+        }
 
     async def test_a_given_class_reaches_invoke_slot_as_the_same_object(self) -> None:
         double = gate_double(reserve_aware_invoke_slot)

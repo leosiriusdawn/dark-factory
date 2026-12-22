@@ -22,19 +22,17 @@ from shared.cli_invoke import (
     SubprocessResult,
     invoke_with_cap_retry,
 )
-from shared.invocation_outcome import CapHit
+from shared.invocation_outcome import CapHit, classify_invocation
 from shared.process_cost import ProcessCostBasis
 from shared.testing_fake_claude import install_fake_claude_cli
 from shared.testing_resume_rejection import measured_resume_rejection
-from shared.usage_gate import AccountLease, InvokeSlot
+from shared.usage_gate import AccountLease, AccountVerdict, Decision, InvokeSlot
 
 from orchestrator.agents.invoke import (
     _invoke_claude_with_sandbox,
     _invoke_codex,
-    _invoke_gemini,
     _invoke_pi,
     _parse_codex_output,
-    _parse_gemini_output,
     codex_exec_argv,
     invoke_agent,
 )
@@ -60,7 +58,7 @@ def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
     for iteration-level control.
     """
     @contextlib.asynccontextmanager
-    async def _cm(scope=None, *, park=True, max_wait_secs=None, work_class=None):
+    async def _cm(**_kw):
         token = await gate.before_invoke()
         # gate.before_invoke() is mocked to return a bare token (task W4-δ
         # changed the real UsageGate.before_invoke to return an AccountLease
@@ -108,6 +106,19 @@ def _make_slot(*, token='token-a', account_name='acct-a', cap_hit=False):
     slot.detect_cap_hit = MagicMock(return_value=cap_hit)
     slot.confirm = MagicMock()
     slot.settle = MagicMock()
+
+    def _observe(result):
+        # S20 η: the loop asks the slot for one verdict per attempt.
+        outcome = classify_invocation(result, strict_confirm=True)
+        if cap_hit and not result.success:
+            verdict = AccountVerdict.CAPPED
+        elif result.success:
+            verdict = AccountVerdict.SERVED
+        else:
+            verdict = AccountVerdict.NOT_ACCOUNT
+        return Decision(outcome, verdict, account_name, None)
+
+    slot.observe = MagicMock(side_effect=_observe)
     return slot
 
 
@@ -307,30 +318,6 @@ class TestParseCodexOutputPropagatesTimedOut:
         sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
                                 duration_ms=100, timed_out=input_timed_out)
         agent = _parse_codex_output(sub, 'gpt-5.4')
-        assert agent.timed_out is input_timed_out
-
-
-_GEMINI_VALID_JSON_STDOUT = json.dumps({'response': 'hi', 'stats': {'input_tokens': 10, 'output_tokens': 5}})
-
-
-class TestParseGeminiOutputPropagatesTimedOut:
-    """Parser always sets timed_out — callers no longer need to patch it post-hoc."""
-
-    @pytest.mark.parametrize('input_timed_out', [True, False])
-    @pytest.mark.parametrize(
-        'stdout,stderr,returncode',
-        [
-            ('', 'timeout', 1),
-            ('not json', '', 1),
-            (_GEMINI_VALID_JSON_STDOUT, '', 0),
-        ],
-        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
-    )
-    def test_propagates_timed_out(self, stdout, stderr, returncode, input_timed_out):
-        """_parse_gemini_output propagates timed_out from the subprocess result."""
-        sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
-                                duration_ms=100, timed_out=input_timed_out)
-        agent = _parse_gemini_output(sub, 'gemini-3.1-pro-preview')
         assert agent.timed_out is input_timed_out
 
 
@@ -671,24 +658,6 @@ class TestInvokeCodexRunsTheBuiltArgv:
 
 
 @pytest.mark.asyncio
-class TestGeminiCallerPropagatesTimedOut:
-    """_invoke_gemini must propagate timed_out=True from subprocess result."""
-
-    async def test_gemini_caller_propagates_timed_out(self, tmp_path):
-        """_invoke_gemini returns AgentResult with timed_out=True when subprocess timed out."""
-        timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
-                                         duration_ms=100, timed_out=True)
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3.1-pro-preview', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            runner=AsyncMock(return_value=timed_result),
-        )
-        assert agent.timed_out is True
-
-
-@pytest.mark.asyncio
 class TestSandboxCallerPropagatesTimedOut:
     """_invoke_claude_with_sandbox must propagate timed_out=True from subprocess result."""
 
@@ -715,9 +684,8 @@ class TestSandboxCallerPropagatesTimedOut:
 
 @pytest.mark.asyncio
 class TestPricesThreadedToParser:
-    """`prices` must reach both _parse_codex_output and _parse_gemini_output,
-    from the backend-specific _invoke_* function directly and via
-    invoke_agent(backend=...) (task 2459).
+    """`prices` must reach _parse_codex_output, from _invoke_codex directly and
+    via invoke_agent(backend=...) (task 2459).
 
     Uses a deliberately non-seed rate so a passing cost proves the passed-in
     map — not the packaged default_price_table() — was used.
@@ -752,34 +720,6 @@ class TestPricesThreadedToParser:
         )
         assert agent.cost_usd == pytest.approx((10 * 100.0 + 5 * 100.0) / 1_000_000)
 
-    async def test_invoke_gemini_forwards_prices_to_parser(self, tmp_path):
-        """_invoke_gemini(prices=...) reaches _parse_gemini_output's cost calc."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3-flash', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
-
-    async def test_invoke_agent_forwards_prices_to_invoke_gemini(self, tmp_path):
-        """invoke_agent(backend='gemini', prices=...) forwards through to _invoke_gemini."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await invoke_agent(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            backend='gemini', model='gemini-3-flash', max_budget_usd=1.0,
-            sandbox_modules=None, effort=None, timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
 
 
 _PI_VALID_JSONL_STDOUT = '\n'.join(json.dumps(e) for e in [
@@ -1223,7 +1163,7 @@ class TestSandboxPathForwardsSessionConfig:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1311,7 +1251,7 @@ class TestStartupGraceSecsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1329,6 +1269,137 @@ class TestStartupGraceSecsForwarding:
         assert captured_kwargs['transcript'].startup_grace_secs == 33.0, (
             f'startup_grace_secs not forwarded to run_cli_subprocess; captured={captured_kwargs!r}'
         )
+
+
+@pytest.mark.asyncio
+class TestServerErrorStartupGraceForwarding:
+    """invoke_agent and _invoke_claude_with_sandbox forward server_error_startup_grace_secs (C5)."""
+
+    async def test_non_sandbox_path_forwards_server_error_startup_grace_secs(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def capturing_invoke_claude_agent(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch(
+            'orchestrator.agents.invoke.invoke_claude_agent',
+            side_effect=capturing_invoke_claude_agent,
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                backend='claude', sandbox_modules=None,
+                server_error_startup_grace_secs=444.0,
+            )
+
+        assert captured_kwargs.get('server_error_startup_grace_secs') == 444.0, captured_kwargs
+
+    async def test_sandbox_path_forwards_server_error_startup_grace_secs(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def mock_run_subprocess(cmd, cwd, env, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SubprocessResult(
+                stdout='', stderr='', returncode=0, duration_ms=50, timed_out=False,
+            )
+
+        with (
+            patch(
+                'orchestrator.agents.sandbox_dispatch.resolve_active_backend',
+                return_value='bwrap',
+            ),
+            patch(
+                'orchestrator.agents.sandbox_dispatch.wrap_command',
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
+            ),
+        ):
+            await _invoke_claude_with_sandbox(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                model='claude-sonnet-4-5', max_turns=5, max_budget_usd=1.0,
+                allowed_tools=None, disallowed_tools=None,
+                mcp_config=None, output_schema=None,
+                permission_mode='bypassPermissions',
+                sandbox_modules=['m'],
+                effort=None, timeout_seconds=30.0,
+                runner=mock_run_subprocess,
+                server_error_startup_grace_secs=444.0,
+            )
+
+        assert captured_kwargs['transcript'].server_error_startup_grace_secs == 444.0, (
+            captured_kwargs
+        )
+
+
+@pytest.mark.asyncio
+class TestRequiredMcpServersForwarding:
+    """invoke_agent and _invoke_claude_with_sandbox forward required_mcp_servers (task 14083)."""
+
+    _REQUIRED = frozenset({'plan-tools'})
+
+    async def test_non_sandbox_path_forwards_required_mcp_servers(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def capturing_invoke_claude_agent(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch(
+            'orchestrator.agents.invoke.invoke_claude_agent',
+            side_effect=capturing_invoke_claude_agent,
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                backend='claude', sandbox_modules=None,
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        assert captured_kwargs.get('required_mcp_servers') == self._REQUIRED, captured_kwargs
+
+    async def test_sandbox_path_puts_required_mcp_servers_on_the_watch(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def mock_run_subprocess(cmd, cwd, env, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SubprocessResult(
+                stdout='', stderr='', returncode=0, duration_ms=50, timed_out=False,
+            )
+
+        with (
+            patch(
+                'orchestrator.agents.sandbox_dispatch.resolve_active_backend',
+                return_value='bwrap',
+            ),
+            patch(
+                'orchestrator.agents.sandbox_dispatch.wrap_command',
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
+            ),
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                model='claude-sonnet-4-5', max_turns=5, max_budget_usd=1.0,
+                backend='claude', sandbox_modules=['m'], timeout_seconds=30.0,
+                runner=mock_run_subprocess,
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        assert captured_kwargs['transcript'].required_mcp_servers == self._REQUIRED, (
+            captured_kwargs
+        )
+
+    async def test_a_non_claude_backend_accepts_and_ignores_it(self, tmp_path):
+        dummy_result = AgentResult(success=True, output='')
+        with patch(
+            'orchestrator.agents.invoke._invoke_codex',
+            new_callable=AsyncMock, return_value=dummy_result,
+        ) as mock_invoke_codex:
+            await invoke_agent(
+                prompt='p', system_prompt='s', cwd=tmp_path,
+                backend='codex', model='gpt-5.4',
+                required_mcp_servers=self._REQUIRED,
+            )
+
+        mock_invoke_codex.assert_awaited_once()
+        assert 'required_mcp_servers' not in mock_invoke_codex.call_args.kwargs
 
 
 @pytest.mark.asyncio
@@ -1410,7 +1481,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1464,7 +1535,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1545,7 +1616,7 @@ class TestProgressExtensionParamsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1590,7 +1661,7 @@ class TestSandboxExtrasForwarding:
         """
         captured: dict = {}
 
-        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None):
+        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None, canon_root=''):
             captured['writable_modules'] = mods
             captured['writable_extras'] = writable_extras
             return cmd
@@ -1659,22 +1730,23 @@ class TestSandboxExtrasForwarding:
         ('backend', 'subinvoker'),
         [
             ('codex', '_invoke_codex'),
-            ('gemini', '_invoke_gemini'),
             ('pi', '_invoke_pi'),
         ],
     )
     async def test_invoke_agent_forwards_sandbox_extras_to_nonclaude_subinvoker(
         self, tmp_path, backend, subinvoker,
     ):
-        """invoke_agent(backend=codex|gemini|pi) forwards sandbox_extras to the
+        """invoke_agent(backend=codex|pi) forwards sandbox_extras to the
         matching _invoke_<backend> sub-invoker.
 
         The claude path is covered by
         test_invoke_agent_forwards_sandbox_extras_to_claude_subinvoker; this
         parametrized guard exercises the identical sandbox_extras →
-        wrap_command(writable_extras=...) forwarding threaded through the other
-        three sub-invokers (task 2905 step-4), so a future edit that drops the
-        kwarg from codex/gemini/pi is caught here too.
+        wrap_command(writable_extras=...) forwarding threaded through the codex
+        and pi sub-invokers (task 2905 step-4), so a future edit that drops the
+        kwarg from either is caught here too. Backend gemini (agy) is pinned
+        through the public invoke_agent seam instead, by
+        test_invoke_agy.py::TestTheRunSpawn::test_under_landlock_the_run_home_is_writable.
         """
         with patch(
             f'orchestrator.agents.invoke.{subinvoker}',
@@ -1859,7 +1931,7 @@ class TestSandboxPathRejectsBlankPrompt:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
             argv_patch,
         )
@@ -1965,7 +2037,7 @@ class TestClaudeResumePriorForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         )
 

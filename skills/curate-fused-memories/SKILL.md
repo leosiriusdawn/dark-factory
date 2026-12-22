@@ -58,7 +58,12 @@ stamped with a date, re-derive it from the named source before acting on it.
 `update_memory` (the in-place Mem0 amend/patch tool) has **two independently
 gated arms**:
 
-- `content_amend` — rewrite a record's text in place (re-embeds; the point id survives)
+- `content_amend` — rewrite a record's text in place (re-embeds; the point id survives).
+  A record with children (records whose `metadata.parent_id` names it) refuses
+  it with `ParentContentAmendRefused`: its children were judged against its
+  current text. Correct such a record with a NEW record via `add_memory` and
+  `metadata={'supersedes': ['<id>']}`. `redaction=true` exists only for
+  cutting a secret or a leaked fragment out, and admits removal-only content.
 - `metadata_patch` — patch/delete metadata keys (no re-embed; the point id survives)
 
 Each arm sits behind an **agent_id-prefix allowlist** read **live off config on
@@ -140,6 +145,39 @@ What "consolidate" therefore means in this sitting:
 If anything you read at sitting time contradicts this (e.g. a later gate
 re-opened the shape question), stop and re-derive from 3200/esc-3200-3 before
 executing anything.
+
+### The curator-retain marker
+
+- **Meaning.** `metadata.curator_retain: true` records a human curator ruling
+  that a record must survive automated consolidation. `delete_memory` (its
+  cascade set included) and the `supersedes` arm of `consolidate_memories`
+  REFUSE such a record with `CuratorRetainedError` (for `consolidate_memories`,
+  a `blocked[]` entry with that `error_type`), before anything is written.
+  This is enforced in code (`fused-memory/src/fused_memory/curator_retain.py`).
+  No other stamp protects a record: a `topic` stamp, an `x_curator_*`
+  provenance stamp and an in-content accretion warning are all ignored by
+  every delete path, and prose never protected anything.
+- **When to stamp.** On a CONSOLIDATE disposition, stamp every member the
+  sitting deliberately keeps: the retained peers, and the canonical you write.
+  Use a metadata-only `update_memory(metadata_patch={'curator_retain': True})`.
+  The retain arm of `consolidate_memories` stamps only `topic`, so stamp after
+  it runs. Metadata-only patches do not count toward the content-amend storm
+  alarm.
+- **Release.** Only a later sitting that re-adjudicates a retain ruling (for
+  example, because it went stale) removes the marker, with
+  `update_memory(metadata_delete_keys=['curator_retain'])`, and records why
+  on the gate. Nothing releases it automatically, and no other caller should.
+- **Holds.** A programme-level "do not merge or delete until X" hold uses the
+  same marker on each held id. The sitting that confirms X releases it. A
+  prohibition written only in a task's prose is invisible to every delete
+  path. A citation in a live task's `metadata` is only a partial brake: once
+  a replacement is named, the citation gate repoints it and the delete goes
+  ahead.
+- **New stamps warn.** `curator_retain` is not a registered metadata key, so
+  every stamp emits an unknown-key census line. A sitting that stamps more
+  than `memory_metadata.unknown_key_storm_threshold` records within the window
+  may file an unknown-key storm escalation. Expect it, and resolve it as
+  expected-by-design, as for the storm alarm below.
 
 ---
 
@@ -382,11 +420,12 @@ For each gate task, in whatever order you like (adjudication is read-only):
    `curator-auto-consolidation-revert`; never hand-delete its canonical.
 4. Classify into a disposition:
    - **CONSOLIDATE** (retain-and-tag): the C shape — short canonical, stamp the
-     retained peers with `metadata.topic`, `supersedes` only what is genuinely
-     absorbed.
+     retained peers with `metadata.topic` and `curator_retain: true`,
+     `supersedes` only what is genuinely absorbed.
    - **CORRECT**: a stale or wrong claim — `content_amend` with a `reason`, or a
      metadata repoint (`corrects`/`supplements`), usually the cheap
-     `metadata_patch` arm. Most reify gates land here.
+     `metadata_patch` arm. Most reify gates land here. If the record has
+     children, supersede it with a new record instead of amending its text.
    - **DELETE**: true near-verbatim redundancy — the delete arm, citation gate
      permitting.
    - **NO-OP / OVERTAKEN**: already consolidated, members gone, or the ruling on
@@ -407,8 +446,8 @@ unconditionally.** A gate's claims and its members' contents are snapshots from
 filing time. Before executing a disposition, re-verify every member that will
 survive (each retained peer, and the subject the canonical indexes) against
 the current source of truth. Correct a still-stale one in place with
-`content_amend` and a `reason`; record an already-current one as checked in the
-disposition. Retain-and-tag preserves and re-indexes a peer verbatim, so a
+`content_amend` and a `reason`, or, if it has children, supersede it with a new
+record; record an already-current one as checked in the disposition. Retain-and-tag preserves and re-indexes a peer verbatim, so a
 stale peer retained unchecked gets promoted.
 
 ### Phase 3 — Execute, per gate, in the INVERTED order
@@ -419,7 +458,8 @@ For each gate with real work, in this order:
    correction in the sequencing-trap section for why it moved.
    `consolidate_memories` (preferred); hand-sequence only where it does not fit —
    `add_memory` for the short canonical (stamped `topic` + `canonical: true`),
-   `update_memory` `metadata_patch` stamps for each retained peer,
+   `update_memory` `metadata_patch` stamps for each retained peer
+   (`{'topic': <slug>, 'curator_retain': True}`),
    `delete_memory` for each genuinely absorbed entry. All writes carry
    `project_id` and your `curator-<slug>` `agent_id`. On the hand-sequenced
    path, read each peer's live `metadata.topic` before its `update_memory`
@@ -436,6 +476,19 @@ For each gate with real work, in this order:
    `topic_anchor.py::select_canonical_payload` tie-breaks on most-recent
    `created_at`, so the newer duplicate is what the read path is already serving
    and may carry content the older one lacks.
+   **If the survivor has children**, its fold is refused
+   (`ParentContentAmendRefused`), so replace it instead, in this order:
+   1. Clear `canonical` on BOTH the survivor and the duplicate, each with a
+      metadata-only `update_memory(metadata_delete_keys=['canonical'])`,
+      which the parent gate admits. The canonical-uniqueness check has no
+      exemption for `supersedes`, so a new canonical added while either still
+      claims the topic lands as one more canonical under the default warn
+      mode, and is refused with `CanonicalUniquenessViolation` under
+      `memory_metadata.enforce`.
+   2. `add_memory` the new canonical with the folded content, stamped `topic`,
+      `canonical: true` and `supersedes: [<survivor>, <duplicate>]`.
+   3. `delete_memory(<duplicate>, replacement_memory_id=<the new record>)`.
+      Never name the superseded survivor as the replacement.
 2. **Record the disposition on the gate task** (append to its `details`).
    Safe-append protocol: fetch the current text, compose the full replacement
    locally, resend, then read back and **byte-compare the original prefix** —
@@ -493,6 +546,12 @@ For each gate with real work, in this order:
    `citation_verifier.py`) or change disposition to retain-and-tag for that
    member. **Never** answer a refusal loop with
    `allow_dangling_citations: True` (see the trap section).
+5. **If a delete refuses with `CuratorRetainedError`, or a
+   `consolidate_memories` refusal lists a supersede in `blocked[]` with that
+   `error_type`**, the gate is working: an earlier ruling chose to
+   keep that record. Either re-adjudicate it and release the marker as
+   described in "The curator-retain marker", recording why on the gate, or
+   change that member's disposition to retain-and-tag.
 
 ### Phase 4 — Verify, per gate and at the end
 
@@ -501,10 +560,13 @@ For each gate with real work, in this order:
   ```
   get_memories_by_metadata(project_id=..., filters={"topic": "<slug>"})
   count_memories_by_metadata(project_id=..., filters={"topic": "<slug>", "canonical": True})
+  count_memories_by_metadata(project_id=..., filters={"topic": "<slug>", "curator_retain": True})
   ```
 
   Expect the canonical plus every retained peer; the canonical count must be
-  **exactly 1**. `consolidate_memories`' returned `survivors` list is the same
+  **exactly 1**, and the `curator_retain` count must equal the number of
+  records the disposition chose to keep: the canonical plus every retained
+  peer. `consolidate_memories`' returned `survivors` list is the same
   check done for you — `survivors: []` or a concrete leftover list, never a
   claimed closure.
 - **Read back the canonical** (`get_memory_by_id`) and verify the content landed

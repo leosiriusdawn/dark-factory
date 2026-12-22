@@ -135,6 +135,7 @@ class TestARedBatchOwnerInvestigatesNothing:
         assert out.block_category is MergeBlockCategory.POST_MERGE_VERIFY
         assert len(scene.verifier.investigations) == investigations
 
+    @pytest.mark.medium  # the guard's main_probe sink runs git for main_tip_age_secs (task 12045)
     async def test_the_synchronous_probe_classifies_a_red_single(self, scene: _Scene) -> None:
         scene.git_ops.get_main_sha.return_value = MAIN_SHA
         script_bare_main(_TEST_FAILURE, fails=True, main_sha=MAIN_SHA)

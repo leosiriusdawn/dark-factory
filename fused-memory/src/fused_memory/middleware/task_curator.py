@@ -80,10 +80,12 @@ from shared.streak import KeyedStreaks
 from shared.task_complexity import SIMPLE_COMPLEXITY, is_simple_complexity
 from shared.task_fields import dependency_ids as _task_dependencies
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK
 from shared.task_statuses import ACTIVE
 from shared.transcript_archive import ArchiveBeforeDelete, archive_before_delete
 
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
+from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupRow
 from fused_memory.embedder.width import ContainerFamily
@@ -107,7 +109,7 @@ from fused_memory.middleware.curator_registry import (
     RegistryState,
 )
 from fused_memory.middleware.curator_types import (
-    DEFAULT_PRIORITY,
+    CURATOR_FILES_FIELD,
     NON_CANCELLED_STATUSES,
     POOL_SOURCES,
     CandidateTask,
@@ -180,9 +182,6 @@ _STATUS_RANK = {
     'deferred': 3,
     'done': 4,
 }
-_PRIORITY_RANK = {'critical': 0, 'high': 1, 'medium': 2, 'low': 3, 'polish': 4}
-if DEFAULT_PRIORITY not in _PRIORITY_RANK:
-    raise ValueError(f'{DEFAULT_PRIORITY!r} not in _PRIORITY_RANK')
 
 # Expiry of this bound raises AllAccountsCappedException, which the curator turns
 # into a defer decision for every LLM-bound candidate, so the ticket is parked and
@@ -323,7 +322,7 @@ CURATOR_OUTPUT_SCHEMA: dict[str, Any] = {
                 'title': {'type': 'string'},
                 'description': {'type': 'string'},
                 'details': {'type': 'string'},
-                'files_to_modify': {
+                CURATOR_FILES_FIELD: {
                     'type': 'array',
                     'items': {'type': 'string'},
                 },
@@ -343,7 +342,7 @@ _REWRITTEN_TASK_SCHEMA: dict[str, Any] = {
         'title': {'type': 'string'},
         'description': {'type': 'string'},
         'details': {'type': 'string'},
-        'files_to_modify': {'type': 'array', 'items': {'type': 'string'}},
+        CURATOR_FILES_FIELD: {'type': 'array', 'items': {'type': 'string'}},
         'priority': {'type': 'string'},
     },
 }
@@ -877,7 +876,7 @@ def _corpus_hit(point: ScoredPoint) -> dict[str, Any]:
         'task_id': payload.get('task_id'),
         'title': payload.get('title'),
         'description': payload.get('description'),
-        'files_to_modify': payload.get('files_to_modify', []),
+        CURATOR_FILES_FIELD: payload.get(CURATOR_FILES_FIELD, []),
         'priority': payload.get('priority'),
         'updated_at': payload.get('updated_at'),
         'score': point.score,
@@ -929,6 +928,7 @@ class TaskCurator:
         self._qdrant_client: AsyncQdrantClient | None = qdrant_client
         self._embedder: CorpusEmbedder | None = embedder
         self._initialized_collections: set[str] = set()
+        self._collection_locks: dict[str, asyncio.Lock] = {}
         # Idempotency cache: payload_hash -> (decision, monotonic_time)
         self._decision_cache: dict[str, tuple[CuratorDecision, float]] = {}
         # Pre-LLM exact-match cache: project_id -> {normalized_hash: (task_id, ts)}
@@ -981,10 +981,6 @@ class TaskCurator:
                 api_key = cfg.providers.openai.api_key
                 if api_key:
                     from graphiti_core.embedder.openai import OpenAIEmbedderConfig
-
-                    from fused_memory.backends.sdk_request_timeout import (
-                        bounded_openai_embedder,
-                    )
 
                     self._embedder = bounded_openai_embedder(
                         OpenAIEmbedderConfig(
@@ -1044,23 +1040,24 @@ class TaskCurator:
         await self._width_guard.require(ContainerFamily.QDRANT_CURATOR, name, access, probe)
 
     async def _ensure_collection(self, project_id: str) -> str:
+        """Return *project_id*'s corpus collection, creating it first; safe for concurrent first writers to one collection."""
         name = self._collection_name(project_id)
-        if name in self._initialized_collections:
-            return name
-        await self._require_width(name, Access.WRITE)
-        client = await self._get_qdrant()
-        if not await client.collection_exists(name):
-            from qdrant_client.models import Distance, VectorParams
+        async with self._collection_locks.setdefault(name, asyncio.Lock()):
+            if name not in self._initialized_collections:
+                await self._require_width(name, Access.WRITE)
+                client = await self._get_qdrant()
+                if not await client.collection_exists(name):
+                    from qdrant_client.models import Distance, VectorParams
 
-            await client.create_collection(
-                collection_name=name,
-                vectors_config=VectorParams(
-                    size=self._config.embedder.dimensions,
-                    distance=Distance.COSINE,
-                ),
-            )
-            logger.info('Created task curator collection: %s', name)
-        self._initialized_collections.add(name)
+                    await client.create_collection(
+                        collection_name=name,
+                        vectors_config=VectorParams(
+                            size=self._config.embedder.dimensions,
+                            distance=Distance.COSINE,
+                        ),
+                    )
+                    logger.info('Created task curator collection: %s', name)
+                self._initialized_collections.add(name)
         return name
 
     # ------------------------------------------------------------------
@@ -2103,8 +2100,8 @@ class TaskCurator:
                 'task_id': task_id,
                 'title': title,
                 'description': description[:1000],
-                'files_to_modify': files or [],
-                'priority': priority or DEFAULT_PRIORITY,
+                CURATOR_FILES_FIELD: files or [],
+                'priority': priority or DEFAULT_TIER,
                 'project_id': project_id,
                 'updated_at': datetime.now(UTC).isoformat(),
             },
@@ -2975,12 +2972,12 @@ class TaskCurator:
             title=str(payload.get('title', '')),
             description=str(payload.get('description', '')),
             details='',
-            files_to_modify=list(payload.get('files_to_modify', []) or []),
+            files_to_modify=list(payload.get(CURATOR_FILES_FIELD, []) or []),
             module_keys=files_to_modules(
-                payload.get('files_to_modify', []) or [], depth=lock_depth,
+                payload.get(CURATOR_FILES_FIELD, []) or [], depth=lock_depth,
             ),
             status='unknown',
-            priority=str(payload.get('priority', DEFAULT_PRIORITY)),
+            priority=str(payload.get('priority', DEFAULT_TIER)),
             source=source,
             combine_eligible=False,  # create-safe: neither combine- nor drop-eligible
         )
@@ -3616,7 +3613,7 @@ def _sibling_rank(row: MetadataLookupRow) -> tuple[bool, int, int]:
     """Active before done, then by priority, then newest first."""
     return (
         row['status'] not in ACTIVE,
-        _PRIORITY_RANK.get(row['priority'], 99),
+        PRIORITY_RANK.get(row['priority'], 99),
         -row['task_id'],
     )
 
@@ -3640,7 +3637,7 @@ def _to_pool_entry(
         files_to_modify=files,
         module_keys=files_to_modules(files, depth=lock_depth),
         status=status,
-        priority=str(task.get('priority', DEFAULT_PRIORITY)),
+        priority=str(task.get('priority', DEFAULT_TIER)),
         source=source,
         combine_eligible=is_combine_eligible(task),
         item_count=item_count_of(metadata),
@@ -3666,7 +3663,7 @@ def flatten_task_tree(tasks_result: Mapping[str, Any]) -> list[dict]:
 
 def _module_sort_key(entry: PoolEntry) -> tuple[int, int, str]:
     status_rank = _STATUS_RANK.get(entry.status, 99)
-    priority_rank = _PRIORITY_RANK.get(entry.priority, 99)
+    priority_rank = PRIORITY_RANK.get(entry.priority, 99)
     return (status_rank, priority_rank, entry.task_id)
 
 
@@ -3863,8 +3860,8 @@ def _parse_decision_dict(
                 title=str(rt.get('title', '')),
                 description=str(rt.get('description', '')),
                 details=str(rt.get('details', '')),
-                files_to_modify=[str(f) for f in (rt.get('files_to_modify') or [])],
-                priority=str(rt.get('priority', DEFAULT_PRIORITY)),
+                files_to_modify=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
+                priority=str(rt.get('priority', DEFAULT_TIER)),
             )
         except Exception as exc:
             return CuratorDecision(

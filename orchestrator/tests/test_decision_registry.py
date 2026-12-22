@@ -1,4 +1,4 @@
-"""Tests for orchestrator.decision_registry, the fleet-global DecisionRecord registry.
+"""Tests for shared.session.decisions, the fleet-global DecisionRecord registry.
 
 Covers the record schema and its round-trips, decision paths and
 project-qualified ids, the store and its fail-soft setters, the per-id lock,
@@ -33,8 +33,7 @@ from _decision_fixtures import (
     seed_mixed_spellings,
 )
 from shared.project_id import PROJECT_ID_ALIASES, fold_project_token
-
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 
 def _identity_of(record: dr.DecisionRecord) -> dict[str, str]:

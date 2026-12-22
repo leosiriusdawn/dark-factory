@@ -63,6 +63,7 @@ from _lock_chip_matrix import (
     heatmap_module,
     heatmap_row,
 )
+from _scheduler_wire_node import expand_scheduler_wire
 from shared.task_statuses import TaskStatus
 
 from dashboard.asset_build import ASSET_BUILD_ON_DISK_HEADER, ASSET_BUILD_STARTED_HEADER
@@ -290,6 +291,17 @@ def test_sketch_8_a_declined_window_is_echoed_as_the_one_served(served_bodies):
     assert 'COSTS' in body
 
 
+def test_the_live_chain_reply_is_served_as_the_verifying_now_reading(served_bodies):
+    """L2 through the real route: the committed reply's verify, base and live link."""
+    verifying_now = served_bodies['merge_live_chain']['MERGE_QUEUE']['dark-factory']['verifying_now']
+
+    assert verifying_now['state'] == 'fresh', verifying_now
+    [verify] = verifying_now['value']['verifies']
+    assert verify['task_id'] == '14669'
+    assert verify['base_main_sha'] == '3264e904528b5c728fbe8f23ddf0e5f2eaae8e66'
+    assert verify['chain']['links'] == [{'task_id': '10621', 'flag': 'live'}]
+
+
 @pytest.mark.parametrize('window, span', [('7d', timedelta(days=7)), ('24h', timedelta(hours=24))])
 def test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once(served_bodies, window, span):
     body = served_bodies[f'merge_{window}']
@@ -298,7 +310,7 @@ def test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once(served_bo
 
     assert body['WINDOW']['served'] == window
     assert block['recent_total']['state'] == 'fresh', 'a readable runs.db window total is measured'
-    assert block['speculative']['state'] == 'fresh', 'a readable runs.db speculative count is measured'
+    assert block['chains']['state'] == 'fresh', 'a readable runs.db deep-chain window is measured'
     assert block['recent_total']['value'] == len(block['recent']) == len(in_window)
     assert block['attempts']['state'] == 'fresh', 'a readable runs.db attempt window is measured'
     assert block['depth']['state'] == 'fresh', 'a readable runs.db depth series is measured'
@@ -328,23 +340,29 @@ def test_the_served_depth_labels_are_spaced_at_the_windows_width(served_bodies, 
     assert gaps == {timedelta(minutes=bucket_minutes)}
 
 
-@pytest.mark.parametrize('window, bucket_minutes', [('24h', 15), ('7d', 60)])
+@pytest.mark.parametrize('window, bucket_minutes, trailing_minutes, now_rate, window_mean', [
+    ('24h', 15, 360, 4.0, 2.0),
+    ('7d', 60, 1440, 2.0, 4 / 7),
+])
 def test_the_served_landing_rate_is_a_trailing_rate_ending_at_the_request_instant(
-    served_bodies, window, bucket_minutes,
+    served_bodies, window, bucket_minutes, trailing_minutes, now_rate, window_mean,
 ):
     rate = served_bodies[f'merge_{window}']['MERGE_QUEUE']['dark-factory']['landing_rate']
     assert rate['state'] == 'fresh', 'a readable runs.db landing rate is measured'
     series = rate['value']
     instants = [datetime.fromisoformat(label) for label in series['labels']]
 
-    assert series['trailing_minutes'] == 1440
+    assert series['trailing_minutes'] == trailing_minutes
     assert series['labels'][-1] == T0.isoformat()
     assert len(instants) >= 2
     assert {later - earlier for earlier, later in zip(instants, instants[1:], strict=False)} == {
         timedelta(minutes=bucket_minutes),
     }
-    assert series['values'][-1] == 2.0, 'the done merges at 2h and 20h land within the day before T0'
-    assert series['window_mean_per_day'] == pytest.approx({'24h': 2.0, '7d': 4 / 7}[window])
+    assert series['values'][-1] == now_rate, (
+        'of the done merges 2h, 20h, 30h and 70h before T0, only the 2h one lands in the trailing 6 h, '
+        'and the 2h and 20h ones land in the trailing day'
+    )
+    assert series['window_mean_per_day'] == pytest.approx(window_mean)
 
 
 @pytest.mark.parametrize('generation', sorted(CORPUS_TTL_GENERATIONS))
@@ -400,7 +418,7 @@ def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_serve
 
 @pytest.mark.large
 def test_sketch_12_a_served_parked_and_held_lock_is_one_class_in_the_cell_and_the_chip(served_bodies):
-    scheduler = served_bodies['scheduler_offline']['SCHEDULER']
+    scheduler = expand_scheduler_wire(served_bodies['scheduler_offline']['SCHEDULER'])
     (module,) = (m for m in scheduler['modules'] if (m['project'], m['path']) == (HELD, LOCKED_MODULE))
     (row,) = (r for r in scheduler['rows'] if (r['project'], r['task_id']) == (HELD, '2'))
     assert (module['holder'], module['parked_by'], module['parked_owner_live']) == ('1', '2', True), module
@@ -471,9 +489,16 @@ def test_quality_sketch_3_git_disagreement_is_served_not_dropped(served_bodies):
         'the axis is the stored landings, newest last: none dropped, none invented'
     )
     off_line, late = by_ordinal[QUALITY_OFF_LINE], by_ordinal[QUALITY_LATE_CLAIM]
-    assert (off_line['git_first_parent'], off_line['late_claim']) == (False, False)
-    assert (late['git_first_parent'], late['late_claim']) == (True, True)
+    assert off_line['git_first_parent'] is False
+    assert 'late_claim' not in off_line, 'an absent late_claim reads as false'
+    assert late['late_claim'] is True
+    assert late['unit_id'] != late['merge_sha'], 'a late claim is its own verify unit'
+    assert 'git_first_parent' not in late, 'an absent git_first_parent reads as true'
     assert late['merge_sha'] == by_ordinal[QUALITY_LATE_CLAIM - QUALITY_RECLAIMED_BACK]['merge_sha']
+    departing = {QUALITY_OFF_LINE, QUALITY_LATE_CLAIM}
+    for ordinal, point in by_ordinal.items():
+        if ordinal not in departing:
+            assert not {'unit_id', 'git_first_parent', 'late_claim'} & set(point), point
     assert series['git_check'] == {
         'off_first_parent': QUALITY_GIT_CHECK.off_first_parent,
         'merges_without_landing': QUALITY_GIT_CHECK.merges_without_landing,
@@ -546,7 +571,8 @@ def test_quality_sketch_12_main_ahead_of_the_cursor_is_stale_until_the_next_tick
     )
     newest = _quality(cleared)['axis'][-len(QUALITY_PENDING_TRAIN):]
     assert [point['task_id'] for point in newest] == list(QUALITY_PENDING_TRAIN)
-    assert len({point['unit_id'] for point in newest}) == 1, 'a train is one verify unit'
+    assert all('unit_id' not in point for point in newest), 'an absent unit_id is the merge_sha'
+    assert len({point['merge_sha'] for point in newest}) == 1, 'a train is one verify unit'
 
 
 def _alarm_and_marker(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

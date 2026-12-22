@@ -47,9 +47,10 @@ from _workflow_helpers import (
     FakeMetadataBackend,
     _config,
     _make_git_ops,
+    built_prompt,
     wire_metadata_backend,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler
@@ -445,7 +446,7 @@ class AmendmentScene:
                 f'{len(passes)} pass(es) were scripted'
             )
             actions = passes[len(prompts)]
-            prompts.append(kwargs['prompt'])
+            prompts.append(await built_prompt(kwargs))
             for action in actions:
                 action(self)
             return AgentResult(

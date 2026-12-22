@@ -105,9 +105,11 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fused_memory.utils.script_loader import load_script
+from shared.mcp_session import McpToolSession
 
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
+#: clientInfo.name sent at handshake; fused-memory files this script's writes under it.
+CLIENT_NAME = 'migrate-task-metadata-to-x-namespace'
 DEFAULT_PROJECT_ROOT = '/home/leo/src/dark-factory'
 
 # Where an omitted --backup-path resolves. A named constant rather than a
@@ -164,10 +166,9 @@ DEFAULT_KEYS: tuple[str, ...] = (
 # back like any sibling.
 #
 # Duplicated as a literal here (rather than imported) to keep the heavy backend
-# package off this module's import path — the same reason
-# `_load_sibling_client` is lazy. The test suite imports the backend constant
-# and asserts they stay in lockstep.
-BACKEND_STRIPPED_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode'})
+# package off this module's import path. The test suite imports the backend
+# constant and asserts they stay in lockstep.
+BACKEND_STRIPPED_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode', 'text_mode'})
 
 
 class WriteRejectedError(RuntimeError):
@@ -498,18 +499,13 @@ def recovery_pointer(backup_path: Path) -> str:
     )
 
 
-def _load_sibling_client() -> type:
-    """Reuse ``FusedMemoryClient`` from ``strip_leaked_control_keys.py``.
+def open_client(server_url: str) -> McpToolSession:
+    """The production task-store client at *server_url*: the shared MCP session.
 
-    Loaded lazily and by path: the sibling script imports the fused_memory
-    backend package at module scope, and keeping that off this module's import
-    path lets the pure transform, the payload builder and the CLI parser be
-    imported (and unit-tested) with no heavy dependencies. Deliberately NOT a
-    second protocol client — there is one JSON-RPC handshake in this repo.
+    Entering it runs the handshake. It is :func:`main_async`'s default
+    ``open_client``, a parameter so the end-to-end tests can open a fake.
     """
-    return load_script(
-        Path(__file__).parent / 'strip_leaked_control_keys.py', 'strip_leaked_control_keys',
-    ).FusedMemoryClient
+    return McpToolSession(server_url, client_name=CLIENT_NAME)
 
 
 async def _fetch_task(client, task_id: str, project_root: str) -> dict:
@@ -604,7 +600,7 @@ def _verify_read_back(
     return problems, notes
 
 
-async def main_async(args: argparse.Namespace) -> int:
+async def main_async(args: argparse.Namespace, *, open_client=open_client) -> int:
     project_root = args.project_root or os.environ.get(
         'DARK_FACTORY_PROJECT_ROOT', DEFAULT_PROJECT_ROOT,
     )
@@ -639,8 +635,7 @@ async def main_async(args: argparse.Namespace) -> int:
     else:
         print('  [warn] --force: key-safety validation SKIPPED')
 
-    client_cls = _load_sibling_client()
-    async with client_cls(args.server_url) as client:
+    async with open_client(args.server_url) as client:
         before_task = await _fetch_task(client, args.task_id, project_root)
         before_meta = _coerce_metadata(before_task)
 
@@ -693,7 +688,7 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f'  pre-write snapshot saved: {backup_path}')
 
         # The write call itself is already past the point of no return: the
-        # sibling client is an `httpx.AsyncClient(timeout=30.0)` and this is a
+        # shared session's default call timeout is 30 s and this is a
         # whole-blob replace of a row that runs to tens of KB, so a read
         # timeout on a POST the server DID apply is the most plausible way to
         # reach "committed but UNVERIFIED" at all — likelier than the

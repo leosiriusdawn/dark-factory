@@ -23,6 +23,8 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.project_layout import verify_logs_dir
+
 from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
@@ -40,7 +42,9 @@ from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_cross_check import CrossCheck, cross_check_remote_green
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
+    InfraRed,
     RedVerifyContext,
+    infra_red,
     red_verify_outcome,
     verify_hit_enospc,
 )
@@ -60,6 +64,7 @@ from orchestrator.verify_plan import effective_merge_module_configs
 from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
+    RunnerUnavailable,
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
@@ -120,9 +125,10 @@ def merge_boundary_module_configs(
     ``WorkflowRunner._resolve_module_configs`` returns ``[]`` whenever
     ``self.modules`` is empty, i.e. docs-only and root-file tasks — is
     verified today, even at breadth='full', through the GLOBAL fallback on
-    BOTH legs: ``build_merge_verify_spec`` sources ``global_verify_command``
-    precisely because the projected set is empty (INV-1, task 2883), and
-    ``run_scoped_verification``'s own widening sits INSIDE its ``if
+    BOTH legs: the empty projected set routes both to
+    ``run_scoped_verification``'s no-module global fallback, which runs the
+    dispatcher's globals because the spec always carries them (INV-1, task
+    2883; task 7467), and ``run_scoped_verification``'s own widening sits INSIDE its ``if
     module_configs:`` guard, so an empty set falls through to
     ``_derive_fallback_runs``. Widening ``[]`` to the whole registry here
     would silently re-point both of those legs at a per-module full-suite
@@ -184,7 +190,7 @@ async def run_post_merge_verify(
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
     shadow_baseline_sink: dict[str, str] | None = None,
-    quarantine_divergent: Callable[[str], None] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
     escalation_queue: Any = None,
@@ -248,7 +254,8 @@ async def run_post_merge_verify(
             warm shadow baseline (no phantom ``only_cold`` divergence).
         quarantine_divergent: The divergence-quarantine sink for the land-time
             cross-check (task 2822): on a remote PASS / local trust-anchor FAIL
-            split it is handed the remote's name — the lane passes
+            split it is handed the remote's name and the bench reason
+            (task 7267) — the lane passes
             ``host_quarantine.py::HostQuarantine.quarantine_divergent``.
             ``None`` records no host name; the cross-check still fails closed.
         keep_worktrees: Additional worktrees to protect during any disk-pressure
@@ -387,7 +394,7 @@ class _PostMergeVerify:
     on_result: Callable[[VerifyResult], None] | None
     verdict_sink: VerdictSink | None
     shadow_baseline_sink: dict[str, str] | None
-    quarantine_divergent: Callable[[str], None] | None
+    quarantine_divergent: Callable[[str, str], None] | None
     keep_worktrees: Collection[Path] | None
     runner: VerifyRunner | None
     escalation_queue: Any
@@ -426,7 +433,7 @@ class _PostMergeVerify:
 
     @property
     def archive_root(self) -> Path:
-        return self.req.config.project_root / 'data' / 'verify-logs'
+        return verify_logs_dir(self.req.config.project_root)
 
     async def run(self) -> MergeOutcome | None:
         # Pre-verify disk guard: if free space is low, prune stale merge
@@ -474,9 +481,8 @@ class _PostMergeVerify:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
-        # module set.  build_merge_verify_spec sources global_verify_command
-        # ONLY when the projected set is empty, and the boundary never widens
-        # an empty set, so a zero-module task keeps its global fallback
+        # module set.  The boundary never widens an empty set, so a
+        # zero-module task keeps its global fallback
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
@@ -609,7 +615,13 @@ class _PostMergeVerify:
         max_retries=0 inside the pool: post-merge verify hangs are usually
         deterministic, so only the two classified retries below re-dispatch.
         An ENOSPC red takes the prune-and-retry; any other infra-transient
-        red the bounded (possibly narrowed) retry loop — never both.
+        red the bounded (possibly narrowed) retry loop — never both.  A
+        REMOTE run's disk-full red (:func:`infra_red` is ``DISK_FULL``, so an
+        unscoped-gate red carrying disk-full text stays a red) raises
+        ``RunnerUnavailable('host_disk_pressure')`` instead (task 7038):
+        pruning this dispatcher's worktrees frees nothing on the remote, so the
+        caller benches the host in the 'disk' class and re-runs the verify
+        elsewhere.
         """
         async with contextlib.AsyncExitStack() as stack:
             if self._holds_merge_lane_lease():
@@ -620,6 +632,11 @@ class _PostMergeVerify:
                 dispatch_facts=self.dispatch_facts,
             )
             if not first.passed and verify_hit_enospc(first):
+                if self.runner is not None and infra_red(first) is InfraRed.DISK_FULL:
+                    raise RunnerUnavailable(
+                        f'{self.runner.name!r} ran out of disk during the verify: {first.summary}',
+                        kind='host_disk_pressure',
+                    )
                 return [first, *await self._retry_after_enospc(pool, spec)]
             if _infra_transient_red(first):
                 return [first, *await self._retry_infra_transient(pool, spec, first)]
@@ -641,7 +658,8 @@ class _PostMergeVerify:
         """Prune stale _merge-* worktrees (never task worktrees) and retry once, within budget.
 
         ENOSPC is often a self-healing host condition, and always comes from
-        the scoped phase, before the unscoped gate runs.
+        the scoped phase, before the unscoped gate runs.  Local verifies only:
+        a remote's ENOSPC benches the host (:meth:`_dispatch_attempts`).
         """
         prior_enospc = self.enospc_retries.get(self.task_id, 0)
         if prior_enospc >= self.max_enospc:

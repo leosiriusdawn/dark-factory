@@ -478,11 +478,12 @@ async def test_a_failed_block_stamp_keeps_the_status_flip_and_says_so(
     unstamped = await stack.read(family.dependent)
     assert (unstamped['status'], _block_stamp(unstamped)) == ('blocked', {})
     by_task = {action['task_id']: action for action in _of_type(result, 'descendant_blocked')}
-    assert by_task[family.dependent]['metadata_stamp'] == 'failed'
+    # update_task answers a raising backend write as a refusal dict (task 9195).
+    assert by_task[family.dependent]['metadata_stamp'] == 'rejected'
     assert 'metadata_stamp' not in by_task[family.both]
     [skipped] = await _journal_details(reconciler, stack, 'skip', 'taskmaster', 'update_task')
     assert (skipped['type'], skipped['task_id']) == ('block_metadata_stamp', family.dependent)
-    assert 'injected update_task failure' in skipped['error']
+    assert skipped['error'] == 'RuntimeError'
 
 
 # Row 35: a co_cancelled child whose own cancel did not land is residue, and says so.

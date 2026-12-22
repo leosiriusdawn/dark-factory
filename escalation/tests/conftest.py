@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -166,6 +167,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
@@ -176,7 +178,7 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _isolate_verify_host_roster(monkeypatch):
-    """Escalation tests drive the real load_config (test_reload_config_integration.py); none may read the operator's roster file.
+    """Any escalation test that reaches orchestrator.config.load_config must not read the operator's roster file.
 
     The name is orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV,
     spelled out because this conftest must collect without orchestrator installed.

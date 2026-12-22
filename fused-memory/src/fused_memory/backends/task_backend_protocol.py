@@ -12,10 +12,12 @@ curator instead.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
+from shared.task_metadata_wire import MetadataMode, TextMode
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.landed_files_index import (
     LandedFilesQuery,
     LandedFilesResult,
@@ -37,6 +39,7 @@ from fused_memory.backends.task_backend_types import (
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
+from fused_memory.backends.task_order import TaskOrder
 
 
 @runtime_checkable
@@ -77,8 +80,15 @@ class TaskBackendProtocol(Protocol):
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
         fields: Sequence[str] | None = None,
+        *,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> GetTasksResult:
-        """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
+        """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``.
+
+        ``ids`` narrows to those tasks, an unknown or non-numeric id omitted;
+        ``order_by`` is ``fused_memory/backends/task_order.py::TaskOrder``.
+        """
         ...
 
     async def get_task_page(
@@ -88,8 +98,13 @@ class TaskBackendProtocol(Protocol):
         *,
         limit: int,
         offset: int,
+        ids: Sequence[str] | None = None,
+        order_by: TaskOrder = TaskOrder.ID,
     ) -> TaskPageResult:
-        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``.
+
+        ``ids`` and ``order_by`` are as for :meth:`get_tasks`.
+        """
         ...
 
     async def get_task(
@@ -263,11 +278,11 @@ class TaskBackendProtocol(Protocol):
         task_id: str,
         project_root: str,
         prompt: str | None = None,
-        metadata: str | None = None,
-        append: bool | None = None,
+        metadata: str | dict[str, Any] | None = None,
         tag: str | None = None,
         *,
-        metadata_mode: str | None = None,
+        metadata_mode: MetadataMode | None = None,
+        text_mode: TextMode = 'replace',
         title: str | None = None,
         description: str | None = None,
         details: str | None = None,
@@ -277,63 +292,41 @@ class TaskBackendProtocol(Protocol):
     ) -> UpdateTaskResult:
         """Update task metadata fields (title, description, details, priority, metadata, dependencies).
 
-        **metadata merge semantics** — resolved by ``_resolve_metadata_mode``
-        (precedence: ``metadata_mode`` > ``append`` legacy shim > default):
+        Two independent write axes, checked once by
+        ``shared.task_metadata_wire::write_modes`` (which raises
+        ``WriteModeError``):
 
-        * ``metadata_mode='merge'`` (default when both omitted) — shallow
-          last-write-wins: ``{**existing, **incoming}``.  Omitted keys
-          preserved; every supplied key overwrites wholesale.
-        * ``metadata_mode='additive'`` — recursive list union+dedup,
-          scalar/type-collision OLD-wins.  Required by list-append callers.
-          A merge nested too deeply to compute must be refused by raising
-          (e.g. ``MetadataTooDeepError``), never resolved by a fallback that
-          drops stored keys (task 6248).
-        * ``metadata_mode='replace'`` — whole-blob overwrite.  Bypasses the
-          corrupt-blob guard; the sanctioned repair path.  It is the ONLY mode
-          that can retire a key ('merge'/'additive' have no deletion
-          sentinel).  It is usable on done/merged tasks provided the payload
-          carries the stored ``metadata.done_provenance`` verbatim: adding,
-          changing or dropping it is rejected with
+        **metadata_mode** — required when ``metadata`` is sent, refused when
+        it is not:
+
+        * ``'merge'`` — shallow last-write-wins: ``{**existing, **incoming}``.
+          Omitted keys preserved; every supplied key overwrites wholesale.
+        * ``'additive'`` — recursive list union+dedup, scalar/type-collision
+          OLD-wins.  A merge nested too deeply to compute must be refused by
+          raising (e.g. ``MetadataTooDeepError``), never resolved by a
+          fallback that drops stored keys (task 6248).
+        * ``'replace'`` — whole-blob overwrite.  Bypasses the corrupt-blob
+          guard; the sanctioned repair path.  It is the ONLY mode that can
+          retire a key.  It is usable on done/merged tasks provided the
+          payload carries the stored ``metadata.done_provenance`` verbatim:
+          adding, changing or dropping it is rejected with
           ``DoneProvenanceWriteAuthorityError`` (see the MUST below).
-        * ``append=True`` (legacy shim) → 'additive'.  A bare ``append=False``
-          (no ``metadata_mode``) on a metadata write is **rejected** — it used
-          to silently 'replace' and wiped a live in-progress task (the task-2180
-          metadata-wipe incident); pass ``metadata_mode='replace'`` to CONFIRM a
-          whole-blob overwrite, or ``metadata_mode='merge'``/``append=True`` to
-          merge.  Omit both to get the merge default.  ``append`` also
-          independently governs details-append when ``details``/``prompt`` is
-          supplied — a bare ``append=False`` with NO metadata is not rejected.
-        * ``metadata_mode='merge'`` **alongside** ``append=True`` on a metadata
-          write is **rejected** — the one carve-out to the precedence above.
-          The pair is a contradiction ('merge' is shallow last-write-wins,
-          ``append=True`` means 'additive'), and silently resolving it to
-          'merge' overwrote nested keys wholesale — a task's whole
-          ``memory_hints`` blob, authored entities/queries and all, replaced by
-          the incoming stub (the task-3581 nested-metadata clobber).  Pass
-          ``metadata_mode='additive'`` (or ``append=True`` alone) to UNION, or
-          drop ``append`` to CONFIRM the shallow overwrite.  ``('replace',
-          True)`` and ``('additive', False)`` are unaffected, and as with the
-          task-2180 guard a details-only write (NO metadata) is not rejected.
 
-        **Implementations MUST reject ``append=True`` combined with a non-None
-        ``title``, ``description`` or ``priority`` by raising**, naming the
-        offending field(s) in the message (e.g.
+        **text_mode** — ``'replace'`` (default) or ``'append'``, applying to
+        ``details``/``prompt`` only (``details`` wins when both are sent);
+        ``'append'`` with neither is refused.
+
+        **Implementations MUST reject ``text_mode='append'`` combined with a
+        non-None ``title``, ``description`` or ``priority`` by raising**,
+        naming the offending field(s) and ``text_mode`` in the message (e.g.
         ``AppendUnsupportedFieldError``, which keeps the
         ``TASKMASTER_TOOL_ERROR`` code).  Those three columns are
-        REPLACE-ONLY: ``append`` governs ONLY the ``details``/``prompt``
-        concatenation and the metadata mode above, and has never applied to
-        them.  Accepting the pair silently OVERWROTE the column — a caller
-        who believed they were extending a description destroyed the whole
-        original instead, with no error and no warning, in four recorded live
-        repros (the worst wiping ~17KB of authored prose that existed nowhere
-        else; the task-4039 defect).  Loud over silent, exactly like the two
-        metadata guards above: reject unconditionally on the flag combination,
-        without consulting the stored row, so the outcome cannot depend on
-        invisible state and the rejection can precede the row lookup.  The way
-        to EXTEND one of these fields is a read-modify-write — read the
-        current value, concatenate locally, then write the COMPLETE new value
-        with ``append`` omitted.  ``dependencies`` is also replace-only but is
-        deliberately NOT covered.
+        REPLACE-ONLY; accepting the pair silently overwrote authored prose in
+        four recorded live repros (task 4039).  Reject on the arguments alone,
+        without consulting the stored row, before the mode check and the row
+        lookup.  To EXTEND one of these fields, read it, concatenate locally
+        and write the complete new value.  ``dependencies`` is also
+        replace-only but is deliberately NOT covered.
 
         **Implementations MUST reject a call that supplies none of ``prompt``,
         ``metadata``, ``title``, ``description``, ``details``, ``priority`` or
@@ -342,11 +335,11 @@ class TaskBackendProtocol(Protocol):
         can only bump ``updated_at``, and reporting it as a success hid a dropped
         argument in esc-3147-7 and esc-3671-7 (a misnamed ``metadata`` was
         ignored and the reply still said ``updated: True``).  ``task_id``,
-        ``project_root``, ``tag``, ``append`` and ``metadata_mode`` do not count:
+        ``project_root``, ``tag``, ``metadata_mode`` and ``text_mode`` do not count:
         they steer a write, they are not one.  The test is "is the argument
         ``None``", never "would a column change": ``dependencies=[]`` (clear the
         list) and ``metadata='{}'`` are real writes.  Refuse after the ``status``
-        and ``metadata_mode`` value refusals and before the row lookup.
+        and write-mode refusals and before the row lookup.
 
         **Implementations MUST reject a non-None ``status`` by raising** (e.g.
         ``TaskmasterError('TASKMASTER_TOOL_ERROR', …)``).  ``set_task_status``
@@ -393,6 +386,30 @@ class TaskBackendProtocol(Protocol):
         runs in one write transaction. It takes none of the interceptor's
         locks and journals nothing; its caller supplies both, as
         ``TaskInterceptor.apply_defect_events`` does for the MCP tools.
+        """
+        ...
+
+    async def drop_edges_with_metadata(
+        self,
+        project_root: str,
+        drops: Sequence[EdgeDrop],
+        *,
+        tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        """Drop each task's local edge to ``depends_on`` and merge its metadata, in one write unit.
+
+        All or nothing: a refusal or a missing task anywhere in the batch
+        writes nothing. Each payload passes ``update_task``'s metadata floors
+        and merges in merge mode; a payload may not carry ``files``, the
+        input of ``candidate_key``, and one carrying the retired
+        ``files_to_modify`` is refused as retired
+        (``shared.declared_files.FilesToModifyRetiredError``). An edge already
+        absent is no error, as for ``remove_dependency``. Returns each dropped
+        task's remaining local dependencies, ascending, an empty list when it
+        has none. It takes none of the interceptor's locks and journals
+        nothing; its caller supplies both, as
+        ``fused_memory/middleware/followup_hold.py`` does under the project
+        write lock.
         """
         ...
 

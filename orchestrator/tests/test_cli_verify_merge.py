@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _verify_host_fakes import nearest_existing
 from _verify_merge_cli_fixtures import (
     _VERIFY_MERGE_PGID,
     _VERIFY_MERGE_RESULT_JSON,
@@ -1286,3 +1287,73 @@ def test_verify_merge_hands_exit_to_a_fired_watchdog_when_its_cleanup_raises(
     assert r.exit_code == 1, f'expected exit_code 1, got {r.exit_code}; output={r.output!r}'
     assert isinstance(r.exception, SystemExit), repr(r.exception)
     assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, r.stdout
+
+
+# ---------------------------------------------------------------------------
+# Task 7038 — a host below its disk floor refuses before it builds anything.
+# ---------------------------------------------------------------------------
+
+_ABOVE_ANY_VOLUME = 2**60
+
+
+@pytest.mark.parametrize('persistent', [False, True], ids=['ephemeral', 'persistent'])
+def test_verify_merge_below_its_disk_floor_prints_a_refusal_and_builds_nothing(
+    tmp_path, monkeypatch, persistent,
+):
+    from orchestrator.host_disk import HostDiskReading
+    from orchestrator.verify_cancel import PGID_DIR_NAME, lane_lock_path, merge_verify_lock_path
+    from orchestrator.verify_runner import result_from_json, result_to_json
+
+    patched = _patched_verify_merge(tmp_path, monkeypatch, persistent=persistent)
+    monkeypatch.setattr('orchestrator.verify_runner.result_to_json', result_to_json)
+    worktree_base = patched.git_ops.worktree_base
+
+    r = patched.invoke(
+        '--request-id', 'req-disk', '--min-free-disk-bytes', str(_ABOVE_ANY_VOLUME),
+    )
+
+    assert r.exit_code == 0, r.output
+    result = result_from_json(r.stdout)
+    reading = result.host_disk_pressure
+    assert isinstance(reading, HostDiskReading)
+    assert reading.path == str(nearest_existing(worktree_base))
+    assert reading.floor_bytes == _ABOVE_ANY_VOLUME
+    assert result.passed is False
+    patched.git_ops.acquire_host_verify_worktree.assert_not_awaited()
+    pgid_dir = worktree_base / PGID_DIR_NAME
+    assert not pgid_dir.exists() or list(pgid_dir.iterdir()) == []
+    lane_lock = lane_lock_path(patched.git_ops.persistent_merge_worktree_path)
+    assert not lane_lock.exists()
+    assert not merge_verify_lock_path(worktree_base).exists()
+    assert not _flock_is_held(lane_lock)
+
+
+def test_verify_merge_above_its_disk_floor_runs_the_body(tmp_path, monkeypatch):
+    patched = _patched_verify_merge(tmp_path, monkeypatch)
+
+    r = patched.invoke('--min-free-disk-bytes', '1')
+
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == _VERIFY_MERGE_RESULT_JSON
+    patched.git_ops.acquire_host_verify_worktree.assert_awaited_once()
+
+
+def test_verify_merge_whose_disk_floor_cannot_be_read_warns_and_runs_the_body(
+    tmp_path, monkeypatch,
+):
+    import shutil
+    from typing import NoReturn
+
+    patched = _patched_verify_merge(tmp_path, monkeypatch)
+
+    def _unreadable(path: object) -> NoReturn:
+        raise OSError(5, 'Input/output error', str(path))
+
+    monkeypatch.setattr(shutil, 'disk_usage', _unreadable)
+
+    r = patched.invoke('--min-free-disk-bytes', str(_ABOVE_ANY_VOLUME))
+
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == _VERIFY_MERGE_RESULT_JSON
+    assert 'Warning: disk floor not checked' in r.stderr
+    patched.git_ops.acquire_host_verify_worktree.assert_awaited_once()

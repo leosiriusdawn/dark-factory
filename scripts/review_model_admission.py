@@ -17,16 +17,17 @@ and renders. The verdict belongs to the reader and to the milestone task.
 from __future__ import annotations
 
 import argparse
-import math
 import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
+import _checkout as _checkout
+from _report_stats import nearest_rank_percentile
 from audit_model_admission import (
     MERGER_ROLE,
     InvocationRecord,
@@ -44,6 +45,8 @@ from audit_model_admission import (
     load_events,
     markdown_table,
     parse_moment,
+    refused_model_cell,
+    rejection_coverage_line,
     restart_witness_tables,
     roles_on_model,
     scan_invocations,
@@ -62,7 +65,9 @@ from escalation_ladder import (
     load_escalation_corpus,
     summarize_steward_dispositions,
 )
+from orchestrator.merge_lane import DROPPED_PLAN_TARGETS_REASON_PREFIX
 from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE
+from shared.route_rejection import RejectionReason
 
 # The CLI's result subtype for a run killed at its turn cap; the budget one is
 # imported from shared.cli_invoke.
@@ -71,36 +76,19 @@ TURN_CAP_SUBTYPE = 'error_max_turns'
 MERGE_DONE_STATE = 'done'
 MERGE_CONFLICT_STATE = 'conflict'
 
-# The drop guard's two witnesses. The prefix is
-# orchestrator/src/orchestrator/merge_gates.py::DROPPED_PLAN_TARGETS_REASON_PREFIX;
-# the outcome is the OutcomeKind.dropped_plan_targets that merge_queue.py passes
-# to _emit_merge_attempt when the gate fires.
-DROPPED_PLAN_TARGETS_REASON_PREFIX = 'Merge commit is missing plan target files'
+# The drop guard's two witnesses: the merge_finalized reason prefix, imported
+# above from the orchestrator.merge_lane facade, and the
+# OutcomeKind.dropped_plan_targets that
+# orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge passes
+# to orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt when
+# the gate fires.
 DROPPED_PLAN_TARGETS_OUTCOME = 'dropped_plan_targets'
 MERGE_ATTEMPT_EVENT = 'merge_attempt'
 MERGE_FINALIZED_EVENT = 'merge_finalized'
-
-# One of audit_model_admission.MODEL_REJECTION_REASONS: the per-model daily
-# ceiling was spent, so the resolver fell through to another model.
-CEILING_EXHAUSTED_REASON = 'model-ceiling-exhausted'
 DAY = timedelta(days=1)
 UNKNOWN_KEY = '-'
 
-_Number = TypeVar('_Number', int, float)
 _Key = TypeVar('_Key', str, int)
-
-
-def nearest_rank(values: Iterable[_Number], pct: float) -> _Number | None:
-    """The *pct*-th percentile by nearest rank: the ceil(pct/100 * n)-th smallest.
-
-    Nearest rank always returns an OBSERVED value, so a reader can reproduce it
-    by hand from the per-run rows. None for no values.
-    """
-    ordered = sorted(values)
-    if not ordered:
-        return None
-    rank = max(1, math.ceil(pct / 100 * len(ordered)))
-    return ordered[rank - 1]
 
 
 def _tally(keys: Iterable[_Key | None]) -> tuple[tuple[_Key | str, int], ...]:
@@ -158,12 +146,12 @@ def summarize_outcomes(records: Sequence[InvocationRecord]) -> OutcomeSummary:
         no_end_event=sum(1 for r in records if r.succeeded is None and r.subtype is None),
         over_flat_ceiling=sum(1 for r in records if r.at_or_over_flat_role_ceiling is True),
         cost_total_usd=sum(costs, 0.0),
-        cost_usd_p50=nearest_rank(costs, 50),
-        cost_usd_p95=nearest_rank(costs, 95),
-        turns_p50=nearest_rank(turns, 50),
-        turns_p95=nearest_rank(turns, 95),
-        duration_ms_p50=nearest_rank(durations, 50),
-        duration_ms_p95=nearest_rank(durations, 95),
+        cost_usd_p50=nearest_rank_percentile(costs, 50),
+        cost_usd_p95=nearest_rank_percentile(costs, 95),
+        turns_p50=nearest_rank_percentile(turns, 50),
+        turns_p95=nearest_rank_percentile(turns, 95),
+        duration_ms_p50=nearest_rank_percentile(durations, 50),
+        duration_ms_p95=nearest_rank_percentile(durations, 95),
         duration_ms_max=max(durations, default=None),
         merge_states=_tally(r.merge_outcome.state if r.merge_outcome else None
                             for r in records),
@@ -312,7 +300,8 @@ def peak_trailing_24h(
 
 
 def model_rejections(scan: RoutingScan) -> tuple[RoutingRejection, ...]:
-    """Every model rejection the resolver recorded, on any role."""
+    """Every rejection of the candidate model the resolver recorded, on any
+    role; legacy rows' rejections are among them, unattributed."""
     return scan.rejections
 
 
@@ -321,16 +310,11 @@ def ceiling_trips(scan: RoutingScan) -> tuple[RoutingRejection, ...]:
     reason; ``resolved_model`` is the model the resolver fell through to."""
     trips = []
     for rejection in scan.rejections:
-        reasons = tuple(
-            reason for reason in rejection.reasons
-            if reason.rpartition(':')[2] == CEILING_EXHAUSTED_REASON
+        spent = tuple(
+            r for r in rejection.rejections if r.reason is RejectionReason.CEILING_EXHAUSTED
         )
-        if reasons:
-            trips.append(RoutingRejection(
-                timestamp=rejection.timestamp, task_id=rejection.task_id,
-                role=rejection.role, resolved_model=rejection.resolved_model,
-                reasons=reasons,
-            ))
+        if spent:
+            trips.append(replace(rejection, rejections=spent))
     return tuple(trips)
 
 
@@ -461,6 +445,8 @@ class ReviewResult:
     peak_24h: PeakSpend | None
     model_rejections: tuple[RoutingRejection, ...]
     ceiling_trips: tuple[RoutingRejection, ...]
+    legacy_rows: int
+    undecodable_entries: int
     scoped_hits: tuple[tuple[str, int, str], ...]
     unscoped_cap_hits: int
     restarts: tuple[ServiceRestart, ...]
@@ -536,6 +522,8 @@ def review(
                                    ceiling_usd=ceiling_usd),
         model_rejections=model_rejections(routing),
         ceiling_trips=ceiling_trips(routing),
+        legacy_rows=routing.legacy_rows,
+        undecodable_entries=routing.undecodable_entries,
         scoped_hits=scoped_hits_by_account(scoped),
         unscoped_cap_hits=scoped.unscoped_cap_hit_count,
         restarts=scoped.restarts,
@@ -736,18 +724,20 @@ def _cost_section(result: ReviewResult) -> list[str]:
         [] if peak is None else [(_usd(peak.total_usd), peak.at, _usd(peak.ceiling_usd),
                                   _known(peak.at_or_over_ceiling))],
     ), '']
-    out += ['Model rejections, any role:', '']
+    out += [f'Rejections of `{result.model}`, any role:', '']
     out += [*markdown_table(
-        ['timestamp', 'task', 'role', 'resolved to', 'reasons'],
-        [(r.timestamp, _known(r.task_id), r.role, r.resolved_model, ', '.join(r.reasons))
+        ['timestamp', 'task', 'role', 'resolved to', 'rejections', 'refused model'],
+        [(r.timestamp, _known(r.task_id), r.role, r.resolved_model,
+          ', '.join(x.render() for x in r.rejections), refused_model_cell(r))
          for r in result.model_rejections],
     ), '']
     out += ['Per-model ceiling trips, and the model each fell through to:', '']
     out += [*markdown_table(
-        ['timestamp', 'task', 'role', 'fell through to'],
-        [(t.timestamp, _known(t.task_id), t.role, t.resolved_model)
+        ['timestamp', 'task', 'role', 'refused model', 'fell through to'],
+        [(t.timestamp, _known(t.task_id), t.role, refused_model_cell(t), t.resolved_model)
          for t in result.ceiling_trips],
     ), '']
+    out += [rejection_coverage_line(result.legacy_rows, result.undecodable_entries), '']
     out += [f'Cap hits scoped to `{result.model}`, by account:', '']
     out += [*markdown_table(['account', 'scoped hits', 'first hit'],
                             result.scoped_hits), '']

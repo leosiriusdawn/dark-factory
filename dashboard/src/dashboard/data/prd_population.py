@@ -6,7 +6,7 @@ three sources differ in age, and the composition takes each where it is
 freshest:
 
 * the lineage read carries every task's status as of that read, which may be
-  up to ``task_lineage.LINEAGE_TTL_SECONDS`` old;
+  up to one ``ttl_cache.py::LINEAGE_POLICY`` TTL old;
 * the snapshot unit carries the statuses it measured seconds ago
   (``task_snapshot.known_statuses``);
 * one confirmation read asks the store about the ids lineage recorded as
@@ -150,9 +150,9 @@ async def _composed_for(
 ) -> _Composed:
     """*project_root*'s population from *snapshot* and *lineage*, confirmed once per pair.
 
-    Both inputs are replaced, never mutated, when re-read: the unit every
-    ``task_snapshot.SNAPSHOT_TTL_SECONDS``, the lineage value every
-    ``task_lineage.LINEAGE_TTL_SECONDS``. So every request made while both are
+    Both inputs are replaced, never mutated, when re-read: the unit once per
+    ``ttl_cache.py::TASK_SNAPSHOT_POLICY`` TTL, the lineage value every
+    ``ttl_cache.py::LINEAGE_POLICY`` TTL. So every request made while both are
     the very same objects shares one confirmation read, and a browser polling
     /prds costs one per unit refresh rather than one per poll. A failed
     confirmation is reused the same way: it is retried when an input is

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -12,16 +13,18 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _project_runs_db import EventRow, append_events, drop_tables, write_project_runs_db
 from _quality_fixture import (
-    append_events,
     config_reload,
     routing_decision,
     write_invocations,
     write_runs_rows,
 )
-from _runs_db_fixture import EventRow, write_runs_db
+from shared.cost_store import CostStore
 from shared.quality_series.stats import RegimeEvent
-from shared.tasks_db_readonly import connect_ro
+from shared.run_events import EventType
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.query import open_runs_db
 
 from dashboard.data import quality_markers
 from dashboard.data.datum import DatumState, validate_datum
@@ -445,11 +448,11 @@ def _t(minutes: float) -> datetime:
 
 
 def _runs(tmp_path: Path, events: list[EventRow], name: str = 'project') -> Path:
-    return write_runs_db(tmp_path / name, events)
+    return write_project_runs_db(tmp_path / name, events)
 
 
 def _fold(store: Path, fold: RoutingFold | None = None, *, batch: int | None = None) -> RoutingFold:
-    with closing(connect_ro(store)) as conn:
+    with closing(open_runs_db(store)) as conn:
         return fold_routing_decisions(conn, fold or RoutingFold.empty('dark_factory'), batch=batch)
 
 
@@ -923,7 +926,7 @@ class TestConfigChanges:
             _decision(4, 'merger'),
         ])
 
-        with closing(connect_ro(store)) as conn:
+        with closing(open_runs_db(store)) as conn:
             changes = read_config_changes(conn)
 
         assert changes == ConfigChanges(changes=(
@@ -938,10 +941,31 @@ SHA_A = 'a' * 40
 SHA_B = 'b' * 40
 
 
+def _save_opus_attempts(store: Path, invocations: list[list[tuple[str, datetime]]]) -> None:
+    """Each invocation's (model_id, started_at) attempts through the real CostStore; the last returned."""
+
+    async def save() -> None:
+        async with CostStore(store) as costs:
+            for number, attempts in enumerate(invocations):
+                for attempt, (model_id, started_at) in enumerate(attempts, start=1):
+                    await costs.save_invocation(
+                        run_id='run-markers', task_id='7', project_id='fixture',
+                        account_name='fixture-account', model='opus', role='implementer',
+                        cost_usd=0.1, input_tokens=None, output_tokens=None,
+                        cache_read_tokens=None, cache_create_tokens=None, duration_ms=1,
+                        capped=False, started_at=started_at.isoformat(),
+                        completed_at=started_at.isoformat(), model_id=model_id,
+                        invocation_id=f'inv-{number}', attempt=attempt,
+                        returned=attempt == len(attempts),
+                    )
+
+    asyncio.run(save())
+
+
 def _derived(
     store: Path, snapshots: tuple[SnapshotIdentity, ...] = (), project_id: str = 'dark_factory',
 ) -> list[Marker]:
-    with closing(connect_ro(store)) as conn:
+    with closing(open_runs_db(store)) as conn:
         return derived_markers(conn, project_id, snapshots)
 
 
@@ -1009,8 +1033,8 @@ class TestOtherDerivedSources:
         assert all(m.source == MarkerSource(SourceType.DEPLOY) for m in markers)
 
     def test_no_runs_table_or_no_code_sha_column_is_no_deploy_marker(self, tmp_path: Path) -> None:
-        bare = _runs(tmp_path, [_decision(1, 'merger')], 'bare')
-        old = _runs(tmp_path, [_decision(1, 'merger')], 'old')
+        bare = drop_tables(_runs(tmp_path, [_decision(1, 'merger')], 'bare'), 'runs')
+        old = drop_tables(_runs(tmp_path, [_decision(1, 'merger')], 'old'), 'runs')
         with closing(sqlite3.connect(old)) as conn:
             conn.execute('CREATE TABLE runs (run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL)')
             conn.execute("INSERT INTO runs VALUES ('r1', '2026-10-21T00:00:00+00:00')")
@@ -1036,7 +1060,30 @@ class TestOtherDerivedSources:
         assert marker.label == 'opus -> claude-opus-5-5'
 
     def test_no_invocations_table_is_no_model_marker(self, tmp_path: Path) -> None:
-        assert _derived(_runs(tmp_path, [_decision(1, 'merger')])) == []
+        assert _derived(drop_tables(_runs(tmp_path, [_decision(1, 'merger')]), 'invocations')) == []
+
+    def test_an_invocations_table_without_model_id_is_no_model_marker(self, tmp_path: Path) -> None:
+        store = drop_tables(_runs(tmp_path, [_decision(1, 'merger')]), 'invocations')
+        with closing(sqlite3.connect(store)) as conn:
+            conn.execute('CREATE TABLE invocations (id INTEGER PRIMARY KEY, model TEXT, started_at TEXT)')
+            conn.execute("INSERT INTO invocations (model, started_at) VALUES ('opus', ?)",
+                         (_t(10).isoformat(),))
+            conn.commit()
+
+        assert _derived(store) == []
+
+    def test_only_a_returned_attempt_dates_a_model_marker(self, tmp_path: Path) -> None:
+        """S20 C7 row-as-invocation: a discarded attempt's model never served the work."""
+        store = _runs(tmp_path, [_decision(1, 'merger')])
+        _save_opus_attempts(store, [
+            [('claude-opus-5-1', _t(10))],
+            [('claude-opus-5-5', _t(20)), ('claude-opus-5-5', _t(30))],
+            [('claude-opus-6-discarded', _t(40)), ('claude-opus-5-5', _t(50))],
+        ])
+
+        (marker,) = _derived(store)
+
+        assert (marker.marker_id, marker.at) == ('model_version:opus:claude-opus-5-5', _t(30))
 
     def test_a_params_change_between_snapshots_is_an_instrument_marker(self, tmp_path: Path) -> None:
         snapshots = (
@@ -1060,7 +1107,7 @@ class TestOtherDerivedSources:
         store = _runs(tmp_path, [_decision(1, 'merger'), (_t(2), None, 'config_reload', '{bad')])
         write_runs_rows(store, [('r1', '2026-10-21T00:00:00', SHA_A), ('r2', _t(5), SHA_B)])
 
-        with closing(connect_ro(store)) as conn:
+        with closing(open_runs_db(store)) as conn:
             derived = derive(_fold(store), conn, ())
 
         assert derived.skipped == 2
@@ -1210,7 +1257,7 @@ class TestDerivedMarkers:
     def test_it_is_idempotent_and_equals_the_incremental_path(self, tmp_path: Path) -> None:
         store = _every_source(tmp_path)
         fold = RoutingFold.empty('dark_factory')
-        with closing(connect_ro(store)) as conn:
+        with closing(open_runs_db(store)) as conn:
             while not fold.complete:
                 fold = fold_routing_decisions(conn, fold, batch=2)
             incremental = derive(fold, conn, self.SNAPSHOTS)
@@ -1219,6 +1266,85 @@ class TestDerivedMarkers:
 
         assert full == _derived(store, self.SNAPSHOTS)
         assert list(incremental.markers) == full
+
+
+def _boundary_routing(
+    minutes: float, effort: str, *, column_role: str | None = None, payload_role: str | None = None,
+    layer: str = 'config', rule_id: str | None = None,
+) -> dict[str, object]:
+    data: dict[str, object] = {
+        'model': 'fable', 'effort': effort, 'budget_usd': 8.0, 'max_turns': 100,
+        'source_layer': layer, 'rule_id': rule_id, 'prompt_digest': None,
+    }
+    if payload_role is not None:
+        data['role'] = payload_role
+    return {'event_type': EventType.routing_decision, 'timestamp': _t(minutes).isoformat(),
+            'role': column_role, 'data': data}
+
+
+def _boundary_reload(minutes: float, applied: dict[str, object]) -> dict[str, object]:
+    return {'event_type': EventType.config_reload, 'timestamp': _t(minutes).isoformat(),
+            'data': {'reloaded': True, 'applied': applied, 'restart_required': {},
+                     'unchanged': 0, 'error': None}}
+
+
+def _boundary_store(tmp_path: Path) -> Path:
+    """One runs.db feeding every runs.db marker source, through the read model's fixture writer."""
+    return write_runs_db_fixture(
+        tmp_path / 'boundary' / 'runs.db',
+        events=[
+            *(_boundary_routing(minute, 'high', column_role='reviewer_comprehensive')
+              for minute in range(1, 5)),
+            _boundary_reload(30, {'effort.reviewer': {'old': 'high', 'new': 'xhigh'}}),
+            _boundary_reload(35, {'review.reviewer_briefing': {'old': 'diff-only', 'new': 'd2'}}),
+            *(_boundary_routing(minute, 'xhigh', payload_role='reviewer_comprehensive')
+              for minute in range(60, 64)),
+            _boundary_routing(70, 'high', payload_role='implementer', layer='policy_rule',
+                              rule_id='large-plan-steps'),
+            _boundary_routing(60 * 24 * 9, 'high', column_role='merger'),
+        ],
+        runs=[
+            {'run_id': 'r1', 'started_at': _t(1).isoformat(), 'code_sha': SHA_A},
+            {'run_id': 'r2', 'started_at': _t(40).isoformat(), 'code_sha': SHA_B},
+        ],
+        invocations=[
+            {'model': 'opus', 'model_id': 'claude-opus-5-1', 'started_at': _t(2).isoformat()},
+            {'model': 'opus', 'model_id': 'claude-opus-5-5', 'started_at': _t(55).isoformat()},
+            {'model': 'opus', 'model_id': 'claude-opus-5-5', 'started_at': _t(50).isoformat()},
+        ],
+    )
+
+
+_BOUNDARY_MARKERS = [
+    ('routing:reviewer_comprehensive:7', _t(30), MarkerKind.EFFORT,
+     'reviewer_comprehensive: effort high -> xhigh', '7',
+     MarkerSource(SourceType.ROUTING, role='reviewer_comprehensive', path='effort.reviewer')),
+    ('config_reload:6:review.reviewer_briefing', _t(35), MarkerKind.REVIEWER_POLICY,
+     'reviewer briefing diff-only -> d2', '6',
+     MarkerSource(SourceType.CONFIG_RELOAD, path='review.reviewer_briefing')),
+    ('deploy:r2', _t(40), MarkerKind.DEPLOY, 'deploy bbbbbbbbbbbb', SHA_B,
+     MarkerSource(SourceType.DEPLOY)),
+    ('model_version:opus:claude-opus-5-5', _t(50), MarkerKind.MODEL, 'opus -> claude-opus-5-5',
+     'claude-opus-5-5', MarkerSource(SourceType.MODEL_VERSION, alias='opus')),
+    ('policy_rule:large-plan-steps:first', _t(70), MarkerKind.ROUTING_RULE,
+     'routing rule large-plan-steps: first match', '11',
+     MarkerSource(SourceType.POLICY_RULE, rule='large-plan-steps')),
+    ('policy_rule:large-plan-steps:last', _t(70), MarkerKind.ROUTING_RULE,
+     'routing rule large-plan-steps: last match', None,
+     MarkerSource(SourceType.POLICY_RULE, rule='large-plan-steps')),
+]
+"""Captured by running the derivation on quality_markers.py as it read runs.db with raw SQL."""
+
+
+class TestRunsDbBoundaryCapture:
+    """Boundary row 24: the markers derived from one runs.db, captured before the read-model move."""
+
+    def test_the_derived_markers_equal_the_capture(self, tmp_path: Path) -> None:
+        with closing(open_runs_db(_boundary_store(tmp_path))) as conn:
+            markers = derived_markers(conn, 'dark_factory', ())
+
+        assert [(m.marker_id, m.at, m.kind, m.label, m.ref, m.source) for m in markers] == (
+            _BOUNDARY_MARKERS)
 
 
 AXIS = (

@@ -27,11 +27,11 @@ from _scheduler_candidate_fixture import (
     fixture_captured_at,
     load_candidate_fixture,
 )
-from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
+from shared.mcp_envelope import McpErrorType
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideRow, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 
 PASSES = 4
@@ -126,7 +126,7 @@ class TaskStoreMcpSession(HermeticMcpSession):
         if name == 'get_task':
             task = self._table.get(str(arguments.get('id')))
             if task is None:
-                return self._envelope(json.dumps({'error': 'no such task', 'error_type': TASK_NOT_FOUND_ERROR_TYPE}))
+                return self._envelope(json.dumps({'error': 'no such task', 'error_type': McpErrorType.TASK_NOT_FOUND}))
             return self._envelope(json.dumps(task))
         return await super().call_tool(name, arguments, timeout)
 

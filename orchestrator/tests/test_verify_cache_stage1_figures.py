@@ -18,7 +18,7 @@ import re
 import shutil
 import weakref
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -32,11 +32,26 @@ from _stage1_figures_fixtures import (
     plain_pass_at,
     write_merge_verifies,
 )
-from _stage1_report_fixtures import PassSpec, observed_load, observed_test, path_access
+from _stage1_report_fixtures import (
+    PassSpec,
+    budget_spent_once,
+    memo_beside,
+    observed_load,
+    observed_test,
+    path_access,
+    spent_budget,
+)
 from df_access_classes import Row
 from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.model import RunReason
+from orchestrator.merge_test_schedule.plan import enumerate_test_files, enumeration_digest
+from orchestrator.merge_test_schedule.run_reason_code import (
+    RUN_REASONS_FIELD,
+    FileRunCode,
+    encode_run_reasons,
+)
 from orchestrator.verify_cache.keyed_pairs import (
     KeyedPass,
     KeyedTree,
@@ -64,7 +79,12 @@ from orchestrator.verify_cache.landing_places import (
     landings_path,
     read_landings,
 )
-from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
+from orchestrator.verify_cache.merge_verified_trees import (
+    EventsUnreadable,
+    MergeVerifies,
+    MergeVerify,
+    NoEvents,
+)
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     PassRun,
@@ -72,6 +92,7 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
 )
 from orchestrator.verify_cache.observed_pass import say
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
 from orchestrator.verify_cache.stage1 import keying_run
 from orchestrator.verify_cache.stage1.keying_run import (
@@ -82,7 +103,14 @@ from orchestrator.verify_cache.stage1.keying_run import (
     advance,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read_store
+from orchestrator.verify_cache.stage1.run_reasons import (
+    FileReasons,
+    MergeVerifyReasons,
+    NoBlock,
+    Undecodable,
+)
 from orchestrator.verify_cache.stage1_figures import (
+    KEY_HELD_BY_REASON_HEADING,
     KEY_HELD_HEADING,
     KEYING_HEADING,
     LANDINGS_HEADING,
@@ -93,31 +121,39 @@ from orchestrator.verify_cache.stage1_figures import (
     BlockedAtLoadFigure,
     FigureInputs,
     Figures,
-    InputUnreadable,
     KeyedWindow,
+    KeyHeldByReasonFigure,
     KeyHeldFigure,
     KeyVariant,
     LandingsFigure,
     LoadRecordsFigure,
     Measure,
     ModuleShares,
-    NotYetKeyed,
-    NoUsablePass,
     SameKeyFigure,
     SampleKind,
     Share,
-    Unproduced,
     WidestKeyTable,
     blocked_at_load,
+    compare_at_merge_verifies,
     differing_load_records,
     figure_lines,
     key_held,
+    key_held_by_reason,
     measure_figures,
     places_per_landing,
     same_key_different_inputs,
     widest_key_table,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import (
+    STATE_TEXT,
+    FigureState,
+    InputUnreadable,
+    NotYetKeyed,
+    NoUsablePass,
+    SectionState,
+    Unproduced,
+    state_lines,
+)
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -139,6 +175,16 @@ _SEED = {
     'pkg/m.py': 'def f():\n    return 1\n\n\ndef g():\n    return 2\n',
     'tests/test_t.py': 'from pkg.m import f\n\n\ndef test_t():\n    assert f() == 1\n',
 }
+
+
+def _key_held(windows: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
+    return key_held(compare_at_merge_verifies(windows), variant)
+
+
+def _key_held_by_reason(
+    windows: Sequence[KeyedWindow], variant: KeyVariant, reasons: dict[int, MergeVerifyReasons],
+) -> KeyHeldByReasonFigure | FigureState:
+    return key_held_by_reason(compare_at_merge_verifies(windows), variant, reasons)
 
 
 def _limits(units: int = 100, landings: int = 50) -> KeyingLimits:
@@ -171,14 +217,14 @@ class Scene:
     def commit(self, name: str) -> str:
         return self.repo.commit_on_main({f'docs/{name}.txt': f'{name}\n'}, name)
 
-    def advance(self, limits: KeyingLimits) -> KeyingRun:
+    def advance(self, limits: KeyingLimits, budget: RunBudget | None = None) -> KeyingRun:
         return advance(
             self.store.passes(), self.runs_db, self.repo.lane, self.repo.checkout, GitCli(self.repo.checkout), limits,
-            now=NOW, main_ref=self.main_ref,
+            now=NOW, main_ref=self.main_ref, budget=budget or RunBudget.unbounded(),
         )
 
-    def progress(self, limits: KeyingLimits) -> KeyingProgress:
-        found = self.advance(limits)
+    def progress(self, limits: KeyingLimits, budget: RunBudget | None = None) -> KeyingProgress:
+        found = self.advance(limits, budget)
         assert isinstance(found, KeyingProgress), found
         return found
 
@@ -214,6 +260,14 @@ class TwoPasses:
     b: str
     h1: str
     c: str
+
+    @property
+    def every_pair(self) -> set[tuple[str, str]]:
+        """Every (pass directory, commit) a run that keys every due unit leaves keyed."""
+        return {
+            (self.p1.name, self.h0), (self.p1.name, self.a), (self.p1.name, self.b), (self.p1.name, self.h1),
+            (self.p2.name, self.h1), (self.p2.name, self.c),
+        }
 
 
 def _two_passes(tmp_path: Path, *, extra_verifies: Sequence[MergeVerifyRow] = ()) -> TwoPasses:
@@ -254,10 +308,7 @@ class TestBoundedRuns:
             seen = now_held
 
         assert [len(batch) for batch in added] == [2, 2, 2]
-        assert seen == {
-            (two.p1.name, two.h0), (two.p1.name, two.a), (two.p1.name, two.b), (two.p1.name, two.h1),
-            (two.p2.name, two.h1), (two.p2.name, two.c),
-        }
+        assert seen == two.every_pair
 
     def test_once_none_remain_a_run_keys_none_and_rewrites_no_record(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
@@ -288,6 +339,72 @@ class TestBoundedRuns:
 
         assert isinstance(progress.events, MergeVerifies)
         assert [verify.merge_sha for verify in progress.events.verifies] == [two.a, two.b, two.c]
+
+    def test_a_spent_budget_keys_no_unit_computes_no_landing_and_says_why(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        budget = spent_budget()
+
+        stopped = two.scene.progress(_limits(), budget)
+
+        assert two.scene.keyed() == set()
+        assert two.scene.stamps() == {}
+        assert (stopped.units_keyed, stopped.landings_computed) == (0, 0)
+        assert stopped.stopped == budget.ran_out('every due unit and landing was done')
+        unbounded = two.scene.progress(_limits())
+        assert (stopped.units_remaining, stopped.landings_remaining) == (
+            unbounded.units_keyed, unbounded.landings_computed,
+        )
+
+    def test_a_unit_cut_part_way_through_its_sample_read_stores_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        run_dir = observed_pass_at(scene.store, PassSpec(observations={
+            MODULE: [observed_test(NODE_T, functions=[TEST_T, F])],
+            'beta': [observed_test('tests/test_b.py::test_b')],
+        }), h0, T0)
+        write_merge_verifies(scene.runs_db, [])
+        modules_read: list[str] = []
+        real = keying_run.read_run
+
+        def watched(stored: StoredPass, run: PassRun, module: str) -> tuple[ObservationFile, ...] | str:
+            modules_read.append(module)
+            return real(stored, run, module)
+
+        monkeypatch.setattr(keying_run, 'read_run', watched)
+        progress = scene.progress(_limits(), budget_spent_once(lambda: bool(modules_read)))
+
+        assert modules_read == [MODULE]
+        assert (progress.units_keyed, progress.units_remaining) == (0, 1)
+        assert scene.keyed() == set()
+        assert not record_path(scene.repo.checkout, run_dir).exists()
+
+    def test_a_run_with_time_left_says_nothing_stopped_it_though_units_remain(self, tmp_path: Path) -> None:
+        progress = _two_passes(tmp_path).scene.progress(_limits(units=2))
+
+        assert progress.units_remaining > 0
+        assert progress.stopped is None
+
+    def test_a_run_with_time_left_says_nothing_stopped_it_though_its_landing_limit_left_landings(
+        self, tmp_path: Path,
+    ) -> None:
+        progress = _two_passes(tmp_path).scene.progress(_limits(landings=1))
+
+        assert (progress.units_remaining, progress.landings_computed) == (0, 1)
+        assert progress.landings_remaining > 0
+        assert progress.stopped is None
+
+    def test_a_budget_spent_once_every_unit_is_keyed_computes_no_landing_and_says_why(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        budget = budget_spent_once(lambda: two.scene.keyed() == two.every_pair)
+
+        progress = two.scene.progress(_limits(), budget)
+
+        assert two.scene.keyed() == two.every_pair
+        assert (progress.units_remaining, progress.landings_computed) == (0, 0)
+        assert progress.landings_remaining > 0
+        assert progress.stopped == budget.ran_out('every due unit and landing was done')
 
 
 @pytest.mark.medium
@@ -495,7 +612,9 @@ def test_one_module_is_resident_at_a_time(tmp_path: Path, monkeypatch: pytest.Mo
 class TestMeasureFigures:
     def test_the_figures_carry_the_keying_runs_progress(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
-        read = read_store(two.scene.store, lambda module: None)
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits(units=2)), read)
@@ -573,7 +692,7 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 5.0)
         assert (figure.passes, figure.merge_verifies, figure.unreadable) == (1, 1, ())
@@ -583,7 +702,7 @@ class TestKeyHeld:
     def test_a_merge_verify_not_yet_keyed_beside_a_compared_one_is_counted_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k0')})}, {T1: 2.0})
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert (figure.merge_verifies, figure.not_yet_keyed) == (1, 1)
 
@@ -594,7 +713,7 @@ class TestKeyHeld:
         )
 
         figure = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
         )
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
@@ -606,7 +725,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 4.0)
         assert figure.merge_verifies == 2
@@ -617,7 +736,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
         assert (figure.merge_verifies, figure.unreadable) == (1, ('a: gone',))
@@ -633,7 +752,7 @@ class TestKeyHeld:
         windows = [KeyedWindow(_window('p1', H0, A), record)]
 
         held = {
-            variant: _measured(key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
+            variant: _measured(_key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
             for variant in KeyVariant
         }
 
@@ -647,7 +766,7 @@ class TestKeyHeld:
         )
 
         pooled = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
         ).held.pooled
 
         assert pooled.ratio(Measure.COUNT) == pytest.approx(10 / 40)
@@ -659,28 +778,143 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
 
         assert _tally(figure.on_widest.modules[MODULE]) == (1, 2, 2.0, 5.0)
 
     def test_without_a_merge_verify_in_any_window_the_figure_is_unproduced(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
 
     def test_a_merge_verify_not_yet_keyed_leaves_the_figure_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
 
     def test_merge_verifies_whose_trees_could_not_be_read_leave_the_figure_unreadable(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')}), A: UnreadableTree('a: gone')}, {T1: 2.0})
 
-        found = key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
+        found = _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
 
         assert isinstance(found, InputUnreadable)
         assert 'a: gone' in found.error
+
+
+CHANGED = FileRunCode(RunReason.CHANGED)
+VALUE = FileRunCode(RunReason.VALUE)
+VALUE_BOUND = FileRunCode(RunReason.VALUE, bound_due=True)
+VALUE_TURN = FileRunCode(RunReason.VALUE, rotation_turn=True)
+VALUE_BOTH = FileRunCode(RunReason.VALUE, bound_due=True, rotation_turn=True)
+F1, F2, F3 = (f'{MODULE}/tests/test_{n}.py' for n in (1, 2, 3))
+
+
+def _event_window(name: str, head: str, *verifies: tuple[str, int]) -> PassWindow:
+    """A window whose merge verify trees carry their events, so the split can find each one's run reasons."""
+    trees = (
+        TreeRef(TreeRole.HEAD, head),
+        *(TreeRef(TreeRole.MERGE_VERIFY, sha, MergeVerify(event_id, T0, None, sha)) for sha, event_id in verifies),
+    )
+    return PassWindow(Path('/store') / name, head, T0, trees)
+
+
+def _held_and_moved() -> list[KeyedWindow]:
+    """At A (event 1) T1 and T3 hold and T2 moves; at B (event 2) T2 and T3 hold and T1 moves."""
+    record = _record(
+        {
+            H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2'), T3: _keys('k3')}),
+            A: KeyedTree({T1: _keys('k1'), T2: _keys('k2x'), T3: _keys('k3')}),
+            B: KeyedTree({T1: _keys('k1b'), T2: _keys('k2x'), T3: _keys('k3')}),
+        },
+        {T1: 2.0, T2: 3.0, T3: 4.0},
+    )
+    return [KeyedWindow(_event_window('p1', H0, (A, 1), (B, 2)), record)]
+
+
+def _split(
+    windows: Sequence[KeyedWindow], reasons: dict[int, MergeVerifyReasons], variant: KeyVariant = KeyVariant.NARROW,
+) -> KeyHeldByReasonFigure:
+    return _measured(_key_held_by_reason(windows, variant, reasons), KeyHeldByReasonFigure)
+
+
+class TestKeyHeldByReason:
+    def test_without_a_block_at_any_compared_merge_verify_the_split_has_no_producer(self) -> None:
+        split = _key_held_by_reason(_held_and_moved(), KeyVariant.NARROW, {1: NoBlock(), 2: NoBlock()})
+
+        assert isinstance(split, Unproduced)
+        (line,) = state_lines(split)
+        assert line.startswith(f'  {STATE_TEXT[SectionState.NO_PRODUCER]}')
+
+    def test_each_compared_test_counts_under_its_files_run_reason_at_that_merge_verify(self) -> None:
+        split = _split(_held_and_moved(), {
+            1: FileReasons({F1: CHANGED, F2: VALUE_BOUND, F3: VALUE_TURN}),
+            2: FileReasons({F1: VALUE, F2: VALUE_BOTH, F3: VALUE_TURN}),
+        })
+
+        assert {code: _tally(shares.modules[MODULE]) for code, shares in split.held.items()} == {
+            CHANGED: (1, 1, 2.0, 2.0),
+            VALUE_BOUND: (0, 1, 0.0, 3.0),
+            VALUE_TURN: (2, 2, 8.0, 8.0),
+            VALUE: (0, 1, 0.0, 2.0),
+            VALUE_BOTH: (1, 1, 3.0, 3.0),
+        }
+        assert (split.merge_verifies, split.compared_without_block, split.undecodable) == (2, 0, {})
+        assert split.rule_version == RULE_VERSION
+
+    @pytest.mark.parametrize('variant', list(KeyVariant))
+    def test_one_category_holds_the_share_key_held_gives_for_the_same_tests(self, variant: KeyVariant) -> None:
+        every_file = FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED})
+
+        split = _split(_held_and_moved(), {1: every_file, 2: every_file}, variant)
+
+        assert split.held == {CHANGED: _measured(_key_held(_held_and_moved(), variant), KeyHeldFigure).held}
+
+    def test_an_undecodable_block_is_left_out_and_counted_with_its_reason(self) -> None:
+        split = _split(_held_and_moved(), {
+            1: FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED}),
+            2: Undecodable('written over enumeration x, this enumeration is y'),
+        })
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (2, 3, 6.0, 9.0)
+        assert split.undecodable == {'written over enumeration x, this enumeration is y': 1}
+        assert split.merge_verifies == 1
+
+    def test_when_every_block_is_undecodable_the_split_is_unreadable_naming_the_reasons(self) -> None:
+        split = _key_held_by_reason(
+            _held_and_moved(), KeyVariant.NARROW, {1: Undecodable('reason one'), 2: Undecodable('reason two')},
+        )
+
+        assert isinstance(split, InputUnreadable)
+        assert 'reason one' in split.error
+        assert 'reason two' in split.error
+
+    def test_comparisons_at_merge_verifies_without_a_block_are_counted_apart(self) -> None:
+        split = _split(_held_and_moved(), {1: FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED}), 2: NoBlock()})
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (2, 3, 6.0, 9.0)
+        assert split.compared_without_block == 3
+
+    def test_a_test_whose_file_its_block_does_not_name_is_counted_apart(self) -> None:
+        split = _split(_held_and_moved(), {1: FileReasons({F1: CHANGED, F2: CHANGED}), 2: NoBlock()})
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (1, 2, 2.0, 5.0)
+        assert split.compared_without_file == 1
+
+    def test_a_key_held_figure_in_a_state_leaves_the_split_in_the_same_state(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+        reasons: dict[int, MergeVerifyReasons] = {1: FileReasons({F1: CHANGED})}
+        cases = [
+            [KeyedWindow(_event_window('p1', H0, (A, 1)), record)],
+            [KeyedWindow(_event_window('p1', H0, (A, 1)), None)],
+            [KeyedWindow(_event_window('p1', H0), record)],
+        ]
+
+        for windows in cases:
+            assert _key_held_by_reason(windows, KeyVariant.NARROW, reasons) == _key_held(windows, KeyVariant.NARROW)
+        assert [type(_key_held(windows, KeyVariant.NARROW)) for windows in cases] == [
+            NotYetKeyed, NotYetKeyed, Unproduced,
+        ]
 
 
 class TestSameKeyDifferentInputs:
@@ -867,8 +1101,8 @@ class TestPlacesPerLanding:
 
 def _every_figure(figures: Figures) -> list[object]:
     return [
-        *figures.key_held.values(), *figures.same_key.values(), figures.blocked, figures.load_records,
-        figures.widest_key_table, figures.landings,
+        *figures.key_held.values(), *figures.key_held_by_reason.values(), *figures.same_key.values(),
+        figures.blocked, figures.load_records, figures.widest_key_table, figures.landings,
     ]
 
 
@@ -879,13 +1113,16 @@ class TestFigureStates:
 
         assert all(isinstance(figure, Unproduced) for figure in _every_figure(figures))
         assert set(figures.key_held) == set(KeyVariant)
+        assert set(figures.key_held_by_reason) == set(KeyVariant)
         assert set(figures.same_key) == {(variant, kind) for variant in KeyVariant for kind in SampleKind}
 
     def test_with_only_an_unusable_observed_pass_every_figure_names_its_reasons(self, tmp_path: Path) -> None:
         scene = Scene.create(tmp_path)
         h0 = scene.repo.commit_on_main(_SEED, 'seed')
         observed_pass_at(scene.store, _spec(TEST_T, F, incomplete=True), h0, T0)
-        read = read_store(scene.store, lambda module: None)
+        read = read_store(
+            scene.store, lambda module: None, memo=memo_beside(scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(scene, _limits()), read)
@@ -896,7 +1133,9 @@ class TestFigureStates:
     def test_without_a_runs_db_only_the_merge_verify_figure_is_unproduced(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
         two.scene.runs_db.unlink()
-        read = read_store(two.scene.store, lambda module: None)
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -908,7 +1147,9 @@ class TestFigureStates:
     def test_an_unreadable_runs_db_leaves_the_merge_verify_figure_unreadable_naming_it(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
         two.scene.runs_db.write_bytes(b'this is not a database' * 100)
-        read = read_store(two.scene.store, lambda module: None)
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -919,7 +1160,9 @@ class TestFigureStates:
 
     def test_a_keyed_store_measures_every_figure_from_its_records(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
-        read = read_store(two.scene.store, lambda module: None)
+        read = read_store(
+            two.scene.store, lambda module: None, memo=memo_beside(two.scene.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
 
         figures = measure_figures(_inputs(two.scene, _limits()), read)
@@ -939,7 +1182,9 @@ _NOT_FIGURES = (KEYING_HEADING, LIMITS_HEADING)
 
 
 def _figures(scene: Scene, limits: KeyingLimits | None = None) -> Figures:
-    read = read_store(scene.store, lambda module: None)
+    read = read_store(
+        scene.store, lambda module: None, memo=memo_beside(scene.store), budget=RunBudget.unbounded(),
+    )
     assert isinstance(read, ReadPasses), read
     return measure_figures(_inputs(scene, limits or _limits()), read)
 
@@ -1005,6 +1250,54 @@ class TestRow42:
 
         assert lines
         assert not [line for line in lines if _FILING.search(line)]
+
+
+def _block_at(scene: Scene, commit: str, code: FileRunCode) -> dict[str, object]:
+    """A schedule block giving every test file of *commit*'s tree *code*, over that tree's own enumeration."""
+    tree = GitCli(scene.repo.checkout).tree_entries(commit)
+    assert tree is not None
+    enumeration = enumerate_test_files(tree)
+    return {
+        'enumeration_digest': enumeration_digest(enumeration),
+        RUN_REASONS_FIELD: encode_run_reasons([code] * len(enumeration)),
+    }
+
+
+@pytest.mark.medium
+class TestKeyHeldByReasonEndToEnd:
+    def test_a_block_on_one_merge_verify_splits_its_comparisons_and_counts_the_other_apart(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        a, b = scene.commit('a'), scene.commit('b')
+        observed_pass_at(scene.store, _spec(TEST_T, F), h0, T0)
+        write_merge_verifies(scene.runs_db, [
+            MergeVerifyRow(T0 + HOUR, a, schedule=_block_at(scene, a, CHANGED)),
+            MergeVerifyRow(T0 + 2 * HOUR, b),
+        ])
+
+        figures = _figures(scene)
+
+        assert set(figures.key_held_by_reason) == set(KeyVariant)
+        for split in figures.key_held_by_reason.values():
+            split = _measured(split, KeyHeldByReasonFigure)
+            assert _tally(split.held[CHANGED].modules[MODULE]) == (1, 1, 2.0, 2.0)
+            assert (split.merge_verifies, split.compared_without_block) == (1, 1)
+        sections = _figure_sections(figures)
+        for variant in KeyVariant:
+            body = sections[f'{KEY_HELD_BY_REASON_HEADING}, {variant} key']
+            assert _carries(body, 'held, changed')
+            assert _carries(body, 'compared at merge verifies with no schedule block: 1')
+
+    def test_without_a_block_each_split_section_says_no_producer(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+
+        sections = _figure_sections(_figures(two.scene))
+
+        for variant in KeyVariant:
+            body = sections[f'{KEY_HELD_BY_REASON_HEADING}, {variant} key']
+            assert _carries(body, STATE_TEXT[SectionState.NO_PRODUCER])
 
 
 @pytest.mark.medium
@@ -1104,7 +1397,7 @@ class TestStateLines:
         }
         assert carrying
         assert all(heading.startswith(KEY_HELD_HEADING) for heading in carrying), carrying
-        assert len(carrying) == len(KeyVariant)
+        assert len(carrying) == len(figures.key_held) + len(figures.key_held_by_reason)
 
     def test_with_only_an_unusable_observed_pass_every_figure_prints_its_reasons(self, tmp_path: Path) -> None:
         scene = Scene.create(tmp_path)
@@ -1186,6 +1479,16 @@ class TestFigureLines:
         assert _carries(body, f'landings remaining: {progress.landings_remaining}')
         assert _carries(body, 'could not be read')
         assert _carries(body, NOT_IN_REPO)
+
+    def test_the_keying_block_says_why_keying_stopped_only_when_it_did(self, tmp_path: Path) -> None:
+        figures = _figures(_two_passes(tmp_path).scene)
+        progress = figures.progress
+        assert isinstance(progress, KeyingProgress)
+        reason = spent_budget().ran_out('every due unit and landing was done')
+        stopped = replace(figures, progress=replace(progress, stopped=reason))
+
+        assert not _carries(_sections(list(figure_lines(figures)))[KEYING_HEADING], 'keying stopped')
+        assert _carries(_sections(list(figure_lines(stopped)))[KEYING_HEADING], f'keying stopped: {reason}')
 
     def test_the_limits_block_states_each_limit(self, tmp_path: Path) -> None:
         figures = _figures(_two_passes(tmp_path).scene)

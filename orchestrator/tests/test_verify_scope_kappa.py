@@ -33,7 +33,7 @@ Spy helpers:
   ``TestRunScopedVerificationSkipsUntouched``'s ``fake_run_cmd`` (test_verify.py).
 
 Autouse fixtures (``_neutralize_verify_admission``, ``_clear_probe_cache``,
-``_mock_merge_queue_verification``, ...) live in ``orchestrator/tests/conftest.py``
+...) live in ``orchestrator/tests/conftest.py``
 and apply to this module automatically — nothing to import or opt into here.
 """
 
@@ -508,18 +508,17 @@ class TestModuleConfigScopeGoldens:
         )
 
     @pytest.mark.asyncio
-    async def test_file_scoped_command_with_trailing_flags_matches_scope_to_keyword(
+    async def test_file_scoped_command_with_trailing_flags_keeps_its_flags(
         self, tmp_path: Path,
     ):
         """(f) FILE_SCOPED command with flags trailing the target (dark_factory's
         real ``... pytest tests/ --tb=short -q`` shape) -> test_command ==
-        _scope_to_keyword's own output: first-clause scoped, with the
-        trailing flags DROPPED (reviewer_comprehensive correctness finding,
-        verify_plan.py:207) — not preserved by scoping the whole parsed
-        command, which would both change the command actually run in the
-        merge gate for every real flag-bearing config AND (for a
-        value-taking flag, see the next golden) misread the flag's value as
-        an extra scope target.
+        _scope_to_keyword's own output: the whole command with its target
+        replaced and its flags KEPT (task 14032), so a module's argv xdist
+        flags reach its scoped runs. A flag whose value could be misread as a
+        target is the pytest parser's to bind (``verify_cmd._PYTEST_VALUE_FLAGS``)
+        or ``retargetable_pytest_parse``'s to refuse; the ruff golden (g)
+        below still truncates.
         """
         (tmp_path / 'mymod' / 'tests').mkdir(parents=True)
         test_path = 'mymod/tests/test_thing.py'
@@ -543,22 +542,16 @@ class TestModuleConfigScopeGoldens:
             f'expected the _scope_to_keyword-scoped string {expected!r}, got '
             f'{executed[0].test_command!r}'
         )
-        # The original command's trailing ` tests/ --tb=short -q` (target plus
-        # flags positioned after the matched 'pytest' keyword) must be dropped
-        # entirely — not merely have its `tests/` target replaced while
-        # `--tb=short -q` survives.
+        # Only the `tests/` target is replaced; `--tb=short -q` survives.
         # ``--project mymod`` is PROMOTED from the source command's
         # ``--directory mymod`` (task 3830): strip_cwd discards cwd_rel, so
-        # without the promotion this module command — already in the
-        # --directory-only shape every module orchestrator.yaml now uses —
-        # would scope to a bare `uv run` against the depless workspace root.
-        # The property under test is unchanged: the trailing
-        # ` tests/ --tb=short -q` is still dropped entirely.
+        # without the promotion this module command would scope to a bare
+        # `uv run` against the depless workspace root.
         assert executed[0].test_command == (
-            'uv run --project mymod pytest mymod/tests/test_thing.py'
+            'uv run --project mymod pytest --tb=short -q mymod/tests/test_thing.py'
         ), (
-            f'trailing flags/targets after the matched keyword must be dropped, '
-            f'matching _scope_to_keyword, not preserved: {executed[0].test_command!r}'
+            f'the target must be replaced and the trailing flags kept, '
+            f'matching _scope_to_keyword: {executed[0].test_command!r}'
         )
 
         assert result.plan is not None

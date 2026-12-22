@@ -14,15 +14,20 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from shared.cli_invoke import AgentResult, invoke_claude_agent, invoke_with_cap_retry
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.claude_runner import invoke_claude_agent
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict
 
 pytestmark = pytest.mark.medium
 
@@ -154,14 +159,13 @@ class TestInvokePathDerivesPerProcessCost:
         assert result.cost_delta_clamped is False
 
 
-_SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
 _PRIOR_KWARG = 'resume_prior_total_cost_usd'
 
 
 def _capped(*, session_id: str = 'S', reported: float | None = None) -> AgentResult:
     return AgentResult(
         success=False,
-        output="You've hit your limit",
+        output=REAL_CLI_CAP_HIT_MESSAGES[0],
         session_id=session_id,
         reported_total_cost_usd=reported,
     )
@@ -176,14 +180,18 @@ def _completed(**overrides: Any) -> AgentResult:
 
 
 async def _retry(
-    results: Sequence[AgentResult], *, cap_hits: Sequence[bool], **kwargs: Any,
+    results: Sequence[AgentResult], *, verdicts: Sequence[AccountVerdict], **kwargs: Any,
 ) -> AsyncMock:
-    """Run invoke_with_cap_retry over canned *results*; return the invoke_fn mock."""
+    """Run invoke_with_cap_retry over canned *results*, one observe verdict per
+    attempt; return the invoke_fn mock."""
     invoke_fn = AsyncMock(side_effect=list(results))
-    gate = make_gate_mock(detect_cap_hit=MagicMock(side_effect=list(cap_hits)))
+    gate = make_gate_mock(verdicts=verdicts)
     kwargs.setdefault('prompt', 'p')
-    with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-        await invoke_with_cap_retry(gate, 'lbl', invoke_fn=invoke_fn, **kwargs)
+    fake, clock = fake_retry_clock()
+    await invoke_with_cap_retry(
+        gate, 'lbl', invoke_fn=invoke_fn,
+        clock=clock, **kwargs,
+    )
     return invoke_fn
 
 
@@ -195,7 +203,7 @@ def _second_call_kwargs(invoke_fn: AsyncMock) -> Mapping[str, Any]:
 class TestCapRetryCarriesSessionPrior:
     async def test_cap_resume_carries_the_capped_result_total(self) -> None:
         invoke_fn = await _retry(
-            [_capped(reported=4.0), _completed()], cap_hits=[True, False],
+            [_capped(reported=4.0), _completed()], verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
 
         second = _second_call_kwargs(invoke_fn)
@@ -205,7 +213,7 @@ class TestCapRetryCarriesSessionPrior:
     async def test_cap_resume_keeps_the_session_high_water_mark(self) -> None:
         invoke_fn = await _retry(
             [_capped(reported=0.0), _completed()],
-            cap_hits=[True, False],
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             prompt='real',
             resume_session_id='S',
             resume_prior_total_cost_usd=5.0,
@@ -215,26 +223,26 @@ class TestCapRetryCarriesSessionPrior:
 
     async def test_cap_resume_with_no_figure_passes_no_prior(self) -> None:
         invoke_fn = await _retry(
-            [_capped(reported=None), _completed()], cap_hits=[True, False],
+            [_capped(reported=None), _completed()], verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
 
         assert _PRIOR_KWARG not in _second_call_kwargs(invoke_fn)
 
-    @pytest.mark.parametrize(('first', 'cap_hits', 'extra'), [
-        (measured_resume_rejection('S'), [False, False], {}),
+    @pytest.mark.parametrize(('first', 'verdicts', 'extra'), [
+        (measured_resume_rejection('S'), [AccountVerdict.NOT_ACCOUNT, AccountVerdict.SERVED], {}),
         (
             AgentResult(success=False, output='Unauthorized', api_error_status=401),
-            [False, False],
+            [AccountVerdict.AUTH_FAILED, AccountVerdict.SERVED],
             {},
         ),
-        (_capped(reported=4.0), [True, False], {'resume_on_cap_hit': False}),
+        (_capped(reported=4.0), [AccountVerdict.CAPPED, AccountVerdict.SERVED], {'resume_on_cap_hit': False}),
     ], ids=['resume-failed', 'auth-failed', 'cap-hit-without-resume'])
     async def test_fresh_fallback_drops_the_prior_with_the_resume(
-        self, first: AgentResult, cap_hits: list[bool], extra: dict[str, Any],
+        self, first: AgentResult, verdicts: list[AccountVerdict], extra: dict[str, Any],
     ) -> None:
         invoke_fn = await _retry(
             [first, _completed()],
-            cap_hits=cap_hits,
+            verdicts=verdicts,
             prompt='real',
             resume_session_id='S',
             resume_prior_total_cost_usd=5.0,
@@ -251,7 +259,7 @@ class TestCapRetryCarriesSessionPrior:
 
         await _retry(
             [_completed(cost_usd=1.1174095, reported_total_cost_usd=3.4060185)],
-            cap_hits=[],
+            verdicts=[AccountVerdict.SERVED],
             cost_store=cost_store,
             run_id='run-1',
         )

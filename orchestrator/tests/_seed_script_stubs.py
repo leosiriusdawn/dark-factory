@@ -20,17 +20,48 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, _run
 from orchestrator.lane_lifecycle import POOL_ROOT_SENTINEL
 
+# reify seed-warm-lane.sh's exit code when --assume-lane-lock-held asserts a
+# lock that has no exclusive holder (lib_lane_lock.sh::lane_lock_assert_held,
+# reify task 8624, S20 L1).  DF maps it to FAULT via _seed_rc_to_unavailable.
+LANE_LOCK_NOT_HELD_RC = 70
+
+# Bash function modelling reify L1's lane_lock_assert_held: it probes
+# ${lane_dir}.lock on a FRESH fd, and a shared non-blocking probe would-blocks
+# only when an EXCLUSIVE holder exists.  Fail closed: acquiring (nobody holds
+# it) or any flock error exits LANE_LOCK_NOT_HELD_RC; only would-block returns.
+_ASSERT_LANE_LOCK_HELD = f"""lane_lock_assert_held() {{
+    local conflict=99 rc=0
+    flock -n -s -E "$conflict" "${{lane_dir}}.lock" true || rc=$?
+    if [ "$rc" -ne "$conflict" ]; then
+        echo "LANE_LOCK_NOT_HELD: ${{lane_dir}}.lock has no exclusive holder (probe rc=$rc)" >&2
+        exit {LANE_LOCK_NOT_HELD_RC}
+    fi
+}}
+"""
+
+# Asserts ${LANE_DIR}.lock unconditionally, so a seed succeeds only while
+# someone really holds it exclusively.
+LANE_LOCK_HELD_PROBE_SEED_SCRIPT = """#!/usr/bin/env bash
+# Supported flags include --assume-lane-lock-held.
+set -u
+lane_dir="$2"
+""" + _ASSERT_LANE_LOCK_HELD + """lane_lock_assert_held
+mkdir -p "$lane_dir/target"
+echo seeded > "$lane_dir/target/seeded.bin"
+exit 0
+"""
+
 # Models TODAY's reify script (post-5354 + post-5568): it takes
 # ${LANE_DIR}.lock itself unless told the caller already holds it, and refuses
-# with 77 under --distinct-lock-refusal-rc.  Stricter than the real script, it
-# VERIFIES an --assume-lane-lock-held assertion (exit 3 if the lock is in fact
-# free), so a caller asserting a lock it does not hold fails loudly instead of
-# silently dropping inv.2 exclusivity.
+# with 77 under --distinct-lock-refusal-rc.  Like reify L1, it VERIFIES an
+# --assume-lane-lock-held assertion, exiting LANE_LOCK_NOT_HELD_RC when the
+# lock has no exclusive holder, so a caller asserting a lock it does not hold
+# fails loudly instead of silently dropping inv.2 exclusivity.
 CURRENT_LOCKING_SEED_SCRIPT = """#!/usr/bin/env bash
 # Supported flags include --assume-lane-lock-held and --distinct-lock-refusal-rc.
 set -u
 lane_dir="$2"
-refusal_rc=75
+""" + _ASSERT_LANE_LOCK_HELD + """refusal_rc=75
 assume_held=""
 for a in "$@"; do
     case "$a" in
@@ -44,9 +75,8 @@ if [ -z "$assume_held" ]; then
         echo "LANE_LOCK_CONTENDED: ${lane_dir}.lock held by a live consumer" >&2
         exit "$refusal_rc"
     fi
-elif flock -n "${lane_dir}.lock" true; then
-    echo "asserted lane lock ${lane_dir}.lock is not actually held" >&2
-    exit 3
+else
+    lane_lock_assert_held
 fi
 mkdir -p "$lane_dir/target"
 echo seeded > "$lane_dir/target/seeded.bin"

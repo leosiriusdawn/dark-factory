@@ -96,10 +96,12 @@ WHAT THIS CHECK PROVABLY DOES NOT COVER
     entry. Being undetected and being exempt are different dispositions --
     conflating them would re-file it as a gap. The production module's
     GUARDED BY INHERITANCE column is the only place that records it;
-  * writes ``MemoryService.initialize()`` performs before ``run()`` is ever
-    called (Graphiti index creation, the W6-epsilon dup-uuid-edge
-    scan-and-repair) are outside this check entirely, and remain tracked by
-    tasks 4318 and 4350.
+  * no graph write precedes ``run()``: since PRD epsilon
+    (plans/fm-cross-process-identity-exclusion-prd.md R3)
+    ``MemoryService.initialize()`` performs no graph write, because Graphiti
+    index creation and the W6-epsilon dup-uuid-edge scan-and-repair run only
+    in the server (``MemoryService.run_startup_maintenance``). The gap tasks
+    4318 and 4350 tracked is closed.
 
 Hermetic by construction for the classifier's own unit tests below: tmp_path
 + synthetic sources only, mirroring test_store_mutation_preflight.py's
@@ -1101,6 +1103,7 @@ _MIN_SUBSTANTIVE_REASON_LENGTH = 40
 EXPECTED_EXEMPT_SCRIPTS = frozenset({
     'bake_off_storage_shape.py',
     'cleanup_test_collections.py',
+    'falkordb_soak_probes.py',
     'falkordb_soak_shapes.py',
     'seed_scratch_reference_graph.py',
 })

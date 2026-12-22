@@ -17,6 +17,7 @@ from _workflow_helpers import fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, ROLES
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.workflow import _ESCALATION_CAPABLE_ROLES, TaskWorkflow
 
@@ -43,6 +44,7 @@ def _make_workflow(*, escalation_queue=None) -> TaskWorkflow:
     # _invoke runs over a fake cwd with no linked-worktree gitdir file, which
     # compute_write_set cannot parse; these tests are not about the sandbox.
     cfg.sandbox = SandboxConfig(enabled=False)
+    cfg.build_canon = BuildCanonConfig()
 
     return TaskWorkflow(
         assignment=assignment,
@@ -125,7 +127,7 @@ class TestEscalationCapableRolesDerivation:
         valid ROLES entry.
         """
         expected = frozenset(
-            {'architect', 'implementer', 'debugger', 'merger', 'simple_task'}
+            {'architect', 'implementer', 'debugger', 'merger', 'simple_task', 'leaf_owner'}
         )
         assert expected == _ESCALATION_CAPABLE_ROLES
         assert 'steward' not in _ESCALATION_CAPABLE_ROLES, (

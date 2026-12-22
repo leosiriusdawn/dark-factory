@@ -46,7 +46,7 @@ from backfill_decision_queue_stamp import (
 # tests/scripts/conftest.py puts on sys.path at collection time; scripts/ is
 # also in [tool.pyright] extraPaths (task 3456), so this resolves statically
 # too. `orchestrator` resolves via the workspace's editable install.
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 pytestmark = pytest.mark.medium
 

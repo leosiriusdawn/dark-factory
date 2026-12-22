@@ -22,7 +22,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import (
-    emit_merge_coalesced,
+    emit_merge_deduplicated,
     normalize_lane,
     notify_merge_finalized,
 )
@@ -33,7 +33,14 @@ from orchestrator.merge_lane.pool_order import (
     order_pool,
     pick_next,
 )
-from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
+from orchestrator.merge_lane.ports import (
+    NULL_FINALIZED_SINK,
+    NULL_UNAWAITED_LANDING_SINK,
+    MergeFinalizedSink,
+    UnawaitedLanding,
+    UnawaitedLandingKind,
+    UnawaitedLandingSink,
+)
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -51,7 +58,8 @@ from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-_COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
+# The value predates task 9152's rename and stays: open L1s dedupe on the stored sentinel.
+_DEDUPE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
 
 MergeArrivalQueue = asyncio.Queue[MergeRequest | None] | asyncio.Queue[MergeRequest]
 """The queue the lane drains arrivals from, which ``stop()``'s ``None`` sentinel also wakes.
@@ -92,7 +100,7 @@ class IntakeLifecycle:
     pipeline shape, or None when nothing is live under that id."""
 
 
-def _alarm_coalesce_live_original(
+def _alarm_dedupe_live_original(
     escalation_queue: Any,
     request: MergeRequest,
     current_state: ItemLifecycleState,
@@ -124,7 +132,7 @@ def _alarm_coalesce_live_original(
     if escalation_queue is None:
         return
 
-    sentinel = f'{_COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX}{request.request_id}'
+    sentinel = f'{_DEDUPE_LIVE_ORIGINAL_SENTINEL_PREFIX}{request.request_id}'
     if escalation_queue.has_open_l1(sentinel):
         return
 
@@ -144,7 +152,7 @@ def _alarm_coalesce_live_original(
         'identity), not a distinct journal-recovery twin. That means a requeue '
         'site put this request back on _queue WITHOUT returning the registry to '
         'QUEUED, so MergeIntake.buffer_owned_request classified a genuinely '
-        'live request as a duplicate and coalesced it away.\n'
+        'live request as a duplicate and deduplicated it away.\n'
         '\n'
         'The request was NOT buffered and its Future was deliberately left '
         'PENDING — resolving it would hand the real waiter a fabricated '
@@ -207,9 +215,21 @@ def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> N
     buf.insert(idx, req)
 
 
-def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
-    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+def _keeps_its_place(req: MergeRequest, *, first_sighting: bool) -> bool:
+    """Whether *req* joins its lane at its first-enqueue age rather than at the back.
+
+    Two arrivals keep their place: a request the docs lane returned, and a
+    settle's first submission on its first sighting (plans/start-on-queued-work-prd.md
+    5.7). Every other arrival -- an ordinary submission, a resubmission, a
+    request the worker puts back -- joins at the back.
+    """
+    returned = req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None
+    return returned or (first_sighting and req.submitted_by_settle)
+
+
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest, *, first_sighting: bool) -> None:
+    """Place *req* in *buf*: at its aging position if it keeps its place, else at the back."""
+    if _keeps_its_place(req, first_sighting=first_sighting):
         _insert_by_age(buf, req)
     else:
         buf.append(req)
@@ -257,6 +277,63 @@ def _tell_outcome(
     listener(request)
 
 
+_UNAWAITED_LANDING_KINDS = {
+    'done': UnawaitedLandingKind.LANDED,
+    'already_merged': UnawaitedLandingKind.ALREADY_ON_MAIN,
+}
+
+
+def _unawaited_landing(request: MergeRequest, fut: asyncio.Future[Any]) -> UnawaitedLanding | None:
+    """What *request*'s settled *fut* tells an :class:`UnawaitedLandingSink`, or None.
+
+    None for a train (its member callbacks own each member's done-write), for a
+    request a workflow awaits (the workflow owns its outcome), for a cancelled
+    or raised future, and for any outcome but a landing. A ``done`` with no
+    merge commit is logged, since its carrier is then never reported landed.
+    """
+    if isinstance(request, GroupMergeRequest) or request.awaited_by_workflow:
+        return None
+    if fut.cancelled() or fut.exception() is not None:
+        return None
+    outcome: MergeOutcome = fut.result()
+    kind = _UNAWAITED_LANDING_KINDS.get(outcome.status)
+    if kind is None:
+        return None
+    if kind is UnawaitedLandingKind.LANDED and not outcome.merge_sha:
+        logger.warning(
+            'Task %s: request %s settled done with no merge commit, so the '
+            'unawaited-landing sink is not told; its task is left as it was',
+            request.task_id, request.request_id,
+        )
+        return None
+    return UnawaitedLanding(
+        task_id=request.task_id,
+        request_id=request.request_id,
+        branch=request.branch.full_name,
+        kind=kind,
+        merge_sha=outcome.merge_sha if kind is UnawaitedLandingKind.LANDED else None,
+    )
+
+
+def _tell_unawaited_landing(
+    sink: UnawaitedLandingSink, request: MergeRequest, fut: asyncio.Future[Any],
+) -> None:
+    """Tell *sink* that *request*, which no workflow awaits, reached main (task 13019).
+
+    A done-callback: it logs and swallows any fault, so a broken sink never
+    disturbs the other callbacks on the same future.
+    """
+    try:
+        landing = _unawaited_landing(request, fut)
+        if landing is not None:
+            sink.note_unawaited_landing(landing)
+    except Exception:
+        logger.exception(
+            'Task %s: telling the unawaited-landing sink about request %s failed',
+            request.task_id, request.request_id,
+        )
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -287,6 +364,7 @@ class MergeIntake:
         task_priority: TaskPriorityLookup | None = None,
         finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
         on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
+        unawaited_landing_sink: UnawaitedLandingSink = NULL_UNAWAITED_LANDING_SINK,
         merge_pool: MergePoolConfig | None = None,
         now: Callable[[], float] = time.time,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
@@ -303,6 +381,9 @@ class MergeIntake:
         self._finalized_sink = finalized_sink
         # Task 11051: hears each request first sighted here once its outcome is delivered.
         self._on_outcome = on_outcome
+        # Task 13019: hears each request first sighted here that reached main
+        # with no workflow awaiting it.
+        self._unawaited_landing_sink = unawaited_landing_sink
         self._lanes = lanes
         self._lifecycle = lifecycle
         self._halt = halt
@@ -315,9 +396,10 @@ class MergeIntake:
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns
-        # Per-lane FIFO buffers — items are drained from _queue into these so
-        # pick-order can prefer high over normal.  Each deque preserves FIFO
-        # within a lane.  Accessed only from the merger coroutine.
+        # Per-lane buffers — items are drained from _queue into these so
+        # pick-order can prefer high over normal.  Arrivals join at the back,
+        # except those _keeps_its_place admits at their aging position.
+        # Accessed only from the merger coroutine.
         self._lane_buffers: dict[str, collections.deque[MergeRequest]] = {
             ln: collections.deque() for ln in lanes
         }
@@ -352,7 +434,7 @@ class MergeIntake:
     # ── reads ──────────────────────────────────────────────────────────────
 
     def buffered(self, lane: str) -> tuple[MergeRequest, ...]:
-        """The requests waiting in *lane*, FIFO."""
+        """The requests waiting in *lane*, in buffer order."""
         return tuple(self._lane_buffers[lane])
 
     def pool_order(self) -> tuple[PoolEntry, ...]:
@@ -366,6 +448,20 @@ class MergeIntake:
         """The request waiting in a lane buffer under *request_id*, or None."""
         return next(
             (req for lane in self._lanes for req in self._lane_buffers[lane] if req.request_id == request_id),
+            None,
+        )
+
+    def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
+        """The undecided request of *task_id* waiting in a halted lane's buffer, or None.
+
+        :func:`answers_to` matches, so a coalesced train member matches by its
+        own task id.  A request already picked (merging or verifying) is not in
+        a buffer, so it never counts: its wait ends on its own (task 12013).
+        """
+        return next(
+            (req for lane in self._lanes if self._halt.is_lane_halted(lane)
+             for req in self._lane_buffers[lane]
+             if not req.result.done() and answers_to(req, None, task_id)),
             None,
         )
 
@@ -410,10 +506,13 @@ class MergeIntake:
     # ── the drain and the pick ─────────────────────────────────────────────
 
     def buffer_owned_request(self, item: MergeRequest) -> None:
-        """Append *item* to its lane buffer and re-admit it to the durable journal.
+        """Buffer *item* in its lane and re-admit it to the durable journal.
 
-        A request the docs lane returned to the normal lane is placed at its
-        aging position instead, so it keeps the age it first queued with.
+        A request the docs lane returned to the normal lane, and a settle's
+        first submission seen here for the first time, are placed at their
+        aging position instead (:func:`_keeps_its_place`), so each keeps the
+        age it first queued with. A request a requeue site put back is not a
+        first sighting and joins at the back.
 
         The re-admit goes through ``MergeQueueStore.admit``, which is
         idempotent: a request the harness's journaled queue admitted at its
@@ -449,7 +548,7 @@ class MergeIntake:
             precondition), which is exactly why registration is skipped here.
           * anything else (already advanced past QUEUED) — a duplicate/
             re-entrant *item* for a request_id already deep in the pipeline.
-            Coalesced via :meth:`_coalesce_reentrant_drain` and dropped
+            Deduplicated via :meth:`_dedupe_reentrant_drain` and dropped
             BEFORE the transition, the lane-buffer append, and the journal
             re-admit below — never re-``register()``-ed, never buffered,
             never re-admitted here.
@@ -464,7 +563,7 @@ class MergeIntake:
         rid = item.request_id
         current = self._lifecycle.current(rid)
         if current is not None and current != ItemLifecycleState.QUEUED:
-            self._coalesce_reentrant_drain(item, current)
+            self._dedupe_reentrant_drain(item, current)
             return
         if current is None:
             self._lifecycle.register(item, ItemLifecycleState.QUEUED)
@@ -472,18 +571,21 @@ class MergeIntake:
                 functools.partial(notify_merge_finalized, self._finalized_sink, item),
             )
             item.result.add_done_callback(functools.partial(_tell_outcome, self._on_outcome, item))
+            item.result.add_done_callback(
+                functools.partial(_tell_unawaited_landing, self._unawaited_landing_sink, item),
+            )
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        _buffer_in_lane(self._lane_buffers[lane], item)
+        _buffer_in_lane(self._lane_buffers[lane], item, first_sighting=current is None)
 
         if self._merge_store is not None:
             self._merge_store.admit(item)
 
-    def _coalesce_reentrant_drain(
+    def _dedupe_reentrant_drain(
         self, item: MergeRequest, current_state: ItemLifecycleState,
     ) -> None:
-        """Coalesce a duplicate/re-entrant drain of *item* onto a request_id
+        """Dedupe a duplicate/re-entrant drain of *item* onto a request_id
         already live in the registry at *current_state* (task 2852 /
         SHARPER RCA option B — mr-8cafbaf0, original incident mr-c69ca480).
 
@@ -516,7 +618,7 @@ class MergeIntake:
 
         **The LIVE ORIGINAL** (the same ``result`` future the live registry
         object carries). Logged at ERROR and ESCALATED via
-        :func:`_alarm_coalesce_live_original`, and its Future is deliberately
+        :func:`_alarm_dedupe_live_original`, and its Future is deliberately
         left PENDING. Here the resolution is load-bearing and WRONG in both
         directions: it lies to a REAL waiter (an ``already_merged`` that
         escalation's server maps to ``'done'``), and it silences the only
@@ -528,17 +630,17 @@ class MergeIntake:
         operation: every requeue site pairs ``on_requeued`` with
         ``_note_requeue``, so it fires only if a requeue site regresses.
 
-        In BOTH cases a ``merge_coalesced`` observability event is emitted via
-        the shared :func:`emit_merge_coalesced` helper (None-safe when no
+        In BOTH cases a ``merge_deduplicated`` observability event is emitted via
+        the shared :func:`emit_merge_deduplicated` helper (None-safe when no
         event store is wired) — observability must not depend on which branch
         was taken. The ``source`` DISCRIMINATES them, because the two
         conditions are not the same event: ``'duplicate_submission'`` for a
         twin, which carries the established meaning at every other emission
         site (attached to an in-flight merge, will receive that merge's
         outcome), versus ``'live_original_redrain'`` for the live original,
-        where nothing is coalesced at all — the request is dropped, its
+        where nothing is deduplicated at all — the request is dropped, its
         future stays PENDING and no outcome will ever arrive. Consumers
-        aggregating coalesces must exclude the latter rather than count a
+        aggregating dedupes must exclude the latter rather than count a
         wedge as a benign attach.
         """
         # task 3082: is the arriving item the LIVE ORIGINAL, or a genuine twin?
@@ -560,7 +662,7 @@ class MergeIntake:
                 'is a requeue-wiring bug, not a benign duplicate twin. Escalated.',
                 item.request_id, item.branch.bare_id, current_state,
             )
-            _alarm_coalesce_live_original(
+            _alarm_dedupe_live_original(
                 self._escalation_queue, item, current_state,
                 event_store=self._event_store,
             )
@@ -568,7 +670,7 @@ class MergeIntake:
             logger.warning(
                 'merge_queue: _buffer_owned_request: dropping duplicate/re-entrant '
                 'merge submission for request_id=%s branch=%s; registry already at '
-                '%s. Coalescing as a benign no-op — NOT buffering a divergent '
+                '%s. Deduplicating as a benign no-op — NOT buffering a divergent '
                 'twin, NOT escalated.',
                 item.request_id, item.branch.bare_id, current_state,
             )
@@ -577,16 +679,16 @@ class MergeIntake:
                     MergeOutcome(
                         status='already_merged',
                         reason=(
-                            'duplicate/re-entrant merge submission coalesced onto '
+                            'duplicate/re-entrant merge submission deduplicated onto '
                             'in-flight/landed request'
                         ),
                     ),
                 )
         # Emitted UNCONDITIONALLY in both branches: observability must not depend
         # on which one was taken — but with a DISCRIMINATING source, since only
-        # the twin was actually coalesced onto a merge that will deliver it an
+        # the twin was actually deduplicated onto a merge that will deliver it an
         # outcome (see the docstring).
-        emit_merge_coalesced(
+        emit_merge_deduplicated(
             self._event_store, item,
             source='live_original_redrain' if _is_live_original else 'duplicate_submission',
             eta=None,

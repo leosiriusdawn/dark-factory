@@ -24,7 +24,7 @@ from _review_loop_harness import review_loop_workflow
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeMcp
 from _workflow_run import WorkflowRun
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -399,7 +399,7 @@ class _MergeScene:
         async def head() -> str:
             return 'REBASED' if self._merged else 'H'
 
-        async def merge(branch_name: str) -> WorkflowOutcome | None:
+        async def merge(branch_name: str, *, repair_first: object = None) -> WorkflowOutcome | None:
             self._merged = True
             self.calls.append('merge')
             return merge_result

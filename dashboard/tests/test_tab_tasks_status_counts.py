@@ -259,7 +259,7 @@ def test_no_top_level_binding_collides_with_a_classic_script(_client, index_html
     jsx_names = set(_TOP_LEVEL_BINDING_RE.findall(tab_tasks_code))
     jsx_names |= _destructured_locals(tab_tasks_code, _TOP_LEVEL_DESTRUCTURE_RE)
 
-    classic_scripts = re.findall(r'<script\s+src="/static/redux/([\w-]+\.js)\?v=\d+"', index_html_body)
+    classic_scripts = re.findall(r'<script\s+src="/static/redux/([\w-]+\.js)(?:\?v=\d+)?"', index_html_body)
     assert 'task_snapshot.js' in classic_scripts, 'the classic-script discovery found nothing to compare against'
     collisions = {}
     for script in classic_scripts:

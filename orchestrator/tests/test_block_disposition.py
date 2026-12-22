@@ -183,7 +183,7 @@ class TestClassifyFailureKnownRows:
         assert disp.category is FailureCategory.NONE
 
     def test_session_budget_exhausted_blocks_non_escalating(self):
-        from shared.usage_gate import SessionBudgetExhausted
+        from shared.account_state import SessionBudgetExhausted
 
         from orchestrator.verify_categories import FailureCategory
         from orchestrator.workflow_types import RequeueKind, classify_failure
@@ -1327,6 +1327,27 @@ class TestRestackFailureRows:
         assert disp.requeue_kind is RequeueKind.BLOCK
         assert disp.escalate_to_human is True
         assert disp.reason_prefix.startswith('Stack-base record unconfirmed')
+
+
+class TestQueuedWorkStartAbandonedRow:
+    """An abandoned start on queued work (task 12589, PRD 5.5) never ran: it
+    requeues uncounted, and counts toward neither the cap nor the
+    zero-progress alert."""
+
+    def test_it_is_an_uncounted_requeue_that_was_not_a_dispatch_attempt(self):
+        from orchestrator.queued_work_launch import QueuedWorkStartAbandoned
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.workflow_types import RequeueKind, _lookup_disposition
+
+        disp = _lookup_disposition(QueuedWorkStartAbandoned)
+        assert disp is not None
+        assert disp.requeue_kind is RequeueKind.REQUEUE
+        assert disp.counts_against_requeue_cap is False
+        assert disp.escalate_to_human is False
+        assert disp.reason_prefix == 'queued_work_start_abandoned'
+        assert disp.requeue_cause is RequeueCause.QUEUED_WORK_START_ABANDONED
+        assert not disp.requeue_cause.counts_toward_no_progress
+        assert RequeueCause.RESTACK_CONFLICT.counts_toward_no_progress
 
 
 class TestRequeueClauseCauses:

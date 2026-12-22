@@ -50,19 +50,21 @@ import json
 import logging
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.intake import normalize_lane
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
-    OperatorMergeCancel,
+    MergeRoute,
     QueuedBranch,
     TerminalOutcomeRecord,
     WaiterRecord,
@@ -83,64 +85,29 @@ logger = logging.getLogger('orchestrator.merge_lane')
 # ---------------------------------------------------------------------------
 
 
-MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""The reason :func:`is_merge_worker_shutdown` matches."""
-
-
-def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
-    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
-
-    stop() and the _merger_loop finally block resolve a still-live request with
-    it. Such a request comes back on the next start; see :func:`survives_restart`.
-    """
-    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
-
-
-def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
-
-    A pending, cancelled or exception-set Future was not.
-    """
-    if not result.done() or result.cancelled() or result.exception() is not None:
-        return False
-    return is_merge_worker_shutdown(result.result())
-
-
-def cancelled_by_operator(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was cancelled with an :class:`OperatorMergeCancel` message.
-
-    A cancelled Future's ``result()`` raises a ``CancelledError`` carrying the
-    message ``cancel()`` was given.
-    """
-    if not result.cancelled():
-        return False
-    try:
-        result.result()
-    except asyncio.CancelledError as error:
-        return OperatorMergeCancel.carried_by(error) is not None
-    return False
-
-
 def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     """Whether the request settled through *result* comes back on the next start.
 
-    It does when *result* was :func:`resolved_with_shutdown`, or cancelled by
-    anything but an operator (a shutdown cancels a waiter bare): its branch is
-    still live, so the durable journal keeps it and the next start restores it.
+    Only when *result* was :func:`resolved_with_shutdown`: its branch is still
+    live, so the durable journal keeps it and the next start restores it.
 
-    Every other terminal does not. An operator's cancel
-    (:func:`cancelled_by_operator`) abandons the merge, so the journal drops
-    it rather than replay it at the next start.  Nor does a ``done``,
-    ``superseded`` or other ``blocked`` outcome (drop-guard, ENOSPC, merge
-    conflict, merger error, verification error, chain-generation bound), or
-    an exception. Those failures are deterministic, so keeping them would
-    retry them on every restart and grow ``merge_queue.json`` without bound.
-    A Future still pending has settled nothing and does not count. A true
-    process crash never asks: the journal entry recorded at admission simply
-    stays.
+    Any cancel abandons the merge, so the journal drops it rather than replay
+    it: a shutdown hard-cancels the awaiting workflow, which leaves the future
+    pending for the worker's stop() to resolve with the shutdown outcome
+    (pinned by orchestrator/tests/test_merge_future_survives_hard_cancel.py).
+
+    Nor does a ``done``, ``superseded`` or other ``blocked`` outcome
+    (drop-guard, ENOSPC, merge conflict, merger error, verification error,
+    chain-generation bound), or an exception. Those failures are deterministic,
+    so keeping them would retry them on every restart and grow
+    ``merge_queue.json`` without bound. A Future still pending has settled
+    nothing and does not count. A true process crash never asks: the journal
+    entry recorded at admission simply stays.
+
+    intake.py::enqueue_merge_request writes merge_suspended rather than
+    merge_finalized on the same predicate, so a kept request finalizes once;
+    test_merge_lane_suspension.py pins that the two agree.
     """
-    if result.cancelled():
-        return not cancelled_by_operator(result)
     return resolved_with_shutdown(result)
 
 
@@ -189,6 +156,10 @@ class PersistedMergeRequest:
     * ``[]``  — the task genuinely had NO assigned modules; the empty set is
       correct and is deliberately not widened.
     """
+    held_lock_keys: list[str] | None = None
+    """Lock keys taken for the task at intake because no workflow held them
+    (task 10214); ``None`` when nothing was taken or the record predates the
+    field. A restart restores exactly these."""
 
 
 _PERSISTED_FIELDS = frozenset(f.name for f in fields(PersistedMergeRequest))
@@ -199,8 +170,9 @@ can never drift from the schema it is filtering against.
 """
 
 
-def _is_prefix_list(value: Any) -> bool:
-    """True when *value* is a well-formed ``module_prefixes`` payload.
+def _is_str_list(value: Any) -> TypeGuard[list[str]]:
+    """True when *value* is a well-formed list-of-str journal payload:
+    ``module_prefixes`` or ``held_lock_keys``.
 
     :meth:`MergeQueueStore.load` applies NO type checking to field VALUES — it
     hands whatever JSON held straight to the dataclass — so a hand-edited or
@@ -352,6 +324,7 @@ class MergeQueueStore:
             # whose module_configs WorkflowRunner._resolve_module_configs has
             # already populated, so no new plumbing is needed here.
             module_prefixes=self._prefixes_to_persist(req),
+            held_lock_keys=list(req.held_lock_keys) or None,
         )
 
         # Update in-memory mirror first; then flush atomically without re-reading.
@@ -389,7 +362,7 @@ class MergeQueueStore:
         if prefixes:
             return prefixes
         previous = self._cache.get(req.request_id)
-        if isinstance(previous, dict) and not _is_prefix_list(
+        if isinstance(previous, dict) and not _is_str_list(
             previous.get('module_prefixes')
         ):
             # Absent, explicitly null, or malformed — every shape
@@ -558,7 +531,7 @@ def _reconstruct_module_configs(
       Reproducing its grouping is what makes the reconstructed set equal the
       original's by construction rather than by coincidence.
     * ``module_prefixes is None`` (a record written before the field existed,
-      or one whose value failed the :func:`_is_prefix_list` shape check above)
+      or one whose value failed the :func:`_is_str_list` shape check above)
       -> the module set is UNKNOWN, so it is re-derived from the preserved
       ``task_files`` by :func:`_modules_from_task_files`.  ``None`` therefore
       does the OPPOSITE of ``[]`` here, which is why the two encodings must
@@ -593,7 +566,7 @@ def _reconstruct_module_configs(
     # empty string would silently take the re-derive path for the wrong
     # reason).  Demoting to the UNKNOWN sentinel keeps the task_files
     # re-derivation available rather than degrading to the file-scoped gate.
-    if prefixes is not None and not _is_prefix_list(prefixes):
+    if prefixes is not None and not _is_str_list(prefixes):
         logger.warning(
             'merge_queue_store: %s: persisted module_prefixes is not a list of'
             ' strings (got %s: %r); treating the module set as UNKNOWN and'
@@ -679,16 +652,24 @@ def _modules_from_task_files(
 def reconstruct_merge_request(
     persisted: PersistedMergeRequest,
     config: OrchestratorConfig,
+    *,
+    branch: QueuedBranch,
 ) -> MergeRequest:
     """Build a live ``MergeRequest`` from a persisted record.
 
     The returned request has:
     * A fresh unresolved ``asyncio.Future`` (the original died with the crash).
     * Preserved ``request_id`` and all identity fields.
+    * *branch*, the record's branch already resolved against the live refs:
+      the persisted bare id alone cannot say whether a name lives in the
+      prefix namespace (``'prd/foo'`` is its own ref, not ``'task/prd/foo'``).
     * ``module_configs`` re-resolved from the persisted prefixes against the
       LIVE config by :func:`_reconstruct_module_configs` (task 5063).
     * ``pre_rebased=False`` — ensures the worker rebases before merging.
     * ``config`` from the live harness (current config is always correct).
+    * ``route`` :attr:`MergeRoute.RESTART_RECOVERY`, the door it re-entered by.
+    * ``held_lock_keys`` as journalled; a missing or malformed value (not a
+      list of str) reads as none taken.
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[Any] = loop.create_future()
@@ -712,7 +693,7 @@ def reconstruct_merge_request(
     # precedence, including why `None` and `[]` are not interchangeable.
     return MergeRequest(
         task_id=persisted.task_id,
-        branch=QueuedBranch.parse(persisted.branch, config.git.branch_prefix),
+        branch=branch,
         worktree=Path(persisted.worktree),
         pre_rebased=False,
         task_files=persisted.task_files,
@@ -724,6 +705,10 @@ def reconstruct_merge_request(
         generation=persisted.generation,
         lane=persisted.lane,  # type: ignore[arg-type]
         enqueued_at=persisted.enqueued_at,
+        route=MergeRoute.RESTART_RECOVERY,
+        held_lock_keys=(
+            tuple(persisted.held_lock_keys) if _is_str_list(persisted.held_lock_keys) else ()
+        ),
     )
 
 
@@ -816,20 +801,21 @@ async def recover_pending_merges(
     branch_prefix: str,
     retention: Any = None,
     registry: InFlightMergeRegistry | None = None,
-    enqueue_merge_request: Callable[..., Awaitable[None]],
+    enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
     For each journaled record:
-    * Builds ``full_branch = QueuedBranch.parse(record.branch,
-      branch_prefix).full_name`` — shape-tolerant so a legacy journal entry that was
-      already persisted in the prefixed shape (e.g. ``'task/4959'``, from a
-      journal written before the step-4 enqueue normalization) is not
-      double-prefixed into an unresolvable ``'task/task/4959'``.
+    * Resolves ``record.branch`` against the live refs through
+      ``merge_lane/branch_resolution.py::resolve_queued_branch``, so
+      ``full_branch`` is the branch's real ref: ``'task/4959'`` for a bare or
+      legacy-prefixed task id, ``'prd/foo'`` for a branch outside the prefix
+      namespace (task 4841, #3047).
     * Drops the record (and removes it from the store) if:
-        - ``git_ops.resolve_branch_sha(full_branch)`` is ``None``
+        - no candidate ref resolves
           (branch was deleted after the crash), OR
         - ``git_ops.is_ancestor(full_branch, main_branch)`` is ``True``
           (branch already landed on main — idempotency guard; when the
@@ -871,6 +857,8 @@ async def recover_pending_merges(
     *enqueue_merge_request* and *select_recovery_winner* are the lane's
     functions of those names (``merge_lane/intake.py`` and
     ``merge_lane/tip_relation.py``), injected by the caller.
+    *pipeline_depth*, the merge worker's depth accessor, is forwarded to every
+    enqueue for merge_queued's ``queue_depth`` (task 5622).
 
     Errors on individual records / branch groups are logged and skipped
     (fail-open) so one bad entry never aborts the whole recovery pass.
@@ -900,16 +888,14 @@ async def recover_pending_merges(
     # entry never aborts the whole pass.
     survivors: list[tuple[PersistedMergeRequest, QueuedBranch]] = []
     for record in records:
-        # Shape-tolerant: QueuedBranch.parse prepends branch_prefix unless
-        # record.branch is already prefixed (legacy on-disk journals may
-        # predate the enqueue normalization).  .full_name is the exact git ref
-        # the existence checks resolve against (byte-identical to the old
-        # canonical_queued_branch_name result).
-        qb = QueuedBranch.parse(record.branch, branch_prefix)
-        full_branch = qb.full_name
         try:
-            sha = await git_ops.resolve_branch_sha(full_branch)
-            if sha is None:
+            # The journal holds the bare id, which for a branch outside the
+            # prefix namespace is the full ref itself; only the live refs can
+            # say which, and the same probe answers whether the branch exists.
+            resolved = await resolve_queued_branch(record.branch, branch_prefix, git_ops)
+            qb = resolved.branch
+            full_branch = qb.full_name
+            if resolved.tip is None:
                 # Branch gone — drop without re-enqueuing.
                 store.remove(record.request_id)
                 dropped += 1
@@ -971,9 +957,10 @@ async def recover_pending_merges(
     if registry is None:
         for record, qb in survivors:
             try:
-                req = reconstruct_merge_request(record, config)
+                req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
                     queue, req, event_store, retention=retention,
+                    pipeline_depth=pipeline_depth,
                 )
                 recovered_requests.append(req)
                 recovered += 1
@@ -1013,7 +1000,7 @@ async def recover_pending_merges(
                 [rec.snapshot_tip for rec, _ in group], git_ops,
             )
             winner_record, winner_qb = group[winner_idx]
-            winner_req = reconstruct_merge_request(winner_record, config)
+            winner_req = reconstruct_merge_request(winner_record, config, branch=winner_qb)
 
             # Acquire the winner's slot ONCE, then enqueue behind a slot-leak
             # release-on-fail guard (mirrors coalesce_or_enqueue_merge_request).
@@ -1028,7 +1015,7 @@ async def recover_pending_merges(
                 try:
                     await enqueue_merge_request(
                         queue, winner_req, event_store, retention=retention,
-                        registry=registry,
+                        registry=registry, pipeline_depth=pipeline_depth,
                     )
                 except BaseException:
                     # Slot-leak guard: release the freshly-claimed slot if the
@@ -1086,10 +1073,10 @@ async def recover_pending_merges(
             # Attach every loser as a peer waiter so both requesters resolve via
             # the primary→peer future-mirror; register the durable alias when
             # retention is supplied, then drop the loser from the journal.
-            for j, (loser_record, _loser_qb) in enumerate(group):
+            for j, (loser_record, loser_qb) in enumerate(group):
                 if j == winner_idx:
                     continue
-                loser_req = reconstruct_merge_request(loser_record, config)
+                loser_req = reconstruct_merge_request(loser_record, config, branch=loser_qb)
                 registry.attach(bare_id, WaiterRecord(
                     request_id=loser_req.request_id,
                     future=loser_req.result,

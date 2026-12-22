@@ -10,6 +10,16 @@ Import the fixtures in the explicit re-export form so pytest registers them in t
     from _submit_stack import stack as stack
     from _submit_stack import two_projects as two_projects
 
+``stack.config`` is the config the interceptor was built with: read it, never assign a section on
+it. ``built_stack(tmp_path, holders=...)`` sets the ``holders`` section at construction, as a
+deployed server reads it at start. *holders* is a ``HoldersConfig``, or a ``HoldersFactory``
+awaited with the root and a ``Seed`` before the interceptor is built, so a path hold can name a
+holder task seeded first:
+
+    async def path_hold(root: str, seed: Seed) -> HoldersConfig:
+        holder = await seed('Holder', {'old_core_holder': {...}})
+        return HoldersConfig(markers=['old_core_holder'], path_holds={...: PathHoldConfig(holder=int(holder), ...)})
+
 ``two_projects`` is two project roots on one shared stack, whose interceptor knows both, so a
 citation in one project can reach a task in the other.
 
@@ -32,13 +42,18 @@ curator stage for real and scripts only the LLM's verdicts:
     llm = CuratorLlm()
     async with built_stack(tmp_path, invoke=llm.invoke) as stack:
         ...
+
+``built_stack(tmp_path, queued=True)`` wires the interceptor to an UNSTARTED ``EventQueue``, exposed as
+``stack.event_queue``: no drainer runs, so ``stack.event_queue.stats()['queue_depth']`` counts exactly
+the events journaled through the queue, and those events never reach the buffer or ``stack.events``.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +71,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.holders import HoldersConfig
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate
 from fused_memory.middleware.followup_promotion_escalation import ANCHOR_TASK_ID
@@ -66,7 +82,14 @@ from fused_memory.middleware.ticket_store import ResolveReason, TicketStatus, Ti
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.event_queue import EventQueue
 from fused_memory.server.tools import create_mcp_server
+
+Seed = Callable[..., Awaitable[str]]
+"""``seed(title, metadata, **fields)``: a row written straight to the store; its id (``Stack.seed``)."""
+
+HoldersFactory = Callable[[str, Seed], Awaitable[HoldersConfig]]
+"""Awaited with the stack's root and a :data:`Seed` before the interceptor is built."""
 
 
 def pending_promotion_escalations(root: str) -> list[Escalation]:
@@ -88,6 +111,8 @@ class Stack:
     server: Any
     ticket_store: TicketStore
     event_buffer: EventBuffer
+    config: FusedMemoryConfig
+    event_queue: EventQueue | None = None
 
     async def call(self, tool: str, **args: Any) -> Any:
         return await self.server._tool_manager.call_tool(tool, {'project_root': self.root, **args})
@@ -95,9 +120,18 @@ class Stack:
     async def events(self, event_type: EventType) -> list[dict[str, Any]]:
         """The payloads of this project's journaled events of *event_type*, oldest first.
 
+        Reads buffered and recorded rows alike, so a follow-up hold event (a recorded ledger row,
+        ``models.reconciliation.LEDGER_EVENT_TYPES``) is seen as every other journaled event is.
         The interceptor's ``_project_root`` envelope key is dropped, so a payload reads as emitted.
         """
-        journaled = await self.event_buffer.peek_buffered(resolve_project_id(self.root), limit=10_000)
+        project_id = resolve_project_id(self.root)
+        journaled = sorted(
+            [
+                *await self.event_buffer.peek_buffered(project_id, limit=10_000),
+                *await self.event_buffer.peek_recorded(project_id, limit=10_000),
+            ],
+            key=lambda event: event.timestamp,
+        )
         return [
             {key: value for key, value in event.payload.items() if key != '_project_root'}
             for event in journaled if event.type == event_type
@@ -159,10 +193,7 @@ class Stack:
 
         ``fields`` carries any of status, description, details and priority.
         """
-        created = await self.backend.add_task(
-            project_root=self.root, title=title, metadata=json.dumps(metadata), **fields,
-        )
-        return str(created['id'])
+        return await _seed_row(self.backend, self.root, title, metadata, **fields)
 
     async def submit(self, **args: Any) -> tuple[str, dict[str, Any]]:
         """File through submit_task and return the ticket with its resolve_ticket answer."""
@@ -218,9 +249,21 @@ class TwoProjects:
     other: Stack
 
 
+async def _seed_row(
+    backend: SqliteTaskBackend, root: str, title: str, metadata: dict[str, Any], **fields: str,
+) -> str:
+    created = await backend.add_task(project_root=root, title=title, metadata=json.dumps(metadata), **fields)
+    return str(created['id'])
+
+
 @asynccontextmanager
 async def built_stack(
-    tmp_path: Path, *, invoke: AsyncMock | None = None, prefix_registry: ProjectPrefixRegistry | None = None,
+    tmp_path: Path,
+    *,
+    invoke: AsyncMock | None = None,
+    prefix_registry: ProjectPrefixRegistry | None = None,
+    holders: HoldersConfig | HoldersFactory | None = None,
+    queued: bool = False,
 ) -> AsyncIterator[Stack]:
     """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
 
@@ -228,6 +271,9 @@ async def built_stack(
     test's ``external_deps`` could otherwise open and write the production task store. *invoke*
     is the curator's LLM boundary, one that must never be reached by default. The root is a real
     directory, as a deployed project's is, so no startup pass skips it as a phantom root.
+    *holders*, when given, replaces the config's ``holders`` section before the interceptor is
+    built (a :data:`HoldersFactory` is awaited first); otherwise the section is the default
+    config's. *queued* wires the interceptor to an unstarted ``EventQueue`` (module docstring).
     """
     root = str(tmp_path / 'proj')
     Path(root).mkdir(parents=True, exist_ok=True)
@@ -242,21 +288,30 @@ async def built_stack(
     config = FusedMemoryConfig()
     config.taskmaster = None
     config.curator = CuratorConfig()
+    if isinstance(holders, HoldersConfig):
+        config.holders = holders
+    elif holders is not None:
+        config.holders = await holders(root, functools.partial(_seed_row, backend, root))
     curator = in_memory_corpus_curator(
         ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend, invoke=invoke,
     )
+    event_queue = EventQueue(event_buffer, dead_letter_path=tmp_path / 'dead.jsonl') if queued else None
     interceptor = TaskInterceptor(
         backend, None, event_buffer, config,
         ticket_store=ticket_store, curator=curator, prefix_registry=prefix_registry,
+        event_queue=event_queue,
     )
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
     try:
         yield Stack(
             root=root, backend=backend, interceptor=interceptor, curator=curator,
-            server=server, ticket_store=ticket_store, event_buffer=event_buffer,
+            server=server, ticket_store=ticket_store, event_buffer=event_buffer, config=config,
+            event_queue=event_queue,
         )
     finally:
         await interceptor.close()
+        if event_queue is not None:
+            await event_queue.close()
         await event_buffer.close()
         await backend.close()
 

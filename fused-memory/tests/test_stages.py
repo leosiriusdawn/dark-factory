@@ -70,7 +70,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_CONSOLIDATION_PROPOSALS,
     DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
     DISALLOW_ESCALATION_READS,
-    DISALLOW_ESCALATION_RUNTIME_READS,
+    DISALLOW_ESCALATION_WORKFLOW_CONTROL,
     DISALLOW_ESCALATION_WRITES,
     DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES,
     DISALLOW_MEMORY_WRITES,
@@ -197,9 +197,15 @@ class TestMockTypesConstant:
 #     record the caller holds and has just mutated, in the queue it is connected
 #     to — never an arbitrary per-task query, so it answers no existence
 #     question either.
-#   - merge_* (except merge_relane, denied by DISALLOW_ESCALATION_MERGE_LANE_CONTROL) / *_scheduler / *_merge_queue / *_warm_worktree / release_workflow /
-#     reload_config — orchestrator control-plane and merge-lane surface,
-#     unrelated to the escalation-record question.
+#   - merge_* (except merge_relane, denied by DISALLOW_ESCALATION_MERGE_LANE_CONTROL) /
+#     get_merge_queue — merge-lane surface, unrelated to the escalation-record
+#     question.
+#
+# The orchestrator's operator tools (halt/resume, reload_config,
+# release_workflow, the warm-worktree verbs, get_task_runtime_state, ...) are
+# not here: the orchestrator registers them onto its own server
+# (orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools), never
+# the shared create_server, so a recon stage's server does not carry them.
 #
 # This is the reviewed-safe half of the classification asserted by
 # test_every_escalation_server_tool_is_classified; the denied half is every
@@ -214,10 +220,6 @@ _REVIEWED_STAGE_SAFE = {
     # escalation executor, so a recon stage can only ever be refused; it reads
     # no per-task state.
     'mcp__escalation__claim_policy_class',
-    'mcp__escalation__claim_warm_worktree',
-    # clear_verify_host_quarantine (task 6565) is merge-lane control plane: it
-    # re-admits a benched verify host and reads no per-task escalation state.
-    'mcp__escalation__clear_verify_host_quarantine',
     # declare_pin (task 4377) is stamp_triage's structural twin: a
     # restrictive-only write that marks a record as load-bearing.  Against the
     # reconciliation queue it can only ever answer "not found" — it reads no
@@ -228,21 +230,13 @@ _REVIEWED_STAGE_SAFE = {
     # anything, so against the harness-less reconciliation server it can only
     # ever answer a loud ensured:false / no_orchestrator refusal.
     'mcp__escalation__ensure_main_fix_task',
-    'mcp__escalation__get_merge_halt_status',
     'mcp__escalation__get_merge_queue',
-    'mcp__escalation__halt_merge_queue',
-    'mcp__escalation__halt_scheduler',
     'mcp__escalation__merge_cancel',
     'mcp__escalation__merge_request',
     'mcp__escalation__merge_status',
     'mcp__escalation__promote_to_l2',
-    'mcp__escalation__release_warm_worktree',
-    'mcp__escalation__release_workflow',
-    'mcp__escalation__reload_config',
     'mcp__escalation__resolve_issue',
-    'mcp__escalation__resume_scheduler',
     'mcp__escalation__stamp_triage',
-    'mcp__escalation__unhalt_merge_queue',
 }
 
 
@@ -516,9 +510,9 @@ class TestDisallowedToolLists:
             registered,
             {
                 'DISALLOW_ESCALATION_READS': DISALLOW_ESCALATION_READS,
-                'DISALLOW_ESCALATION_RUNTIME_READS': DISALLOW_ESCALATION_RUNTIME_READS,
                 'DISALLOW_ESCALATION_WRITES': DISALLOW_ESCALATION_WRITES,
                 'DISALLOW_ESCALATION_MERGE_LANE_CONTROL': DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
+                'DISALLOW_ESCALATION_WORKFLOW_CONTROL': DISALLOW_ESCALATION_WORKFLOW_CONTROL,
                 '_REVIEWED_STAGE_SAFE': _REVIEWED_STAGE_SAFE,
             },
             remedy=(
@@ -526,11 +520,7 @@ class TestDisallowedToolLists:
                 '(cli_stage_runner.py) if a stage must not call it — the default for '
                 'anything that READS per-task escalation state, since a stage is wired '
                 'to the reconciliation queue and would read a categorical [] as proof '
-                'of absence — or to DISALLOW_ESCALATION_RUNTIME_READS if, with no '
-                'orchestrator harness attached, it answers a silent empty-but-live '
-                'result instead of an error (a runtime read that fails loudly '
-                'standalone, like get_merge_queue, is reviewed-safe) — or to '
-                'DISALLOW_ESCALATION_WRITES if it FILES an '
+                'of absence — or to DISALLOW_ESCALATION_WRITES if it FILES an '
                 'escalation (denied in Stage 1/3, kept by Stage 2 for FIX D), or to '
                 '_REVIEWED_STAGE_SAFE here once you have confirmed it is harmless '
                 'against that store.'
@@ -660,6 +650,20 @@ class TestDisallowedToolLists:
         ):
             hook = set(build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools())
             assert set(DISALLOW_ESCALATION_MERGE_LANE_CONTROL).issubset(hook)
+
+    def test_evict_workflow_is_denied_in_every_stage(self):
+        """Operator workflow eviction (task 5153): no reconciliation stage may evict a live in-progress task."""
+        deps = _mock_stage_deps()
+        assert DISALLOW_ESCALATION_WORKFLOW_CONTROL == ['mcp__escalation__evict_workflow']
+        for stage_list in (STAGE1_DISALLOWED, STAGE2_DISALLOWED, STAGE3_DISALLOWED):
+            assert set(DISALLOW_ESCALATION_WORKFLOW_CONTROL).issubset(set(stage_list))
+        for cls, stage_id in (
+            (MemoryConsolidator, StageId.memory_consolidator),
+            (TaskKnowledgeSync, StageId.task_knowledge_sync),
+            (IntegrityCheck, StageId.integrity_check),
+        ):
+            hook = set(build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools())
+            assert set(DISALLOW_ESCALATION_WORKFLOW_CONTROL).issubset(hook)
 
     def test_escalate_blocker_stays_allowed_in_stage2_only(self):
         """Stage 2 keeps both filing tools for FIX D; Stages 1 and 3 deny escalate_blocker."""

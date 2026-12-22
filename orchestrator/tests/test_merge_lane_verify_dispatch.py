@@ -31,6 +31,7 @@ from _merge_lane_fakes import (
     TreeReportingVerifier,
     fails,
     hangs_until,
+    lane_timing,
     passes,
     raises,
 )
@@ -199,8 +200,8 @@ class _Ports:
         self.record('main_sha_or_empty', reader)
         return self.main
 
-    async def _remerge(self, req: MergeRequest, started: float | None, claim: RemergeClaim) -> Any:
-        self.record('remerge', req.task_id)
+    async def _remerge(self, item: RealMergeItem, claim: RemergeClaim) -> Any:
+        self.record('remerge', item.request.task_id)
         replacement = self.remerged if self.remerge_with is None else await self.remerge_with(claim)
         self.replacements.append(replacement)
         return replacement
@@ -424,7 +425,7 @@ class _Scene:
                 ),
                 event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,
-                quarantine_divergent=lambda name: ports.record('quarantine_divergent', name),
+                quarantine_divergent=lambda name, _reason: ports.record('quarantine_divergent', name),
                 halt_hook=self.halts.append,
                 dry_run_handles=lambda: DryRunInvestigationHandles(
                     scheduler=None, background_tasks=background,
@@ -443,6 +444,7 @@ class _Scene:
             merger=ports.merger(),
             worktrees=ports.worktrees(),
             contention=ports.contention(),
+            timing=lane_timing(),
         )
         dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
         return dispatcher

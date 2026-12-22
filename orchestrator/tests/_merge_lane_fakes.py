@@ -42,6 +42,8 @@ its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
 ``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
 Event, which keeps a finalize head at FINALIZING with its verify done.
+``HeldMainReadGitOps`` is the real ``GitOps`` with its next ``get_main_sha``,
+once armed, held on an Event, which holds the merger inside an acquire pass.
 ``TreeScanRunner`` is the lane's ``ScanRunner`` (task 11052): it answers each
 tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
 and, given a repo, by the ``*.txt`` names in it, runs member trees only on
@@ -101,12 +103,15 @@ from orchestrator.merge_lane.reverify_gate_decision import GateClearance
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
+    InflightEntry,
     InflightVerifyResult,
+    LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     RemergeBase,
     RemergeReason,
     SpeculativeItem,
+    package_default_lane_timing,
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
@@ -201,6 +206,14 @@ def pinned_batch_size(size: int, **leaves: Any) -> MergeEvidenceConfig:
     )
 
 
+def lane_timing(**overrides: float) -> LaneTimingBudgets:
+    """A bare lane's timing budgets with *overrides*, e.g. a sub-second no-progress budget.
+
+    Direct construction checks no INV-16 ordering, so a scene can pin small or equal values.
+    """
+    return dataclasses.replace(package_default_lane_timing(), **overrides)
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
@@ -271,6 +284,7 @@ class ScopedVerifyCall:
     task_id: str | None
     worktree: Path
     module_configs: tuple[Any, ...]
+    task_files: tuple[str, ...] | None = None
 
 
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
@@ -292,6 +306,12 @@ def raises(error: BaseException) -> VerifyScript:
 
 def delegates_to(delegate: ScopedVerify) -> VerifyScript:
     return VerifyScript(result=passes().result, delegate=delegate)
+
+
+def raises_after(
+    release: asyncio.Event, error: BaseException, *, entered: asyncio.Event | None = None,
+) -> VerifyScript:
+    return VerifyScript(result=passes().result, error=error, release=release, entered=entered)
 
 
 def hangs_until(
@@ -432,6 +452,7 @@ class FakeVerifier:
         task_id = options.get('task_id')
         self.verify_calls.append(ScopedVerifyCall(
             task_id=task_id, worktree=worktree, module_configs=tuple(module_configs),
+            task_files=tuple(task_files) if task_files is not None else None,
         ))
         self._note_entry(task_id)
         script = self.next_script(task_id)
@@ -514,7 +535,7 @@ class FakeRemoteRunner:
     *cancel_rc*. ``live`` is set while a verify runs, as ``RemoteRunner``'s
     in-flight id is; ``cancels`` records whether each remote cancel found a
     verify still live to abort, and ``clean_probes`` counts clean-probes.
-    ``reap_idle_gates`` is the no-op a running lane's reprobe loop calls on
+    ``launch_remote_reapers`` is the no-op a running lane's reprobe loop calls on
     every remote. With *gate_tree_repo* a passing verify reports the tree of
     the merge commit it verified, resolved in that repository, as the tree
     its type gate passed on; without one it reports none.
@@ -558,7 +579,7 @@ class FakeRemoteRunner:
         self.cancels.append(self.live)
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
@@ -702,6 +723,41 @@ class GatedAdvanceGitOps(GitOps):
             merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
             expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
         )
+
+
+class HeldMainReadGitOps(GitOps):
+    """The real GitOps whose next ``get_main_sha`` can be held on *release*.
+
+    ``hold_next_main_read()`` arms a one-shot hold: the next ``get_main_sha``
+    disarms it, sets *entered*, and waits for *release* before it reads main.
+    Every other read passes straight through. ``main_reads`` counts the reads
+    that have returned. suffix_graph.py::SuffixConflictTracker.recompute
+    reads main on every pass of the merger's acquire loop, so a hold armed
+    while the merger is idle holds it inside the pass that next wakes it.
+    """
+
+    def __init__(
+        self, config: GitConfig, project_root: Path, *,
+        release: asyncio.Event, entered: asyncio.Event,
+    ) -> None:
+        super().__init__(config, project_root)
+        self.release = release
+        self.entered = entered
+        self.main_reads = 0
+        self._hold_armed = False
+
+    def hold_next_main_read(self) -> None:
+        """Hold the next ``get_main_sha`` until *release* is set."""
+        self._hold_armed = True
+
+    async def get_main_sha(self) -> str:
+        if self._hold_armed:
+            self._hold_armed = False
+            self.entered.set()
+            await self.release.wait()
+        sha = await super().get_main_sha()
+        self.main_reads += 1
+        return sha
 
 
 class FakeClock:
@@ -876,7 +932,14 @@ class VerifyTasks:
         self._made: list[VerifyTask | GateTask] = []
 
     def pending(self) -> VerifyTask:
-        task = pending_verify_task()
+        """A verify that never completes."""
+        task = asyncio.create_task(_never_verifies())
+        self._made.append(task)
+        return task
+
+    def held(self, release: asyncio.Event, result: InflightVerifyResult) -> VerifyTask:
+        """A verify still running until *release* is set, then returning *result*."""
+        task = asyncio.create_task(_verdict_after(release, result))
         self._made.append(task)
         return task
 
@@ -911,15 +974,14 @@ class VerifyTasks:
             await asyncio.wait(self._made)
 
 
-def pending_verify_task() -> VerifyTask:
-    """A verify that never completes.  Outside :class:`VerifyTasks`, the
-    leaked-task drain (conftest.py::_drain_leaked_tasks) cancels it."""
-    return asyncio.create_task(_never_verifies())
-
-
 async def _never_verifies() -> InflightVerifyResult:
     await asyncio.Event().wait()
     raise AssertionError('a pending verify never completes')
+
+
+async def _verdict_after(release: asyncio.Event, result: InflightVerifyResult) -> InflightVerifyResult:
+    await release.wait()
+    return result
 
 
 async def _never_clears() -> MergeOutcome | GateClearance:
@@ -940,6 +1002,24 @@ async def verifies() -> AsyncIterator[VerifyTasks]:
     made = VerifyTasks()
     yield made
     await made.close()
+
+
+def inflight_entry(item: SpeculativeItem, *, verify_task: VerifyTask | None) -> InflightEntry:
+    """An in-flight entry for *item*, holding no lease or merge worktree.
+
+    verify_task=verifies.pending() → a verify that never completes, so the
+        entry is frozen and its verify is alive; the ``verifies`` fixture
+        cancels it at teardown.
+    verify_task=None → a passthrough entry, excluded from the frozen prefix by
+        §5.3 definition.
+    """
+    return InflightEntry(
+        item=item,
+        lease=None,
+        verify_task=verify_task,
+        merge_wt=None,
+        was_speculative=False,
+    )
 
 
 class RecordingEscalations:

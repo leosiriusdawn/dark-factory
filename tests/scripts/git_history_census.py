@@ -35,14 +35,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
 import functools
+import gc
 import posixpath
 import re
 import sys
 import types
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_value
@@ -52,17 +54,8 @@ MARKER = 'reads_git_history'
 HISTORY_SUBCOMMANDS = frozenset({'log', 'merge-base', 'rev-list', 'describe'})
 
 _SEEDS_ITS_OWN_REPO = 'every history call runs in a tmp_path repo or worktree the test seeds'
-_PARSES_CACHE_BUSTER_TEXT_ONLY = (
-    'imports only redux_cache_buster_versions from _cache_buster_helpers, a text parse; '
-    'no git runs'
-)
 
 READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
-    'dashboard/tests/test_cache_buster_freshness.py': (
-        'resolve_redux_base_state runs only on the repos _init_repo builds under tmp_path'
-    ),
-    'dashboard/tests/test_tab_tasks_deferral.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
-    'dashboard/tests/test_tab_tasks_invariant_chip.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
     'escalation/tests/_rebased_landing_git.py': (
         'every builder takes a caller-built repo root and caps discovery there'
     ),
@@ -79,6 +72,10 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/_lane_scene_reads.py': (
         "landed_task_files reads only the repo root its caller passes, a lane scene's tmp_path repo"
     ),
+    'orchestrator/tests/_moved_main_scene.py': (
+        'every call runs in the repo seed_moved_main_repo seeds under tmp_path'
+    ),
+    'orchestrator/tests/_task_verify_red_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_stack.py': _SEEDS_ITS_OWN_REPO,
@@ -100,6 +97,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_landed_test_trees.py': (
         'every history call runs in the blinded tree materialise_blinded_tree builds under tmp_path'
     ),
+    'orchestrator/tests/test_lane_skip_worktree.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_chain_unstack.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gate_already_on_main.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_gates_descope_dispositions.py': (
@@ -125,7 +123,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_merge_queue_deep_reservation.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_queue_undead_speculative_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_speculation.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_own_work_replay.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_plan_tools_server.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_queued_work_settle.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_branch_reset_guard.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_drops.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_drops_wiring.py': _SEEDS_ITS_OWN_REPO,
@@ -148,6 +148,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_warm_lane_integration_gate.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_pool.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_resume_foreign_head.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_warm_lane_same_task_reuse.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_e2e.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_helpers.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_review_suggestion_deferral.py': _SEEDS_ITS_OWN_REPO,
@@ -287,43 +288,62 @@ def imported_module_stems(tree: ast.Module) -> frozenset[str]:
 
 # ─── The text prefilter ─────────────────────────────────────────────────────
 
-_GIT_OR_MARKER_NAMES = ('git', MARKER)
+_GIT_ENDING_A_NAME = re.compile(r'git(?![A-Za-z0-9_])')
 _ESCAPE_SPELLING_A_LETTER_OF_GIT = re.compile(
-    r'\\(?:x6[79]|x74|u00(?:6[79]|74)|U000000(?:6[79]|74)|1(?:47|51)|164|N|\r|\n)'
+    r'\\(?:x6[79]|x74|u00(?:6[79]|74)|U000000(?:6[79]|74)|1(?:47|51)|164|N)'
 )
-_BETWEEN_ADJACENT_LITERALS = r"""['"](?:[\s'"rRuUfF]|\\\n|#[^\n]*)*['"]"""
-_GIT_SPLIT_ACROSS_ADJACENT_LITERALS = re.compile(
-    f'g{_BETWEEN_ADJACENT_LITERALS}it'
-    f'|gi{_BETWEEN_ADJACENT_LITERALS}t'
-    f'|g{_BETWEEN_ADJACENT_LITERALS}i{_BETWEEN_ADJACENT_LITERALS}t'
+_LINE_CONTINUATION = r'\\(?:\r\n?|\n)'
+_BETWEEN_ADJACENT_LITERALS = rf"""['"](?:[\s'"rRuUfF]|{_LINE_CONTINUATION}|#[^\r\n]*+)*['"]"""
+_GAP_BETWEEN_LETTERS = (
+    f'(?:(?:{_LINE_CONTINUATION})+(?:{_BETWEEN_ADJACENT_LITERALS}(?:{_LINE_CONTINUATION})*)?'
+    f'|{_BETWEEN_ADJACENT_LITERALS}(?:{_LINE_CONTINUATION})*)'
 )
+_GIT_WITH_ITS_LETTERS_SPLIT = re.compile(
+    f'g{_GAP_BETWEEN_LETTERS}i(?:{_GAP_BETWEEN_LETTERS})?t|gi{_GAP_BETWEEN_LETTERS}t'
+)
+
+
+def _holds_as_written_or_normalised(source: str, holds: Callable[[str], bool]) -> bool:
+    """Whether *holds* is true of *source* as written or as the parser compares identifiers (NFKC).
+
+    The NFKC form is computed at most once, and only for text it changes.
+    """
+    return holds(source) or (
+        not source.isascii()
+        and not unicodedata.is_normalized('NFKC', source)
+        and holds(unicodedata.normalize('NFKC', source))
+    )
 
 
 def _mentions_any(source: str, words: Iterable[str]) -> bool:
     """Whether a word is in *source* as written or as the parser compares identifiers (NFKC)."""
     words = tuple(words)
-    if any(word in source for word in words):
-        return True
-    return not source.isascii() and any(
-        word in unicodedata.normalize('NFKC', source) for word in words
-    )
+    return _holds_as_written_or_normalised(source, lambda text: any(word in text for word in words))
+
+
+def _names_git_or_the_marker(text: str) -> bool:
+    return MARKER in text or _GIT_ENDING_A_NAME.search(text) is not None
 
 
 def may_hold_a_history_call_or_marker(source: str) -> bool:
     """False proves :func:`history_calls` and :func:`applied_marker_names` find nothing in *source*.
 
-    Every detected call needs the word ``git`` (an argv's first element, a helper callee
-    ``git``/``*_git``, a shelled ``git log ...`` string) and every marker the name
-    :data:`MARKER`, which contains it. A callee or marker is an identifier, so the word is
-    in the NFKC-normalised text. A string constant is not normalised but can be written
-    without the contiguous word: through an escape that spells one of its letters
-    (``'\\x67it'``), a backslash-newline continuation, or adjacent literals (``'g' 'it'``).
-    Each such form admits the file, so the filter only ever over-admits.
+    Every marker is an identifier naming :data:`MARKER`. Every detected call needs ``git``
+    to end where a name ends, in the text the detector reads: an argv's first element is
+    exactly ``'git'``, a helper callee is ``git``, ``_git`` or ``*_git``, and a shelled
+    string has ``git`` then a space. An identifier and a string value both continue
+    through an ASCII letter, digit or underscore, so a contiguous ``git`` followed by one
+    (``git_ops``, ``github``) is never a detection. Identifiers are compared NFKC-normalised,
+    so both forms are searched. A string constant is not normalised, and can spell ``git``
+    without its contiguous letters: through an escape for one letter (``'\\x67it'``), or
+    a break between letters that its value does not keep, a backslash-newline continuation
+    or adjacent literals (``'g' 'it'``). Each such form admits the file, so the filter only
+    ever over-admits.
     """
     return (
-        _mentions_any(source, _GIT_OR_MARKER_NAMES)
+        _holds_as_written_or_normalised(source, _names_git_or_the_marker)
         or _ESCAPE_SPELLING_A_LETTER_OF_GIT.search(source) is not None
-        or _GIT_SPLIT_ACROSS_ADJACENT_LITERALS.search(source) is not None
+        or _GIT_WITH_ITS_LETTERS_SPLIT.search(source) is not None
     )
 
 
@@ -507,17 +527,33 @@ def _with_imported_history_modules(
     return dataclasses.replace(scanned, imported_history_modules=imported)
 
 
+@contextlib.contextmanager
+def _cyclic_gc_paused() -> Iterator[None]:
+    """AST nodes hold no reference cycles, so collecting over each parsed tree is pure overhead.
+
+    Figures: the task 14178 addendum of plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def sweep_sources(
     roots: frozenset[GateTestRoot],
     sources: Sequence[SweepSource],
     throwaway: Mapping[str, str] = READS_ONLY_THROWAWAY_REPOS,
 ) -> Sweep:
-    scanned = [_scan_for_history(source) for source in sources]
-    history_modules = frozenset(swept.stem for swept in scanned if swept.is_history_module)
-    files = tuple(
-        _with_imported_history_modules(source, swept, history_modules)
-        for source, swept in zip(sources, scanned, strict=True)
-    )
+    with _cyclic_gc_paused():
+        scanned = [_scan_for_history(source) for source in sources]
+        history_modules = frozenset(swept.stem for swept in scanned if swept.is_history_module)
+        files = tuple(
+            _with_imported_history_modules(source, swept, history_modules)
+            for source, swept in zip(sources, scanned, strict=True)
+        )
     return Sweep(roots=roots, files=files, throwaway=throwaway)
 
 

@@ -22,9 +22,14 @@ _HOUR = 3600.0
 
 
 def _config(tmp_path: Path, *, stuck_active_hours: float = 3.0) -> OrchestratorConfig:
+    """*stuck_active_hours* over production's longest work limit, invocation_timeout.
+
+    The per-role absolute caps are emptied so that limit stays invocation_timeout
+    (2 h): the leaf owner's 4 h cap would otherwise refuse the 3 h default.
+    """
     base = eval_base_config(tmp_path)
     shadow_eval = base.shadow_eval.model_copy(update={'stuck_active_hours': stuck_active_hours})
-    return base.model_copy(update={'shadow_eval': shadow_eval})
+    return base.model_copy(update={'shadow_eval': shadow_eval, 'invocation_timeout_by_role': {}})
 
 
 class _ScriptedWorkflow:

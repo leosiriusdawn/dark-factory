@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from _dt_helpers import fixed_clock, installed_clock
+from _project_runs_db import EventRow
 from _quality_fixture import GitRepo, config_reload, routing_decision
 from _quality_rows import (
     NO_OUTCOMES,
@@ -25,7 +26,6 @@ from _quality_rows import (
     write_quality_db,
 )
 from _quality_snapshots import snapshot_doc, write_snapshot
-from _runs_db_fixture import EventRow
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import LandingRow, Outcomes
@@ -33,8 +33,8 @@ from shared.quality_series.rows import LandingRow, Outcomes
 from dashboard.api.window import (
     ServedLandingWindow,
     ServedWindow,
-    _parse_window,
     parse_landing_window,
+    parse_window,
     with_window,
 )
 from dashboard.config import DashboardConfig
@@ -50,7 +50,7 @@ from dashboard.data.quality_snapshots import (
     summarise,
 )
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 pytestmark = pytest.mark.medium
 
@@ -89,7 +89,7 @@ def test_a_served_landing_window_names_landings_not_days() -> None:
 
 
 def test_the_day_vocabulary_is_untouched() -> None:
-    assert _parse_window({'window': '7d'}) == ServedWindow(requested='7d', served='7d', days=7)
+    assert parse_window({'window': '7d'}) == ServedWindow(requested='7d', served='7d', days=7)
 
 
 # --- the route ------------------------------------------------------------------------------
@@ -243,7 +243,7 @@ def _project(root: Path, project_id: str, events: list[EventRow]) -> list[Landin
 
 
 async def _refresh(config: DashboardConfig, at: datetime, factory: Path, curated: Path) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_markers(store.connection, config.all_project_roots, now=at,
                               curated_path=curated, factory_repo=factory)
 
@@ -635,13 +635,13 @@ def _snapshot_files(config: DashboardConfig, monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def _snapshot_tick(config: DashboardConfig) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_snapshots(store.connection, [config.project_root],
                                 nightly_dir=config.quality_metrics_dir, now=SNAPSHOT_SCANNED_AT)
 
 
 async def _store_scan(config: DashboardConfig, scan: RootScan) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await write_snapshot_scan(store.connection, 'dark_factory', scan, SNAPSHOT_SCANNED_AT)
         await store.connection.commit()
 

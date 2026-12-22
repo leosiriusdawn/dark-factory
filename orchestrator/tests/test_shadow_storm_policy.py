@@ -13,7 +13,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.shadow_open_policy import HostVerdict, OpenInputs, budget_exhausted, decide_open
+from orchestrator.shadow_budget import BudgetSpend, CellSpend, SpendBasis
+from orchestrator.shadow_open_policy import BlockInputs, HostVerdict, budget_exhausted, decide_block
 from orchestrator.shadow_storm_policy import (
     COST_UNREADABLE_PAUSE,
     PRODUCTION_COST_BASIS,
@@ -118,15 +119,20 @@ def _ended(cell_id: str, state: ShadowCellState) -> RunEndedCell:
     return RunEndedCell(cell_id=cell_id, state=state)
 
 
+def _spend(plan_usd: float) -> BudgetSpend:
+    """A window of one plan-basis cell of *plan_usd*."""
+    return BudgetSpend((CellSpend('plan-cell', plan_usd, SpendBasis.PLAN),))
+
+
 _CALM = StormFacts(
-    spent_usd=0.5,
+    spend=_spend(0.5),
     daily_budget_usd=1.0,
     run_ends_newest_first=(_ended('c1', _S.SETTLED),),
     failure_streak_pause=3,
     ratios={'glm-5.3-endpoint': cost_ratio_verdict([_pair(1.0, _SUB, 1.0)], ceiling=3.0)},
     cost_unreadable_streak=0,
 )
-_OVER_BUDGET = {'spent_usd': 1.2}
+_OVER_BUDGET = {'spend': _spend(1.2)}
 _STREAK = {
     'run_ends_newest_first': (
         _ended('c9', _S.FAILED),
@@ -148,6 +154,22 @@ class TestEvaluateStorm:
         assert trip.cause is ShadowStormCause.DAILY_BUDGET
         assert '1.20' in trip.detail
         assert '1.00' in trip.detail
+
+    def test_the_budget_trip_names_the_cap_the_total_each_part_and_each_fallback(self):
+        spend = BudgetSpend((
+            CellSpend('a', 0.25, SpendBasis.PLAN),
+            CellSpend('b', 0.5, SpendBasis.LIST, 'no eval price sheet at /x.yaml'),
+            CellSpend('c', 0.75, SpendBasis.LIST, 'unmeasured role_usage'),
+        ))
+        trip = evaluate_storm(dataclasses.replace(_CALM, spend=spend))
+
+        assert trip is not None and trip.cause is ShadowStormCause.DAILY_BUDGET
+        assert 'daily cap 1.00 USD' in trip.detail
+        assert '1.50 USD' in trip.detail
+        assert '0.25 USD on the plan basis' in trip.detail
+        assert '1.25 USD at list dollars' in trip.detail
+        assert 'no eval price sheet at /x.yaml' in trip.detail
+        assert 'unmeasured role_usage (1 cell: c)' in trip.detail
 
     def test_the_streak_trip_names_its_cells(self):
         trip = evaluate_storm(dataclasses.replace(_CALM, **_STREAK))
@@ -203,27 +225,20 @@ class TestEvaluateStorm:
         ]
 
 
-def _inputs_with_budget(spent: float, cap: float) -> OpenInputs:
-    return OpenInputs(
+def _inputs_with_budget(spent: float, cap: float) -> BlockInputs:
+    return BlockInputs(
         task_id='5387',
         shape=ShadowShape.IMPLEMENTER,
-        candidate='c',
-        stratum=('df', 'feature', 'full'),
         base_sha='a' * 40,
         seed=0,
         sample_rate=1.0,
         enabled=True,
         enabled_shapes=frozenset({ShadowShape.IMPLEMENTER}),
-        end_to_end_candidates=frozenset(),
         paused=False,
         already_open=False,
-        has_credentials=True,
         isolation_available=True,
-        credits_exhausted_recently=False,
         spent_usd=spent,
         daily_budget_usd=cap,
-        held_cells=0,
-        max_concurrent=1,
         host=HostVerdict.CLEAR,
     )
 
@@ -231,8 +246,8 @@ def _inputs_with_budget(spent: float, cap: float) -> OpenInputs:
 @pytest.mark.parametrize('spent,cap', [(0.0, 0.0), (0.99, 1.0), (1.0, 1.0), (1.01, 1.0), (5.0, 50.0)])
 def test_the_open_gate_and_the_storm_share_one_budget_rule(spent, cap):
     expected = budget_exhausted(spent, cap)
-    storm = evaluate_storm(dataclasses.replace(_CALM, spent_usd=spent, daily_budget_usd=cap))
-    decision = decide_open(_inputs_with_budget(spent, cap))
+    storm = evaluate_storm(dataclasses.replace(_CALM, spend=_spend(spent), daily_budget_usd=cap))
+    decision = decide_block(_inputs_with_budget(spent, cap))
 
     assert (storm is not None and storm.cause is ShadowStormCause.DAILY_BUDGET) is expected
     assert (decision.reason is ShadowSkipReason.BUDGET_EXHAUSTED) is expected

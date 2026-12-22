@@ -29,10 +29,11 @@ from _queued_work_rig import (
     released_rows,
     running,
 )
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.scheduler_state import BuiltOnRecord, HolderRoles
 
 from orchestrator.attempt_register import AttemptOrigin
-from orchestrator.config import EarlyStartConfig
 from orchestrator.lock_table import EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
 
@@ -43,8 +44,8 @@ HELD, SEALED, PARKED = BlockerKind.HELD, BlockerKind.SEALED, BlockerKind.PARKED
 
 
 class TestRow2AWriterRefuses:
-    async def test_a_dispatched_working_holder_refuses_a_start(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_dispatched_working_holder_refuses_a_start(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         await dispatch(rig, pending('W', 'a.py'))
         offer(rig.scheduler, running('W', 'a.py'), pending('N', 'a.py'))
 
@@ -53,8 +54,8 @@ class TestRow2AWriterRefuses:
 
 
 class TestRow5AWorkingTaskBuiltOnASealedOne:
-    async def test_a_third_task_waits_and_then_builds_on_both(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_third_task_waits_and_then_builds_on_both(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
         assert rig.built_on('N', 'a.py', on=('S',))
         offer(rig.scheduler, running('S', 'a.py'), running('N', 'a.py'), pending('M', 'a.py'))
@@ -77,8 +78,8 @@ class TestRow8EveryUnfinishedDependencyMustBeSealed:
     The verdict half is test_dependency_verdict.py's.
     """
 
-    async def test_one_sealed_dependency_and_one_working_does_not_start(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_one_sealed_dependency_and_one_working_does_not_start(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P1', 'p1.py')
         rig.writer('P2', 'p2.py')
         dependent = pending('D', 'd.py')
@@ -103,9 +104,9 @@ class TestRow24ADependentDoesNotCountAgainstItsDependency:
 
     @pytest.mark.parametrize('with_edge', [True, False], ids=['dependency-edge', 'no-edge'])
     async def test_the_reopened_dependency_starts_beside_its_dependent(
-        self, tmp_path, monkeypatch, with_edge,
+        self, schedulers: Schedulers, tmp_path, monkeypatch, with_edge,
     ):
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         self._reopened(rig, with_edge=with_edge)
 
         assignment = await rig.scheduler.acquire_next()
@@ -114,8 +115,8 @@ class TestRow24ADependentDoesNotCountAgainstItsDependency:
         assert rig.scheduler.lock_table.built_on_of('P') == ()
         assert all('built_on' not in row for row in acquired_rows(rig.store, 'P'))
 
-    async def test_row_38_with_the_switch_off_the_dependent_counts(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_row_38_with_the_switch_off_the_dependent_counts(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         self._reopened(rig, with_edge=False)
 
         assert await rig.scheduler.acquire_next() is None
@@ -132,30 +133,30 @@ def _reserved_two_holder_key(rig: Rig) -> None:
 class TestRow12ASealedHolderUnderAReservation:
     """The claim half of row 12 is test_scheduler_start_on_queued_work.py's."""
 
-    async def test_the_reservation_owner_builds_on_the_sealed_holder(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_the_reservation_owner_builds_on_the_sealed_holder(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         _reserved_two_holder_key(rig)
 
         assert rig.scheduler.lock_table.try_acquire('P', ['two.py'], edges=rig.edges('P', 'S'))
 
 
 class TestRow38TheSwitchOff:
-    async def test_a_sealed_holder_counts_as_a_writer(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_a_sealed_holder_counts_as_a_writer(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         rig.sealed('S', 'a.py')
         offer(rig.scheduler, running('S', 'a.py'), pending('N', 'a.py'))
 
         assert await rig.scheduler.acquire_next() is None
         assert rig.scheduler.lock_table.blockers('N', ['a.py']) == [Blocker('a.py', 'S', HELD)]
 
-    async def test_the_reservation_counts_the_sealed_holder(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_the_reservation_counts_the_sealed_holder(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         _reserved_two_holder_key(rig)
 
         assert rig.scheduler.lock_table.blockers('T', ['two.py']) == [Blocker('two.py', 'P', PARKED)]
 
-    async def test_no_edge_can_be_named(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch, switch=False)
+    async def test_no_edge_can_be_named(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch, switch=False)
         rig.sealed('S', 'a.py')
         rig.claim('N')
 
@@ -165,15 +166,15 @@ class TestRow38TheSwitchOff:
 
 
 class TestAcquireHalves:
-    async def test_row_1_built_on_one_sealed_holder(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_1_built_on_one_sealed_holder(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
 
         assert rig.built_on('N', 'a.py', on=('S',))
         assert rig.scheduler.lock_table.snapshot_held_by_task() == {'S': ('a.py',), 'N': ('a.py',)}
 
-    async def test_row_3_built_on_two_sealed_holders(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_3_built_on_two_sealed_holders(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S1', 'a.py')
         rig.sealed('S2', 'b.py')
 
@@ -182,23 +183,23 @@ class TestAcquireHalves:
         assert [(edge.built_on.task_id, edge.kind) for edge in edges] == [('S1', LOCK), ('S2', LOCK)]
         assert all(edge.built_on < edge.attempt for edge in edges)
 
-    async def test_row_4_room_on_a_two_holder_key_still_needs_the_edge(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_4_room_on_a_two_holder_key_still_needs_the_edge(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'two.py')
         rig.claim('N')
 
         assert not rig.scheduler.lock_table.try_acquire('N', ['two.py'])
         assert rig.scheduler.lock_table.try_acquire('N', ['two.py'], edges=rig.edges('N', 'S'))
 
-    async def test_row_6_a_dependency_edge(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_6_a_dependency_edge(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
 
         assert rig.built_on('D', 'p.py', on=('P',), kind=DEPENDENCY)
         assert [edge.kind for edge in rig.scheduler.lock_table.built_on_of('D')] == [DEPENDENCY]
 
-    async def test_row_7_a_dependency_edge_and_a_lock_edge(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_row_7_a_dependency_edge_and_a_lock_edge(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         rig.sealed('S', 's.py')
         rig.claim('D')
@@ -209,8 +210,8 @@ class TestAcquireHalves:
 
 
 class TestBuiltOnOnTheLockEvent:
-    async def test_a_widening_of_a_task_built_on_others_names_them(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_a_widening_of_a_task_built_on_others_names_them(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
         assert rig.built_on('N', 'a.py', on=('S',))
 
@@ -225,8 +226,8 @@ class TestBuiltOnOnTheLockEvent:
             'built_on': [{'task_id': 'S', 'kind': 'lock'}],
         }
 
-    async def test_ordinary_acquires_carry_no_built_on(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_ordinary_acquires_carry_no_built_on(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         await dispatch(rig, pending('X', 'x.py'))
 
         rows = acquired_rows(rig.store, 'X')
@@ -234,8 +235,8 @@ class TestBuiltOnOnTheLockEvent:
 
 
 class TestRelease:
-    async def test_release_drops_the_edges(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_release_drops_the_edges(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
         assert rig.built_on('N', 'a.py', 'b.py', on=('S',))
 
@@ -246,9 +247,9 @@ class TestRelease:
         assert rig.scheduler.lock_table.blockers('N', ['a.py']) == [Blocker('a.py', 'S', SEALED)]
 
 
-async def test_pin_blocked_names_a_sealed_holder(tmp_path):
+async def test_pin_blocked_names_a_sealed_holder(schedulers: Schedulers, tmp_path):
     """W writes b.py, so the pin stays blocked though it could be built on H."""
-    world = park_world(tmp_path, pinned=('P1',), early_start=EarlyStartConfig(enabled=True))
+    world = park_world(schedulers, tmp_path, pinned=('P1',))
     attempts = world.scheduler.attempts
     attempts.create('H', AttemptOrigin.CLAIM)
     assert world.scheduler.lock_table.try_acquire('H', ['a.py'])
@@ -276,16 +277,16 @@ async def test_pin_blocked_names_a_sealed_holder(tmp_path):
 class TestStateSnapshot:
     """The snapshot lists each held key's writers and sealed holders, split as the count splits them."""
 
-    def _built(self, tmp_path, monkeypatch) -> Rig:
+    def _built(self, schedulers: Schedulers, tmp_path, monkeypatch) -> Rig:
         """S is sealed on a.py, N is built on S and holds a.py, W writes b.py."""
-        rig = build_rig(tmp_path, monkeypatch)
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'a.py')
         assert rig.built_on('N', 'a.py', on=('S',))
         rig.writer('W', 'b.py')
         return rig
 
-    async def test_writers_sealed_holders_and_edges(self, tmp_path, monkeypatch):
-        snapshot = self._built(tmp_path, monkeypatch).scheduler.get_state_snapshot()
+    async def test_writers_sealed_holders_and_edges(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        snapshot = self._built(schedulers, tmp_path, monkeypatch).scheduler.get_state_snapshot()
 
         assert snapshot.holder_roles == {
             'a.py': HolderRoles(writers=('N',), sealed=('S',)),
@@ -294,8 +295,8 @@ class TestStateSnapshot:
         assert snapshot.built_on == {'N': (BuiltOnRecord(task_id='S', kind=LOCK),)}
         assert snapshot.successor_of == {}
 
-    async def test_successor_of_names_a_single_dependency_edge(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
+    async def test_successor_of_names_a_single_dependency_edge(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('P', 'p.py')
         rig.sealed('Q', 'q.py')
         assert rig.built_on('D', 'd.py', on=('P',), kind=DEPENDENCY)
@@ -313,17 +314,17 @@ class TestStateSnapshot:
         }
 
     async def test_with_the_switch_off_a_sealed_holder_is_listed_as_a_writer(
-        self, tmp_path, monkeypatch,
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
     ):
-        rig = self._built(tmp_path, monkeypatch)
+        rig = self._built(schedulers, tmp_path, monkeypatch)
         rig.scheduler.config.early_start.enabled = False
 
         assert rig.scheduler.get_state_snapshot().holder_roles['a.py'] == HolderRoles(
             writers=('N', 'S'), sealed=(),
         )
 
-    async def test_a_release_drops_the_task_from_both(self, tmp_path, monkeypatch):
-        rig = self._built(tmp_path, monkeypatch)
+    async def test_a_release_drops_the_task_from_both(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        rig = self._built(schedulers, tmp_path, monkeypatch)
 
         rig.scheduler.release('N')
 

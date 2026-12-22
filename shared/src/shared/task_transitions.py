@@ -3,7 +3,7 @@
 See PRD ``plans/task-status-authority-prd.md`` (C1/D1/D5, findings 4.1 and the
 TABLE half of finding 1.2). This module is the pure, shared companion to
 ``shared.task_statuses`` (the vocabulary, shipped by task 2163): it adds the
-actor taxonomy (``ActorClass``, ``derive_actor_class``), the enumerated
+actor taxonomy (``ActorClass``), the enumerated
 (from, to, actor) -> allowed legality table (``TRANSITIONS``,
 ``is_legal_transition``), the WorkflowOutcome -> TaskStatus consistency
 map (``outcome_allows_status``), and the outcome vocabulary that map is keyed
@@ -30,7 +30,6 @@ from shared.task_statuses import TERMINAL, TaskStatus
 
 __all__ = [
     'ActorClass',
-    'derive_actor_class',
     'TRANSITIONS',
     'is_legal_transition',
     'outcome_allows_status',
@@ -50,42 +49,6 @@ class ActorClass(enum.StrEnum):
     ESCALATION = 'escalation'
     DETERMINISTIC = 'deterministic'
     HUMAN = 'human'
-
-
-def derive_actor_class(agent_id: str | None) -> ActorClass:
-    """Classify a write's ``agent_id`` into its :class:`ActorClass` (D5).
-
-    Ordering is CRITICAL — later rules would otherwise be shadowed by an
-    earlier, broader prefix:
-
-    1. ``None`` (header-less write) -> HUMAN, the safe-open default (D5).
-       Writes through ``Scheduler.set_task_status`` now carry
-       ``'orchestrator'`` (rule 4); header-less writes that remain, such as
-       direct ``dispatch_tool`` status writes, still land here.
-    2. ``recon-stage-*`` (live prefix, verified at
-       fused-memory/reconciliation/stages/task_knowledge_sync.py:2787) or the
-       defensive doc-convention variant ``reconciliation-stage*`` ->
-       RECONCILIATION.
-    3. ``orchestrator-deterministic*`` (``DETERMINISTIC_AGENT_ROLE``, verified
-       at orchestrator/deterministic_runner.py:171) -> DETERMINISTIC. This
-       MUST be checked before rule 4 — it is a more specific prefix of the
-       plain ``orchestrator*`` rule.
-    4. ``orchestrator*`` / ``harness*`` / ``steward*`` -> ORCHESTRATOR.
-    5. ``escalation*`` -> ESCALATION.
-    6. Anything else (e.g. a ``claude-task-*`` interactive/agent session) ->
-       HUMAN, the safe-open default (D5).
-    """
-    if agent_id is None:
-        return ActorClass.HUMAN
-    if agent_id.startswith(('recon-stage-', 'reconciliation-stage')):
-        return ActorClass.RECONCILIATION
-    if agent_id.startswith('orchestrator-deterministic'):
-        return ActorClass.DETERMINISTIC
-    if agent_id.startswith(('orchestrator', 'harness', 'steward')):
-        return ActorClass.ORCHESTRATOR
-    if agent_id.startswith('escalation'):
-        return ActorClass.ESCALATION
-    return ActorClass.HUMAN
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +83,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.MERGE_DEFERRED,
             TaskStatus.DONE,
-        ),  # train workflow.py::TaskWorkflow._maybe_enqueue_group_merge (its _mark_member_done closure) / _attribute_train_failure, harness.py::build_train_callback_factory (mark_member_done / redrive_member)
+        ),  # train workflow.py::TaskWorkflow._maybe_enqueue_group_merge (its _mark_member_done closure) / _attribute_train_failure, harness.py::build_train_callback_factory (mark_member_done / redrive_member); carrier landing carrier_landing.py::CarrierLandingCloser.settle
         (TaskStatus.BLOCKED, TaskStatus.DONE),  # train attribution workflow.py::TaskWorkflow._attribute_train_failure; harness.py::Harness._run_held_pure_gate_inline (DeterministicRunner pure-gate close)
         (
             TaskStatus.PENDING,
@@ -139,7 +102,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.PENDING,
-        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status
+        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status; idle/operator eviction harness.py::Harness.evict_workflow
         (
             TaskStatus.BLOCKED,
             TaskStatus.PENDING,
@@ -156,7 +119,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.BLOCKED,
-        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and escalation/src/escalation/server.py::release_workflow
+        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools
         (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED),  # train failer workflow.py::TaskWorkflow._attribute_train_failure
         (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon block cancel_backstop.py::CancelBackstop._block
         (
@@ -201,8 +164,10 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS),
         # infra-hold (D3). in-progress -> infra-hold is
         # workflow.py::TaskWorkflow._mark_blocked(block_status='infra-hold'),
-        # from _execute_verify_review_loop's verify-infra stamp; infra-hold ->
-        # pending is the infra resume in
+        # from _execute_verify_review_loop's verify-infra stamp, and
+        # harness.py::Harness.evict_workflow (the idle-workflow reaper's hold
+        # after repeated idle evictions, or an operator evict_workflow with
+        # target 'infra-hold'); infra-hold -> pending is the infra resume in
         # harness.py::Harness._cascade_unblock_member. The other infra-hold
         # edges are forward-compat, with no enumerated writer.
         (TaskStatus.IN_PROGRESS, TaskStatus.INFRA_HOLD),
@@ -345,7 +310,8 @@ _OUTCOME_ALLOWED: dict[str, frozenset[TaskStatus]] = {
     'requeued': frozenset({TaskStatus.PENDING}),
     'cancelled': frozenset({TaskStatus.CANCELLED}),
     'merge-deferred': frozenset({TaskStatus.MERGE_DEFERRED}),
-    # escalation/src/escalation/server.py::release_workflow parks
+    # The release_workflow tool registered by
+    # orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools parks
     # 'in-progress' -> 'blocked' only after the slot clears;
     # orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status
     # writes the park / restart row before the kill; a parked train member

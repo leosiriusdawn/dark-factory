@@ -17,19 +17,22 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _agent_cli_guard import (
     AGENT_CLI_BINARIES,
+    BACKEND_BINARIES,
     SPAWNS_AGENT_CLI_MARKER,
     AgentCliSpawnGuard,
     agent_cli_in,
 )
+from _agy_signin_fixture import provision_agy_signin
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
 from df_pytest_child_env import workspace_child_env
 from shared.backends import AGENT_CLI_BACKENDS
-from shared.cli_invoke import build_claude_argv
+from shared.claude_argv import build_claude_argv
 from shared.sandbox.landlock import build_landlock_command
 
 import orchestrator.workflow
 from orchestrator.agents import invoke, sandbox_dispatch
+from orchestrator.agents.agy_backend import agy_argv, agy_usage_argv
 from orchestrator.agents.mimo_backend import (
     mimo_export_argv,
     mimo_run_argv,
@@ -46,12 +49,14 @@ _ZCODE_HOME = ZCodeRunHome(
     provider_config_path=Path('/run-home/provider_config.json'),
     operator_home=Path('/home/op'),
     workspace=Path('/run-home/workspace'),
+    relays=(),
+    log_dir=Path('/run-home/.zcode/cli/log'),
 )
 
 _UNMOCKED_INVOKE_KWARGS: dict[str, dict[str, Any]] = {
     'claude': {},
     'codex': {},
-    'gemini': {},
+    'gemini': {'timeout_seconds': 30.0},
     'pi': {},
     'zcode': {
         'env_overrides': {'ANTHROPIC_BASE_URL': ZCODE_BASE_URL, 'ANTHROPIC_AUTH_TOKEN': 'k-secret'},
@@ -81,7 +86,8 @@ def _real_claude_argv() -> list[str]:
 
 class TestAgentCliIn:
     def test_the_guard_covers_every_production_agent_cli_backend(self):
-        assert {backend.value for backend in AGENT_CLI_BACKENDS} == AGENT_CLI_BINARIES
+        assert set(BACKEND_BINARIES) == {backend.value for backend in AGENT_CLI_BACKENDS}
+        assert sorted(AGENT_CLI_BINARIES) == ['agy', 'claude', 'codex', 'mimo', 'pi', 'zcode']
 
     def test_production_claude_argv_is_classified_as_claude(self):
         assert agent_cli_in(_real_claude_argv()) == 'claude'
@@ -119,14 +125,18 @@ class TestAgentCliIn:
         ('argv', 'expected'),
         [
             (['codex', 'exec', '-'], 'codex'),
-            (['gemini', '-p', 'x'], 'gemini'),
+            (agy_argv('gemini-4-neon', 'high', 60), 'agy'),
+            (agy_usage_argv(), 'agy'),
             (['pi', '--model', 'm'], 'pi'),
             (zcode_argv('p', _ZCODE_HOME, None), 'zcode'),
             (mimo_run_argv('mimo-v2.6-pro', Path('/wt'), 'high'), 'mimo'),
             (mimo_session_list_argv(), 'mimo'),
             (mimo_export_argv('ses-1'), 'mimo'),
         ],
-        ids=['codex', 'gemini', 'pi', 'zcode', 'mimo-run', 'mimo-session-list', 'mimo-export'],
+        ids=[
+            'codex', 'agy-run', 'agy-usage', 'pi', 'zcode', 'mimo-run', 'mimo-session-list',
+            'mimo-export',
+        ],
     )
     def test_every_non_claude_backend_argv_is_classified(self, argv, expected):
         assert agent_cli_in(argv) == expected
@@ -236,6 +246,7 @@ def no_agent_cli_on_path(monkeypatch, tmp_path):
     monkeypatch.setenv('HOME', str(write_operator_home(tmp_path / 'operator')))
     for name in OPERATOR_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
 
 
 @pytest.mark.usefixtures('no_agent_cli_on_path')
@@ -279,7 +290,7 @@ class TestForbidAgentCliSpawnFixture:
             )
 
         [attempt] = _forbid_agent_cli_spawn.take_attempts()
-        assert agent_cli_in(attempt) == backend
+        assert agent_cli_in(attempt) == BACKEND_BINARIES[backend]
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures('no_agent_cli_on_path')

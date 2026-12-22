@@ -139,6 +139,7 @@ from escalation.dedupe import gate_backlog_fingerprint_key
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue, escalation_id_lock
 from shared.cli_boundary import LoudArgumentParser, reset_stdout_failure_state, run_cli
+from shared.project_layout import reconciliation_escalation_queue_dir
 
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
@@ -534,13 +535,13 @@ def apply_rewrites(queue: EscalationQueue, plan: BackfillPlan) -> dict:
                 # ONLY the two assignments above.  updated_at stays as found — see
                 # this function's docstring.
                 #
-                # queue._rewrite, not queue.submit(): escalation_id_lock opens a
-                # FRESH fd per call and flock is per-open-file-description, so
+                # queue._atomic_write, not queue.submit(): escalation_id_lock opens
+                # a FRESH fd per call and flock is per-open-file-description, so
                 # submit()'s own escalation_id_lock would take a second LOCK_EX on a
-                # second fd and SELF-DEADLOCK inside ours (measured).  _rewrite is
-                # the same unlocked atomic writer attach_dedupe_child calls inside
-                # its own lock.
-                queue._rewrite(rewrite.escalation_id, esc)
+                # second fd and SELF-DEADLOCK inside ours (measured).  _atomic_write
+                # is the unlocked root writer the queue's own mutators reach under
+                # their lock.
+                queue._atomic_write(rewrite.escalation_id, esc.to_json())
                 rewritten += 1
         except (OSError, ValueError, KeyError, TypeError) as exc:
             # One bad record costs one record, not the run: the remaining
@@ -651,8 +652,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--queue-dir',
-        default='./data/reconciliation/escalations',
-        help='Path to the escalation queue directory (default: ./data/reconciliation/escalations).',
+        default=reconciliation_escalation_queue_dir('.'),
+        help='Path to the escalation queue directory (default: %(default)s).',
     )
     parser.add_argument(
         '--apply',

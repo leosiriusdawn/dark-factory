@@ -3,12 +3,10 @@
 The fake store's own truthfulness is ``test_review_all_program_fake_store.py``'s
 subject; here the reader is driven through its public methods against it, and
 the fake's request journal is the observable for what the reader sent (INV-11:
-``include_rows`` on every find; the handshake's parity with
-``scripts/migrate_metadata_modules_to_files.py::FusedMemoryClient``).
+``include_rows`` on every find).
 """
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import urllib.request
@@ -18,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from migrate_metadata_modules_to_files import FusedMemoryClient
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -243,37 +240,6 @@ def test_an_unreachable_server_is_a_reader_error_naming_the_url() -> None:
 def test_a_url_missing_the_endpoint_is_a_reader_error_naming_the_404(store: FakeStore) -> None:
     with pytest.raises(state.StoreReaderError, match='404'):
         state.StoreReader(store.url.removesuffix('/mcp'), PROJECT_ROOT).task(101)
-
-
-def _handshake(store: FakeStore) -> list[dict[str, Any]]:
-    return [entry for entry in store.requests() if entry['body']['method'] != 'tools/call']
-
-
-def test_the_handshake_matches_fused_memory_client(tmp_path: Path) -> None:
-    async def client_handshake(base_url: str) -> None:
-        async with FusedMemoryClient(base_url):
-            pass
-
-    with running_fake_store(journal=tmp_path / 'client.jsonl') as client_store:
-        asyncio.run(client_handshake(client_store.url.removesuffix('/mcp')))
-        client = _handshake(client_store)
-    with running_fake_store(journal=tmp_path / 'reader.jsonl') as reader_store:
-        _reader(reader_store).task(101)
-        ours = _handshake(reader_store)
-
-    assert [e['body']['method'] for e in client] == ['initialize', 'notifications/initialized']
-    assert [e['body']['method'] for e in ours] == ['initialize', 'notifications/initialized']
-
-    def comparable(body: dict[str, Any]) -> dict[str, Any]:
-        params = dict(body['params'], clientInfo=dict(body['params']['clientInfo'], name=None))
-        return dict(body, id=None, params=params)
-
-    assert comparable(ours[0]['body']) == comparable(client[0]['body'])
-    assert ours[1]['body'] == client[1]['body']
-    for mine, theirs in zip(ours, client, strict=True):
-        assert mine['headers']['accept'] == theirs['headers']['accept']
-        assert mine['headers']['content-type'] == theirs['headers']['content-type']
-        assert mine['headers']['mcp-session-id']
 
 
 def test_open_reader_uses_the_program_project_root(store: FakeStore) -> None:

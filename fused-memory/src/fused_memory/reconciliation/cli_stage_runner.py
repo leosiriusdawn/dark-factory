@@ -143,6 +143,10 @@ DISALLOW_MEMORY_WRITES = [
     # Stage 1's ADVERTISEMENT of the op in the stage prompts is separate work;
     # this is the safety classification, which belongs with the tool.
     'mcp__fused-memory__ensure_entity_node',
+    # split_entity (task 3010) mints a node through ensure_entity_node's gate and
+    # moves edges onto it, so the ensure_entity_node rationale above applies:
+    # denied in Stage 3, kept for Stage 1 and the curator.
+    'mcp__fused-memory__split_entity',
 ]
 
 # Recon-report tools that perform DURABLE writes (disallowed outside Stage 2).
@@ -197,6 +201,10 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__clear_task_priority_override',
     'mcp__fused-memory__reorder_pin_queue',
     'mcp__fused-memory__request_park_eviction',
+    # The operator's legacy-restamp migration seam, never a reconciliation write.
+    'mcp__fused-memory__stamp_legacy_cancel_reason',
+    # The operator and decompose re-sync seam, never a reconciliation write.
+    'mcp__fused-memory__resync_capability_manifests',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD
@@ -287,24 +295,6 @@ DISALLOW_ESCALATION_READS = [
     'mcp__escalation__resolve_escalation_shas',
 ]
 
-# SILENT standalone orchestrator RUNTIME reads (disallowed in every stage —
-# task 6553, plans/escalation-store-ambiguity-prd.md §11 OQ3): with no harness
-# attached they answer an empty-but-live result instead of an error.
-#
-# The recon escalation server is built with no orchestrator harness
-# (reconciliation/harness.py::ReconciliationHarness._start_escalation_server),
-# so escalation/server.py::create_server's get_task_runtime_state answers with
-# the snapshot model's default envelope: offline=False, tasks=[]. That is the
-# categorical empty DISALLOW_ESCALATION_READS exists to stop, made worse by a
-# positive "online, nothing running" claim. It is a separate bucket because it
-# reads orchestrator runtime state, not escalation records. Reading runtime
-# state alone does not qualify a tool: the merge-queue reads stay reviewed-safe
-# because standalone they fail loudly. S3 δ moving get_task_runtime_state off
-# create_server supersedes this bucket; OQ3's resolution names what δ retires.
-DISALLOW_ESCALATION_RUNTIME_READS = [
-    'mcp__escalation__get_task_runtime_state',
-]
-
 # Escalation FILING tools (disallowed in Stage 1 and Stage 3 — task 3250).
 #
 # The write path is sanctioned in Stage 2 only: the FIX D Stale Flag Escalation
@@ -331,6 +321,12 @@ DISALLOW_ESCALATION_MERGE_LANE_CONTROL = [
     'mcp__escalation__merge_relane',
 ]
 
+# Operator workflow eviction (disallowed in every stage — task 5153): reconciliation
+# must never mutate a live in-progress task, the rule task_transitions.TRANSITIONS[RECONCILIATION] mirrors.
+DISALLOW_ESCALATION_WORKFLOW_CONTROL = [
+    'mcp__escalation__evict_workflow',
+]
+
 # Per-stage disallowed lists
 STAGE1_DISALLOWED = (
     DISALLOW_TASK_WRITES
@@ -339,23 +335,23 @@ STAGE1_DISALLOWED = (
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
-# the proposal tool; built-ins, the escalation reads, the orchestrator runtime
-# snapshot read, operator merge-lane control, the fused-memory control-plane
-# mutators and the defect-record writers are blocked too.
+# the proposal tool; built-ins, the escalation reads, operator merge-lane
+# control, operator workflow eviction, the fused-memory control-plane mutators
+# and the defect-record writers are blocked too.
 STAGE2_DISALLOWED = (
     DISALLOW_CONSOLIDATION_OP
     + DISALLOW_CONSOLIDATION_PROPOSALS
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_BUILTIN
 )
 STAGE3_DISALLOWED = (
@@ -367,8 +363,8 @@ STAGE3_DISALLOWED = (
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
+    + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
 )

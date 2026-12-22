@@ -14,13 +14,14 @@ import json
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 import _checkout as _checkout
+from _report_stats import parse_instant
 from shared.project_layout import default_project_root, escalation_queue_dir
 
 # Mirrors escalation/src/escalation/archive.py::ARCHIVE_SUBDIR.
@@ -30,17 +31,6 @@ ARCHIVE_SUBDIR = 'archive'
 def default_escalations_dir() -> Path:
     """The main checkout's escalation queue: data/ is gitignored, so no task worktree has one."""
     return escalation_queue_dir(default_project_root())
-
-
-def _parse_instant(raw: Any) -> datetime | None:
-    """Parse an ISO-8601 string to an aware UTC datetime (naive reads as UTC)."""
-    if not isinstance(raw, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -68,7 +58,7 @@ class EscalationRecord:
         if not isinstance(obj, dict):
             return None
         esc_id, level = obj.get('id'), obj.get('level')
-        timestamp = _parse_instant(obj.get('timestamp'))
+        timestamp = parse_instant(obj.get('timestamp'))
         if not isinstance(esc_id, str) or not esc_id or timestamp is None:
             return None
         if not isinstance(level, int) or isinstance(level, bool):
@@ -81,7 +71,7 @@ class EscalationRecord:
             agent_role=obj.get('agent_role') or '',
             status=obj.get('status') or '',
             timestamp=timestamp,
-            resolved_at=_parse_instant(obj.get('resolved_at')),
+            resolved_at=parse_instant(obj.get('resolved_at')),
             resolved_by=obj.get('resolved_by'),
             resolution_action=obj.get('resolution_action'),
         )
@@ -108,7 +98,7 @@ class EscalationCorpus:
 def _escalation_paths(root: Path) -> Iterator[Path]:
     """Root esc-*.json first, then the archive subtree; the first copy of a stem wins.
 
-    Mirrors escalation/src/escalation/queue.py::iter_all_escalation_paths
+    Mirrors escalation/src/escalation/scan.py::iter_all_escalation_paths
     (root wins on a collision, archive-only duplicates yield once), except that
     the archive is walked newest date first, so which of two archived copies
     is read does not depend on filesystem order.

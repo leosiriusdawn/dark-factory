@@ -266,7 +266,7 @@ async def _build_live_boundary_archive(queue: EscalationQueue, server: Any) -> _
     ))
 
     # --- Row 2: L2 cluster resolved with class='benign'; members inherit the
-    #     stamp via the cascade (resolved_by='l2-cascade:<L2 id>'). ---
+    #     stamp via the cascade (cascade_parent_id=<L2 id>, the L2's resolver). ---
     _submit_pending(queue, ID_ROW2_M1, 'g2m1', SRC_ROW2_MEMBER, level=1, filed_at=_BASE + timedelta(hours=1))
     _submit_pending(queue, ID_ROW2_M2, 'g2m2', SRC_ROW2_MEMBER, level=1, filed_at=_BASE + timedelta(hours=2))
     _submit_pending(
@@ -274,7 +274,7 @@ async def _build_live_boundary_archive(queue: EscalationQueue, server: Any) -> _
         members=[ID_ROW2_M1, ID_ROW2_M2],
     )
     queue.resolve(ID_ROW2_L2, 'cluster ruling', resolution_class='benign')
-    cascade_by = f'l2-cascade:{ID_ROW2_L2}'
+    cascade_by = None  # the L2's own resolver, which this close leaves unset
     arch.records.append(_RecordExpectation(
         ID_ROW2_L2, SRC_ROW2_L2, 2, 'resolved', 'benign', 'stamped', resolved_by=None,
     ))
@@ -458,7 +458,7 @@ class TestAlphaChokepointRoundTrip:
         assert r4_after is not None and r4_after.status == 'pending'  # queue reject left it untouched too
 
         # --- Row 2: resolving the L2 with class='benign' cascades the stamp to
-        #     every member L1 (stamped-inherited via resolved_by='l2-cascade:<id>'). ---
+        #     every member L1 (stamped-inherited; each names the L2 in cascade_parent_id). ---
         l2 = queue.get(ID_ROW2_L2)
         assert l2 is not None and l2.status == 'resolved'
         assert l2.resolution_class == 'benign'
@@ -469,7 +469,8 @@ class TestAlphaChokepointRoundTrip:
             assert m.status in ('resolved', 'dismissed')
             assert m.resolution_class == 'benign'
             assert effective_benign(m) == ('benign', 'stamped')
-            assert m.resolved_by == f'l2-cascade:{ID_ROW2_L2}'
+            assert m.cascade_parent_id == ID_ROW2_L2
+            assert m.resolved_by == l2.resolved_by
 
         # --- Row 5: age-out auto-dismiss → the reaper-sweep per-path benign
         #     default is stamped (resolved_by='auto-dismissed'). ---
@@ -511,7 +512,8 @@ class TestAggregateOverLiveArchive:
         # truth (cascade members + age-out record → benign & stamped; the
         # unstamped resume → actionable & inferred; the rejected row-4 record →
         # pending, unclassified). effective_benign is the shared predicate (INV-5).
-        payload = build_escalation_analytics(corpus)
+        # Off the loop, as the route runs it (api/escalations.py; INV-8).
+        payload = await asyncio.to_thread(build_escalation_analytics, corpus)
         (entry,) = payload['per_project']
         _assert_origin_matches(entry['origin']['sources'], arch)
 
@@ -525,7 +527,8 @@ class TestAggregateOverLiveArchive:
         server = _make_server(queue)
         arch = await _build_live_boundary_archive(queue, server)
 
-        (entry,) = build_escalation_analytics(_walk(tmp_path))['per_project']
+        payload = await asyncio.to_thread(build_escalation_analytics, _walk(tmp_path))
+        (entry,) = payload['per_project']
 
         samples = entry['lifespan']['samples']
         flow_daily = entry['workflow']['flow_daily']

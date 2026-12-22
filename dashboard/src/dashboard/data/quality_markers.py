@@ -30,6 +30,14 @@ import yaml
 from shared.project_id import fold_project_token
 from shared.quality_series.landings import parse_utc
 from shared.quality_series.stats import RegimeEvent
+from shared.runs_read.markers import (
+    RoutingDecisionRow,
+    config_reloads,
+    model_id_first_uses,
+    routing_decisions,
+    run_code_shas,
+)
+from shared.runs_read.query import run_query
 
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum
 
@@ -489,24 +497,6 @@ class RoutingFold:
                    newest_at=None, digest_since=None, skipped=0, complete=False)
 
 
-_ROUTING_SQL = """
-SELECT id, timestamp, COALESCE(role, json_extract(doc, '$.role')),
-       json_extract(doc, '$.source_layer'), json_extract(doc, '$.model'),
-       json_extract(doc, '$.effort'), json_extract(doc, '$.budget_usd'),
-       json_extract(doc, '$.max_turns'), json_extract(doc, '$.rule_id'),
-       json_extract(doc, '$.prompt_digest')
-FROM (
-    SELECT id, timestamp, role,
-           CASE WHEN json_valid(data) AND json_type(data) = 'object' THEN data END AS doc
-    FROM events
-    WHERE event_type = 'routing_decision' AND id > ?
-    ORDER BY id
-    LIMIT ?
-)
-ORDER BY id
-"""
-
-
 class _Decision(NamedTuple):
     event_id: int
     at: datetime
@@ -520,25 +510,24 @@ class _Decision(NamedTuple):
     prompt_digest: str | None
 
 
-def _decision(row: tuple[object, ...]) -> _Decision | None:
+def _decision(row: RoutingDecisionRow) -> _Decision | None:
     """One routing_decision row, or None when it cannot be read as one; an unknown layer cannot."""
-    event_id, timestamp, role, layer, model, effort, budget, turns, rule_id, digest = row
-    texts = (role, model, effort)
     if not (
-        isinstance(event_id, int) and isinstance(timestamp, str)
-        and all(isinstance(text, str) and text for text in texts)
-        and isinstance(layer, str) and layer in SourceLayer
-        and isinstance(budget, (int, float)) and isinstance(turns, int)
-        and (rule_id is None or isinstance(rule_id, str))
-        and (digest is None or isinstance(digest, str))
+        isinstance(row.timestamp, str)
+        and all(isinstance(text, str) and text for text in (row.role, row.model, row.effort))
+        and isinstance(row.source_layer, str) and row.source_layer in SourceLayer
+        and isinstance(row.budget_usd, (int, float)) and isinstance(row.max_turns, int)
+        and (row.rule_id is None or isinstance(row.rule_id, str))
+        and (row.prompt_digest is None or isinstance(row.prompt_digest, str))
     ):
         return None
     try:
-        at = parse_utc(timestamp)
+        at = parse_utc(row.timestamp)
     except ValueError:
         return None
-    return _Decision(event_id, at, str(role), SourceLayer(layer), str(model), str(effort),
-                     float(budget), turns, rule_id, digest)
+    return _Decision(row.event_id, at, str(row.role), SourceLayer(row.source_layer),
+                     str(row.model), str(row.effort), float(row.budget_usd), row.max_turns,
+                     row.rule_id, row.prompt_digest)
 
 
 def fold_routing_decisions(
@@ -550,10 +539,10 @@ def fold_routing_decisions(
     folding in batches until complete equals one full fold. An unreadable row is skipped and
     counted.
     """
-    rows = conn.execute(_ROUTING_SQL, (fold.cursor, -1 if batch is None else batch)).fetchall()
+    rows = run_query(conn, routing_decisions(after=fold.cursor, limit=batch))
     builder = _FoldBuilder(fold)
     for row in rows:
-        builder.add(row[0], _decision(row))
+        builder.add(row.event_id, _decision(row))
     return builder.build(complete=batch is None or len(rows) < batch)
 
 
@@ -649,13 +638,6 @@ class ConfigChanges(NamedTuple):
     skipped: int
 
 
-_CONFIG_RELOAD_SQL = """
-SELECT id, timestamp, CASE WHEN json_valid(data) AND json_type(data) = 'object' THEN data END
-FROM events
-WHERE event_type = 'config_reload'
-ORDER BY id
-"""
-
 _RELOAD_SECTIONS = (('applied', True), ('restart_required', False))
 
 
@@ -663,22 +645,23 @@ def read_config_changes(conn: sqlite3.Connection) -> ConfigChanges:
     """Every changed path of every config_reload row, in event order; unreadable parts are counted."""
     changes: list[ConfigChange] = []
     skipped = 0
-    for event_id, timestamp, doc in conn.execute(_CONFIG_RELOAD_SQL):
+    for row in run_query(conn, config_reloads()):
         try:
-            at = parse_utc(timestamp)
-        except (TypeError, ValueError):
+            at = parse_utc(row.timestamp) if isinstance(row.timestamp, str) else None
+        except ValueError:
             at = None
-        if at is None or doc is None:
+        report = row.report
+        if at is None or report is None:
             skipped += 1
             continue
-        report = json.loads(doc)
+        event_id = row.event_id
         for section, applied in _RELOAD_SECTIONS:
             entries = report.get(section) or {}
-            if not isinstance(entries, dict):
+            if not isinstance(entries, Mapping):
                 skipped += 1
                 continue
             for path, entry in entries.items():
-                if isinstance(entry, dict) and {'old', 'new'} <= set(entry):
+                if isinstance(entry, Mapping) and {'old', 'new'} <= set(entry):
                     changes.append(ConfigChange(event_id, at, path, entry['old'], entry['new'],
                                                 applied))
                 else:
@@ -976,11 +959,6 @@ class SourceMarkers(NamedTuple):
     skipped: int
 
 
-def _columns(conn: sqlite3.Connection, table: str) -> frozenset[str]:
-    """The table's column names; empty when the table does not exist."""
-    return frozenset(row[1] for row in conn.execute(f'PRAGMA table_info({table})'))
-
-
 def _dated_rows(rows: Iterable[tuple[str, object, object]]) -> tuple[list[tuple[datetime, str, str]], int]:
     """(at, key, value) for each row whose instant parses and whose key and value are text."""
     dated: list[tuple[datetime, str, str]] = []
@@ -999,10 +977,8 @@ def _dated_rows(rows: Iterable[tuple[str, object, object]]) -> tuple[list[tuple[
 
 def deploy_markers(conn: sqlite3.Connection, project_id: str) -> SourceMarkers:
     """A marker at each run whose code_sha differs from the previous run's; the first is the baseline."""
-    if not {'run_id', 'started_at', 'code_sha'} <= _columns(conn, 'runs'):
-        return SourceMarkers([], 0)
-    runs, skipped = _dated_rows(conn.execute(
-        'SELECT run_id, started_at, code_sha FROM runs WHERE code_sha IS NOT NULL'))
+    runs, skipped = _dated_rows(
+        (row.run_id, row.started_at, row.code_sha) for row in run_query(conn, run_code_shas()))
     markers = [
         Marker(
             marker_id=f'deploy:{run_id}', at=at, kind=MarkerKind.DEPLOY, scope=project_id,
@@ -1017,11 +993,9 @@ def deploy_markers(conn: sqlite3.Connection, project_id: str) -> SourceMarkers:
 
 def model_version_markers(conn: sqlite3.Connection, project_id: str) -> SourceMarkers:
     """Per model alias, a marker at the first invocation of each model id after the alias's first."""
-    if not {'model', 'model_id', 'started_at'} <= _columns(conn, 'invocations'):
-        return SourceMarkers([], 0)
-    first_seen, skipped = _dated_rows(conn.execute(
-        'SELECT model, MIN(started_at), model_id FROM invocations '
-        'WHERE model_id IS NOT NULL GROUP BY model, model_id'))
+    first_seen, skipped = _dated_rows(
+        (row.alias, row.first_started_at, row.model_id)
+        for row in run_query(conn, model_id_first_uses()))
     by_alias: dict[str, list[tuple[datetime, str]]] = {}
     for at, alias, model_id in first_seen:
         by_alias.setdefault(alias, []).append((at, model_id))

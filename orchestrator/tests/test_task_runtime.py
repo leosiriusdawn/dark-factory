@@ -16,11 +16,21 @@ from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 from _task_runtime_fixtures import make_task_artifacts, warm_config
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import (
+    Amendment,
+    DebuggerAttempt,
+    ExecuteSkipped,
+    ImplementerIteration,
+    InterIterationRebase,
+    JudgeEarlyExit,
+    PlanStepRederive,
+    TaskArtifacts,
+)
 from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.lane_lifecycle import LaneLifecycle, LaneState
+from orchestrator.queued_work_view import QueuedWorkView
 from orchestrator.task_runtime import (
     _derive_phase,
     _map_lane_state,
@@ -28,6 +38,13 @@ from orchestrator.task_runtime import (
 )
 
 pytestmark = pytest.mark.medium
+
+
+def _implementer_round(iteration: int) -> ImplementerIteration:
+    return ImplementerIteration(
+        iteration=iteration, steps_attempted=(f's{iteration}',),
+        steps_completed=(f's{iteration}',), committed=True, summary=f'iter-{iteration}',
+    )
 
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_lane_lifecycle_gitops.py)
@@ -102,8 +119,8 @@ class TestNonPooled:
             {'id': 's1', 'status': 'done'},
             {'id': 's2', 'status': 'pending'},
         ]})
-        ta.append_iteration_log({'note': 'iter-1'})
-        ta.append_iteration_log({'note': 'iter-2'})
+        ta.append_iteration_entry(_implementer_round(1))
+        ta.append_iteration_entry(_implementer_round(2))
         ta.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
         expected_started = ta.read_created_at()
 
@@ -127,6 +144,66 @@ class TestNonPooled:
 
 
 # ---------------------------------------------------------------------------
+# `loops` counts agent rounds: implementer and debugger entries only (task 9178).
+# ---------------------------------------------------------------------------
+
+
+def _append_raw_lines(ta: TaskArtifacts, *lines: dict) -> None:
+    with open(ta.artifact_path('iterations.jsonl'), 'a') as log:
+        log.writelines(json.dumps(line) + '\n' for line in lines)
+
+
+class TestLoopsCountsAgentRounds:
+    def test_only_implementer_and_debugger_entries_are_loops(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        ta = make_task_artifacts(git_ops.worktree_base, '60', '60')
+        for entry in (
+            _implementer_round(1),
+            InterIterationRebase(
+                iteration=1, event_label='rebase', old_base='a' * 40, new_base='b' * 40,
+                distance_commits=1, cohort='continuous', summary='rebased',
+            ),
+            PlanStepRederive(iteration=1, rederived_steps=('s1',), summary='re-derived'),
+            _implementer_round(2),
+            JudgeEarlyExit(iteration=2, complete=True, substantive_work=True, summary='judge'),
+            ExecuteSkipped(iteration=2, steps_completed=('s1', 's2'), summary='skipped'),
+            DebuggerAttempt(verify_attempt=1, committed=True, summary='debug fix'),
+            Amendment(
+                iteration=2, amendment_round=1, findings='suggestions', suggestions_count=1,
+                committed=True, summary='amended',
+            ),
+        ):
+            ta.append_iteration_entry(entry)
+        # An agent's hand-appended line (task 5726) is not an orchestrator round.
+        _append_raw_lines(ta, {'agent': 'implementer', 'iteration': 3, 'steps_completed': ['s2']})
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops)
+
+        assert entry.loops == 3
+        assert entry.error is None
+
+    def test_legacy_untagged_implementer_and_debugger_lines_count(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        ta = make_task_artifacts(git_ops.worktree_base, '61', '61')
+        _append_raw_lines(
+            ta,
+            {'agent': 'implementer', 'iteration': 1, 'steps_completed': ['s1'], 'source': 'orchestrator'},
+            {'agent': 'implementer', 'iteration': 2, 'steps_completed': [], 'source': 'orchestrator'},
+            {'agent': 'debugger', 'iteration': 1, 'steps_completed': [], 'source': 'orchestrator'},
+            {
+                'agent': 'orchestrator', 'event': 'rebase', 'iteration': 2, 'old_base': 'a' * 40,
+                'new_base': 'b' * 40, 'distance_commits': 1, 'cohort': 'continuous',
+                'source': 'orchestrator',
+            },
+        )
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops)
+
+        assert entry.loops == 3
+        assert entry.error is None
+
+
+# ---------------------------------------------------------------------------
 # Pooled layout (scenarios B1/B3/B4) — durable .lane-state records drive
 # task<->lane, task<->lane_state; each artifact is read from its own root.
 # ---------------------------------------------------------------------------
@@ -139,14 +216,14 @@ class TestPooled:
         worktree_base = git_ops.worktree_base
         lifecycle = git_ops._lane_lifecycle
 
-        # _lane-3 -> task 42, ASSIGNED (B1): 3 iteration lines + 1 review
+        # _lane-3 -> task 42, ASSIGNED (B1): 3 implementer rounds + 1 review
         # PASS + a plan.json.
         lifecycle.note_assigned('_lane-3', task_id='42')
         ta42 = make_task_artifacts(worktree_base, '_lane-3', '42')
         ta42.write_plan({'steps': [{'id': 's1', 'status': 'done'}]})
-        ta42.append_iteration_log({'note': 'iter-1'})
-        ta42.append_iteration_log({'note': 'iter-2'})
-        ta42.append_iteration_log({'note': 'iter-3'})
+        ta42.append_iteration_entry(_implementer_round(1))
+        ta42.append_iteration_entry(_implementer_round(2))
+        ta42.append_iteration_entry(_implementer_round(3))
         ta42.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
 
         # _lane-5 -> task 43, ASSIGNED then QUARANTINED (B3).
@@ -196,13 +273,16 @@ _CREATED_AT = '2026-10-23T00:00:00+00:00'
 
 
 def _seed_task_scoped(root: Path) -> None:
-    """Hand-write a mixed plan, two iterations and one review under *root*."""
+    """Hand-write a mixed plan, two implementer rounds and one review under *root*."""
     (root / 'reviews').mkdir(parents=True, exist_ok=True)
     (root / 'plan.json').write_text(json.dumps({'steps': [
         {'id': 's1', 'status': 'done'},
         {'id': 's2', 'status': 'pending'},
     ]}))
-    (root / 'iterations.jsonl').write_text('{"n": 1}\n{"n": 2}\n')
+    (root / 'iterations.jsonl').write_text(''.join(
+        json.dumps({'kind': 'implementer', 'source': 'orchestrator', 'iteration': n, 'summary': f'iter-{n}'}) + '\n'
+        for n in (1, 2)
+    ))
     (root / 'reviews' / 'reviewer-a.json').write_text(json.dumps({'verdict': 'PASS', 'issues': []}))
 
 
@@ -414,3 +494,84 @@ class TestStartedEventStoreFallback:
 
         assert len(result) == 1
         assert result[0].started == expected_created_at
+
+
+# ---------------------------------------------------------------------------
+# The queued_work facet (task 12593): attached from a per-task lookup,
+# independently of the artifact read, as lane is.
+# ---------------------------------------------------------------------------
+
+
+def _facet(holder: str) -> QueuedWorkView:
+    return QueuedWorkView(built_on=(), sealed_holders={'f.py': (holder,)}, merge_entry_wait=())
+
+
+class TestQueuedWorkFacet:
+    def test_lookup_answer_is_attached_per_task(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+        make_task_artifacts(git_ops.worktree_base, '43', '43')
+        facet = _facet('41')
+        asked: list[str] = []
+
+        def lookup(task_id: str) -> QueuedWorkView | None:
+            asked.append(task_id)
+            return facet if task_id == '42' else None
+
+        by_task = {
+            r.task_id: r for r in build_task_runtime_snapshot(git_ops=git_ops, queued_work=lookup)
+        }
+
+        assert by_task[42].queued_work is facet
+        assert by_task[43].queued_work is None
+        assert sorted(asked) == ['42', '43']
+
+    def test_facet_survives_an_artifact_read_failure(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '50', '50')
+        (TaskArtifacts.task_root_for(git_ops.worktree_base, '50') / 'plan.json').write_text('{not valid json')
+        facet = _facet('41')
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops, queued_work=lambda _t: facet)
+
+        assert entry.error
+        assert entry.loops is None
+        assert entry.queued_work is facet
+
+    def test_without_a_lookup_every_facet_is_none(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops)
+
+        assert entry.queued_work is None
+
+    def test_pooled_facet_is_keyed_by_the_lane_records_task(self, git_repo: Path):
+        git_ops = GitOps(warm_config(), git_repo, warm_lane_pool_size=1)
+        LaneLifecycle(git_ops.worktree_base).note_assigned('_lane-0', task_id='7')
+        make_task_artifacts(git_ops.worktree_base, '_lane-0', '7')
+        facets = {'7': _facet('6')}
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops, queued_work=facets.get)
+
+        assert (entry.task_id, entry.lane) == (7, '_lane-0')
+        assert entry.queued_work is facets['7']
+
+    def test_a_failed_lookup_leaves_that_tasks_facet_none(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+        make_task_artifacts(git_ops.worktree_base, '43', '43')
+        facet = _facet('41')
+
+        def lookup(task_id: str) -> QueuedWorkView | None:
+            if task_id == '42':
+                raise RuntimeError('dictionary changed size during iteration')
+            return facet
+
+        by_task = {
+            r.task_id: r for r in build_task_runtime_snapshot(git_ops=git_ops, queued_work=lookup)
+        }
+
+        assert by_task[42].queued_work is None
+        assert by_task[42].error is None
+        assert by_task[43].queued_work is facet

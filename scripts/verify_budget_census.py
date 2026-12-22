@@ -25,8 +25,13 @@ a fixed date; `--window <iso>..<iso>` is the mechanism for that. The GATE that
 holds a budget up lives in tests/scripts/test_module_verify_budgets.py; do not
 read this report as that gate.
 
-TWO FACTS COME ONLY FROM THE PATH. A summary.json carries no task id and no
-module prefix, so `parse_record_path` recovers them from where the file sits.
+THREE FACTS COME ONLY FROM THE PATH. A summary.json carries no task id, no
+module prefix and no runner, so `parse_record_path` recovers them from where
+the file sits. The runner is the archive name's optional `.remote-<runner>`
+first qualifier, which a remote verify's records carry
+(orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_attempt_summaries
+writes a green's per-module records) and which
+scripts/verify_log_junits.py::ArchiveName reads by the same grammar.
 The role comes from the record itself (stamped since task 5671); only a record
 written before that falls back to the role its path implies (`Record.role`).
 The two corpora spell the filename differently and the difference is
@@ -34,6 +39,13 @@ easy to get wrong: the worktree side ends `.summary.json`, while the ARCHIVE
 side carries its stamp AFTER that word — `.summary-20260914T123016_283575Z.json`
 — so a `*.summary.json` glob selects zero archive records. D17's own text globs
 that way; this script does not.
+
+THE DERIVED BUDGET FLOOR follows the rule the budget gate applies to
+`--module`. Which rule, its derivation, D17's refusal ceiling and where the
+module's worst run is recorded all come from scripts/verify_budget_policy.py,
+a sibling module imported at module scope; this script only renders them. So
+the report and the gate cannot disagree about a floor, and the census needs
+nothing from the test tree to derive one.
 
 It also does not import orchestrator config code. It has to run read-only
 against ANY project root, including one whose `.venv` is absent or whose
@@ -45,31 +57,33 @@ so.
 from __future__ import annotations
 
 import argparse
-import functools
-import importlib
-import inspect
 import json
-import math
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from enum import StrEnum
+from datetime import UTC, date, datetime
 from pathlib import Path
-from types import ModuleType
 from typing import Any, NamedTuple, TypeGuard
 
 import yaml
+from _report_stats import (
+    WINDOW_GRAMMAR,
+    interpolated_percentile,
+    parse_instant,
+    parse_window,
+)
+from verify_budget_policy import FloorRule, GateFloorRule, WorstSource, gate_floor_rule
 
 # `attempt-<N>[.<infix>].summary.json` — the live worktree spelling.
 _WORKTREE_RE = re.compile(r'^attempt-(\d+)(?:\.(.+))?\.summary\.json$')
-# `attempt-<N>[.<infix>].summary-<STAMP>.json` — the archive spelling. Both
-# live stamp resolutions are accepted: `20260914T123016_283575Z` (microseconds)
-# and the older `20260816T080255Z`.
+# `attempt-<N>[.remote-<runner>][.<infix>].summary-<STAMP>.json` — the archive
+# spelling; the runner qualifier marks a record a remote runner's verify wrote.
+# Both live stamp resolutions are accepted: `20260914T123016_283575Z`
+# (microseconds) and the older `20260816T080255Z`.
 _ARCHIVE_RE = re.compile(
-    r'^attempt-(\d+)(?:\.(.+))?\.summary-(\d{8}T\d{6}(?:_\d+)?Z)\.json$',
+    r'^attempt-(\d+)(?:\.remote-([^.]+))?(?:\.(.+))?\.summary-(\d{8}T\d{6}(?:_\d+)?Z)\.json$',
 )
 
 # A non-task lane is `_<kind>-<hex>`. The two kinds D17 names get the ruling's
@@ -84,62 +98,8 @@ _ARCHIVE_ANCHOR = 'verify-logs'
 WORKTREE_GLOB = f'{_WORKTREE_ANCHOR}/*/.task/verify/*.summary.json'
 ARCHIVE_GLOB = 'data/verify-logs/*/*.summary-*.json'
 
-_RELATIVE_RE = re.compile(r'^(\d+)d$')
-_RANGE_SEP = '..'
-
 DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WINDOW = '14d'
-
-# The home of the budget family and of the census records. Resolved off THIS
-# FILE's location rather than imported by bare name, because a bare
-# `import module_budget_family` resolves only under pytest —
-# tests/scripts/conftest.py is what puts that directory on sys.path, and this
-# script must also run as a plain CLI.
-_FAMILY_DIR = Path(__file__).resolve().parent.parent / 'tests' / 'scripts'
-_FAMILY_MODULE = 'module_budget_family'
-_RECORDS_MODULE = 'verify_budget_census_records'
-
-# The records table naming the modules the gate holds to D17's census floor,
-# looked up AND cited through this one name.
-RULED_TABLE = 'RULED_BUDGET_CENSUS'
-# The gate's table of measured worst runs, in
-# module_budget_family.FAMILY_READER_PATH.
-GATE_WORST_TABLE = 'MEASURED_MODULE_SUITE_WORST_SECS'
-
-# D17's refusal ceiling, restated here for the REPORT only. The gate that acts
-# on it is test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING; this
-# copy exists so an operator running the census learns that a floor above it is
-# a FINDING without having to read the guard.
-REFUSAL_CEILING = 7200
-
-
-class FloorRule(StrEnum):
-    D17_CENSUS = 'd17_census'
-    MIN_BUDGET = 'min_budget'
-
-
-@dataclass(frozen=True)
-class Citation:
-    """Where the figure a module's floor derives from lives: ``path::symbol[key]``."""
-
-    path: str
-    symbol: str
-    key: str | None
-
-    def to_record(self) -> dict[str, str | None]:
-        return {'path': self.path, 'symbol': self.symbol, 'key': self.key}
-
-
-@dataclass(frozen=True)
-class GateFloorRule:
-    """The floor rule the budget guards apply to one module, and the report's note on it."""
-
-    rule: FloorRule
-    derive: Callable[[float], int]
-    refusal_ceiling: int | None
-    feeds: Citation
-    note_for: Callable[[int], str]
-
 
 @dataclass(frozen=True)
 class RecordPath:
@@ -160,12 +120,21 @@ class RecordPath:
     worktree lane name. ``None`` is the honest reading: defaulting it to
     ``'task'`` would fold merge legs, which run a different breadth on a
     different budget, into a task distribution and call the result measured.
+
+    ``runner`` is the remote runner the archive name marks with its
+    ``.remote-<runner>`` first qualifier, ``None`` for a run this host made
+    (every worktree record, and an unqualified archive name). ``module_prefix``
+    is the infix AFTER that qualifier, so a remote record keys on its module as
+    a local one does. The grammar's other reader is
+    ``scripts/verify_log_junits.py::ArchiveName``; the writer is
+    ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_attempt_summaries``.
     """
 
     path: Path
     task_id: str
     attempt: int
     module_prefix: str | None
+    runner: str | None
     role: str | None
     corpus: str
     archived_at: str | None
@@ -215,12 +184,13 @@ def parse_record_path(path: Path) -> RecordPath | None:
 
     archive_match = _ARCHIVE_RE.match(name)
     if archive_match and _ARCHIVE_ANCHOR in parts:
-        attempt, infix, stamp = archive_match.groups()
+        attempt, runner, infix, stamp = archive_match.groups()
         return RecordPath(
             path=path,
             task_id=path.parent.name,
             attempt=int(attempt),
             module_prefix=infix,
+            runner=runner,
             # Not knowable from an archive path — see RecordPath.role.
             role=None,
             corpus='archive',
@@ -236,6 +206,8 @@ def parse_record_path(path: Path) -> RecordPath | None:
             task_id=lane,
             attempt=int(attempt),
             module_prefix=infix,
+            # Remote artefacts exist only in the archive.
+            runner=None,
             role=_lane_role(lane),
             corpus='worktree',
             archived_at=None,
@@ -650,67 +622,15 @@ def _is_real_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-# ---------------------------------------------------------------------------
-# Numeric and temporal helpers. Shape mirrored from
-# scripts/merge_lane_throughput.py (parse_window / _percentile / _series) —
-# the same interpolation, the same None-on-empty, the same injected clock.
-# COPIED, not imported: scripts/ modules do not import one another here, and
-# that sibling is a 1899-line runs.db report whose sections are irrelevant.
-# ---------------------------------------------------------------------------
-
-
-def _percentile(values: Sequence[float], pct: float) -> float | None:
-    """Return the *pct*-th percentile of *values*, or ``None`` when empty.
-
-    Linear interpolation between the two nearest order statistics (the
-    ``numpy.percentile`` default) on the ascending sort: with
-    ``k = (n - 1) * pct / 100``, the result is
-    ``s[floor(k)] + (k - floor(k)) * (s[ceil(k)] - s[floor(k)])``.
-
-    ``None`` — never ``0.0`` — for an empty series. A ``0.0`` p50 would render
-    "no full-suite run in this window" as an INSTANTANEOUS suite, which in a
-    budget report is worse than merely wrong: it invites a reader to conclude
-    the suite got faster on evidence that says nothing at all.
-    """
-    if not values:
-        return None
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    k = (len(ordered) - 1) * (pct / 100.0)
-    lo = math.floor(k)
-    hi = math.ceil(k)
-    if lo == hi:
-        return float(ordered[lo])
-    return float(ordered[lo] + (k - lo) * (ordered[hi] - ordered[lo]))
-
-
 def _series(values: Sequence[float]) -> dict[str, Any]:
     """Summarise a duration series as n/p50/p90/max, the three stats ``None``
     together when the series is empty."""
     return {
         'n': len(values),
-        'p50': _percentile(values, 50),
-        'p90': _percentile(values, 90),
+        'p50': interpolated_percentile(values, 50),
+        'p90': interpolated_percentile(values, 90),
         'max': max(values) if values else None,
     }
-
-
-def parse_instant(stamp: str) -> datetime | None:
-    """Parse an ISO-8601 *stamp* to a tz-aware UTC instant, or ``None``.
-
-    A naive stamp is read as UTC (every writer in this corpus emits UTC). An
-    unparseable one is ``None`` rather than a substituted default: defaulting
-    to the current clock would invent a run inside whatever window is being
-    reported, in the one artifact whose job is to say what actually ran.
-    """
-    try:
-        parsed = datetime.fromisoformat(stamp)
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def day_bucket(stamp: str) -> date | None:
@@ -723,61 +643,6 @@ def day_bucket(stamp: str) -> date | None:
     """
     instant = parse_instant(stamp)
     return None if instant is None else instant.date()
-
-
-def parse_window(spec: str, now: datetime) -> tuple[datetime, datetime]:
-    """Resolve a ``--window`` *spec* against an injected *now* into ``(lo, hi)``.
-
-    Two forms::
-
-        <N>d          -> (now - N days, now)
-        <iso>..<iso>  -> exactly those two instants
-
-    Both endpoints are tz-aware UTC. *now* is a parameter, never read inside,
-    so every caller and every test fixes the clock explicitly — which is what
-    makes a trailing window's boundary deterministic.
-
-    The dated form is the mechanism for a report whose header carries a fixed
-    date: ``14d`` covers a different fortnight every day and so cannot
-    reproduce one.
-
-    Raises :class:`argparse.ArgumentTypeError`, echoing the offending spec, for
-    an empty, malformed, zero-length or reversed window. A reversed range is
-    rejected rather than silently swapped: it far more often means the operator
-    pasted the bounds backwards than that they wanted that window.
-    """
-    relative = _RELATIVE_RE.match(spec)
-    if relative:
-        days = int(relative.group(1))
-        if days <= 0:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: window must span at least one day.',
-            )
-        return (now - timedelta(days=days), now)
-
-    if _RANGE_SEP in spec:
-        parts = spec.split(_RANGE_SEP)
-        if len(parts) != 2 or not all(part.strip() for part in parts):
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: the dated form takes exactly two '
-                f'ISO-8601 endpoints separated by "..".',
-            )
-        lo = parse_instant(parts[0].strip())
-        hi = parse_instant(parts[1].strip())
-        if lo is None or hi is None:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: both endpoints must be ISO-8601 instants.',
-            )
-        if lo >= hi:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: start {lo.isoformat()} is not before '
-                f'end {hi.isoformat()}.',
-            )
-        return (lo, hi)
-
-    raise argparse.ArgumentTypeError(
-        f'bad --window {spec!r}: expected "<N>d" or "<iso>..<iso>".',
-    )
 
 
 def within_window(
@@ -893,6 +758,32 @@ def resources_summary(legs: Iterable[Leg]) -> dict[str, Any]:
         'memory_peak_bytes': _series(peaks),
         'captures': dict(captures),
     }
+
+
+def by_runner(legs: Iterable[Leg]) -> list[dict[str, Any]]:
+    """Summarise *legs* per runner: one ``summarise_legs`` row each, plus ``runner``.
+
+    ``runner`` is ``RecordPath.runner``, ``None`` for this host's runs. Local
+    comes first, then the remote runners by name. A list, not a dict keyed by a
+    ``'local'`` string, so a runner named ``local`` cannot collide with this
+    host's runs.
+
+    A remote runner's red runs are not archived per leg (only a green remote
+    task verify archives its records, task 14087), so a remote row's
+    ``timed_out`` and ``failed`` are ``None``: not measured, never a zero.
+    """
+    groups: dict[str | None, list[Leg]] = {}
+    for leg in legs:
+        groups.setdefault(leg.where.runner, []).append(leg)
+    ordered = sorted(groups, key=lambda runner: (runner is not None, runner or ''))
+    return [_runner_row(runner, groups[runner]) for runner in ordered]
+
+
+def _runner_row(runner: str | None, legs: Sequence[Leg]) -> dict[str, Any]:
+    row = {'runner': runner, **summarise_legs(legs)}
+    if runner is not None:
+        row.update(timed_out=None, failed=None)
+    return row
 
 
 def by_day(legs: Iterable[Leg]) -> dict[str, dict[str, Any]]:
@@ -1270,6 +1161,7 @@ def build_report(
         'selected_outside_window': len(selection.legs) - len(legs),
         'overall': summarise_legs(legs),
         'resources': resources_summary(legs),
+        'by_runner': by_runner(legs),
         'by_day': by_day(legs),
         'by_load_band': by_load_band(legs),
         'load_movement': load_movement(legs),
@@ -1317,22 +1209,23 @@ def _format_cost(cost: dict[str, Any]) -> list[str]:
 
 
 def _format_row(name: str, row: dict[str, Any]) -> str:
+    """Render one row, printing ``-`` for a count that was not measured rather than 0."""
+    def count(key: str) -> str:
+        return '-' if row[key] is None else str(row[key])
+
     return (
         f"  {name:<14} {_format_series(row['durations'])}"
-        f"  timed_out={row['timed_out']:<3} failed={row['failed']}"
+        f"  timed_out={count('timed_out'):<3} failed={count('failed')}"
     )
 
 
-_RULE_HEADERS: dict[str | None, str] = {
+_RULE_HEADERS: dict[str, str] = {
     FloorRule.D17_CENSUS.value: 'ruling D17: 1.5x the measured max, rounded up to 100s',
     FloorRule.MIN_BUDGET.value: 'min_budget: ~2x the measured max, rounded down to 100s',
-    None: 'rule UNAVAILABLE',
 }
 
 
-def _format_citation(feeds: dict[str, Any] | None) -> str:
-    if feeds is None:
-        return '<unavailable>'
+def _format_citation(feeds: dict[str, Any]) -> str:
     key = '' if feeds['key'] is None else f"[{feeds['key']!r}]"
     return f"{feeds['path']}::{feeds['symbol']}{key}"
 
@@ -1379,6 +1272,14 @@ def format_report(report: dict[str, Any]) -> str:
         )
 
     lines += _format_cost(report['resources'])
+
+    lines += ['', 'BY RUNNER (local = this host; any other name is a remote runner)']
+    lines += [_format_row(row['runner'] or 'local', row) for row in report['by_runner']]
+    if any(row['runner'] is not None for row in report['by_runner']):
+        lines.append(
+            "  NOTE: a remote runner's red runs are not archived per leg, so its "
+            'timed_out/failed counts are not measured (-).',
+        )
 
     lines += [
         '',
@@ -1456,7 +1357,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--window', default=DEFAULT_WINDOW, metavar='SPEC',
-        help=f"'<N>d' or '<iso>..<iso>' (default: {DEFAULT_WINDOW})",
+        help=f"'{WINDOW_GRAMMAR}' (default: {DEFAULT_WINDOW})",
     )
     parser.add_argument(
         '--json', action='store_true',
@@ -1508,66 +1409,6 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
 
 
 
-def _import_from_family_dir(name: str) -> ModuleType | None:
-    """Import *name* from tests/scripts, or None. Never a local recomputation fallback."""
-    if str(_FAMILY_DIR) not in sys.path:
-        sys.path.insert(0, str(_FAMILY_DIR))
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        return None
-
-
-def _checkout_relative(path: Path) -> str:
-    resolved = path.resolve()
-    try:
-        return resolved.relative_to(DEFAULT_PROJECT_ROOT).as_posix()
-    except ValueError:
-        return str(resolved)
-
-
-def gate_floor_rule(module: str) -> GateFloorRule | None:
-    """The floor rule the budget guards hold *module* to.
-
-    tests/scripts/test_module_verify_budgets.py holds the ruled modules and the
-    rest of its table; each ``published_pairs()`` module is held by its own
-    sibling publisher, which ``feeds`` names.
-
-    ``None`` only when either tests/scripts module cannot be imported, as from a
-    partial checkout: without both, the rule is unknowable, so none is assumed.
-    A module that imports but no longer publishes a name read here is a code
-    defect, not a partial checkout, and raises.
-    """
-    family = _import_from_family_dir(_FAMILY_MODULE)
-    records = _import_from_family_dir(_RECORDS_MODULE)
-    if family is None or records is None:
-        return None
-    if module in getattr(records, RULED_TABLE):
-        return GateFloorRule(
-            rule=FloorRule.D17_CENSUS,
-            derive=family.census_budget_floor,
-            refusal_ceiling=REFUSAL_CEILING,
-            feeds=Citation(_checkout_relative(Path(inspect.getfile(records))), RULED_TABLE, module),
-            note_for=functools.partial(_refusal_ceiling_note, ceiling=REFUSAL_CEILING),
-        )
-    publisher = family.published_pairs().get(module)
-    if publisher is not None:
-        return GateFloorRule(
-            rule=FloorRule.MIN_BUDGET,
-            derive=family.min_budget,
-            refusal_ceiling=None,
-            feeds=Citation(_checkout_relative(publisher.path), family.WORST_NAME, None),
-            note_for=lambda _floor: _MIN_BUDGET_NOTE,
-        )
-    return GateFloorRule(
-        rule=FloorRule.MIN_BUDGET,
-        derive=family.min_budget,
-        refusal_ceiling=None,
-        feeds=Citation(_checkout_relative(family.FAMILY_READER_PATH), GATE_WORST_TABLE, module),
-        note_for=lambda _floor: _MIN_BUDGET_NOTE + _UNCHECKED_GATE_ROW_NOTE,
-    )
-
-
 def _refusal_ceiling_note(floor: int, ceiling: int) -> str:
     if floor > ceiling:
         return (
@@ -1602,48 +1443,45 @@ _UNCHECKED_GATE_ROW_NOTE = (
 )
 
 
-def _budget_note(
-    worst: float | None, gate_rule: GateFloorRule | None, floor: int | None,
-) -> str:
-    if worst is None:
+def _budget_note(worst: float | None, gate_rule: GateFloorRule, floor: int | None) -> str:
+    """The report's explanation of the floor, chosen by the policy's rule and source."""
+    if worst is None or floor is None:
         return (
             'No full-suite run in this window, so no floor is derived. This is '
             'NOT a floor of zero.'
         )
-    if gate_rule is None or floor is None:
-        return (
-            f'Derivation UNAVAILABLE: could not import {_FAMILY_MODULE} and '
-            f'{_RECORDS_MODULE} from {_FAMILY_DIR}, so the rule the budget gate '
-            f'applies to this module is unknown. Deliberately NOT guessed or '
-            f'recomputed locally — a second spelling would agree today and '
-            f'drift later. Run this from a full checkout to get the floor.'
-        )
-    return gate_rule.note_for(floor)
+    if gate_rule.refusal_ceiling is not None:
+        return _refusal_ceiling_note(floor, gate_rule.refusal_ceiling)
+    if gate_rule.source is WorstSource.GATE_TABLE:
+        return _MIN_BUDGET_NOTE + _UNCHECKED_GATE_ROW_NOTE
+    return _MIN_BUDGET_NOTE
 
 
 def budget_check(module: str, overall: dict[str, Any]) -> dict[str, Any]:
     """The derived-floor section: the floor the budget gate holds *module* to.
 
-    ``derived_floor`` is ``None`` when there is no max to derive from — never a
-    ``0``, which would read as a derived answer — and when the gate's rule is
-    unavailable, which is reported as its own state.
+    The rule, its derivation and its citation are
+    scripts/verify_budget_policy.py::gate_floor_rule's. ``derived_floor`` is
+    ``None`` only when there is no max to derive from — never a ``0``, which
+    would read as a derived answer.
     """
     worst = overall['durations']['max']
     gate_rule = gate_floor_rule(module)
-    floor = None if worst is None or gate_rule is None else gate_rule.derive(worst)
-    ceiling = None if gate_rule is None else gate_rule.refusal_ceiling
+    floor = None if worst is None else gate_rule.derive(worst)
+    ceiling = gate_rule.refusal_ceiling
     return {
-        'rule': None if gate_rule is None else gate_rule.rule.value,
+        'rule': gate_rule.rule.value,
         'measured_max': worst,
         'derived_floor': floor,
         'refusal_ceiling': ceiling,
         'exceeds_refusal_ceiling': (
             floor is not None and ceiling is not None and floor > ceiling
         ),
-        'feeds': None if gate_rule is None else gate_rule.feeds.to_record(),
+        'feeds': gate_rule.feeds.to_record(),
         'provenance': module_yaml_path(module).as_posix(),
         'note': _budget_note(worst, gate_rule, floor),
     }
+
 
 if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))

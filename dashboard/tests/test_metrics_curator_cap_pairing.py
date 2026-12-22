@@ -19,7 +19,7 @@ import pytest
 from _curator_sampler_fixture import ACCOUNT_EVENTS_SCHEMA, TICKETS_SCHEMA, ListTicketsHandler
 
 from dashboard.config import DashboardConfig
-from dashboard.data.memory import reset_sessions
+from dashboard.data.mcp_client import reset_sessions
 from dashboard.data.metrics import _sample_curator
 
 _ONE_MINUTE_TICKET_MS = 60_000

@@ -50,10 +50,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import _checkout as _checkout
+from _report_stats import NOT_AVAILABLE, format_stat, nearest_rank_percentile
 
 from shared import merge_subject, project_layout, tasks_db_readonly
 
@@ -654,12 +656,21 @@ def collect_candidates(project: str, root: Path) -> list[Candidate]:
 # --census
 # ---------------------------------------------------------------------------
 
-def _percentile(values: list[float], pct: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    idx = min(len(ordered) - 1, int(round((pct / 100.0) * (len(ordered) - 1))))
-    return ordered[idx]
+def format_census_durations(minutes: Sequence[float]) -> str:
+    """The census population's duration line: n, max, p95 and p50 in minutes.
+
+    Nearest-rank percentiles, so every figure is an observed duration. An
+    empty series renders n/a, never a zero-minute run.
+    """
+    def figure(value: float | None) -> str:
+        return NOT_AVAILABLE if value is None else f'{format_stat(value)}m'
+
+    observed_max = max(minutes) if minutes else None
+    return (f'duration over the census population (events.duration_ms), '
+            f'n={len(minutes)}: '
+            f'max={figure(observed_max)} '
+            f'p95={figure(nearest_rank_percentile(minutes, 95))} '
+            f'p50={figure(nearest_rank_percentile(minutes, 50))}')
 
 
 def run_census(strict: bool = True) -> int:
@@ -701,12 +712,7 @@ def run_census(strict: bool = True) -> int:
     print(f'\nmerge-SHA available (referenced): {referenced}/{total}; '
           f'SPLIT / planRate-only: {total - referenced}/{total}')
 
-    if durations:
-        minutes = [d / 60_000 for d in durations]
-        print(f'\nduration over the census population (events.duration_ms), '
-              f'n={len(minutes)}: '
-              f'max={max(minutes):.1f}m p95={_percentile(minutes, 95):.1f}m '
-              f'p50={_percentile(minutes, 50):.1f}m')
+    print('\n' + format_census_durations([d / 60_000 for d in durations]))
 
     if strict and counts != recorded:
         print(f'\nCENSUS DRIFT: got {counts}, expected {recorded}. '
@@ -831,15 +837,13 @@ def _build_ceilings() -> dict:
 
     minutes = sorted(d / 60_000 for d in census_ms)
     observed_max = round(max(minutes), 1) if minutes else 0.0
-    p95 = round(_percentile(minutes, 95), 1) if minutes else 0.0
-    p50 = round(_percentile(minutes, 50), 1) if minutes else 0.0
     all_max = round(all_max_ms / 60_000, 1)
 
     # Both are headroom DENOMINATORS below. A checkout whose runs.db carries no
     # populated duration_ms (fresh, truncated, or schema-drifted) would turn
     # this deliberately loud script into an opaque ZeroDivisionError raised
     # from inside an f-string, so name the missing evidence instead.
-    if observed_max <= 0 or all_max <= 0:
+    if not minutes or observed_max <= 0 or all_max <= 0:
         raise WallClockEvidenceMissing(
             f'_build_ceilings: no wall-clock evidence to derive '
             f'timeout_minutes from — observed max-at-exhaustion '
@@ -851,6 +855,12 @@ def _build_ceilings() -> dict:
             f'computed: the threshold would then be a guess, which is exactly '
             f'what this derivation exists to prevent.'
         )
+    p95_minutes = nearest_rank_percentile(minutes, 95)
+    p50_minutes = nearest_rank_percentile(minutes, 50)
+    if p95_minutes is None or p50_minutes is None:  # unreachable: minutes is non-empty
+        raise WallClockEvidenceMissing('_build_ceilings: empty census series')
+    p95 = round(p95_minutes, 1)
+    p50 = round(p50_minutes, 1)
 
     return {
         'max_architect_turns': MAX_ARCHITECT_TURNS,
@@ -1521,7 +1531,7 @@ def _render_distance_table(rows: list[dict], fp_rows: list[dict]) -> str:
     def cell(row: dict, fp_row: dict, side: str) -> str:
         d, fp = (row[side]['distance_from_branch_point'],
                  fp_row[side]['distance_from_branch_point'])
-        return ('n/a' if row['branch_point'] is None
+        return (NOT_AVAILABLE if row['branch_point'] is None
                 else f'{"?" if d is None else d}/{"?" if fp is None else fp}')
 
     for row, fp_row in zip(rows, fp_rows, strict=True):

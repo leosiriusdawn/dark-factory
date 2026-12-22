@@ -18,13 +18,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
+from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import TaskTextDrift, task_text_fingerprint
 
 from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, PLAN_SCHEMA_VERSION, TaskArtifacts
@@ -37,6 +38,7 @@ from orchestrator.mcp.plan_tools import (
     _record_descoped_step,
 )
 from orchestrator.quarantine_provenance import stamp_quarantined_from
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.review_lineage import retire_quarantined_lineages
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -56,12 +58,21 @@ class _Fixture:
     event_emit: MagicMock
     build_architect_prompt: AsyncMock
     build_revalidation_prompt: AsyncMock
+    build_plan_completion_prompt: AsyncMock
     git_ops: MagicMock
+    # The scheduler's row write and lock release, which its acquire-failure
+    # branch performs (scheduler.py::Scheduler.handle_blast_radius_expansion).
+    set_task_status: AsyncMock
+    release: MagicMock
     # Opt-in merge-faithful backend (task 3579); None unless the test passed one.
     metadata_backend: FakeMetadataBackend | None = None
 
 
 _FP_OF_D = task_text_fingerprint('d', None)
+
+# The scheduler grants the widen. BlastRadiusResult is frozen, so one shared
+# default is safe.
+_GRANTED = BlastRadiusResult(applied=True)
 
 _GIT_HEAD_SEED = RepoSeed(
     files=(('.gitignore', '.task/\n'), ('README.md', '# Test\n')), message='Initial',
@@ -92,7 +103,7 @@ def _make(
     changed_files: list[str] | None = None,
     revalidation_skip_enabled: bool = True,
     max_revalidation_age_hours: float = 24.0,
-    blast_radius_grants: bool = True,
+    blast_radius: BlastRadiusResult = _GRANTED,
     task_metadata: dict | None = None,
     modules: list[str] | None = None,
     create_plan_files_on_disk: bool = True,
@@ -104,6 +115,7 @@ def _make(
     plan_steps: list[dict] | None = None,
     git_head: bool = False,
     plan_base_commit: str | None = None,
+    plan_confirmed: bool = True,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -130,6 +142,7 @@ def _make(
     artifacts = TaskArtifacts(worktree)
     artifacts.init(task_id, 'T', 'd', base_commit=old_main_sha)
 
+    stamped_at = (datetime.now(UTC) - timedelta(hours=plan_age_hours)).isoformat()
     plan = {
         'task_id': task_id,
         'title': 'T',
@@ -138,11 +151,12 @@ def _make(
         'prerequisites': [],
         'steps': plan_steps,
         '_session_id': plan_session_id,
-        '_created_at': (
-            datetime.now(UTC) - timedelta(hours=plan_age_hours)
-        ).isoformat(),
+        '_created_at': stamped_at,
         '_schema_version': schema_version,
     }
+    if plan_confirmed:
+        # A stamped plan was confirmed before it was stamped, so it reads STAMPED.
+        plan['_finalized_at'] = stamped_at
     if plan_text_fp is not None:
         plan['_task_text_fp'] = plan_text_fp
     if plan_base_commit is not None:
@@ -174,18 +188,34 @@ def _make(
     config.max_revalidation_age_hours = max_revalidation_age_hours
     config.plan_text_fp_gate_enabled = plan_text_fp_gate_enabled
 
-    handle_blast_radius_expansion = AsyncMock(
-        return_value=BlastRadiusResult(applied=blast_radius_grants),
-    )
     update_task = AsyncMock(return_value=True)
     scheduler = MagicMock()
     scheduler.set_task_status = AsyncMock()
+    scheduler.release = MagicMock()
+
+    async def _expand(task_id, current, needed, /, *, persist_files=None):
+        # Production's acquire-failure branch: re-pend the row and drop every
+        # lock, unless the pending write died (repend_error), which leaves the
+        # row in-progress and the locks held.
+        if not blast_radius.applied and blast_radius.repend_error is None:
+            await scheduler.set_task_status(task_id, TaskStatus.PENDING)
+            scheduler.release(task_id, requeued=True)
+        return blast_radius
+
+    handle_blast_radius_expansion = AsyncMock(side_effect=_expand)
     scheduler.handle_blast_radius_expansion = handle_blast_radius_expansion
     scheduler.update_task = update_task
     if metadata_backend is not None:
+        # wire_metadata_backend rebuilds the result from `applied` alone and
+        # models none of the acquire-failure effects, so a refused shape
+        # would silently lose repend_error and the re-pend/release.
+        if not blast_radius.applied:
+            raise ValueError(
+                '_make: metadata_backend= supports only an applied blast_radius'
+            )
         handle_blast_radius_expansion, update_task = wire_metadata_backend(
             scheduler, metadata_backend,
-            seed=task_metadata or {}, grants=blast_radius_grants,
+            seed=task_metadata or {}, grants=blast_radius.applied,
         )
 
     get_main_sha = AsyncMock(return_value=new_main_sha)
@@ -204,6 +234,7 @@ def _make(
     briefing = MagicMock()
     briefing.build_revalidation_prompt = AsyncMock(return_value='revalidate-prompt')
     briefing.build_architect_prompt = AsyncMock(return_value='architect-prompt')
+    briefing.build_plan_completion_prompt = AsyncMock(return_value='completion-prompt')
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -244,7 +275,10 @@ def _make(
         event_emit=event_emit,
         build_architect_prompt=briefing.build_architect_prompt,
         build_revalidation_prompt=briefing.build_revalidation_prompt,
+        build_plan_completion_prompt=briefing.build_plan_completion_prompt,
         git_ops=git_ops,
+        set_task_status=scheduler.set_task_status,
+        release=scheduler.release,
         metadata_backend=metadata_backend,
     )
 
@@ -293,6 +327,19 @@ async def test_overlap_zero_short_circuits(tmp_path: Path):
     # Task 4031: a current fingerprint is silent and the skip re-stamps nothing.
     assert _drift_events(f) == []
     assert _mirror_writes(f) == []
+
+
+@pytest.mark.asyncio
+async def test_an_owned_but_unconfirmed_plan_is_never_skipped_it_takes_the_completion_pass(tmp_path: Path):
+    """A session id is not a confirmation: the plan reads PARTIAL, so ``_plan`` finishes it rather than revalidating it."""
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', plan_confirmed=False)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_plan_completion_prompt.assert_awaited_once()
+    f.build_revalidation_prompt.assert_not_awaited()
+    assert _events(f, EventType.phase_skipped) == []
+    assert '_revalidated_at' not in f.artifacts.read_plan()
 
 
 @pytest.mark.asyncio
@@ -376,20 +423,97 @@ async def test_prior_review_block_falls_through(tmp_path: Path):
     assert f.invoke_called == [True]
 
 
+@dataclass(frozen=True)
+class _RefusedWiden:
+    """One not-applied ``BlastRadiusResult`` shape and the scheduler effects
+    its acquire-failure branch has on the row and the locks."""
+
+    result: BlastRadiusResult
+    status_writes: list
+    releases: list
+
+
+_HEALTHY_EFFECTS = {
+    'status_writes': [call('101', TaskStatus.PENDING)],
+    'releases': [call('101', requeued=True)],
+}
+
+
 @pytest.mark.asyncio
-async def test_blast_radius_denied_falls_through(tmp_path: Path):
-    # Plan declares files in a *different* module from the held lock —
-    # forces blast-radius expansion. Scheduler denies → fall through.
+@pytest.mark.parametrize('shape', [
+    pytest.param(
+        _RefusedWiden(BlastRadiusResult(applied=False), **_HEALTHY_EFFECTS),
+        id='healthy-repend',
+    ),
+    pytest.param(
+        _RefusedWiden(
+            BlastRadiusResult(applied=False, counts_against_requeue_cap=False),
+            **_HEALTHY_EFFECTS,
+        ),
+        id='sealed-only-repend',
+    ),
+    pytest.param(
+        _RefusedWiden(
+            BlastRadiusResult(
+                applied=False,
+                repend_error=RuntimeError(
+                    'set_task_status(101, pending) failed after 4 transient retries',
+                ),
+            ),
+            status_writes=[], releases=[],
+        ),
+        id='dead-repend',
+    ),
+])
+async def test_a_refused_widen_on_the_skip_path_exits_requeued_without_the_architect(
+    tmp_path: Path, shape: _RefusedWiden,
+):
+    """Task 6119: the plan names a module the held lock does not cover and the
+    scheduler refuses the widen. It has already taken the row out of this
+    slot's hands (re-pended and released, or failed that write with the locks
+    held), so the skip exits REQUEUED through the lock-conflict exit rather
+    than paying for an architect pass under the wrong lock state."""
     f = _make(
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
         plan_files=['mod_b/x.py'],   # module mod_b
         modules=['mod_a'],            # held lock is mod_a
-        blast_radius_grants=False,
+        blast_radius=shape.result,
+        plan_base_commit='oldmain123',  # the prior dispatch's stamp
     )
 
-    with pytest.raises(AssertionError, match='architect must NOT'):
-        await f.wf._plan()
-    assert f.invoke_called == [True]
+    stamp_keys = ('_revalidated_at', '_revalidated_by_session', PLAN_BASE_COMMIT_KEY)
+    before = f.artifacts.read_plan()
+    assert before[PLAN_BASE_COMMIT_KEY] == 'oldmain123'
+
+    outcome = await f.wf._plan()
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    assert f.invoke_called == []
+    f.build_revalidation_prompt.assert_not_awaited()
+    f.handle_blast_radius_expansion.assert_awaited_once()
+    # Healthy: only the scheduler's own pending write; the workflow adds none.
+    # Dead: the row is left in-progress and the locks are kept.
+    assert f.set_task_status.await_args_list == shape.status_writes
+    assert f.release.call_args_list == shape.releases
+    assert f.wf.modules == ['mod_a']
+
+    # The plan is left exactly as the prior dispatch stamped it.
+    after = f.artifacts.read_plan()
+    assert {k: after.get(k) for k in stamp_keys} == {k: before.get(k) for k in stamp_keys}
+    assert _events(f, EventType.phase_skipped) == []
+    assert not [
+        c for c in f.update_task.call_args_list
+        if len(c.args) >= 2 and isinstance(c.args[1], dict)
+        and 'optimistic_path' in c.args[1]
+    ]
+
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.outcome == WorkflowOutcome.REQUEUED
+    assert report.reason == 'plan_blast_radius_lock_conflict'
+    assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+    assert report.counts_against_requeue_cap == shape.result.counts_against_requeue_cap
+    assert report.detail.startswith('Revalidation-skip plan expansion blocked')
 
 
 @pytest.mark.asyncio
@@ -424,7 +548,6 @@ async def test_blast_radius_granted_succeeds(tmp_path: Path):
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
         plan_files=['mod_b/x.py'],
         modules=['mod_a'],
-        blast_radius_grants=True,
     )
 
     outcome = await f.wf._plan()
@@ -455,7 +578,6 @@ async def test_blast_radius_dir_bearing_plan_files_alpha_stripped(tmp_path: Path
         # file is the only entry that should survive alpha-strip.
         plan_files=['mod_b/subdir', 'mod_b/x.py'],
         modules=['mod_a'],
-        blast_radius_grants=True,
     )
 
     outcome = await f.wf._plan()
@@ -708,6 +830,7 @@ async def test_kwargless_stamp_keeps_the_fingerprint_so_an_amendment_still_decli
     mid-EXECUTE amendment would self-clear before the next dispatch."""
     f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
     stamped = task_text_fingerprint('d', None)
+    f.artifacts.confirm_injected_plan()
     f.artifacts.stamp_plan_provenance('prior-session-aaa', task_text_fp=stamped)
     f.wf.task['description'] = 'd, amended mid-execute'
 
@@ -848,13 +971,6 @@ async def test_mirror_failure_never_fails_the_plan(
     )
 
 
-def _finalize_fixture_plan(f: _Fixture) -> None:
-    plan_path = f.artifacts.artifact_path('plan.json')
-    plan = json.loads(plan_path.read_text())
-    plan['_finalized_at'] = '2026-10-01T00:00:00+00:00'
-    plan_path.write_text(json.dumps(plan))
-
-
 def _untouching_architect(
     f: _Fixture, monkeypatch: pytest.MonkeyPatch, *, success: bool,
 ) -> None:
@@ -883,7 +999,6 @@ async def test_unconfirmed_revalidation_never_mints_a_fingerprint(
         task_description='d, amended',
         plan_text_fp=stale_fp,
     )
-    _finalize_fixture_plan(f)
     _untouching_architect(f, monkeypatch, success=success)
 
     outcome = await f.wf._plan()
@@ -1227,12 +1342,14 @@ async def test_unconfirmed_create_plan_wipe_is_restored_and_the_next_dispatch_re
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     f = _beta_fixture(tmp_path, _STEP_1_DONE_STEP_2_PENDING)
-    _scripted_architect(f, monkeypatch, [[_wipe_to('step-1', 'step-2')], [_confirm]])
+    # The unconfirmed wipe gets its in-process completion pass, which adds nothing.
+    _scripted_architect(f, monkeypatch, [[_wipe_to('step-1', 'step-2')], [], [_confirm]])
     before = f.artifacts.read_plan()
 
     first = await f.wf._plan()
 
     assert first == WorkflowOutcome.BLOCKED
+    f.build_plan_completion_prompt.assert_awaited_once()
     assert _no_plan_counter_writes(f) == [1]
     _assert_restored(f, before)
 
@@ -1322,7 +1439,8 @@ async def test_a_failed_restore_is_logged_and_does_not_replace_the_propagating_e
 
 @pytest.mark.parametrize('remedy_passes', [
     pytest.param(
-        [[_wipe_to('step-9'), _record_drop('step-1', _A, 'esc-4032-1')]],
+        # The unconfirmed remedy gets its completion pass, which adds nothing.
+        [[_wipe_to('step-9'), _record_drop('step-1', _A, 'esc-4032-1')], []],
         id='unconfirmed',
     ),
     pytest.param(

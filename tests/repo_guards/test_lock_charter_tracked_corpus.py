@@ -62,8 +62,11 @@ def _tracked_entries(repo_root: Path) -> tuple[list[str], list[str]] | None:
         meta, _, path = entry.partition('\t')
         if not path:
             continue
-        if meta.split(' ', 1)[0] == '160000':
+        mode = meta.split(' ', 1)[0]
+        if mode == '160000':
             gitlinks.append(path)
+        elif mode == '120000' and (repo_root / path).is_dir():
+            continue
         else:
             paths.append(path)
     return paths, gitlinks
@@ -137,7 +140,8 @@ class TestExtensionlessFilenames:
         sweep which is deliberately α-free (see
         test_accept_corpus_covers_every_canonical_extension for that rationale).
         The difference is the failure mode: the extension vector is fully pinned
-        by the two drift guards, whereas this one gates a REPO-level property —
+        by shared/tests/test_locking.py's drift guard, whereas this one gates a
+        REPO-level property —
         a newly-added tracked file changes the correct answer without any test
         vector changing, so whichever suite runs must be able to see it.
 
@@ -190,9 +194,8 @@ class TestExtensionlessFilenames:
             f'with nothing:\n'
             + '\n'.join(f'  {name} — e.g. {path}' for name, path in sorted(unknown.items()))
             + '\nAdd each name to EXTENSIONLESS_FILENAMES in '
-            'shared/src/shared/locking.py AND '
-            'fused-memory/src/fused_memory/middleware/lock_charter_guard.py, '
-            'and to reify scripts/lock-charter-guard.sh _EXTLESS (all three must '
+            'shared/src/shared/locking.py, its one Python home, '
+            'and to reify scripts/lock-charter-guard.sh _EXTLESS (both must '
             'agree; the nightly scripts/check_lock_charter_drift.py reports '
             'reify), '
             'plus _CANONICAL_EXTENSIONLESS and _EXTENSIONLESS_ACCEPT_PATHS in '

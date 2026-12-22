@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,11 +44,12 @@ from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
-from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
+from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, MergeRequest
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
@@ -60,7 +63,6 @@ from orchestrator.workflow import (
     WorkflowCancelled,
     WorkflowOutcome,
     WorkflowState,
-    _meta_root_for_worktree,
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
 
@@ -251,9 +253,9 @@ def _merge_attempt_outcomes(store: _RecordingEventStore) -> list[str]:
     return [d['data']['outcome'] for t, d in store.events if 'merge_attempt' in t]
 
 
-def _merge_coalesced_count(store: _RecordingEventStore) -> int:
-    """How many ``merge_coalesced`` events an injected event store recorded."""
-    return sum(1 for t, _ in store.events if 'merge_coalesced' in t)
+def _merge_deduplicated_count(store: _RecordingEventStore) -> int:
+    """How many ``merge_deduplicated`` events an injected event store recorded."""
+    return sum(1 for t, _ in store.events if 'merge_deduplicated' in t)
 
 
 @dataclass(frozen=True)
@@ -1364,6 +1366,66 @@ def _merge_phase_ready_workflow(
     return wf
 
 
+async def _submit_with_a_resolving_consumer(
+    tmp_path: Path,
+    *,
+    scheduler: MagicMock | None = None,
+    merge_worker: object | None = None,
+    event_store: EventStore | None = None,
+) -> WorkflowOutcome:
+    """Task B's ``_submit_to_merge_queue`` outcome over a real queue and registry.
+
+    One consumer takes the request off the queue and resolves it ``done``. The
+    plan is empty, so the plan-files gate is skipped.
+    """
+    real_queue: asyncio.Queue = asyncio.Queue()
+
+    assignment = MagicMock()
+    assignment.task_id = 'B'
+    assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
+    assignment.modules = []
+
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
+    config.fused_memory.project_id = 'dark_factory'
+    config.fused_memory.url = 'http://localhost:8002'
+    config.max_review_cycles = 2
+    config.max_amendment_rounds = 1
+    config.lock_depth = 2
+    config.steward_completion_timeout = 300.0
+    config.project_root = tmp_path
+
+    wt = tmp_path / 'wt'
+    wt.mkdir(parents=True, exist_ok=True)
+
+    wf = TaskWorkflow(
+        assignment=assignment,
+        config=config,
+        git_ops=MagicMock(),
+        scheduler=scheduler if scheduler is not None else MagicMock(),
+        briefing=MagicMock(),
+        mcp=MagicMock(),
+        merge_queue=real_queue,
+        merge_inflight_registry=InFlightMergeRegistry(),
+        merge_worker=merge_worker,
+        event_store=event_store,
+    )
+    wf.worktree = wt
+    wf.plan = {}          # empty → _task_files=None → gate skipped
+    wf._base_commit = None
+    wf._module_configs = []
+    wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
+
+    async def _consumer():
+        req = await real_queue.get()
+        req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+
+    consumer_task = asyncio.create_task(_consumer())
+    outcome = await wf._submit_to_merge_queue('B')
+    await consumer_task
+    return outcome
+
+
 @pytest.mark.asyncio
 class TestMergePhaseGraceStampLifecycle:
     """task 2753: TaskWorkflow drives the Scheduler merge-phase grace stamp —
@@ -1377,55 +1439,9 @@ class TestMergePhaseGraceStampLifecycle:
         """_submit_to_merge_queue calls scheduler.clear_merge_phase(task_id)
         once the durable enqueue/attach resolves (the merge_queued durability
         line)."""
-        import asyncio
-
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome
-
-        real_queue: asyncio.Queue = asyncio.Queue()
-        registry = InFlightMergeRegistry()
-
-        assignment = MagicMock()
-        assignment.task_id = 'B'
-        assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
-        assignment.modules = []
-
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
-        config.fused_memory.project_id = 'dark_factory'
-        config.fused_memory.url = 'http://localhost:8002'
-        config.max_review_cycles = 2
-        config.max_amendment_rounds = 1
-        config.lock_depth = 2
-        config.steward_completion_timeout = 300.0
-        config.project_root = tmp_path
-
-        wt = tmp_path / 'wt'
-        wt.mkdir(parents=True, exist_ok=True)
-
         scheduler = MagicMock()
-        wf = TaskWorkflow(
-            assignment=assignment,
-            config=config,
-            git_ops=MagicMock(),
-            scheduler=scheduler,
-            briefing=MagicMock(),
-            mcp=MagicMock(),
-            merge_queue=real_queue,
-            merge_inflight_registry=registry,
-        )
-        wf.worktree = wt
-        wf.plan = {}          # empty → _task_files=None → gate skipped
-        wf._base_commit = None
-        wf._module_configs = []
-        wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
 
-        async def _worker():
-            req = await real_queue.get()
-            req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
-
-        worker_task = asyncio.create_task(_worker())
-        outcome = await wf._submit_to_merge_queue('B')
-        await worker_task
+        outcome = await _submit_with_a_resolving_consumer(tmp_path, scheduler=scheduler)
 
         assert outcome == WorkflowOutcome.DONE
         scheduler.clear_merge_phase.assert_called_once_with('B')
@@ -1466,6 +1482,41 @@ class TestMergePhaseGraceStampLifecycle:
         await wf._run_merge_phase('task/2656')
 
         assert stamps_seen_in_probe == [[call('2656')]]
+
+
+@pytest.mark.asyncio
+class TestSubmitRecordsTheWorkersPipelineDepth:
+    """_submit_to_merge_queue hands the merge worker's pipeline depth to the
+    merge_queued row (task 5622); with no worker the row omits it."""
+
+    @staticmethod
+    async def _submit(tmp_path: Path, merge_worker: object | None) -> list[dict]:
+        db_path = tmp_path / 'events.db'
+        outcome = await _submit_with_a_resolving_consumer(
+            tmp_path, merge_worker=merge_worker, event_store=EventStore(db_path, 'run-5622'),
+        )
+        assert outcome == WorkflowOutcome.DONE
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT data FROM events WHERE event_type = 'merge_queued' ORDER BY id",
+            ).fetchall()
+        finally:
+            conn.close()
+        return [json.loads(data) for (data,) in rows]
+
+    async def test_the_row_carries_the_worker_s_depth(self, tmp_path: Path) -> None:
+        worker = SimpleNamespace(pipeline_depth=lambda: 7)
+
+        [queued] = await self._submit(tmp_path, worker)
+
+        assert queued['queue_depth'] == 7
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path) -> None:
+        [queued] = await self._submit(tmp_path, None)
+
+        assert 'queue_depth' not in queued
 
 
 @pytest.mark.asyncio
@@ -1566,8 +1617,8 @@ class TestSubmitToMergeQueueAttachesAsPeer:
 
         assert outcome == WorkflowOutcome.DONE
 
-        # (4) merge_coalesced event emitted
-        assert _merge_coalesced_count(events) == 1
+        # (4) merge_deduplicated event emitted
+        assert _merge_deduplicated_count(events) == 1
 
     async def test_superset_tip_resnapshots_before_attach(
         self, tmp_path, monkeypatch,
@@ -1637,7 +1688,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         """ATTACH_AND_CHAIN (verifying=True + SUPERSET) → independent re-enqueue, no peer-attach.
 
         RED today: the code logs a warning then peer-attaches (qsize stays 0, waiters==2,
-        merge_coalesced IS emitted).  GREEN after the fix leaves attached=False so control
+        merge_deduplicated IS emitted).  GREEN after the fix leaves attached=False so control
         falls through to register_and_enqueue_merge_request (qsize==1, waiters==1, no event).
         """
         import asyncio
@@ -1692,9 +1743,9 @@ class TestSubmitToMergeQueueAttachesAsPeer:
             f'waiters={_entry.waiters!r}'
         )
 
-        # (3) No merge_coalesced event for an independent re-enqueue
-        assert _merge_coalesced_count(events) == 0, (
-            f'no merge_coalesced event may be emitted for ATTACH_AND_CHAIN; '
+        # (3) No merge_deduplicated event for an independent re-enqueue
+        assert _merge_deduplicated_count(events) == 0, (
+            f'no merge_deduplicated event may be emitted for ATTACH_AND_CHAIN; '
             f'events={events.events}'
         )
 
@@ -2610,7 +2661,9 @@ class TestSpawnDryRunUnblockBlockClass:
 # task 2282: a WorktreeConflictError surfacing from the execute/verify path
 # (e.g. a WIP-save commit() hitting an unresolved stash-pop conflict during
 # _inter_iteration_rebase) must halt the task with a targeted human
-# escalation (category='wip_conflict'), not the generic 'Workflow error:'
+# escalation (category='worktree_rebase_conflict' since task 4838: a
+# task-worktree conflict owns no merge-queue halt, so it is not a
+# MERGE_HALT_CATEGORIES member), not the generic 'Workflow error:'
 # steward-routed path. Mirrors test_workflow_verify_infra_resume.py's
 # TestBareInfraOSErrorDefensiveNet fixture/patch convention for exercising
 # run()'s top-level exception routing without a full plan/execute setup.
@@ -2662,8 +2715,9 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 
     wf.worktree = Path('/tmp/fake-worktree-2282')
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
+    wf.artifacts.read_plan = MagicMock(return_value={})
     wf.plan = {'task_id': task_id, 'steps': []}
     wf.initial_plan = {'task_id': task_id, 'steps': []}
 
@@ -2678,10 +2732,12 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 @pytest.mark.asyncio
 class TestWorktreeConflictErrorRouting:
     """run(): a WorktreeConflictError escaping the execute/verify path routes
-    to _mark_blocked(category='wip_conflict', escalate_to_human=True) —
-    not the generic 'Workflow error:' handler (task 2282)."""
+    to _mark_blocked(category='worktree_rebase_conflict',
+    escalate_to_human=True) — not the generic 'Workflow error:' handler
+    (task 2282).  The category is outside MERGE_HALT_CATEGORIES because a
+    task-worktree conflict owns no merge-queue halt (task 4838)."""
 
-    async def test_worktree_conflict_error_routes_to_wip_conflict_block(self):
+    async def test_worktree_conflict_error_routes_to_worktree_rebase_conflict_block(self):
         wf = _make_wip_conflict_workflow()
         worktree = wf.worktree
         assert worktree is not None
@@ -2706,13 +2762,18 @@ class TestWorktreeConflictErrorRouting:
 
         wf._mark_blocked.assert_awaited_once()  # type: ignore[attr-defined]
         call_kwargs = wf._mark_blocked.await_args.kwargs  # type: ignore[attr-defined]
-        assert call_kwargs.get('category') == 'wip_conflict', (
-            f"Expected _mark_blocked(category='wip_conflict') but got "
+        assert call_kwargs.get('category') == 'worktree_rebase_conflict', (
+            f"Expected _mark_blocked(category='worktree_rebase_conflict') but got "
             f"category={call_kwargs.get('category')!r}. A WorktreeConflictError "
             f"must not fall through to the generic 'Workflow error:' handler."
         )
+        # A record that owns no halt must never reach the halt-owner /
+        # never-auto-resolve path (rehydration, the owner check, Rule 6).
+        from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+        assert call_kwargs.get('category') not in MERGE_HALT_CATEGORIES
         assert call_kwargs.get('escalate_to_human') is True, (
-            'wip_conflict block must set escalate_to_human=True (L1, skips steward)'
+            'worktree_rebase_conflict block must set escalate_to_human=True '
+            '(L1, skips steward)'
         )
 
         # No commit was attempted while handling the conflict — run() must not
@@ -3064,7 +3125,7 @@ def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
 class TestSetupWiresLanePlanSymlink:
     """`_setup_worktree_and_artifacts` single-sources plan.json: after setup,
     the lane copy `<worktree>/.task/plan.json` is a symlink into the durable
-    meta-root plan.json (`_meta_root_for_worktree(worktree)/plan.json`). This
+    meta-root plan.json (`meta_root_for_worktree(worktree)/plan.json`). This
     drives the REAL method via the external-worktree branch (every other test
     fully mocks `_setup_worktree_and_artifacts`).
     """
@@ -3091,7 +3152,7 @@ class TestSetupWiresLanePlanSymlink:
 
         lane_plan = worktree / '.task' / 'plan.json'
         assert lane_plan.is_symlink()
-        expected_meta = _meta_root_for_worktree(worktree)
+        expected_meta = meta_root_for_worktree(worktree)
         assert lane_plan.resolve() == (expected_meta / 'plan.json').resolve()
         # It resolves under the durable meta-root sibling, not the worktree.
         assert str(expected_meta) in str(os.readlink(lane_plan))

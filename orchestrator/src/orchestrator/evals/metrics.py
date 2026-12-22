@@ -15,6 +15,7 @@ from shared.vllm_bridge_route import BridgeSettings
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.artifacts import Plan
 from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
@@ -27,10 +28,9 @@ from .plan_predicates import is_scorable_plan
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    # TYPE_CHECKING only, deliberately: this module must not gain a RUNTIME
-    # import of orchestrator.artifacts. read_decline_artifacts below reaches
-    # the readers by getattr, so it needs the NAME for the signature and
-    # nothing at import time.
+    # TaskArtifacts is a TYPE_CHECKING name only: read_decline_artifacts
+    # reaches its readers by getattr, so it needs the name for the signature.
+    # (Plan, which resolve_terminal_kind reads, is a runtime import above.)
     from orchestrator.artifacts import TaskArtifacts
     from orchestrator.config import ModelsConfig
     from orchestrator.review_outcome import ReviewRoundCounts
@@ -686,17 +686,17 @@ def resolve_terminal_kind(
     ``report_task_already_done``. Scoring that as a planning success reports
     the OPPOSITE of what the model itself concluded, so the LAST of the two
     statements is the one this function returns. It is decided from timestamps
-    both producers already write (``reported_at`` vs ``_finalized_at``, same
-    format — see :func:`_parse_terminal_stamp`), so it is an exact comparison
-    rather than an inference, and it needs no new plumbing.
+    both producers already write (``reported_at`` vs the plan's confirmation
+    stamp, same format — see :func:`_parse_terminal_stamp`), so it is an exact
+    comparison rather than an inference, and it needs no new plumbing.
 
     **AMBIGUITY RESOLVES TOWARD THE DECLINE.** A decline artifact exists only
     because the architect made an explicit, server-accepted terminal tool call
-    that the prompt tells it to make INSTEAD of planning; a plan without
-    ``_finalized_at`` is, by ``workflow._plan``'s own rule, not a terminal
+    that the prompt tells it to make INSTEAD of planning; a plan without a
+    confirmation stamp is, by ``workflow._plan``'s own rule, not a terminal
     statement at all. So the plan wins ONLY when it is confirmed AND provably
     later. Concretely, the decline side wins whenever: the plan is not scorable,
-    the plan carries no parseable ``_finalized_at``, the winning decline carries
+    the plan carries no parseable confirmation stamp, the winning decline carries
     no parseable ``reported_at``, or the two stamps are equal.
 
     Winner selection among SEVERAL declines: the one with the greatest
@@ -729,7 +729,7 @@ def resolve_terminal_kind(
 
     if not is_scorable_plan(plan) or winner_at is None:
         return winner
-    finalized_at = _stamp_of(plan, '_finalized_at')
+    finalized_at = _parse_terminal_stamp(Plan.from_json(plan).lifecycle.confirmed_at)
     return 'planned' if finalized_at is not None and finalized_at > winner_at else winner
 
 

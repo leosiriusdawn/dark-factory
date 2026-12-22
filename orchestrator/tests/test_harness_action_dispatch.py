@@ -8,12 +8,14 @@ Step-1 (Pair A) — legacy mapping + close_only no-op + dispatch skeleton:
   B8  — explicit close_only → no set_task_status
   B14 — legacy dismissed (resolution_action=None, status=dismissed) → close_only → no flip
   (Fix#1a regression) — legacy resolved → resume → set_task_status('pending')
-  _resolve_escalation_action unit assertions (method must exist; fail until step-2)
+  The action rule itself (stated action, else the bare-close default) is
+  escalation/tests/test_resolution_events.py's: the harness acts on the event.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from collections import Counter, defaultdict
@@ -22,11 +24,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _orch_helpers import wire_scheduler_liveness_mock
-from escalation.abandon_children import child_row_evidence
-from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
-from escalation.models import Escalation
+from escalation.abandon_children import ABANDON_REASON_NOTE, child_row_evidence
+from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE
+from escalation.models import Escalation, ResolveAction
 from escalation.queue import EscalationQueue
+from escalation.resolution_events import resolution_event
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.cancel_dispositions import (
@@ -44,6 +48,10 @@ from orchestrator.harness import Harness
 from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
 
 pytestmark = pytest.mark.medium
+
+_ABANDON_MOOT = {'kind': 'moot', 'note': ABANDON_REASON_NOTE}
+_MOOT = {'cancel_reason': _ABANDON_MOOT}
+_SUPERSEDED = {'cancel_reason': {'kind': 'superseded_by'}}
 
 # ---------------------------------------------------------------------------
 # Fixture — same pattern as test_cascade_unblock.py
@@ -110,46 +118,6 @@ def _make_esc(
 
 
 # ---------------------------------------------------------------------------
-# Pair A — _resolve_escalation_action unit tests
-# (RED until the helper is added in step-2)
-# ---------------------------------------------------------------------------
-
-class TestResolveEscalationAction:
-    """Unit tests for the new _resolve_escalation_action() helper."""
-
-    def test_explicit_resolution_action_returned(self, harness: Harness):
-        """When resolution_action is set on the record, return it directly."""
-        esc = _make_esc(resolution_action='close_only', status='dismissed')
-        # Fails until _resolve_escalation_action exists (step-2)
-        action = harness._resolve_escalation_action(esc)
-        assert action == 'close_only'
-
-    def test_explicit_resume_returned(self, harness: Harness):
-        """Explicit resolution_action='resume' is returned as-is."""
-        esc = _make_esc(resolution_action='resume', status='resolved')
-        action = harness._resolve_escalation_action(esc)
-        assert action == 'resume'
-
-    def test_explicit_restart_returned(self, harness: Harness):
-        """Explicit resolution_action='restart' is returned as-is."""
-        esc = _make_esc(resolution_action='restart', status='resolved')
-        action = harness._resolve_escalation_action(esc)
-        assert action == 'restart'
-
-    def test_legacy_dismissed_maps_to_close_only(self, harness: Harness):
-        """Legacy: resolution_action=None, status='dismissed' → 'close_only' (D10)."""
-        esc = _make_esc(resolution_action=None, status='dismissed', resolved_by='steward')
-        action = harness._resolve_escalation_action(esc)
-        assert action == 'close_only'
-
-    def test_legacy_resolved_maps_to_resume(self, harness: Harness):
-        """Legacy: resolution_action=None, status='resolved' → 'resume' (D10)."""
-        esc = _make_esc(resolution_action=None, status='resolved', resolved_by='steward')
-        action = harness._resolve_escalation_action(esc)
-        assert action == 'resume'
-
-
-# ---------------------------------------------------------------------------
 # Pair A — dispatch behavioral tests
 # (Some are already GREEN pre-step-2; all serve as regression net)
 # ---------------------------------------------------------------------------
@@ -167,7 +135,7 @@ class TestDispatchCloseOnly:
             resolved_by='interactive',
             level=1,
         )
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -180,7 +148,7 @@ class TestDispatchCloseOnly:
             status='dismissed',
             level=0,
         )
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -199,7 +167,7 @@ class TestDispatchLegacyPaths:
             resolved_by='steward',
             level=1,
         )
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -207,7 +175,7 @@ class TestDispatchLegacyPaths:
     async def test_legacy_resolve_orphan_flip_pending(self, harness: Harness):
         """Legacy resolve (resolution_action=None, status='resolved') → resume → set_task_status('pending').
 
-        Preserves Fix#1a: orphan L1 (no active workflow), not l2-cascade,
+        Preserves Fix#1a: orphan L1 (no active workflow), not a cascade member,
         task is blocked → flipped to pending.
         """
         task_id = 'task-4'
@@ -221,7 +189,7 @@ class TestDispatchLegacyPaths:
         # No _escalation_events entry → orphaned (no active workflow)
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -245,7 +213,7 @@ class TestDispatchLegacyPaths:
         harness._escalation_events[task_id] = asyncio.Event()
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -276,7 +244,7 @@ class TestDispatchLegacyPaths:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness._escalation_events.pop(task_id, None)  # orphan: no live workflow
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -304,7 +272,7 @@ class TestDispatchLegacyPaths:
         harness._escalation_events[task_id] = asyncio.Event()
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -345,7 +313,7 @@ class TestResumeLevelGate:
         # Not in _escalation_events → orphan (no active workflow)
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # RED until step-4: currently no flip because level==2 != 1
@@ -375,7 +343,7 @@ class TestResumeLevelGate:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness._escalation_events.pop(task_id, None)  # orphan: no live workflow
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -383,9 +351,9 @@ class TestResumeLevelGate:
         )
 
     async def test_cascade_member_parent_resume_action_flips(self, harness: Harness):
-        """(c) Cascade member (level=1, resolved_by='l2-cascade:<id>') whose
-        parent L2 carries resolution_action='resume' → flips blocked→pending
-        via _resolve_escalation_action parent lookup.
+        """(c) Cascade member (level=1, cascade_parent_id=<L2 id>) whose
+        parent L2 carries resolution_action='resume' → flips blocked→pending,
+        from the event the parent rules, without reading the parent back.
         """
         parent_id = 'esc-l2-7'
         task_id = 'task-member-7'
@@ -410,7 +378,7 @@ class TestResumeLevelGate:
             resolution_action='resume',
         )
         mock_queue = MagicMock()
-        mock_queue.get = MagicMock(return_value=parent_esc)
+        mock_queue.get = MagicMock(side_effect=AssertionError('the parent was read back'))
         harness._escalation_queue = mock_queue
 
         esc = Escalation(
@@ -422,26 +390,26 @@ class TestResumeLevelGate:
             summary='L1 cascade member',
             level=1,
             status='resolved',
-            resolved_by=f'l2-cascade:{parent_id}',
+            resolved_by='interactive',
+            cascade_parent_id=parent_id,
             resolution_action=None,  # cascade doesn't copy resolution_action
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=parent_esc)
         await asyncio.gather(*list(harness._background_tasks))
 
-        # Parent lookup returns 'resume' → should flip
+        # The parent's 'resume' rules the member → should flip
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             task_id, 'pending',
         )
-        # Verify queue.get was called with the parent id
-        mock_queue.get.assert_called_once_with(parent_id)
+        mock_queue.get.assert_not_called()
 
     async def test_cascade_member_legacy_parent_no_action_still_flips(
         self, harness: Harness
     ):
-        """Cascade member whose parent L2 has NO resolution_action → legacy map
-        → status='resolved' → 'resume' → still flips (regression safety).
+        """Cascade member whose parent L2 has NO resolution_action → the
+        parent's bare-close default (resolved → 'resume') → still flips.
         """
         parent_id = 'esc-l2-legacy'
         task_id = 'task-member-legacy'
@@ -457,10 +425,6 @@ class TestResumeLevelGate:
             resolved_by='interactive',
             resolution_action=None,  # legacy — no action set
         )
-        mock_queue = MagicMock()
-        mock_queue.get = MagicMock(return_value=parent_esc)
-        harness._escalation_queue = mock_queue
-
         esc = Escalation(
             id=f'esc-{task_id}-1',
             task_id=task_id,
@@ -470,15 +434,16 @@ class TestResumeLevelGate:
             summary='L1 cascade member',
             level=1,
             status='resolved',
-            resolved_by=f'l2-cascade:{parent_id}',
+            resolved_by='interactive',
+            cascade_parent_id=parent_id,
             resolution_action=None,
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=parent_esc)
         await asyncio.gather(*list(harness._background_tasks))
 
-        # Legacy map: member status='resolved' → 'resume' → flip
+        # Parent's default: status='resolved' → 'resume' → flip
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             task_id, 'pending',
         )
@@ -551,7 +516,7 @@ class TestDispatchTeardownNoKill:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -571,7 +536,7 @@ class TestDispatchTeardownNoKill:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -591,11 +556,11 @@ class TestDispatchTeardownNoKill:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason=_ABANDON_MOOT,
         )
 
     async def test_terminal_task_not_overwritten(self, harness: Harness):
@@ -616,7 +581,7 @@ class TestDispatchTeardownNoKill:
                     resolved_by='interactive',
                     level=1,
                 )
-                harness._on_escalation_resolved(esc)
+                deliver(harness, esc)
                 await asyncio.gather(*list(harness._background_tasks))
 
                 harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -630,10 +595,10 @@ class TestDispatchTeardownNoKill:
         """
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        for action, expected_target in (
-            ('restart', 'pending'),
-            ('park', 'blocked'),
-            ('abandon', 'cancelled'),
+        for action, expected_target, expected_kwargs in (
+            ('restart', 'pending', {}),
+            ('park', 'blocked', {}),
+            ('abandon', 'cancelled', {'cancel_reason': _ABANDON_MOOT}),
         ):
             harness.scheduler.get_status = AsyncMock(return_value='blocked')
             harness.scheduler.set_task_status = AsyncMock()
@@ -647,11 +612,11 @@ class TestDispatchTeardownNoKill:
                 resolved_by='interactive',
                 level=0,  # level=0 — no level gate for teardown actions
             )
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
             harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-                task_id, expected_target,
+                task_id, expected_target, **expected_kwargs,
             ), f'level=0 {action} must write {expected_target}'
 
     async def test_l2_park_cascade_sets_both_members_blocked(
@@ -673,13 +638,13 @@ class TestDispatchTeardownNoKill:
             queue, 'esc-c-l2-park', [l1_a.id, l1_b.id], resolution_action='park',
         )
 
-        # Wire the queue so _resolve_escalation_action can look up the parent L2.
+        # The production wiring: the harness holds the queue whose callback it is.
         harness._escalation_queue = queue
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
         queue.set_resolve_callback(harness._on_escalation_resolved)
 
-        # Version-a: queue.park() keeps the L2 open and cascades in-memory to members.
+        # Version-a: queue.park() keeps the L2 open and delivers a parked event per member.
         queue.park(l2.id, 'park the cluster')
         await asyncio.gather(*list(harness._background_tasks))
 
@@ -745,7 +710,7 @@ class TestTeardownKillSequence:
         """Set up harness for kill-sequence tests: live workflow initially active."""
         call_log: list[str] = []
 
-        async def fake_set_status(tid, status):
+        async def fake_set_status(tid, status, **_cancel_kwargs):
             call_log.append(f'set_status:{tid}:{status}')
 
         def fake_cancel(tid):
@@ -781,7 +746,7 @@ class TestTeardownKillSequence:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # cancel_workflow must be called
@@ -810,7 +775,7 @@ class TestTeardownKillSequence:
             level=2,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -832,12 +797,12 @@ class TestTeardownKillSequence:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason=_ABANDON_MOOT,
         )
 
     async def test_hard_cancel_called_if_slot_persists(self, harness: Harness):
@@ -863,7 +828,7 @@ class TestTeardownKillSequence:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # hard_cancel must be called because the slot never cleared.
@@ -905,7 +870,7 @@ class TestTeardownHardCancelIsAttributed:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.hard_cancel_workflow.assert_called_once()  # type: ignore[attr-defined]
@@ -933,7 +898,7 @@ class TestTeardownHardCancelIsAttributed:
             level=2,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Precondition: park really does leave no teardown marker.
@@ -1023,7 +988,7 @@ class TestTeardownStampClear:
         stamped_at_cancel: dict[str, bool] = {}
         call_log: list[str] = []
 
-        async def fake_set_status(tid: str, status: str) -> None:
+        async def fake_set_status(tid: str, status: str, **_cancel_kwargs: object) -> None:
             call_log.append(f'set_status:{tid}:{status}')
 
         def fake_cancel(tid: str) -> None:
@@ -1051,7 +1016,7 @@ class TestTeardownStampClear:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -1101,7 +1066,7 @@ class TestTeardownStampClear:
             level=2,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
@@ -1135,7 +1100,7 @@ class TestTeardownStampClear:
             level=1,
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # No crash; stamp must be cleared after completion.
@@ -1171,7 +1136,7 @@ class TestActionEffectsTableCoupling:
         from a hardcoded local copy (_ACTION_TARGETS). The sentinel is a real
         status no action targets, since the write parses it as a TaskStatus.
         """
-        orig = ACTION_EFFECTS[(action, ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction(action), ANY, ANY)]
         task_id = f'task-table-{action}'
         esc = _make_esc(
             task_id=task_id,
@@ -1186,9 +1151,9 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {(action, ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {(ResolveAction(action), ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -1212,9 +1177,14 @@ class TestActionEffectsTableCoupling:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         with patch.dict(
-            ACTION_EFFECTS, {('resume', ANY, ANY): TaskEffect('pending', WORKFLOW_NONE)},
+            ACTION_EFFECTS,
+            {
+                (ResolveAction.RESUME, ANY, ANY): dataclasses.replace(
+                    ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)], workflow_disposition=WORKFLOW_NONE,
+                ),
+            },
         ):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -1227,14 +1197,17 @@ class TestActionEffectsTableCoupling:
         task_id = 'task-table-bogus'
         esc = _make_esc(
             task_id=task_id,
-            resolution_action='bogus',
             status='resolved',
             resolved_by='interactive',
             level=1,
         )
+        # Neither a record (task 9687) nor an event the queue builds carries an
+        # unrecognised action, but the event is a plain value: replace its
+        # action to keep the harness's defensive no-write branch covered.
+        event = dataclasses.replace(resolution_event(esc), effective_action='bogus')
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, event)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -1245,7 +1218,7 @@ class TestActionEffectsTableCoupling:
         resume→pending mapping (the first two, _ACTION_TARGETS and the
         dispatch action-string routing, were closed in step-2).
         """
-        orig = ACTION_EFFECTS[('resume', ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)]
         task_id = 'task-table-resume-flip'
         esc = _make_esc(
             task_id=task_id,
@@ -1268,9 +1241,9 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {('resume', ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {(ResolveAction.RESUME, ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -1576,7 +1549,7 @@ class TestEvalLaneResolutionIsInert:
             resolution_action=resolution_action, status='resolved',
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         _assert_no_task_effect(harness)
@@ -1589,7 +1562,8 @@ class TestEvalLaneResolutionIsInert:
         event = asyncio.Event()
         harness._escalation_events[task_id] = event
 
-        harness._on_escalation_resolved(
+        deliver(
+            harness,
             _make_esc(task_id=task_id, worktree=worktree, status=status),
         )
 
@@ -1604,7 +1578,7 @@ class TestEvalLaneResolutionIsInert:
         merge_worker.is_halt_owner = MagicMock(side_effect=lambda esc_id: esc_id == esc.id)
         harness._merge_worker = merge_worker
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
 
         merge_worker.unhalt_wip.assert_called_once_with()
 
@@ -1612,14 +1586,16 @@ class TestEvalLaneResolutionIsInert:
         event = asyncio.Event()
         harness._escalation_events['5383'] = event
 
-        harness._on_escalation_resolved(
+        deliver(
+            harness,
             _make_esc(task_id='5383', worktree=_PRODUCTION_WORKTREE),
         )
 
         assert event.is_set()
 
     async def test_same_id_from_production_worktree_still_repends(self, harness: Harness):
-        harness._on_escalation_resolved(
+        deliver(
+            harness,
             _make_esc(task_id='5383', worktree=_PRODUCTION_WORKTREE),
         )
         await asyncio.gather(*list(harness._background_tasks))
@@ -1651,7 +1627,7 @@ class TestEvalLaneResolutionIsInert:
         assert result['status'] == 'resolved', result
         record = queue.get(result['id'])
         assert record is not None
-        assert harness._resolve_escalation_action(record) == 'close_only'
+        assert resolution_event(record).effective_action is ResolveAction.CLOSE_ONLY
         assert not event.is_set()
         await asyncio.gather(*list(harness._background_tasks))
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -1712,7 +1688,7 @@ def _undispositioned_rejection(task_id: str, *rows: ChildRow) -> CancelChildrenR
 class TestAbandonCarriesItsDispositions:
     async def _resolve(self, harness: Harness, *records: Escalation) -> None:
         for record in records:
-            harness._on_escalation_resolved(record)
+            deliver(harness, record)
             await asyncio.gather(*list(harness._background_tasks))
 
     async def test_the_cancel_carries_the_records_map_and_superseders(
@@ -1729,6 +1705,7 @@ class TestAbandonCarriesItsDispositions:
 
         set_task_status.assert_awaited_once_with(
             _P, 'cancelled', children=children, superseded_by=[30],
+            cancel_reason={'kind': 'superseded_by'},
         )
 
     async def test_a_refused_cancel_is_refiled_for_a_human(
@@ -1890,8 +1867,8 @@ class TestAbandonCascadeOrder:
         rig.abandon(head, children={_C2: _KEEP, _D1: _KEEP}, superseded_by=[30])
         await rig.drain()
 
-        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'superseded_by': [30]}
-        assert rig.cancel_args(_Q) == {'children': {_D1: _KEEP}, 'superseded_by': [30]}
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'superseded_by': [30], **_SUPERSEDED}
+        assert rig.cancel_args(_Q) == {'children': {_D1: _KEEP}, 'superseded_by': [30], **_SUPERSEDED}
 
     async def test_a_member_that_is_a_child_is_cancelled_first_and_co_cancelled(
         self, harness: Harness, tmp_path: Path,
@@ -1905,8 +1882,8 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_C1, _P]
-        assert rig.cancel_args(_C1) == {}
-        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_C1) == _MOOT
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'co_cancelled': [int(_C1)], **_MOOT}
         assert rig.queue.get_pending() == []
 
     async def test_two_levels_cancel_grandchild_child_parent(
@@ -1921,8 +1898,8 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_G1, _C1, _P]
-        assert rig.cancel_args(_C1) == {'co_cancelled': [int(_G1)]}
-        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_C1) == {'co_cancelled': [int(_G1)], **_MOOT}
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}
 
     async def test_a_head_that_depends_on_a_member_is_cancelled_first(
         self, harness: Harness, tmp_path: Path,
@@ -1934,7 +1911,7 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_P, _M]
-        assert rig.cancel_args(_M) == {'co_cancelled': [int(_P)]}
+        assert rig.cancel_args(_M) == {'co_cancelled': [int(_P)], **_MOOT}
 
     async def test_a_member_whose_arm_never_fires_is_still_cancelled_first(
         self, harness: Harness, tmp_path: Path,
@@ -1948,11 +1925,11 @@ class TestAbandonCascadeOrder:
             'resolution_action': 'abandon',
         })
 
-        harness._on_escalation_resolved(resolved_head)
+        deliver(harness, resolved_head)
         await rig.drain()
 
         assert rig.order == [_C1, _P]
-        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}
 
     async def test_an_eval_lane_member_names_no_task_to_cancel(
         self, harness: Harness, tmp_path: Path,
@@ -1966,7 +1943,7 @@ class TestAbandonCascadeOrder:
         assert rig.order == [_P]
         read = [call.args[0] for call in rig.get_cancel_children.await_args_list]
         assert int(_C1) not in read
-        assert rig.cancel_args(_P) == {}
+        assert rig.cancel_args(_P) == _MOOT
 
 
 @virtual_clock_test
@@ -1986,4 +1963,4 @@ async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
 
     assert asyncio.get_running_loop().time() >= bound
     assert rig.order == [_C1, _P]
-    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}
