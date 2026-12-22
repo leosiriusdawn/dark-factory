@@ -1,11 +1,11 @@
-"""orchestrator.session_windows — X11 window ids and the ``wmctrl -l`` probes.
+"""shared.session.windows — X11 window ids and the ``wmctrl -l`` probes.
 
 One window-id form: wmctrl's zero-padded ``0x%08x``. ``canonical_window_id``
 parses with base autodetection (``int(raw, 0)``), so a terminal's decimal
 ``$WINDOWID`` and wmctrl's hex column name the same window identically.
 
-It is a stdlib-only leaf: it imports no orchestrator sibling and no ``shared``,
-so ``session_hooks`` (the SessionStart display), ``session_registry`` (the
+It is a stdlib-only leaf: it imports no other ``shared`` module and nothing
+from ``orchestrator``, so ``session_hooks`` (the SessionStart display), ``session_registry`` (the
 set-display verb) and ``session_reaper`` (the window sweep) all import it
 without a cycle. The bare-shell contract is
 pinned by

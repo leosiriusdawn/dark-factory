@@ -31,8 +31,9 @@ import logging
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from orchestrator import decision_registry, session_records
 from shared.project_id import fold_project_token
+from shared.session import decisions as decision_registry
+from shared.session import records as session_records
 
 logger = logging.getLogger(__name__)
 

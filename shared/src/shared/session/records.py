@@ -1,14 +1,14 @@
-"""orchestrator.session_records — the session-record schema and its store under ``<fleet_root>/sessions/``.
+"""shared.session.records — the session-record schema and its store under ``<fleet_root>/sessions/``.
 
 The record types, the slugs and record paths, the pid, claude-session and
 T3-thread pointers, and read/write/update/refresh. Consumers import the schema
 from here and never re-derive the record shape (PRD §6 G5).
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves
-(``shared.process_identity``) and its siblings ``fleet_files`` and
-``session_identity``. It never imports ``session_registry``: in a bare-shell
-(tier-1) run session_registry is ``__main__``, so an upward import would load a
-second copy of it. The bare-shell contract is pinned by
+It imports only the stdlib, the stdlib-only ``shared`` leaves
+(``shared.process_identity``) and its package siblings ``fleet_files`` and
+``identity``. It imports nothing from ``orchestrator``: session_registry reaches
+it from a bare shell through its shared/src bootstrap. The bare-shell contract
+is pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
@@ -18,42 +18,15 @@ import dataclasses
 import json
 import logging
 import re
-import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
-
-# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-if (
-    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
-) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
-    sys.path.append(_CHECKOUT_SHARED_SRC)
+from typing import Any, TypeGuard
 
 from shared.process_identity import ProcessIdentity
-
-# Siblings are imported relative to orchestrator.session_records, or else from this
-# file's own directory: loaded by path, as a tier-1 sibling or under a foreign dotless
-# name, that directory is on sys.path only if Python or the importer put it there, so it
-# is borrowed for these imports alone. Each mode is pinned in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-# TYPE_CHECKING points the type checker at the package arm, the only one it can resolve.
-if TYPE_CHECKING or __package__:
-    from . import session_identity
-    from .fleet_files import atomic_write_text, fleet_root
-else:
-    _OWN_DIR = str(Path(__file__).resolve().parent)
-    _OWN_DIR_BORROWED = _OWN_DIR not in sys.path
-    if _OWN_DIR_BORROWED:
-        sys.path.append(_OWN_DIR)
-    try:
-        import session_identity
-        from fleet_files import atomic_write_text, fleet_root
-    finally:
-        if _OWN_DIR_BORROWED:
-            sys.path.remove(_OWN_DIR)
+from shared.session import identity as session_identity
+from shared.session.fleet_files import atomic_write_text, fleet_root
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
-# 3: session_leases.py::LeaseHolder.record_slug and decision_registry.py::DecisionRecord.record_slug (task 4237).
+# 3: leases.py::LeaseHolder.record_slug and decisions.py::DecisionRecord.record_slug (task 4237).
 # 4: SessionRecord.self_exit (task 7179).
 # 5: SessionRecord.exit_request and exit_requested_at (task 7193).
 # 6: SessionRecord.claude_launch_session_id (task 6069).
@@ -757,7 +730,7 @@ def resolve_session_slug_for_pid(pid: int, root: Path | str | None = None) -> st
 
     Contract limit: a new process that reuses a dead claude's pid can read
     that session's pointer until its own SessionStart hook overwrites it or
-    ``session_reaper.py::reap_stale_session_pointers`` removes it.
+    ``reaper.py::reap_stale_session_pointers`` removes it.
     """
     if not is_session_pointer_pid(pid):
         return None
@@ -847,7 +820,7 @@ T3_THREAD_POINTERS_DIRNAME = 'sessions-by-t3-thread'
 def t3_thread_pointers_dir(root: Path | str | None = None) -> Path:
     """The T3 thread pointer dir, ``<fleet_root>/sessions-by-t3-thread/``; a sibling of ``sessions_dir`` like ``session_pointers_dir``.
 
-    It is the index of live T3-hosted records that ``session_reaper.py::mark_t3_sessions_exited`` iterates.
+    It is the index of live T3-hosted records that ``reaper.py::mark_t3_sessions_exited`` iterates.
     """
     return fleet_root(root) / T3_THREAD_POINTERS_DIRNAME
 
@@ -875,7 +848,7 @@ def resolve_session_slug_for_t3_thread(
     non-terminal and ``t3_thread_of`` it must be *thread_id*. That is the one
     definition of the index's invariant -- a terminal record has no pointer
     -- which the reap and every terminal write enforce through
-    ``session_reaper.py::_is_stale_t3_thread_pointer``. Read-only; never raises.
+    ``reaper.py::_is_stale_t3_thread_pointer``. Read-only; never raises.
     """
     if not is_t3_thread_pointer_name(thread_id):
         return None
@@ -915,7 +888,7 @@ def index_t3_record_if_unheld(
     A held pointer is never moved: the T3 lane's bind
     (``orchestrator/src/orchestrator/spawn_t3_lane.py::_bind_to``) is the one
     writer that re-points one. A failed write is logged by the writer, and
-    ``session_reaper.py::index_unpointed_t3_records`` retries it.
+    ``reaper.py::index_unpointed_t3_records`` retries it.
     """
     thread_id = t3_thread_of(record)
     if (
@@ -981,7 +954,7 @@ def write_record(record: SessionRecord, root: Path | str | None = None) -> None:
     """Atomically write *record* (tmp file in the same dir, then os.replace).
 
     Every successful write bumps record.json's mtime, which
-    session_reaper.py::reap_stale_records() reads as this record's heartbeat.
+    reaper.py::reap_stale_records() reads as this record's heartbeat.
     """
     path = record_path_for_slug(record.session_slug, root=root)
     atomic_write_text(path, record.to_json())

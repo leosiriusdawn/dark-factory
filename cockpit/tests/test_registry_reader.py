@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import os
 
-from orchestrator import decision_registry as dr
-from orchestrator import session_records
+from shared.session import decisions as dr
+from shared.session import records as session_records
 
 
 def _make_record(**overrides):

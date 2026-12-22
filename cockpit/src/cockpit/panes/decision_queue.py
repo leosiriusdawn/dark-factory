@@ -26,9 +26,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
-from orchestrator.decision_registry import DecisionRecord, DecisionState
-from orchestrator.session_records import Display, SessionRecord, Status
 from rich.cells import cell_len, set_cell_size
+from shared.session.decisions import DecisionRecord, DecisionState
+from shared.session.records import Display, SessionRecord, Status
 from textual.events import Resize
 from textual.widgets import DataTable
 from textual.widgets.data_table import RowDoesNotExist

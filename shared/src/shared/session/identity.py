@@ -1,12 +1,11 @@
-"""orchestrator.session_identity — THIS session's identity, resolved from its env.
+"""shared.session.identity — THIS session's identity, resolved from its env.
 
 The claude pid, the session id, whether that pid is a shared ``claude agents``
 host, and the pid a lease records for liveness.
 
-It is stdlib-only and imports no orchestrator sibling and no ``shared``. It
-never imports ``session_registry``: in a bare-shell (tier-1) run
-session_registry is ``__main__``, so an upward import would load a second copy
-of it. The bare-shell contract is pinned by
+It is stdlib-only and imports no other ``shared`` module and nothing from
+``orchestrator``: session_registry reaches it from a bare shell through its
+shared/src bootstrap. The bare-shell contract is pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
@@ -95,7 +94,7 @@ class SessionIdentity:
     def lease_slug(self, name: str) -> str | None:
         """``<name>-<claude pid>``; under a shared host ``<name>-<claude pid>-<session id>``.
 
-        None when that token is underivable -- see ``session_leases.py::default_lease_slug``.
+        None when that token is underivable -- see ``leases.py::default_lease_slug``.
         """
         if self.claude_pid is None:
             return None
@@ -180,14 +179,14 @@ def resolve_session_pid(env: Mapping[str, str] | None = None) -> int:
     terminal's whole lifetime -- so it stays alive after the ``claude``
     process it stood in for has crashed.
     ``pid_alive`` would then answer True forever, and because BOTH staleness
-    rules (``session_leases.py::claim_lease``'s ``is_stale`` and
-    ``session_leases.py::reap_stale_leases``' ``stale_pid``)
+    rules (``leases.py::claim_lease``'s ``is_stale`` and
+    ``leases.py::reap_stale_leases``' ``stale_pid``)
     require a DEAD pid AND an aged heartbeat, a crashed holder's lease would
     become PERMANENTLY unreapable -- recoverable only by a human
     ``lease-release --force``. That is a strictly worse failure than the
     ``--pid $$`` defect this function exists to fix, and the exact opposite of
     the heartbeat-only degradation documented here and in
-    ``session_leases.py::LEASE_HEARTBEAT_TTL``.
+    ``leases.py::LEASE_HEARTBEAT_TTL``.
 
     0 makes that documented degradation literally true: ``pid_alive`` returns
     False for every pid <= 0, so an unresolvable session pid collapses the

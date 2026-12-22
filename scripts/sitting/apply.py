@@ -63,7 +63,8 @@ from escalation.authority import (
     coordinator_denied,
 )
 from escalation.models import IDENTITY_HEADER, Escalation
-from orchestrator.decision_registry import (
+from shared.mcp_session import McpCallError, SyncMcpSession
+from shared.session.decisions import (
     AuditVerdict,
     DecisionAuditRefused,
     DecisionRecord,
@@ -72,8 +73,7 @@ from orchestrator.decision_registry import (
     normalize_escalations_dir,
     record_audit_outcome,
 )
-from orchestrator.fleet_files import fleet_root
-from shared.mcp_session import McpCallError, SyncMcpSession
+from shared.session.fleet_files import fleet_root
 from sitting import audits, brief, payloads, ports
 from sitting import ledger as ledgers
 from sitting.inventory import AUDIT_KIND, ESCALATION_KIND, index_queue, key_str, parse_key

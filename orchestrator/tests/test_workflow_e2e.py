@@ -37,10 +37,10 @@ from _workflow_helpers import (
 )
 from escalation.queue import EscalationQueue
 from shared.account_state import SessionBudgetExhausted
+from shared.session import records as session_records
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
 
-from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
 from orchestrator.architect_phase_verdict import read_exit_reports

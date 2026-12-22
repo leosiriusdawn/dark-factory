@@ -29,7 +29,8 @@ from typing import Literal
 
 import _checkout as _checkout
 from escalation.authority import EXECUTOR_IDENTITY, policy_row
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     AuditOutcome,
     AuditVerdict,
@@ -37,7 +38,6 @@ from orchestrator.decision_registry import (
     DecisionState,
     normalize_escalations_dir,
 )
-from shared.project_id import fold_project_token
 from sitting import inventory
 from sitting.fleet_state import Window
 from sitting.inventory import Shortfall

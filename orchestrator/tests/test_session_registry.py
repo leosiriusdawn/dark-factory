@@ -31,9 +31,11 @@ from _process_identity_variants import own_identity
 from _reap_report_wait import await_reap_report
 from _session_record_fixtures import make_record, set_mtime, write_t3_record
 from shared.project_id import PROJECT_ID_ALIASES, fold_project_token
+from shared.session import decisions as dr
+from shared.session import leases as session_leases
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import decision_registry as dr
-from orchestrator import session_leases, session_reaper, session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium

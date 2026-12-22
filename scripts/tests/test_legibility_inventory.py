@@ -29,8 +29,7 @@ from pathlib import Path
 
 import pytest
 from legibility import inventory as mod
-
-from orchestrator import session_records
+from shared.session import records as session_records
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

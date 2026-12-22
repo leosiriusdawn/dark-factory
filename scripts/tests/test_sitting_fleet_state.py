@@ -16,7 +16,7 @@ from escalation.models import Escalation
 from escalation.shadow_ruling import ShadowRuling, agreement_report
 from fake_systemctl import install_fake_systemctl, systemctl_calls
 from landing_history import landing_repo
-from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
+from shared.session.decisions import DecisionRecord, normalize_escalations_dir
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_landing_history import LandingRepo, record_merge_done, record_train
 from sitting import fleet_state as mod

@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 from escalation.models import RESOLUTION_CLASSES, Escalation
-from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
-from orchestrator.session_records import SessionRecord, Status
 from shared.project_id import fold_project_token
+from shared.session.decisions import DecisionRecord, normalize_escalations_dir
+from shared.session.records import SessionRecord, Status
 from shared.task_statuses import TERMINAL
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod

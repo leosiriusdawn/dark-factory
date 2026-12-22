@@ -1,4 +1,4 @@
-"""orchestrator.session_leases — role leases: one owner per role (Attention Rail T7).
+"""shared.session.leases — role leases: one owner per role (Attention Rail T7).
 
 A lease is a ``<fleet_root>/leases/<name>.lease`` file whose body names its
 holder and whose mtime is the holder's heartbeat. A contender claims, beats,
@@ -6,12 +6,11 @@ releases or reaps it; a lease whose holder pid is dead past
 ``LEASE_HEARTBEAT_TTL`` is reclaimable. The ``lease-*`` verbs of
 ``session_registry.py`` drive it.
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves
-(``shared.proc_liveness``) and its siblings ``fleet_files``,
-``session_identity`` and ``session_records``. It never imports
-``session_registry``: in a bare-shell (tier-1) run session_registry is
-``__main__``, so an upward import would load a second copy of it. The
-bare-shell contract is pinned by
+It imports only the stdlib, the stdlib-only ``shared`` leaves
+(``shared.proc_liveness``) and its package siblings ``fleet_files``,
+``identity`` and ``records``. It imports nothing from ``orchestrator``:
+session_registry reaches it from a bare shell through its shared/src
+bootstrap. The bare-shell contract is pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
@@ -22,44 +21,17 @@ import json
 import logging
 import os
 import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-if (
-    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
-) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
-    sys.path.append(_CHECKOUT_SHARED_SRC)
+from typing import Any
 
 from shared.proc_liveness import pid_alive
-
-# Siblings are imported relative to orchestrator.session_leases, or else from this
-# file's own directory: loaded by path, as a tier-1 sibling or under a foreign dotless
-# name, that directory is on sys.path only if Python or the importer put it there, so it
-# is borrowed for these imports alone. Each mode is pinned in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-# TYPE_CHECKING points the type checker at the package arm, the only one it can resolve.
-if TYPE_CHECKING or __package__:
-    from . import session_identity, session_records
-    from .fleet_files import fleet_root
-else:
-    _OWN_DIR = str(Path(__file__).resolve().parent)
-    _OWN_DIR_BORROWED = _OWN_DIR not in sys.path
-    if _OWN_DIR_BORROWED:
-        sys.path.append(_OWN_DIR)
-    try:
-        import session_identity
-        import session_records
-        from fleet_files import fleet_root
-    finally:
-        if _OWN_DIR_BORROWED:
-            sys.path.remove(_OWN_DIR)
+from shared.session import identity as session_identity
+from shared.session import records as session_records
+from shared.session.fleet_files import fleet_root
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +82,7 @@ def resolve_own_record_slug(
     the session hooks stamp ``sessions-by-pid/<claude pid>`` with the record
     key, and ``session_records.resolve_session_slug_for_pid`` reads it back only while that
     record still names the pid as its owner. Its consumers are
-    ``LeaseHolder.record_slug`` and ``decision_registry.py::DecisionRecord.record_slug``.
+    ``LeaseHolder.record_slug`` and ``decisions.py::DecisionRecord.record_slug``.
 
     None when ``CLAUDE_PID`` is unusable or no vouched-for pointer exists.
     A shared ``claude agents`` host has no session-scoped pid, so the result

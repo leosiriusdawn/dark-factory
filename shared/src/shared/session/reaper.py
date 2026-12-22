@@ -1,4 +1,4 @@
-"""orchestrator.session_reaper — the fleet registry's liveness sweeps and reaps (Attention Rail T3, PRD §4.8).
+"""shared.session.reaper — the fleet registry's liveness sweeps and reaps (Attention Rail T3, PRD §4.8).
 
 A session that dies without writing ``exited`` leaves a non-terminal record
 behind. The sweeps here mark such records EXITED: a launcher judged dead past
@@ -8,11 +8,10 @@ TTL and the pointers no record vouches for. ``run_reap`` runs them in that
 order, mark-then-delete, and is what the ``reap`` verb of
 ``session_registry.py`` calls.
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves and
-its siblings ``fleet_files``, ``session_records`` and ``session_windows``. It
-never imports ``session_registry``: in a bare-shell (tier-1) run
-session_registry is ``__main__``, so an upward import would load a second copy
-of it. The bare-shell contract is pinned by
+It imports only the stdlib, the stdlib-only ``shared`` leaves and its package
+siblings ``fleet_files``, ``liveness``, ``records`` and ``windows``. It imports
+nothing from ``orchestrator``: session_registry reaches it from a bare shell
+through its shared/src bootstrap. The bare-shell contract is pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
@@ -24,57 +23,24 @@ import json
 import logging
 import os
 import shutil
-import sys
 import time
 from collections.abc import Callable, Iterator, Sized
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-if (
-    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
-) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
-    sys.path.append(_CHECKOUT_SHARED_SRC)
 
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness, ProcessIdentity
+from shared.session import records as session_records
+from shared.session import windows as session_windows
+from shared.session.fleet_files import (
+    ATOMIC_WRITE_TEMP_SUFFIX,
+    atomic_write_text,
+    exclusive_sidecar_lock,
+    fleet_root,
+)
 from shared.session.liveness import judge
-
-# Siblings are imported relative to orchestrator.session_reaper, or else from this
-# file's own directory: loaded by path, as a tier-1 sibling or under a foreign dotless
-# name, that directory is on sys.path only if Python or the importer put it there, so it
-# is borrowed for these imports alone. Each mode is pinned in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-# TYPE_CHECKING points the type checker at the package arm, the only one it can resolve.
-if TYPE_CHECKING or __package__:
-    from . import session_records, session_windows
-    from .fleet_files import (
-        ATOMIC_WRITE_TEMP_SUFFIX,
-        atomic_write_text,
-        exclusive_sidecar_lock,
-        fleet_root,
-    )
-else:
-    _OWN_DIR = str(Path(__file__).resolve().parent)
-    _OWN_DIR_BORROWED = _OWN_DIR not in sys.path
-    if _OWN_DIR_BORROWED:
-        sys.path.append(_OWN_DIR)
-    try:
-        import session_records
-        import session_windows
-        from fleet_files import (
-            ATOMIC_WRITE_TEMP_SUFFIX,
-            atomic_write_text,
-            exclusive_sidecar_lock,
-            fleet_root,
-        )
-    finally:
-        if _OWN_DIR_BORROWED:
-            sys.path.remove(_OWN_DIR)
 
 logger = logging.getLogger(__name__)
 
@@ -738,7 +704,7 @@ def mark_windowless_wm_sessions_exited(
 
     HARD fail-soft: if the first ``live_window_ids()`` probe is ``None``
     (wmctrl missing or failing, or the probe raising -- see
-    ``session_windows.py::live_window_ids``), this returns ``[]`` immediately and
+    ``windows.py::live_window_ids``), this returns ``[]`` immediately and
     marks NOTHING. "No window evidence" (a headless host, an X11 hiccup)
     must never be treated as "every window is gone" -- that would mass-mark
     every wm session on the fleet EXITED.
@@ -791,7 +757,7 @@ def mark_windowless_wm_sessions_exited(
     ``mark_orphaned_sessions_exited``'s own fault handling.
 
     *windows* is the window probe both probes read; ``None`` reads wmctrl
-    (``session_windows.py::wmctrl_window_probe``).
+    (``windows.py::wmctrl_window_probe``).
     """
     probe = windows or session_windows.wmctrl_window_probe()
     live_ids = probe.live_window_ids()
@@ -881,7 +847,7 @@ def reap_lock(root: Path | str | None = None) -> Iterator[None]:
     """Blocking exclusive flock on ``<fleet_root>/reap.lock``, serialising reaps.
 
     The sidecar is a stable lock target, created once and never renamed or
-    deleted, for the same reason as ``decision_registry.py::decision_id_lock``'s.
+    deleted, for the same reason as ``decisions.py::decision_id_lock``'s.
     """
     with exclusive_sidecar_lock(reap_lock_path(root)):
         yield

@@ -18,7 +18,8 @@ import pytest
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
 from escalation.classify import resolver_tier
 from escalation.models import IDENTITY_HEADER, Escalation
-from orchestrator.decision_registry import (
+from shared.mcp_session import SyncMcpSession
+from shared.session.decisions import (
     AuditOutcome,
     AuditVerdict,
     DecisionRecord,
@@ -31,7 +32,6 @@ from orchestrator.decision_registry import (
     reopen_decision,
     write_decision,
 )
-from shared.mcp_session import SyncMcpSession
 from sitting import apply as mod
 from sitting import audits, payloads, prepare_sitting
 from sitting import ledger as ledger_mod

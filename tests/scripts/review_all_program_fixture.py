@@ -28,7 +28,7 @@ STATE_PATH = PROGRAM_DIR / 'state.py'
 STATE_MODULE_NAME = 'review_all_program_state'
 FAKE_STORE_PATH = FIXTURE_DIR / 'fake_store.py'
 FAKE_STORE_START_TIMEOUT_SECS = 30
-SESSION_RECORDS_PATH = REPO_ROOT / 'orchestrator' / 'src' / 'orchestrator' / 'session_records.py'
+SESSION_RECORDS_PATH = REPO_ROOT / 'shared' / 'src' / 'shared' / 'session' / 'records.py'
 SESSION_RECORDS_MODULE_NAME = 'review_all_program_session_records'
 
 
@@ -52,10 +52,10 @@ def load_state() -> types.ModuleType:
 
 
 def load_session_records() -> types.ModuleType:
-    """This checkout's ``orchestrator/session_records.py``, loaded by path once and cached.
+    """This checkout's ``shared/src/shared/session/records.py``, loaded by path once and cached.
 
     Loaded by path so a suite takes the record vocabulary from this checkout,
-    not from whichever ``orchestrator`` the venv resolves.
+    not from whichever ``shared`` the venv resolves.
     """
     if SESSION_RECORDS_MODULE_NAME not in sys.modules:
         spec = importlib.util.spec_from_file_location(SESSION_RECORDS_MODULE_NAME, SESSION_RECORDS_PATH)
