@@ -185,15 +185,15 @@ class AgentRole:
         The check covers visible_tools, so an ungranted visible tool needs its
         family wired too.
 
-        Then, unless the role denies every tool, appends the tool-surface deny
-        (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
-        disallowed_tools. The derivation is idempotent, so
-        dataclasses.replace never duplicates it.
-
         Also guards the mcp_families Literal against drifting out of sync
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
+
+        Then, unless the role denies every tool, appends the tool-surface deny
+        (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
+        disallowed_tools. The derivation is idempotent, so
+        dataclasses.replace never duplicates it.
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
