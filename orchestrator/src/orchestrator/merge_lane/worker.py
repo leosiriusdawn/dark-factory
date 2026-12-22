@@ -172,6 +172,13 @@ from orchestrator.merge_lane.intake_buffers import (
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
+from orchestrator.merge_lane.lineage_shadow import (
+    Chooser,
+    LineageReads,
+    LineageShadow,
+    built_items_of,
+    event_store_emit,
+)
 from orchestrator.merge_lane.liveness import (
     _HEARTBEAT_POLL_S,
     _MERGE_AHEAD_BOUND,
@@ -420,6 +427,9 @@ which the prompt-invalidation cascade + the dispatch/adoption dead-base checks
 do promptly — so evicting very old entries is safe: a false-negative on an
 ancient dead commit is unreachable in practice (such an item is long since
 re-merged).  A test builds a smaller ledger with ``DeadBaseLedger(cap=...)``."""
+
+#: How many deaths and reported differences the lineage shadow remembers (task 13293).
+_LINEAGE_SHADOW_CAP = 1024
 
 _TRAIN_PREDECESSOR_SETTLE_POLL_SECS = 0.05
 """Poll interval for :meth:`SpeculativeMergeWorker._await_unadvanced_predecessor`.
@@ -5479,6 +5489,17 @@ class SpeculativeMergeWorker:
         # that first recorded it (task 8523).  Bounded so it cannot grow
         # unboundedly across a long worker lifetime.
         self._dead_base_commits = DeadBaseLedger(cap=_DEAD_BASE_COMMITS_CAP)
+        # The lineage rule in shadow (task 13293): a merge_lineage_shadow row
+        # per difference from the base rules here; it steers nothing.
+        self._lineage_shadow = LineageShadow(
+            LineageReads(
+                frontier=lambda: self._verify_frontier_entries(),
+                built_items=lambda: built_items_of(self._live_items.values()),
+                ledger=lambda: self._dead_base_commits,
+            ),
+            emit=event_store_emit(lambda: self._event_store), now=self._clock.now,
+            cap=_LINEAGE_SHADOW_CAP,
+        )
         # merge_verify_cancelled state (task 8523): per-host completed-verify
         # durations (the fraction's denominator) and the dispatches already recorded.
         self._verify_durations = VerifyDurationWindow(maxlen=20)
@@ -7238,6 +7259,7 @@ class SpeculativeMergeWorker:
         """
         for sha in shas:
             self._dead_base_commits.record(sha, killer)
+        self._lineage_shadow.on_ledger_death(shas)
         if notify_merger:
             self._notify_merger_of_dead(shas, doomed)
 
@@ -7249,18 +7271,20 @@ class SpeculativeMergeWorker:
         held = [sha for sha in shas if self._speculation_controller.holds_base(sha)]
         if not held:
             return
-        live_tip = self._newest_live_tip(doomed)
+        live_tip = self._newest_live_tip(Chooser.REANCHOR, doomed)
         for sha in held:
             self._speculation_controller.on_base_invalidated(sha, live_tip)
 
-    def _newest_live_tip(self, doomed: Collection[str] = ()) -> LiveTip | None:
+    def _newest_live_tip(self, chooser: Chooser, doomed: Collection[str] = ()) -> LiveTip | None:
         """The base policy's newest live frontier tip, with its owner, else
         None; *doomed* commits count as dead, and it reads no main
         (plans/merge-lane-policy-prd.md D1 as amended by task 11002)."""
         frontier = self._verify_frontier_entries()
-        tip = choose_remerge_base(
+        anchor = choose_remerge_base(
             '', {*self._dead_base_commits, *doomed}, frontier, permit_available=True,
-        ).tip
+        )
+        self._lineage_shadow.on_base_choice(chooser, None, anchor, frontier, set(doomed), '')
+        tip = anchor.tip
         if tip is None:
             return None
         return LiveTip(
@@ -7275,7 +7299,7 @@ class SpeculativeMergeWorker:
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
-            self._newest_live_tip(),
+            self._newest_live_tip(Chooser.OFFER),
         )
 
     def _merger_build_awaiting_dispatch(self) -> LiveTip | None:
@@ -8668,7 +8692,8 @@ class SpeculativeMergeWorker:
         one computation.  The policy, fell-to-main carve-out included, is
         :func:`detect_verify_base_divergence`.
         """
-        live_tip = self._newest_live_tip()
+        live_tip = self._newest_live_tip(Chooser.DETECTOR)
+        self._lineage_shadow.on_dispatch(item, main_sha, expected_tip=self.frozen_prefix_tip(main_sha))
         divergence = detect_verify_base_divergence(
             item,
             self.frozen_prefix_tip(main_sha),
@@ -12579,6 +12604,7 @@ class SpeculativeMergeWorker:
             ItemLifecycleState.VERIFYING, live_obj=entry,
         )
         self._inflight.append(entry)
+        self._lineage_shadow.watch_decisions(entry)
 
         # ── PRD C4 / task 2930 η: serial-lane tripwire (DETECTION ONLY) ──
         # Runs AFTER the append (never before) so no existing transition or
@@ -13199,6 +13225,7 @@ class SpeculativeMergeWorker:
                 if not _head_advanced and self._inflight:
                     _allocator = self._host_allocator
                     _downstream = list(self._inflight)
+                    self._lineage_shadow.on_cascade(head, _downstream)
                     self._inflight_clear()
 
                     # INV-3 dangling-successor-edge fix (task 2885 step-10,
@@ -13570,23 +13597,31 @@ class SpeculativeMergeWorker:
         dead-base ledger are read with no await between them.
         """
         frontier, dead = self._remerge_inputs(item, doomed)
-        return claim_remerge_base(
+        claim = claim_remerge_base(
             main_sha=main_sha,
             dead_bases=dead,
             frontier=frontier,
             held_permit=held_permit,
             ledger=self._speculation_ledger,
         )
+        self._lineage_shadow.on_base_choice(
+            Chooser.CLAIM, item.request.request_id, claim.anchor, frontier, dead, main_sha,
+        )
+        return claim
 
     def _dispatch_anchor(self, item: RealMergeItem, main_sha: str) -> DispatchAnchor:
         """The base policy's anchor for *item* at dispatch, and whether its
         tree lacks it.  Never awaits, acquires or releases: the re-merge's
         own :meth:`_claim_remerge_base` takes the permit (D1)."""
         frontier, dead = self._remerge_inputs(item, ())
-        return dispatch_anchor(
+        anchor = dispatch_anchor(
             item, main_sha=main_sha, dead_bases=dead, frontier=frontier,
             ledger=self._speculation_ledger,
         )
+        self._lineage_shadow.on_base_choice(
+            Chooser.DISPATCH, item.request.request_id, anchor.anchor, frontier, dead, main_sha,
+        )
+        return anchor
 
     def _remerge_inputs(
         self, item: SpeculativeItem, doomed: Collection[str],
@@ -13912,6 +13947,7 @@ class SpeculativeMergeWorker:
     def _note_verdict(self, verdict: EntryVerdict) -> bool:
         """Route *verdict* through the scan queue at rates fitted to the rows written so far."""
         self._rate_window.refresh()
+        self._lineage_shadow.on_verdict(verdict)
         return self._scan_queue.note_verdict(verdict)
 
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:

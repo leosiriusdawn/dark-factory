@@ -559,6 +559,13 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
+    # difference between today's base rules and the lineage judge, at a closed site (base_choice,
+    # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
+    # orchestrator/src/orchestrator/merge_lane/lineage_shadow.py::LineageShadow; data is
+    # merge_lineage_shadow_data's shape {site, finding, at, ...site fields}, and
+    # read_merge_lineage_shadow decodes it. The lane's behaviour does not depend on it.
+    merge_lineage_shadow = 'merge_lineage_shadow'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
