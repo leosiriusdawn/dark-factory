@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import shared.runs_read.flake
+import shared.runs_read.merge_lane
 import shared.runs_read.quality
 from _dashboard_helpers import node_path
 from _jsx_source_helpers import ScriptTagCollector
@@ -429,9 +430,27 @@ def _read_model_constructors() -> frozenset[str]:
     )
 
 
+_MERGE_LANE_QUALITY_READS = frozenset({
+    'train_lifecycle_events', 'train_throughput_counts', 'chain_telemetry_in_window',
+})
+"""The shared/src/shared/runs_read/merge_lane.py constructors that read train_merged,
+merge_verify or merge_finalized. Its other constructors read only merge_attempt, which is
+no quality source, so the module is not a whole read-model leaf."""
+
+
 GUARDED_QUALITY_READS = frozenset({
     'landings', 'rows_for', 'recorded_landing_keys', 'recorded_landing_instants',
-}) | _read_model_constructors()
+}) | _read_model_constructors() | _MERGE_LANE_QUALITY_READS
+
+
+def test_every_guarded_merge_lane_read_is_a_public_function_of_that_module():
+    """A rename in merge_lane.py cannot silently unguard its quality reads."""
+    module = shared.runs_read.merge_lane
+    public = {
+        name for name, obj in vars(module).items()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__ and not name.startswith('_')
+    }
+    assert not _MERGE_LANE_QUALITY_READS - public, sorted(_MERGE_LANE_QUALITY_READS - public)
 
 
 _QUALITY_SOURCE_WORD = re.compile(r'\b(' + '|'.join(sorted(GUARDED_QUALITY_SOURCES)) + r')\b')
@@ -442,13 +461,14 @@ _PRODUCER_DIR = Path(__file__).resolve().parents[2] / 'shared' / 'src' / 'shared
 
 
 def _producer_modules() -> frozenset[str]:
-    """The producer package, every module in it, and the read-model leaves, as an import names them."""
+    """The producer package, every module in it, the read-model leaves and merge_lane, as an import names them."""
     stems = {path.stem for path in _PRODUCER_DIR.glob('*.py')} - {'__init__'}
     assert {'landings', 'rows'} <= stems, f'the producer modules are not under {_PRODUCER_DIR}'
     return frozenset({
         _PRODUCER_PACKAGE,
         *(f'{_PRODUCER_PACKAGE}.{stem}' for stem in stems),
         *(module.__name__ for module in _READ_MODEL_MODULES),
+        shared.runs_read.merge_lane.__name__,
     })
 
 
@@ -554,8 +574,9 @@ _MERGE_QUEUE_TRAINS = (
 
 _MERGE_QUEUE_CHAINS = (
     "the Merge tab's Deep chains card summarises the window's merge_verify and merge_finalized "
-    'payloads with shared/src/shared/chain_telemetry.py::summarize_chain_telemetry; that is '
-    'deep-chain telemetry, a merge-queue fact and not a per-landing quality fact (task 10621)'
+    'payloads through shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window; '
+    'that is deep-chain telemetry, a merge-queue fact and not a per-landing quality fact '
+    '(task 10621)'
 )
 
 _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
@@ -571,21 +592,17 @@ _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
         'data/quality_sampler.py', '_measure_root', frozenset({'landings', 'rows_for'}),
         'the producer that turns runs.db and git into quality.db rows (decision 14)',
     ),
-    AccessGrant('data/merge_queue.py', 'recent_train_events._query',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
-    AccessGrant('data/merge_queue.py', 'train_throughput_stats._query',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
+    AccessGrant('data/merge_queue.py', 'recent_train_events',
+                frozenset({'train_lifecycle_events'}), _MERGE_QUEUE_TRAINS),
     AccessGrant('data/merge_queue.py', 'train_throughput_stats',
-                frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
+                frozenset({'train_throughput_counts'}), _MERGE_QUEUE_TRAINS),
     AccessGrant(
         'data/merge_queue.py', '_landing_instants', frozenset({'recorded_landing_instants'}),
         "the Merge tab's landing-throughput rate counts the landings recorded in its window "
         'through the shared landing read, the one landing definition (task 10620)',
     ),
-    AccessGrant('data/merge_queue.py', 'chains_in_window._query',
-                frozenset({'merge_verify', 'merge_finalized'}), _MERGE_QUEUE_CHAINS),
     AccessGrant('data/merge_queue.py', 'chains_in_window',
-                frozenset({'merge_verify', 'merge_finalized'}), _MERGE_QUEUE_CHAINS),
+                frozenset({'chain_telemetry_in_window'}), _MERGE_QUEUE_CHAINS),
 )
 
 
@@ -719,6 +736,24 @@ def test_a_read_model_constructor_reached_through_its_dotted_module_path_is_one_
         '    return shared.runs_read.quality.review_results(ids)\n'
     )
     assert find_quality_source_uses(source) == [AccessUse(3, 'tick', 'review_results')]
+
+
+def test_a_merge_lane_quality_constructor_imported_by_name_is_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import train_lifecycle_events\n'
+        'def recent(store):\n'
+        '    return train_lifecycle_events(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == [AccessUse(3, 'recent', 'train_lifecycle_events')]
+
+
+def test_a_merge_lane_read_of_merge_attempts_only_is_not_a_use():
+    source = (
+        'from shared.runs_read.merge_lane import merge_attempts_in_window\n'
+        'def attempts(store):\n'
+        '    return merge_attempts_in_window(since=store.since)\n'
+    )
+    assert find_quality_source_uses(source) == []
 
 
 def test_a_read_model_name_from_another_module_is_not_a_use():
