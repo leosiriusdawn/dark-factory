@@ -19,7 +19,7 @@ Seven boundary scenarios, each mapped to its asserting test class:
   5. Header-less (human) connection keeps FULL L2 authority
      (resume / park / close_only all succeed; resolved_by
      comes from the tool arg, not a server override)        -> TestHumanUnrestrictedFullAuthority
-  6. l2-cascade member resolution is unaffected by the
+  6. L2 cascade member resolution is unaffected by the
      capability guard for a permitted header-less resolve   -> TestCascadeIntactHeaderless
   7. A malformed X-Escalation-Levels header fails closed
      (bad_capability_header, no mutation)                   -> TestMalformedHeaderFailsClosed
@@ -465,17 +465,17 @@ class TestHumanUnrestrictedFullAuthority:
 
 
 # ---------------------------------------------------------------------------
-# TestCascadeIntactHeaderless: l2-cascade member resolution is unaffected by
+# TestCascadeIntactHeaderless: L2 cascade member resolution is unaffected by
 # the capability guard for a permitted header-less parent-L2 resolve.
 # ---------------------------------------------------------------------------
 
 
 class TestCascadeIntactHeaderless:
     """A header-less caller resolving an L2 that carries member L1s still
-    triggers the l2-cascade member resolution (queue.py:483-499): each
-    member is archived with resolved_by=f'l2-cascade:{l2_id}', proving the
-    pre-existing cascade is unaffected by the capability guard on a
-    permitted (header-less) parent-L2 resolve.
+    triggers the member cascade (``EscalationQueue.resolve``): each member is
+    archived with the L2's resolver and ``cascade_parent_id`` naming the L2,
+    proving the pre-existing cascade is unaffected by the capability guard on
+    a permitted (header-less) parent-L2 resolve.
     """
 
     @pytest.mark.asyncio
@@ -513,9 +513,13 @@ class TestCascadeIntactHeaderless:
             assert reread_member.status in {'resolved', 'dismissed'}, (
                 f'Expected member {member.id} archived, got: {reread_member.status}'
             )
-            assert reread_member.resolved_by == f'l2-cascade:{l2.id}', (
-                f'Expected the cascade stamp to override the tool arg for member '
-                f'{member.id}, got: {reread_member.resolved_by!r}'
+            assert reread_member.cascade_parent_id == l2.id, (
+                f'Expected member {member.id} to name its parent L2, got: '
+                f'{reread_member.cascade_parent_id!r}'
+            )
+            assert reread_member.resolved_by == reread_l2.resolved_by, (
+                f"Expected the L2's resolver on member {member.id}, got: "
+                f'{reread_member.resolved_by!r}'
             )
 
 

@@ -49,6 +49,7 @@ from escalation.models import (
     Escalation,
     EscalationStatus,
     ResolutionClassRequired,
+    ResolutionEvent,
     ResolveAction,
     UnknownEscalationValue,
 )
@@ -1093,7 +1094,7 @@ class TestSubmitResolved:
         esc = _make_escalation('esc-1-1')
 
         fired: list[str] = []
-        queue.set_resolve_callback(lambda e: fired.append(e.id))
+        queue.set_resolve_callback(lambda e: fired.append(e.record.id))
 
         queue.submit_resolved(esc, 'auto: terminal', resolved_by='escalation-mcp-pre-submit-check')
 
@@ -1263,7 +1264,7 @@ class TestSubmitResolved:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _make_escalation('esc-1-1')
 
-        def _bad_callback(e: Escalation) -> None:
+        def _bad_callback(event: ResolutionEvent) -> None:
             raise RuntimeError('callback boom')
 
         queue.set_resolve_callback(_bad_callback)
@@ -5378,20 +5379,21 @@ class TestResolveCascade:
         assert r1.resolution == 'Resolved the root cause'
         assert r2.resolution == 'Resolved the root cause'
 
-    def test_members_carry_cascade_resolved_by(self, tmp_path: Path):
-        """(b) members carry resolved_by='l2-cascade:{l2_id}' for audit."""
+    def test_members_carry_the_l2s_resolver_and_name_it_parent(self, tmp_path: Path):
+        """(b) members carry the L2's resolver, and the L2 in cascade_parent_id, for audit."""
         queue = EscalationQueue(tmp_path / 'esc')
         self._make_l1(queue, 'esc-l1-1')
         l2 = self._make_l2_with_members(queue, 'esc-l2-1', ['esc-l1-1'])
 
-        queue.resolve(l2.id, 'Fixed upstream', resolution_class='actionable')
+        queue.resolve(
+            l2.id, 'Fixed upstream', resolved_by='interactive', resolution_class='actionable',
+        )
 
         m = queue.get('esc-l1-1')
         assert m is not None
-        expected_by = f'l2-cascade:{l2.id}'
-        assert m.resolved_by == expected_by, (
-            f"Expected resolved_by={expected_by!r}, got {m.resolved_by!r}"
-        )
+        assert m.resolved_by == 'interactive', f'got {m.resolved_by!r}'
+        assert m.cascade_parent_id == l2.id, f'got {m.cascade_parent_id!r}'
+
 
     def test_dismiss_path_cascades_dismiss_to_members(self, tmp_path: Path):
         """(c) resolve(l2_id, dismiss=True) cascades dismiss to members (status='dismissed')."""
@@ -8966,9 +8968,9 @@ class TestLateResolutionCapturePredicate:
 class TestCascadeForwardIsCapturedButNotReportedAsARace:
     """An L2 member cascade is an ORDINARY close path — capture it, don't cry race.
 
-    `resolve()`'s cascade re-resolves every member of an L2 under
-    `l2-cascade:<id>`, so a member an automated sweep had already dismissed
-    passes the capture predicate.  That is deliberate: the text being forwarded
+    `resolve()`'s cascade re-resolves every member of an L2 under the L2's own
+    resolver, naming the L2 as `cascade_parent`, so a member an automated
+    sweep had already dismissed passes the capture predicate.  That is deliberate: the text being forwarded
     is the L2's own resolution, which can be a human's substantive finding about
     the whole cluster — the same loss the capture exists to prevent, arriving
     through a different door.  What must NOT happen is describing it as a late
@@ -9017,7 +9019,9 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
         )
         entry = record.late_resolutions[0]
         assert entry['resolution'] == 'root cause was a stale lockfile across the whole cluster'
-        assert entry['resolved_by'] == f'l2-cascade:{self.L2}'
+        assert entry['resolved_by'] == 'interactive', (
+            f"the entry names the forwarding resolver, the L2's: {entry['resolved_by']!r}"
+        )
         assert entry['prior_resolution_class'] == 'benign'
         assert record.resolution_class == 'actionable', (
             f'a human resolve cascading onto a swept member corrects the derived '
@@ -9038,15 +9042,15 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
         assert 'arriving after that automated dismissal' not in message, (
             f'no dismissal was beaten here — nothing raced: {message}'
         )
-        assert self.MEMBER in message and f'l2-cascade:{self.L2}' in message, (
-            f'the line must name the member and the cascade it came from: {message}'
+        assert self.MEMBER in message and self.L2 in message, (
+            f'the line must name the member and the L2 it came from: {message}'
         )
 
     def test_a_genuine_late_arrival_still_warns(self, tmp_path: Path, caplog):
         """(b) The race the field exists for keeps its WARNING, unchanged.
 
-        The INFO demotion is scoped to the explicit `via_cascade` the member
-        cascade passes (its `cascade_parent_id`); a direct resolve from an agent
+        The INFO demotion is scoped to the explicit `cascade_parent` the member
+        cascade passes; a direct resolve from an agent
         session is the esc-3902-1 shape and must stay loud.
         """
         queue = self._l2_over_an_auto_dismissed_member(tmp_path)
@@ -9074,11 +9078,13 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
     ):
         """(c) Boundary row 7: a forward whose resolver string names no cascade (β2 shape)."""
         queue = self._l2_over_an_auto_dismissed_member(tmp_path)
+        parent = queue.get(self.L2)
+        assert parent is not None
 
         with caplog.at_level(logging.INFO, logger='escalation.queue'):
             queue.resolve(
                 self.MEMBER, 'cluster finding',
-                resolved_by='interactive:coordinator', cascade_parent_id=self.L2,
+                resolved_by='interactive:coordinator', cascade_parent=parent,
             )
 
         record = queue.get(self.MEMBER)
@@ -9089,6 +9095,7 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
         level, message = lines[0]
         assert level == logging.INFO, f'{logging.getLevelName(level)} — {message}'
         assert 'CASCADE forward' in message, message
+        assert self.L2 in message, message
 
 
 class TestACascadeCloseTakesNoSweepDefault:
@@ -9097,9 +9104,11 @@ class TestACascadeCloseTakesNoSweepDefault:
     def test_a_cascade_dismissal_is_left_unstamped(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
         queue.submit(_make_escalation('esc-9-2', task_id='9', level=1))
+        parent = _make_escalation('esc-9-1', task_id='9', status='dismissed', level=2)
+        parent.members = ['esc-9-2']
 
         queue.resolve(
-            'esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed', cascade_parent_id='esc-9-1',
+            'esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed', cascade_parent=parent,
         )
 
         stored = queue.get('esc-9-2')
@@ -9289,8 +9298,9 @@ class TestLateResolutionCorrectsResolutionClass:
         """(d) The same shape, driven end-to-end rather than via an explicit kwarg.
 
         Resolving a reaper-sweep L2 forwards its OWN derived 'benign' stamp to
-        each member (queue.py:1476) under `resolved_by='l2-cascade:<id>'`, whose
-        tier is 'cascade' — so the incoming side of the capture predicate passes
+        each member (`EscalationQueue.resolve`'s member cascade) under the L2's
+        own resolver and `cascade_parent`, whose closing seat is 'cascade' — so
+        the incoming side of the capture predicate passes
         and a member already auto-dismissed 'benign' gets a candidate identical
         to its stored stamp.  This is how the no-op arises in production, with
         no caller ever typing `resolution_class='benign'`.
@@ -9711,7 +9721,8 @@ class TestLevel2ResolutionClassRequired:
             member = queue.get(member_id)
             assert member is not None
             assert member.status == 'resolved'
-            assert member.resolved_by == 'l2-cascade:esc-2-1'
+            assert member.resolved_by == 'escalation-watcher'
+            assert member.cascade_parent_id == 'esc-2-1'
             assert member.resolution_class == head.resolution_class
             assert member.ruled_by_human is True
 
