@@ -41,17 +41,21 @@ from escalation.models import (
     Escalation,
     EvidenceEntry,
     EwaRateTripFacts,
+    FilingSite,
     IndexHealthState,
     ParkStopTripFacts,
     RetryCapTripFacts,
     ReviewDueState,
     Sentinel,
+    Severity,
     TaskMetaGcFailureFacts,
     TrainState,
     VerifyFailure,
     check_evidence,
     is_harness_sentinel_role,
     is_sentinel_subject,
+    parse_filing_site,
+    parse_original_severity,
     parse_severity,
 )
 from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
@@ -212,8 +216,9 @@ class EscalationDraft:
     """What a filer says about one escalation; the filer computes id, level, claimant and status.
 
     Validated at construction: a registered category (stored as its member),
-    a known severity (stored as its member), a non-empty summary and
-    well-formed evidence.  Frozen deeply: the draft holds its own copy, with
+    a known severity, and a known filing_site and original_severity when
+    given (each stored as its member), a non-empty summary and well-formed
+    evidence.  Frozen deeply: the draft holds its own copy, with
     every list or tuple stored as a tuple and every mapping as a read-only
     view at every depth, so neither the caller's references nor the draft
     itself can change what a filing writes.  The record is rebuilt mutable
@@ -253,6 +258,10 @@ class EscalationDraft:
     task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     note_to_file: bool = False
     id_namespace: str | None = None
+    filing_site: FilingSite | None = None
+    failure_signature: str | None = None
+    original_severity: str | None = None
+    hypothesis: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.subject, TaskSubject | SentinelSubject):
@@ -261,6 +270,12 @@ class EscalationDraft:
         require_registered_category(self.category)
         object.__setattr__(self, 'category', EscalationCategory(self.category))
         object.__setattr__(self, 'severity', parse_severity(self.severity, record_id=task_id))
+        if self.filing_site is not None:
+            object.__setattr__(self, 'filing_site', parse_filing_site(self.filing_site, record_id=task_id))
+        if self.original_severity is not None:
+            object.__setattr__(
+                self, 'original_severity', parse_original_severity(self.original_severity, record_id=task_id),
+            )
         if not isinstance(self.summary, str) or not self.summary.strip():
             raise ValueError(f'EscalationDraft for {task_id!r} needs a non-empty summary')
         entries = [dict(e) if isinstance(e, Mapping) else e for e in self.evidence]
@@ -610,14 +625,14 @@ class FilingMisuse(TypeError):
 class _Decided:
     """What the steps before the write decided for one filing.
 
-    *level*, *severity* and *summary* are step 2's; *contained* is step 3's
-    eval-lane provenance; the claimant and *task_status* are step 4's.
+    *level*, *severity* and *original_severity* are step 2's; *contained* is
+    step 3's eval-lane provenance; the claimant and *task_status* are step 4's.
     """
 
     level: int
     severity: str
-    summary: str
     filing_claimant_run_id: str | None
+    original_severity: str | None = None
     contained: str | None = None
     task_status: str | None = None
 
@@ -645,7 +660,7 @@ def _record_from_draft(
         agent_role=draft.agent_role,
         severity=decided.severity,
         category=draft.category,
-        summary=decided.summary,
+        summary=draft.summary,
         detail=draft.detail,
         suggested_action=draft.suggested_action,
         worktree=draft.worktree,
@@ -674,6 +689,10 @@ def _record_from_draft(
         task_meta_gc_failure=_thaw(draft.task_meta_gc_failure, TaskMetaGcFailureFacts),
         cancel_children=cancel_children,
         target_task_id=draft.target_task_id,
+        filing_site=draft.filing_site,
+        failure_signature=draft.failure_signature,
+        original_severity=decided.original_severity,
+        hypothesis=draft.hypothesis,
         resolution_action=resolution_action,
     )
 
@@ -789,7 +808,7 @@ class EscalationFiler:
     def _decide(self, draft: EscalationDraft, policy: FilingPolicy) -> _Decided:
         """C2 steps 2 and 3, pure: severity and level, the filing-time refusals, eval-lane containment."""
         task_id = draft.subject.task_id
-        severity, summary = draft.severity, draft.summary
+        severity, original_severity = draft.severity, draft.original_severity
         if draft.note_to_file:
             if severity != 'info':
                 raise ValueError(f'note_to_file=True requires severity=info, got {severity!r}')
@@ -797,8 +816,8 @@ class EscalationFiler:
             severity in BORN_AT_L2_SEVERITIES and not policy.promotion
             and not is_harness_sentinel_role(draft.agent_role)
         ):
-            summary = f'{summary} [downgraded:{severity}]'
-            severity = 'blocking'
+            # The request is kept as a record fact; the summary stays as written (S2 PRD C4).
+            original_severity, severity = severity, Severity.BLOCKING
         level = 2 if policy.promotion or severity in BORN_AT_L2_SEVERITIES else policy.level
         self._refuse_at_filing_time(draft, policy, level)
         contained = None
@@ -812,7 +831,7 @@ class EscalationFiler:
                 draft.severity, draft.agent_role, task_id,
             )
         return _Decided(
-            level=level, severity=severity, summary=summary,
+            level=level, severity=severity, original_severity=original_severity,
             filing_claimant_run_id=draft.filing_claimant_run_id, contained=contained,
         )
 
@@ -947,7 +966,7 @@ class EscalationFiler:
             level = dedup.level if dedup.level is not None else decided.level
             for match in queue.find_open(task_id, level=level):
                 refreshed = queue.refresh_pending(
-                    match.id, level=level, summary=decided.summary, detail=draft.detail,
+                    match.id, level=level, summary=draft.summary, detail=draft.detail,
                     fields=dedup.refresh,
                 )
                 if refreshed is not None:
@@ -968,9 +987,9 @@ class EscalationFiler:
         )
 
     def _contain(self, draft: EscalationDraft, policy: FilingPolicy, esc_id: str, reason: str) -> Contained:
-        """C2 step 5: the draft as filed (caller severity, no marker, policy.level), resolved close_only."""
+        """C2 step 5: the draft as filed (caller severity, policy.level), resolved close_only."""
         as_filed = _Decided(
-            level=policy.level, severity=draft.severity, summary=draft.summary,
+            level=policy.level, severity=draft.severity, original_severity=draft.original_severity,
             filing_claimant_run_id=draft.filing_claimant_run_id,
         )
         logger.info(
