@@ -1,0 +1,415 @@
+"""The ordered, pure refusal gates of ``resolve_issue`` and ``promote_to_l2`` over frozen inputs."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, TypeVar
+
+from shared.eval_lane import eval_lane_provenance
+
+from escalation.abandon_children import AbandonDispositions
+from escalation.action_effects import RESOLVE_ACTIONS, TaskEffect
+from escalation.authority import (
+    PROMOTE_ALLOWED,
+    ROLE_LEVEL_ALLOWLIST,
+    ClassSwitch,
+    l2_auto_close_class,
+)
+from escalation.declared_pins import blocking_pin_declarations, format_refusal
+from escalation.models import Escalation
+from escalation.pins import classify_pins
+from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
+from escalation.policy_state import PolicyStateUnreadable
+from escalation.ruling_target import DEFER_HINT_DOC, defer_hint, sentinel_ruling_refusal
+from escalation.store_identity import QueueKind
+
+_RESERVED_FACT_KEYS = frozenset({'code', 'gate'})
+
+
+def _require_refusal_shape(gate: str, code: str, facts: Mapping[str, Any]) -> None:
+    if not gate or not code:
+        raise ValueError(
+            f'Refusal needs a non-empty gate and code; got gate={gate!r}, code={code!r}'
+        )
+    reserved = sorted(_RESERVED_FACT_KEYS & set(facts))
+    if reserved:
+        raise ValueError(
+            f'Refusal facts must not carry the reserved keys {reserved!r} '
+            f'(gate={gate!r}, code={code!r}): response() adds them'
+        )
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """One gate's refusal: the refusing *gate*, its wire *code*, and every other payload key."""
+
+    gate: str
+    code: str
+    facts: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        _require_refusal_shape(self.gate, self.code, self.facts)
+        object.__setattr__(self, 'facts', MappingProxyType(dict(self.facts)))
+
+    def response(self) -> dict[str, Any]:
+        """The tool's wire answer: the facts plus ``code`` and ``gate``."""
+        return {**self.facts, 'code': self.code, 'gate': self.gate}
+
+    @classmethod
+    def from_response(cls, gate: str, payload: Mapping[str, Any]) -> Refusal:
+        """Adapt a dict-returning refusal helper's wire *payload* into *gate*'s Refusal."""
+        if 'code' not in payload:
+            raise ValueError(f'gate {gate!r} answered a refusal payload with no code: {dict(payload)!r}')
+        facts = {key: value for key, value in payload.items() if key != 'code'}
+        return cls(gate=gate, code=payload['code'], facts=facts)
+
+
+_In = TypeVar('_In')
+
+Gate = Callable[[_In], Refusal | None]
+
+
+def first_refusal(gates: Sequence[Gate[_In]], ctx: _In) -> Refusal | None:
+    """The first refusal *gates* answer for *ctx*, asked in order; None when every gate admits."""
+    for gate in gates:
+        if (refusal := gate(ctx)) is not None:
+            return refusal
+    return None
+
+
+# ---------------------------------------------------------------------------
+# resolve_issue
+# ---------------------------------------------------------------------------
+
+
+class ResolveBranch(StrEnum):
+    """Which write a resolve that passes every gate makes: ``queue.park`` or ``queue.resolve``."""
+
+    PARK = 'park'
+    ARCHIVE = 'archive'
+
+
+@dataclass(frozen=True)
+class ResolveGateInput:
+    """The parsed resolve, read once before the first gate and shared by the gates and the effect.
+
+    ``members`` (the raw member reads, None entries included) and ``dispositions`` are
+    effect-only: no gate reads them; the archive effect does (the abandon pre-flight and
+    ``queue.resolve``'s children). The gates judge ``candidates`` instead.
+
+    ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
+    ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
+    """
+
+    action: str
+    resolution: str
+    resolution_class: str | None
+    ruled_by_human: bool | None
+    identity: str | None
+    levels: frozenset[int] | None
+    rec: Escalation
+    members: tuple[Escalation | None, ...]
+    candidates: tuple[Escalation, ...]
+    effect: TaskEffect | None
+    branch: ResolveBranch
+    acknowledged_pins: tuple[str, ...]
+    dispositions: AbandonDispositions
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable
+    queue_kind: QueueKind
+    now: datetime
+
+
+def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
+    """The levels a connection may change; None for unrestricted (decision D7).
+
+    A role in ROLE_LEVEL_ALLOWLIST is authoritative and a header only narrows it. Any other
+    connection gets its header's levels, and a header-less one is never default-denied.
+    """
+    role_ceiling = ROLE_LEVEL_ALLOWLIST.get(identity) if identity is not None else None
+    if role_ceiling is None:
+        return levels
+    return role_ceiling & levels if levels is not None else role_ceiling
+
+
+def capability_ceiling(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse a connection whose level ceiling excludes the record, bar the task-2630 L2 carve-out.
+
+    The carve-out (``authority.py::l2_auto_close_class``) is asked only when the ceiling denies.
+    """
+    effective = _effective_levels(ctx.identity, ctx.levels)
+    rec = ctx.rec
+    if effective is None or rec.level in effective:
+        return None
+    if l2_auto_close_class(
+        identity=ctx.identity, level=rec.level, action=ctx.action,
+        category=rec.category, agent_role=rec.agent_role, resolution=ctx.resolution,
+    ) is not None:
+        return None
+    return Refusal(
+        gate='capability_ceiling', code='level_forbidden',
+        facts={'error': f'connection not permitted to change level-{rec.level} escalations'},
+    )
+
+
+def identity_policy(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse what the caller's identity may not do here (``policy_gate.py::identity_resolve_refusal``)."""
+    refusal = identity_resolve_refusal(
+        ctx.identity, ctx.rec, action=ctx.action, resolution=ctx.resolution,
+        resolution_class=ctx.resolution_class, ruled_by_human=ctx.ruled_by_human,
+        class_states=ctx.class_states, queue_kind=ctx.queue_kind, now=ctx.now,
+    )
+    return None if refusal is None else Refusal.from_response('identity_policy', refusal)
+
+
+def table_b(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse an action Table B has no TaskEffect for (``action_effects.py::effect_for``)."""
+    if ctx.effect is not None:
+        return None
+    rec = ctx.rec
+    expected = [str(action) for action in RESOLVE_ACTIONS]
+    return Refusal(
+        gate='table_b', code='illegal_transition',
+        facts={'error': (
+            f'illegal resolution: no TaskEffect for (action={ctx.action!r}, '
+            f'level={rec.level}, category={rec.category!r}); expected '
+            f'action in {expected}'
+        )},
+    )
+
+
+def sentinel_subject(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse a teardown some acting record cannot carry to a store task (task 14098)."""
+    if ctx.effect is None:
+        return None
+    refusal = sentinel_ruling_refusal(
+        action=ctx.action, disposition=ctx.effect.workflow_disposition, head=ctx.rec,
+        candidates=ctx.candidates,
+    )
+    return None if refusal is None else Refusal.from_response('sentinel_subject', refusal)
+
+
+def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse parking a record that never pins its task.
+
+    Whether it pins is the pin chain's answer (``pins.py::classify_pins``), whose
+    non-pinning class is the info record (link 1). A park could not hold that record's
+    task (task 6578). The chain is asked with no live claimant, because the park's
+    teardown kills the run before the stranded-blocked sweep looks.
+    """
+    rec = ctx.rec
+    if ctx.branch is not ResolveBranch.PARK:
+        return None
+    if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
+        return None
+    return Refusal(gate='park_on_info', code='park_on_info', facts={
+        'error': (
+            f'refusing to park info-severity escalation {rec.id} (task '
+            f'{rec.task_id}): an info record never pins its task (pins.py '
+            'link 1), so the park could not hold it and the stranded-blocked '
+            'sweep would re-pend it'
+        ),
+        'hint': (
+            f'to hold task {rec.task_id}, defer it on fused-memory: '
+            f'{defer_hint(rec.task_id, rec.id)} -- see {DEFER_HINT_DOC}. Otherwise leave '
+            f"{rec.id} pending, or close it with action='close_only'."
+        ),
+        'escalation_id': rec.id,
+        'task_id': rec.task_id,
+    })
+
+
+def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
+    if ctx.branch is not ResolveBranch.ARCHIVE:
+        return None
+    blocked = blocking_pin_declarations(ctx.candidates, acknowledged=ctx.acknowledged_pins)
+    if not blocked:
+        return None
+    return Refusal(gate='declared_pin', code='declared_pin_refused', facts={
+        'error': format_refusal(blocked),
+        'declared_pins': [
+            {
+                'escalation_id': d.escalation_id,
+                'declared_by': list(d.declared_by),
+                'reason': d.reason,
+            }
+            for d in blocked
+        ],
+    })
+
+
+def automated_seat_close(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse an automated seat archiving a record only a human may close (``policy_gate.py::AUTOMATED_SEAT_CLOSE_POLICIES``)."""
+    if ctx.branch is not ResolveBranch.ARCHIVE:
+        return None
+    refusal = automated_seat_close_refusal(ctx.identity, ctx.candidates)
+    return None if refusal is None else Refusal.from_response('automated_seat_close', refusal)
+
+
+RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
+    capability_ceiling,
+    identity_policy,
+    table_b,
+    sentinel_subject,
+    park_on_info,
+    declared_pin,
+    automated_seat_close,
+)
+
+
+# ---------------------------------------------------------------------------
+# promote_to_l2
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PromoteCaller:
+    """What the caller gates judge: who calls, and the task id it would mint the L2 under."""
+
+    identity: str | None
+    task_id: str
+
+
+@dataclass(frozen=True)
+class PromoteGateInput:
+    """The promote's one off-loop read, over the JOINING members only.
+
+    ``joining`` maps each member id no other pending L2 holds to its record (None when it
+    does not resolve); ``claimed`` maps each held id to the other pending L2s holding it.
+    Every mapping is frozen with its values, as ResolveGateInput's tuples are:
+    :meth:`claimed_json` is the wire shape.
+    ``derived_severity`` is None when a severity was given or the members say nothing.
+    ``fold_target`` is the pending L2 with this root cause, or None on the create path.
+    """
+
+    task_id: str
+    explicit_severity: str | None
+    derived_severity: str | None
+    joining: Mapping[str, Escalation | None]
+    claimed: Mapping[str, tuple[str, ...]]
+    usable_ids: tuple[str, ...]
+    unusable_ids: tuple[str, ...]
+    sentinel_task_ids: frozenset[str]
+    eval_lane_members: Mapping[str, str]
+    fold_target: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'joining', MappingProxyType(dict(self.joining)))
+        object.__setattr__(self, 'claimed', MappingProxyType(
+            {member_id: tuple(parents) for member_id, parents in self.claimed.items()},
+        ))
+        object.__setattr__(self, 'eval_lane_members', MappingProxyType(dict(self.eval_lane_members)))
+
+    def claimed_json(self) -> dict[str, list[str]]:
+        """``claimed`` as the wire answers it: each held id to a fresh list of its other L2s."""
+        return {member_id: list(parents) for member_id, parents in self.claimed.items()}
+
+
+def _eval_lane_contained(gate: str, subject: str) -> Refusal:
+    """The refusal for an eval-lane *subject*: nothing is minted."""
+    return Refusal(gate=gate, code='eval_lane_contained', facts={'error': (
+        f'{subject}; eval-lane escalations are contained to the eval harness '
+        'and never promoted to the human L2 queue. Close the eval-lane L1(s) '
+        "with resolve_issue(action='close_only', resolution_class='benign') "
+        'and re-promote only the production members, if any, under a '
+        'production task_id.'
+    )})
+
+
+def promote_identity(caller: PromoteCaller) -> Refusal | None:
+    """Refuse an identity outside ``authority.PROMOTE_ALLOWED``; a header-less caller is admitted."""
+    if caller.identity is None or caller.identity in PROMOTE_ALLOWED:
+        return None
+    return Refusal(gate='promote_identity', code='level_forbidden', facts={
+        'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
+    })
+
+
+def eval_lane_task(caller: PromoteCaller) -> Refusal | None:
+    """Refuse a promote under an eval-lane task id."""
+    reason = eval_lane_provenance(caller.task_id)
+    if reason is None:
+        return None
+    return _eval_lane_contained(
+        'eval_lane_task', f'task_id {caller.task_id!r} is an eval-lane artifact ({reason})',
+    )
+
+
+def already_clustered(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a promote none of whose members may join: each is in another pending L2 (task 3587)."""
+    if ctx.joining:
+        return None
+    return Refusal(gate='already_clustered', code='members_already_clustered', facts={
+        'status': 'refused',
+        'claimed': ctx.claimed_json(),
+        'next_action': 'amend or fold into the named parent instead',
+    })
+
+
+def eval_lane_members(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a cluster carrying an eval-lane member, judged from the member's own record."""
+    if not ctx.eval_lane_members:
+        return None
+    named = ', '.join(
+        f'{member_id} ({reason})' for member_id, reason in ctx.eval_lane_members.items()
+    )
+    return _eval_lane_contained('eval_lane_members', f'member(s) {named} are eval-lane artifacts')
+
+
+def info_only(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a cluster that derives ``'info'``: it never enters L2 by default (info-l0 router D4).
+
+    ``members`` names only the records the derivation used, each safe to close at L1; an
+    explicit severity bypasses the gate.
+    """
+    if ctx.explicit_severity is not None or ctx.derived_severity != 'info':
+        return None
+    return Refusal(gate='info_only', code='info_only_cluster', facts={
+        'status': 'refused',
+        'members': list(ctx.usable_ids),
+        'unusable': list(ctx.unusable_ids),
+        'derived_severity': 'info',
+        'next_action': (
+            "close the listed info members at L1 (resolve_issue action='close_only'), "
+            'or, if your analysis finds the cluster collectively blocking, re-issue '
+            'promote_to_l2 with an explicit severity'
+        ),
+    })
+
+
+def sentinel_task_id(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse minting an all-sentinel cluster under a task id not its own (task 4541).
+
+    A fold keeps the existing L2's own task id, so the gate abstains while ``fold_target`` is set.
+    """
+    if ctx.fold_target is not None or not ctx.sentinel_task_ids:
+        return None
+    if ctx.task_id in ctx.sentinel_task_ids:
+        return None
+    required = sorted(ctx.sentinel_task_ids)
+    joining_ids = list(ctx.joining)
+    return Refusal(gate='sentinel_task_id', code='sentinel_task_id_required', facts={
+        'error': (
+            f'every resolvable member of {joining_ids} is a sentinel-class '
+            f'record, so the L2 must be minted under one of their own task '
+            f'ids {required}, not {ctx.task_id!r}: an L2 minted under the real '
+            'task id is read by every veto predicate on that task, so the '
+            'alarm about a hold would become part of the hold. Re-issue '
+            'with task_id set to one of required_task_ids.'
+        ),
+        'required_task_ids': required,
+    })
+
+
+PROMOTE_CALLER_GATES: tuple[Gate[PromoteCaller], ...] = (promote_identity, eval_lane_task)
+
+PROMOTE_GATES: tuple[Gate[PromoteGateInput], ...] = (
+    already_clustered,
+    eval_lane_members,
+    info_only,
+    sentinel_task_id,
+)

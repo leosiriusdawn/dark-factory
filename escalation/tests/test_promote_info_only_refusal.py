@@ -115,6 +115,7 @@ async def test_silent_all_info_promote_is_refused(queue, server, member_ids):
         'unusable': [],
         'derived_severity': 'info',
         'next_action': mock.ANY,
+        'gate': 'info_only',
     }
     assert _level_two_records(queue) == []
     for esc_id in distinct:

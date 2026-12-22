@@ -28,7 +28,7 @@ the headers the harness sends from it and the watcher's ceiling below.
 Task 2630 adds a second, narrower policy on top of the above: an
 above-ceiling ``close_only`` carve-out for the auto-watcher at L2 (see
 :func:`l2_auto_close_class` below). The ceiling above remains the PRIMARY
-gate — ``escalation.server.resolve_issue`` only consults the carve-out when
+gate — ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults the carve-out when
 the ceiling would otherwise deny the call (``rec.level not in effective``),
 so a non-``close_only`` action, a non-watcher identity, or a level other
 than 2 never reaches it. The carve-out enforces STRUCTURAL evidence
@@ -111,7 +111,7 @@ COORDINATOR_IDENTITY = 'interactive:coordinator'
 
 # Identity -> the set of escalation levels that identity may resolve/park.
 # A present X-Escalation-Levels header may only NARROW within this ceiling,
-# never widen it (see escalation.server resolve_issue). Identities absent
+# never widen it (see escalation/src/escalation/ladder_gates.py::capability_ceiling). Identities absent
 # from this mapping fall back to the 2041 header-opt-in behaviour.
 ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
@@ -767,8 +767,8 @@ def l2_auto_close_class(
     """Return the allowlisted auto-close class name matched by this call, or ``None``.
 
     Re-gates on ``identity``/``level``/``action`` even though
-    ``escalation.server.resolve_issue`` only consults this function inside
-    its existing ceiling-forbidden branch: a header-less human connection
+    ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults this
+    function when the ceiling would deny: a header-less human connection
     (``identity is None``) or any identity/level/action combination outside
     the narrow watcher/L2/close_only triple returns ``None`` immediately, so
     such callers are unaffected byte-for-byte by this carve-out.
@@ -782,7 +782,7 @@ def l2_auto_close_class(
 
     Returns the matched row's ``policy_class`` (for the caller's audit trail /
     rotation-digest line) or ``None`` when no class matches — the caller
-    (``resolve_issue``) treats ``None`` as "stay forbidden".
+    (``ladder_gates.py::capability_ceiling``) treats ``None`` as "stay forbidden".
     """
     if identity != WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
         return None
