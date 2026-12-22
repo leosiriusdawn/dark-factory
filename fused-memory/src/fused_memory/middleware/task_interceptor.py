@@ -35,6 +35,7 @@ from shared.declared_scope import (
     stamp_violation,
 )
 from shared.defects import Declare, DeclareEvent, OutcomeEvent, Sighting
+from shared.external_dep import ExternalDep
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, PromotionCause
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
@@ -48,7 +49,7 @@ from shared.git_async import run_git
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.task_metadata import DoneProvenance, ExternalDep
+from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import (
     METADATA_MODES,
     MetadataMode,

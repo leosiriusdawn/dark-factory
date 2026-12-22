@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from shared.agent_identity import parse_agent_identity
+from shared.external_dep import ExternalDep
 from shared.followup_hold_records import (
     FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -33,7 +34,6 @@ from shared.followup_hold_records import (
 )
 from shared.mcp_envelope import McpErrorType
 from shared.project_id import normalize_project_id
-from shared.task_metadata import ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
 from shared.task_transitions import ActorClass

@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from shared.agent_identity import parse_agent_identity
-from shared.task_metadata import ExternalDep
+from shared.external_dep import ExternalDep
 
 from fused_memory.reconciliation.recon_prose_grammar import TERMINAL_OUTCOME_RE
 

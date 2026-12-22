@@ -139,7 +139,7 @@ from shared.capability_manifest import (
     load_capability_manifest,
     metadata_check_entry,
 )
-from shared.task_metadata import ExternalDep
+from shared.external_dep import ExternalDep
 from shared.task_statuses import TERMINAL
 from shared.tasks_db_readonly import connect_ro
 

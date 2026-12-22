@@ -45,7 +45,8 @@ from pydantic import (
 )
 
 from shared.delivered_check_premise import CheckPremise
-from shared.task_metadata import ExternalDep, register_metadata_submodel
+from shared.external_dep import ExternalDep
+from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
@@ -539,7 +540,7 @@ class ManifestTask(BaseModel):
                 f'{self.external_task_id!r} — a block names exactly one producer.'
             )
         # ExternalDep.parse is the single authority for this wire form
-        # (shared/src/shared/task_metadata.py::ExternalDep) — the same one
+        # (shared/src/shared/external_dep.py::ExternalDep) — the same one
         # backing metadata.external_deps. Do not re-implement the
         # split/strip check here. Re-raised so the message names the
         # offending label, which ExternalDep cannot know.
