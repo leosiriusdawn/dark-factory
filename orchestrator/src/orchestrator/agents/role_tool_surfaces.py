@@ -20,7 +20,9 @@ Roles with no rows in the study (leaf_owner, judge, blocker_severity_checker)
 see only their grants and prompt mentions, so they need no entry here.
 
 The lists are checked-in data derived once from that evidence; nothing reads
-the study at runtime.
+the study at runtime. They hold bare names, which _ids turns into full ids
+(``mcp__<server>__<name>``), so search for a tool's bare name, quoted, to find
+which roles see it.
 """
 from __future__ import annotations
 
@@ -37,41 +39,44 @@ __all__ = [
 ]
 
 
-def _ids(*, escalation: str = '', fused_memory: str = '') -> frozenset[str]:
+def _ids(
+    *, escalation: tuple[str, ...] = (), fused_memory: tuple[str, ...] = (),
+) -> frozenset[str]:
     return frozenset(
-        [mcp_tool_id(McpServer.ESCALATION, name) for name in escalation.split()]
-        + [mcp_tool_id(McpServer.FUSED_MEMORY, name) for name in fused_memory.split()]
+        [mcp_tool_id(McpServer.ESCALATION, name) for name in escalation]
+        + [mcp_tool_id(McpServer.FUSED_MEMORY, name) for name in fused_memory]
     )
 
 
 ARCHITECT_UNGRANTED_VISIBLE = _ids(
-    escalation='get_escalation get_task_escalation_history get_task_escalations',
+    escalation=('get_escalation', 'get_task_escalation_history', 'get_task_escalations'),
     fused_memory=(
-        'add_dependency find_tasks_by_metadata get_memories_by_metadata get_memory_by_id '
-        'get_statuses get_task get_tasks get_ticket search_tasks update_task'
+        'add_dependency', 'find_tasks_by_metadata', 'get_memories_by_metadata',
+        'get_memory_by_id', 'get_statuses', 'get_task', 'get_tasks', 'get_ticket',
+        'search_tasks', 'update_task',
     ),
 )
 
 IMPLEMENTER_UNGRANTED_VISIBLE = _ids(
-    escalation='get_escalation get_task_escalations',
+    escalation=('get_escalation', 'get_task_escalations'),
     fused_memory=(
-        'find_tasks_by_metadata get_statuses get_task get_ticket list_tickets '
-        'lookup_defect_ref search_tasks update_task'
+        'find_tasks_by_metadata', 'get_statuses', 'get_task', 'get_ticket', 'list_tickets',
+        'lookup_defect_ref', 'search_tasks', 'update_task',
     ),
 )
 
 DEBUGGER_UNGRANTED_VISIBLE = _ids(
-    escalation='get_escalation get_pending_escalations get_task_escalations',
-    fused_memory='get_task search_tasks submit_task',
+    escalation=('get_escalation', 'get_pending_escalations', 'get_task_escalations'),
+    fused_memory=('get_task', 'search_tasks', 'submit_task'),
 )
 
-MERGER_UNGRANTED_VISIBLE = _ids(fused_memory='submit_task')
+MERGER_UNGRANTED_VISIBLE = _ids(fused_memory=('submit_task',))
 
 STEWARD_UNGRANTED_VISIBLE = _ids(
-    escalation='get_merge_queue get_task_escalations',
-    fused_memory='add_dependency search_tasks update_task',
+    escalation=('get_merge_queue', 'get_task_escalations'),
+    fused_memory=('add_dependency', 'search_tasks', 'update_task'),
 )
 
-DEEP_REVIEWER_UNGRANTED_VISIBLE = _ids(fused_memory='get_task search_tasks')
+DEEP_REVIEWER_UNGRANTED_VISIBLE = _ids(fused_memory=('get_task', 'search_tasks'))
 
-SIMPLE_TASK_UNGRANTED_VISIBLE = _ids(fused_memory='submit_task')
+SIMPLE_TASK_UNGRANTED_VISIBLE = _ids(fused_memory=('submit_task',))

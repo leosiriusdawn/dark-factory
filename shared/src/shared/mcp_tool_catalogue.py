@@ -3,6 +3,11 @@
 ``orchestrator/tests/test_mcp_tool_catalogue_servers.py`` checks these lists
 against the in-process servers; the design is
 ``plans/tool-surface-slimming-prd.md`` §4.2.
+
+Every list here holds bare names; a session knows a tool by its full id,
+``mcp__<server>__<name>`` (mcp_tool_id), which no line of this file spells. To
+find where a full id is placed, search for its bare name, quoted, here and in
+``orchestrator/src/orchestrator/agents/role_tool_surfaces.py``.
 """
 from __future__ import annotations
 
@@ -105,8 +110,8 @@ _UNCALLED = (
 )
 
 
-def _reasons(server: McpServer, reason: str, names: str) -> dict[str, str]:
-    return {mcp_tool_id(server, name): reason for name in names.split()}
+def _reasons(server: McpServer, reason: str, names: tuple[str, ...]) -> dict[str, str]:
+    return {mcp_tool_id(server, name): reason for name in names}
 
 
 _FM = McpServer.FUSED_MEMORY
@@ -117,45 +122,46 @@ _ESC = McpServer.ESCALATION
 # hidden (INV-12); orchestrator/tests/test_role_tool_surfaces.py checks that
 # this is exactly the catalogue minus every surface's visible set.
 OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
-    **_reasons(_FM, _CURATION, """
-        add_episode add_system_record consolidate_memories count_memories_by_metadata
-        delete_entity delete_episode delete_memory ensure_entity_node
-        get_cycle_summary_presence get_edge_by_uuid get_entity_by_uuid
-        get_episode_by_uuid get_episodes get_referent_source_counts merge_entities
-        propose_consolidation reassign_edge rebuild_candidate_key_index
-        rebuild_entity_summaries redact_episode_content refresh_entity_summary
-        rename_entity replay_to_graphiti scan_memory_content set_entity_summary
-        split_entity update_edge update_memory
-    """),
-    **_reasons(_FM, _SERVICE_OPS, """
-        delete_dead_letters get_curator_state get_dead_letters get_queue_stats
-        get_scheduler_events get_scheduler_state get_status get_wal_status
-        reload_config replay_dead_letters replay_event_dead_letters
-        resync_capability_manifests trigger_reconciliation unhalt_reconciliation
-    """),
-    **_reasons(_FM, _OPERATOR_LEVER, """
-        clear_task_priority_override get_pin_queue reorder_pin_queue
-        request_park_eviction set_task_claimant set_task_priority_override
-        stamp_legacy_cancel_reason
-    """),
-    **_reasons(_ESC, _OPERATOR_LEVER, """
-        clear_verify_host_quarantine evict_workflow halt_merge_queue halt_scheduler
-        merge_cancel merge_relane release_workflow reload_config resume_scheduler
-        unhalt_merge_queue
-    """),
-    **_reasons(_ESC, _OPERATOR_SESSION, """
-        claim_warm_worktree get_warm_lane_status release_warm_worktree
-    """),
-    **_reasons(_FM, _WORKFLOW_ONLY, 'record_defect_outcome'),
-    **_reasons(_FM, _UNCALLED, """
-        cancel_ticket commit_planning find_tasks_by_landed_files get_cancel_children
-        get_external_statuses get_status_counts get_task_facts remove_dependency
-        remove_task
-    """),
-    **_reasons(_ESC, _UNCALLED, """
-        amend_escalation claim_policy_class get_merge_halt_status
-        get_task_runtime_state resolve_escalation_shas
-    """),
+    **_reasons(_FM, _CURATION, (
+        'add_episode', 'add_system_record', 'consolidate_memories',
+        'count_memories_by_metadata', 'delete_entity', 'delete_episode', 'delete_memory',
+        'ensure_entity_node', 'get_cycle_summary_presence', 'get_edge_by_uuid',
+        'get_entity_by_uuid', 'get_episode_by_uuid', 'get_episodes',
+        'get_referent_source_counts', 'merge_entities', 'propose_consolidation',
+        'reassign_edge', 'rebuild_candidate_key_index', 'rebuild_entity_summaries',
+        'redact_episode_content', 'refresh_entity_summary', 'rename_entity',
+        'replay_to_graphiti', 'scan_memory_content', 'set_entity_summary', 'split_entity',
+        'update_edge', 'update_memory',
+    )),
+    **_reasons(_FM, _SERVICE_OPS, (
+        'delete_dead_letters', 'get_curator_state', 'get_dead_letters', 'get_pin_queue',
+        'get_queue_stats', 'get_scheduler_events', 'get_scheduler_state', 'get_status',
+        'get_wal_status', 'reload_config', 'replay_dead_letters',
+        'replay_event_dead_letters', 'resync_capability_manifests',
+        'trigger_reconciliation', 'unhalt_reconciliation',
+    )),
+    **_reasons(_FM, _OPERATOR_LEVER, (
+        'clear_task_priority_override', 'reorder_pin_queue', 'request_park_eviction',
+        'set_task_claimant', 'set_task_priority_override', 'stamp_legacy_cancel_reason',
+    )),
+    **_reasons(_ESC, _OPERATOR_LEVER, (
+        'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',
+        'halt_scheduler', 'merge_cancel', 'merge_relane', 'release_workflow',
+        'reload_config', 'resume_scheduler', 'unhalt_merge_queue',
+    )),
+    **_reasons(_ESC, _OPERATOR_SESSION, (
+        'claim_warm_worktree', 'get_warm_lane_status', 'release_warm_worktree',
+    )),
+    **_reasons(_FM, _WORKFLOW_ONLY, ('record_defect_outcome',)),
+    **_reasons(_FM, _UNCALLED, (
+        'cancel_ticket', 'commit_planning', 'find_tasks_by_landed_files',
+        'get_cancel_children', 'get_external_statuses', 'get_status_counts',
+        'get_task_facts', 'remove_dependency', 'remove_task',
+    )),
+    **_reasons(_ESC, _UNCALLED, (
+        'amend_escalation', 'claim_policy_class', 'get_merge_halt_status',
+        'get_task_runtime_state', 'resolve_escalation_shas',
+    )),
 })
 
 

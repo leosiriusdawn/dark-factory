@@ -157,3 +157,9 @@ class TestShippedCatalogue:
 
     def test_serves_both_servers(self) -> None:
         assert set(MCP_TOOL_CATALOGUE.tools) == {FM, ESC}
+
+    def test_get_pin_queue_is_recorded_as_a_read_not_a_lever(self) -> None:
+        reason = OPERATOR_ONLY['mcp__fused-memory__get_pin_queue']
+        assert 'lever' not in reason
+        assert 'reads' in reason
+        assert 'lever' in OPERATOR_ONLY['mcp__fused-memory__reorder_pin_queue']
