@@ -8,11 +8,10 @@ from __future__ import annotations
 import json
 import socket
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 from shared.project_layout import (
     CheckoutRootError,
@@ -27,7 +26,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
 from orchestrator.merge_test_schedule import replay_run
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import Mode, ModelFit, require_aware
+from orchestrator.merge_test_schedule.model import Mode, require_aware
 from orchestrator.merge_test_schedule.plan import (
     ScheduleUnavailable,
     enumerate_test_files,
@@ -51,7 +50,7 @@ from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     PlainPass,
     StoreMissing,
-    make_run_directory,
+    open_run_directory,
     store_of,
 )
 from orchestrator.verify_cache.observed_pass import say
@@ -63,6 +62,7 @@ from orchestrator.verify_exclusion import LeftOutFiles
 REPLAY_COMMAND = 'merge-schedule-replay'
 
 REPLAYS_DIRNAME = 'merge-schedule-replays'
+LOGS_DIRNAME = 'logs'
 RECORD_FORMAT = 1
 
 #: How many failing test ids one record keeps; the rest are counted in ``failing_overflow``.
@@ -71,7 +71,8 @@ FAILING_CAP = 50
 #: How many of main's newest moves the replay looks through for one to replay.
 MOVE_SCAN = 50
 
-#: How long before a move its merge verify may have run and still be read as that move's verdict.
+#: How long before the oldest scanned move the one read of merge_verify rows reaches back: a move's verdict
+#: is matched by commit and run key, so the window only bounds the read.
 VERDICT_WINDOW = timedelta(days=1)
 
 EXIT_OK = 0
@@ -162,8 +163,9 @@ class NoBaseline:
 
 @dataclass(frozen=True)
 class ReplayRecord:
-    """One subset replay: the move it replayed, what it left out, its timings beside the baseline's and the
-    merge verify's own, and the ids that failed."""
+    """One subset replay: the move it replayed, what it left out, its timings beside the baseline's (or why
+    there is none: exactly one of ``baseline`` and ``no_baseline`` is set) and the merge verify's own, and
+    the ids that failed."""
 
     run_key: str
     tip_commit: str
@@ -185,6 +187,11 @@ class ReplayRecord:
     def __post_init__(self) -> None:
         require_aware('ReplayRecord.moved_at', self.moved_at)
         require_aware('ReplayRecord.started_at', self.started_at)
+        if (self.baseline is None) == (self.no_baseline is None):
+            raise ValueError(
+                'ReplayRecord carries exactly one of baseline and no_baseline, got '
+                f'baseline={self.baseline!r} and no_baseline={self.no_baseline!r}',
+            )
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -244,6 +251,11 @@ class MalformedReplayRecord(ValueError):
 def replays_dir(main_checkout: Path) -> Path:
     """Where the main checkout keeps replay records: beside the offline lane's data, not inside it."""
     return orchestrator_data_dir(main_checkout) / REPLAYS_DIRNAME
+
+
+def replay_logs_dir(main_checkout: Path) -> Path:
+    """Where each replay and confirm keeps its module logs, one run directory each, pruned by age."""
+    return replays_dir(main_checkout) / LOGS_DIRNAME
 
 
 def write_replay_record(main_checkout: Path, record: ReplayRecord) -> Path:
@@ -356,17 +368,37 @@ class _Stop:
 
 
 @dataclass(frozen=True)
-class _Row:
-    """The move the replay replays, what it left out of which enumeration, and its own verdict's wall time."""
+class _Landing:
+    """A log-mode move that carries a selection, its optional fields narrowed (record_move writes the digest
+    and the bits together)."""
 
     move: MainMove
+    run_key: str
+    enumeration_digest: str
+    excluded_bits: str
+
+
+def _landing_of(move: MainMove) -> _Landing | None:
+    """*move* as a log-mode landing with a selection; None for a direct-commit advance, a landing with no
+    selection, or a move in another mode."""
+    if move.mode is not Mode.LOG or move.run_key is None:
+        return None
+    if move.enumeration_digest is None or move.excluded_bits is None:
+        return None
+    return _Landing(move, move.run_key, move.enumeration_digest, move.excluded_bits)
+
+
+@dataclass(frozen=True)
+class _Row:
+    """The landing the replay replays: its commit, run key and move time, what it left out of which
+    enumeration, and its own verdict's wall time."""
+
+    tip: str
+    run_key: str
+    moved_at: datetime
     enumeration: tuple[str, ...]
     left_out: LeftOutFiles
     merge_verify_wall_seconds: float | None
-
-    @property
-    def tip(self) -> str:
-        return self.move.tip_commit
 
 
 async def run_replay(
@@ -378,18 +410,24 @@ async def run_replay(
     Plans nothing, writes no coverage and advances no cursor. Exits 0 when a gate stops it (the mode is
     not log, the day's replay_runs_per_day are spent, no move qualifies, the move's bits do not decode) or
     when every replayed leg passed or collected nothing; 1 when a leg failed or it could not run. Given
-    *nodes* (the lane's confirm appends the ids it prints), it runs only those tests on the same commit,
-    writes no record and is not counted against the daily cap.
+    *nodes* (the lane's confirm appends the ids it prints), it runs only those tests on the commit the newest
+    replay record replayed, the detect's own, so a landing since then does not move it; it writes no record
+    and is not counted against the daily cap.
     """
     started_at = clock()
     main = _main_checkout(config)
     if isinstance(main, _Stop):
         return main.report()
     store = ScheduleStore(schedule_db_path(main))
-    row = await _gated_row(config, main, store, started_at, counted=not nodes)
+    stop = await _mode_gate(config, store)
+    if stop is not None:
+        return stop.report()
+    if nodes:
+        return await _confirm_on_replayed(config, main, nodes, started_at, clock)
+    row = await _counted_row(config, main, store, started_at)
     if isinstance(row, _Stop):
         return row.report()
-    return await _run_on_row(config, main, row, nodes, started_at, clock)
+    return await _replay_row(config, main, row, started_at, clock)
 
 
 def _main_checkout(config: OrchestratorConfig) -> Path | _Stop:
@@ -397,18 +435,6 @@ def _main_checkout(config: OrchestratorConfig) -> Path | _Stop:
         return main_checkout_of(Path(config.project_root))
     except CheckoutRootError as exc:
         return _Stop(f'no main checkout for {config.project_root}: {exc}', EXIT_FAILED)
-
-
-async def _gated_row(
-    config: OrchestratorConfig, main: Path, store: ScheduleStore, now: datetime, *, counted: bool,
-) -> _Row | _Stop:
-    """The row to replay once every gate passes, in order: the mode, the daily cap (when *counted*), a row."""
-    stop = await _mode_gate(config, store)
-    if stop is None and counted:
-        stop = _cap_gate(config, main, now)
-    if stop is not None:
-        return stop
-    return await _chosen_row(config, main, store)
 
 
 async def _mode_gate(config: OrchestratorConfig, store: ScheduleStore) -> _Stop | None:
@@ -420,6 +446,14 @@ async def _mode_gate(config: OrchestratorConfig, store: ScheduleStore) -> _Stop 
     if mode is not Mode.LOG:
         return _Stop(f'the effective mode is {mode.value} (configured {configured.value}); a replay runs only in log')
     return None
+
+
+async def _counted_row(config: OrchestratorConfig, main: Path, store: ScheduleStore, now: datetime) -> _Row | _Stop:
+    """The row to replay once the daily cap passes."""
+    stop = _cap_gate(config, main, now)
+    if stop is not None:
+        return stop
+    return await _chosen_row(config, main, store)
 
 
 def _cap_gate(config: OrchestratorConfig, main: Path, now: datetime) -> _Stop | None:
@@ -435,103 +469,151 @@ def _cap_gate(config: OrchestratorConfig, main: Path, now: datetime) -> _Stop | 
     return None
 
 
+def _replayed_tip(main: Path) -> str | _Stop:
+    """The commit the newest replay record replayed: the detect's, whose printed ids a confirm re-runs."""
+    try:
+        records = replay_records(main)
+    except MalformedReplayRecord as exc:
+        return _Stop(f'a replay record does not read: {exc}', EXIT_FAILED)
+    if not records:
+        return _Stop('no replay record names the commit to confirm on', EXIT_FAILED)
+    return records[-1].tip_commit
+
+
 async def _chosen_row(config: OrchestratorConfig, main: Path, store: ScheduleStore) -> _Row | _Stop:
     """The newest of the newest MOVE_SCAN moves that is a log-mode landing with a selection and whose run key
     is the passed verdict of its own commit, decoded against that commit's enumeration."""
     moves = await read_newest_moves(store, MOVE_SCAN)
     if isinstance(moves, ScheduleUnavailable):
         return _Stop(f'the schedule store does not read: {moves.detail}', EXIT_FAILED)
-    landings = [move for move in moves if _is_log_landing(move)]
-    verdicts = _verdict_reader(main)
-    for move in landings:
-        verdict = _own_verdict(verdicts, move)
-        if isinstance(verdict, _Stop):
-            return verdict
-        if verdict is not None:
-            return await _decoded(config, main, store, move, verdict.wall_seconds)
+    landings = [landing for move in moves if (landing := _landing_of(move)) is not None]
+    verdicts = _passed_verdicts(main, landings)
+    if isinstance(verdicts, _Stop):
+        return verdicts
+    for landing in landings:
+        key = (landing.move.tip_commit, landing.run_key)
+        if key in verdicts:
+            return await _decoded(config, main, store, landing, verdicts[key])
     return _Stop(
         f'no row among the newest {len(moves)} moves of main is a log-mode landing with a selection whose run '
         "key is its own commit's passed merge verify",
     )
 
 
-def _is_log_landing(move: MainMove) -> bool:
-    return move.run_key is not None and move.excluded_bits is not None and move.mode is Mode.LOG
+def _passed_verdicts(main: Path, landings: Sequence[_Landing]) -> dict[tuple[str, str], float | None] | _Stop:
+    """Each passed merge_verify row's wall seconds by (merge_sha, schedule run key), the newest row's on a
+    repeat, read once from the main checkout's runs.db back to VERDICT_WINDOW before the oldest of *landings*.
 
-
-@dataclass(frozen=True)
-class _Verdict:
-    wall_seconds: float | None
-
-
-def _verdict_reader(main: Path) -> EventStore | None:
-    """The main checkout's runs.db, None when it does not exist; it is never created here."""
+    Empty when there is no landing or no runs.db; runs.db is never created here.
+    """
     path = runs_db(main)
-    if not path.is_file():
-        return None
-    return EventStore(path, run_id=REPLAY_COMMAND)
-
-
-def _own_verdict(events: EventStore | None, move: MainMove) -> _Verdict | None | _Stop:
-    """The newest passed merge_verify row that verified *move*'s own tip under *move*'s run key."""
-    if events is None:
-        return None
+    if not landings or not path.is_file():
+        return {}
+    since = min(landing.move.moved_at for landing in landings) - VERDICT_WINDOW
     try:
-        rows = events.fetch_events_since(EventType.merge_verify, move.moved_at - VERDICT_WINDOW, fire_safe=False)
-    except sqlite3.Error as exc:
-        return _Stop(f'runs.db does not read: {exc}', EXIT_FAILED)
-    own = [row['data'] for row in rows if _is_own_verdict(row['data'], move)]
-    if not own:
+        rows = EventStore(path, run_id=REPLAY_COMMAND).fetch_events_since(EventType.merge_verify, since, fire_safe=False)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return _Stop(f'runs.db does not read: {exc!r}', EXIT_FAILED)
+    walls: dict[tuple[str, str], float | None] = {}
+    for row in rows:
+        data = row['data']
+        key = _passed_key(data)
+        if key is not None:
+            walls[key] = _wall_seconds(data)
+    return walls
+
+
+def _passed_key(data: object) -> tuple[str, str] | None:
+    """A passed merge_verify row's (merge_sha, schedule run key); None for any other row."""
+    if not isinstance(data, dict) or data.get('passed') is not True:
         return None
-    duration_ms = own[-1].get('duration_ms')
-    measured = isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool)
-    return _Verdict(duration_ms / 1000 if measured else None)
-
-
-def _is_own_verdict(data: Mapping[str, Any], move: MainMove) -> bool:
     schedule = data.get('schedule')
-    return (
-        data.get('passed') is True
-        and data.get('merge_sha') == move.tip_commit
-        and isinstance(schedule, dict)
-        and schedule.get('run_key') == move.run_key
-    )
+    sha, run_key = data.get('merge_sha'), schedule.get('run_key') if isinstance(schedule, dict) else None
+    if not isinstance(sha, str) or not isinstance(run_key, str):
+        return None
+    return sha, run_key
+
+
+def _wall_seconds(data: Mapping[str, object]) -> float | None:
+    duration_ms = data.get('duration_ms')
+    if isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool):
+        return duration_ms / 1000
+    return None
 
 
 async def _decoded(
-    config: OrchestratorConfig, main: Path, store: ScheduleStore, move: MainMove, verdict_wall: float | None,
+    config: OrchestratorConfig, main: Path, store: ScheduleStore, landing: _Landing, verdict_wall: float | None,
 ) -> _Row | _Stop:
-    """*move*'s left-out files, decoded from its bits against its own commit's enumeration (checked by digest)."""
-    entries = GitCli(main, config.git.main_branch).tree_entries(move.tip_commit)
+    """*landing*'s left-out files, decoded from its bits against its own commit's enumeration (checked by digest)."""
+    tip = landing.move.tip_commit
+    entries = GitCli(main, config.git.main_branch).tree_entries(tip)
     if entries is None:
-        return _Stop(f'git could not list the tree of {move.tip_commit}', EXIT_FAILED)
+        return _Stop(f'git could not list the tree of {tip}', EXIT_FAILED)
     enumeration = enumerate_test_files(entries)
-    assert move.excluded_bits is not None
-    left_out = excluded_from_bits(move.excluded_bits, move.enumeration_digest or '', enumeration)
+    left_out = excluded_from_bits(landing.excluded_bits, landing.enumeration_digest, enumeration)
     if isinstance(left_out, ScheduleUnavailable):
-        return _Stop(f'the move to {move.tip_commit} (run key {move.run_key}) is skipped: {left_out.detail}')
-    fit = await read_model_fit(store)
-    seconds = fit.seconds if isinstance(fit, ModelFit) else {}
+        return _Stop(f'the move to {tip} (run key {landing.run_key}) is skipped: {left_out.detail}')
+    seconds = await _trim_seconds(store)
     return _Row(
-        move, enumeration, LeftOutFiles({path: seconds.get(path, 0.0) for path in sorted(left_out)}), verdict_wall,
+        tip=tip, run_key=landing.run_key, moved_at=landing.move.moved_at, enumeration=enumeration,
+        left_out=LeftOutFiles({path: seconds.get(path, 0.0) for path in sorted(left_out)}),
+        merge_verify_wall_seconds=verdict_wall,
     )
 
 
-async def _run_on_row(
-    config: OrchestratorConfig, main: Path, row: _Row, nodes: Sequence[str], started_at: datetime,
-    clock: Callable[[], datetime],
+async def _trim_seconds(store: ScheduleStore) -> Mapping[str, float]:
+    """Each file's fitted seconds, which order a trim cheapest first; none, said, when no fit reads."""
+    fit = await read_model_fit(store)
+    if isinstance(fit, ScheduleUnavailable):
+        say(f'{REPLAY_COMMAND}: no model fit orders a trim ({fit.detail}); every left-out file counts 0.0s, '
+            'so a trim drops by path')
+        return {}
+    return fit.seconds
+
+
+async def _confirm_on_replayed(
+    config: OrchestratorConfig, main: Path, nodes: Sequence[str], started_at: datetime, clock: Callable[[], datetime],
 ) -> int:
-    """Replay *row* (or confirm *nodes*) in a provisioned throwaway worktree of the main checkout at its tip."""
-    log_dir = make_run_directory(replays_dir(main) / 'logs', started_at)
+    """Run only *nodes* on the commit the newest replay record replayed."""
+    tip = _replayed_tip(main)
+    if isinstance(tip, _Stop):
+        return tip.report()
+
+    async def confirm(tree: Path, log_dir: Path) -> int:
+        return await _confirm(tree, config, nodes, log_dir, clock)
+
+    return await _in_tree(config, main, tip, started_at, confirm)
+
+
+async def _replay_row(
+    config: OrchestratorConfig, main: Path, row: _Row, started_at: datetime, clock: Callable[[], datetime],
+) -> int:
+    async def replay(tree: Path, log_dir: Path) -> int:
+        return await _replay(tree, config, main, row, started_at, clock, log_dir)
+
+    return await _in_tree(config, main, row.tip, started_at, replay)
+
+
+async def _in_tree(
+    config: OrchestratorConfig, main: Path, tip: str, started_at: datetime,
+    body: Callable[[Path, Path], Awaitable[int]],
+) -> int:
+    """Run *body* on a provisioned throwaway worktree of the main checkout at *tip*, with a fresh log directory."""
+    log_dir = _log_directory(main, started_at)
     try:
-        async with GitOps(config.git, main).ephemeral_worktree(WorktreeKind.SUBSET_REPLAY, row.tip) as tree:
+        async with GitOps(config.git, main).ephemeral_worktree(WorktreeKind.SUBSET_REPLAY, tip) as tree:
             if not await audit_run.provision(tree, config):
                 return EXIT_FAILED
-            if nodes:
-                return await _confirm(tree, config, nodes, log_dir, clock)
-            return await _replay(tree, config, main, row, started_at, clock, log_dir)
+            return await body(tree, log_dir)
     except EphemeralWorktreeError as exc:
-        return _Stop(f'no worktree at {row.tip}: {exc}', EXIT_FAILED).report()
+        return _Stop(f'no worktree at {tip}: {exc}', EXIT_FAILED).report()
+
+
+def _log_directory(main: Path, started_at: datetime) -> Path:
+    """A new directory for one replay's or confirm's module logs, made as an audit run's log directory is:
+    run directories older than observation_store.RETENTION are pruned first, and a prune problem is noted
+    in the new directory's store.log."""
+    return open_run_directory(ObservationStore(replay_logs_dir(main)), started_at).path
 
 
 async def _confirm(
@@ -577,9 +659,9 @@ def _record_of(
     ran = [leg for leg in replayed if not leg.collected_nothing]
     failing = [str(PytestNode(leg.module_run.module, f.node_id)) for leg in ran for f in leg.module_run.failures]
     return ReplayRecord(
-        run_key=row.move.run_key or '',
+        run_key=row.run_key,
         tip_commit=row.tip,
-        moved_at=row.move.moved_at,
+        moved_at=row.moved_at,
         started_at=started_at,
         host=socket.gethostname(),
         modules=tuple(_timing_of(leg) for leg in replayed),

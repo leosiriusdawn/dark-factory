@@ -173,7 +173,11 @@ class ReplayScene:
 
     def advance_main(self, text: str) -> str:
         """A new commit on main that changes no test file."""
-        return commit(self.main, f'advance {text}', {'README.md': f'{text}\n'})
+        return self.commit_on_main(f'advance {text}', {'README.md': f'{text}\n'})
+
+    def commit_on_main(self, message: str, files: Mapping[str, str]) -> str:
+        """A new commit on main writing *files*; its sha."""
+        return commit(self.main, message, dict(files))
 
     def recorded(self) -> set[str]:
         return fixtures.recorded(self.marker)

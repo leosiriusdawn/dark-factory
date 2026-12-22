@@ -8,9 +8,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import _pytest_ignore_fixtures as fixtures
 import pytest
 import pytest_asyncio
 from _merge_test_schedule_replay_scene import (
@@ -24,7 +27,9 @@ from _merge_test_schedule_replay_scene import (
     build_scene,
 )
 from _pytest_ignore_fixtures import T0, StepClock
+from shared.project_layout import runs_db
 
+from orchestrator.merge_test_schedule import replay
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule.plan import enumeration_digest
 from orchestrator.merge_test_schedule.replay import (
@@ -35,6 +40,7 @@ from orchestrator.merge_test_schedule.replay import (
     NoBaseline,
     ReplayRecord,
     baseline_for,
+    replay_logs_dir,
     replay_records,
     replays_dir,
     run_replay,
@@ -119,6 +125,24 @@ class TestReplayRecord:
         del payload['host']
         with pytest.raises((TypeError, ValueError), match='host'):
             ReplayRecord.from_json(payload, 'ReplayRecord')
+
+    @pytest.mark.parametrize('changes', [
+        {'no_baseline': 'and a reason too'},
+        {'baseline': None},
+    ], ids=['both', 'neither'])
+    def test_exactly_one_of_baseline_and_no_baseline_is_set(self, changes):
+        with pytest.raises(ValueError, match='exactly one of baseline and no_baseline'):
+            _record(**changes)
+
+    def test_a_record_file_with_both_baseline_and_no_baseline_is_malformed(self, tmp_path):
+        main = tmp_path / 'main'
+        path = write_replay_record(main, _record())
+        payload = json.loads(path.read_text())
+        payload['no_baseline'] = 'and a reason too'
+        path.write_text(json.dumps(payload))
+
+        with pytest.raises(MalformedReplayRecord, match='exactly one of baseline and no_baseline'):
+            replay_records(main)
 
 
 class TestReplayRecordStorage:
@@ -234,6 +258,7 @@ class TestBaselineFor:
 # sessions, so it is large; one that stops at a gate or at the row's decode is medium.
 
 DID_NOT_RUN = f'# {REPLAY_COMMAND}: did not run'
+COULD_NOT_RUN = f'# {REPLAY_COMMAND}: could not run'
 
 
 @pytest_asyncio.fixture
@@ -252,9 +277,13 @@ def _did_not_run(lines: list[str]) -> list[str]:
     return [line for line in lines if line.startswith(DID_NOT_RUN)]
 
 
-def _write_records_today(scene: ReplayScene, count: int) -> None:
+def _write_records_today(scene: ReplayScene, count: int, *, tip: str = 'c' * 40) -> None:
+    """*count* replay records started earlier today, the newest naming *tip*."""
     for n in range(count):
-        write_replay_record(scene.main, _record(started_at=T0 - timedelta(hours=n + 1), run_key=f'earlier-{n:010d}'))
+        write_replay_record(
+            scene.main,
+            _record(started_at=T0 - timedelta(hours=n + 1), run_key=f'earlier-{n:010d}', tip_commit=tip),
+        )
 
 
 @pytest.mark.asyncio
@@ -419,7 +448,7 @@ class TestScenario17:
 
     @pytest.mark.large
     async def test_scenario_17_confirm_by_ids_runs_only_those_tests_and_writes_no_record(self, scene, capsys):
-        _write_records_today(scene, 2)
+        _write_records_today(scene, 2, tip=scene.tip)
 
         rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,))
 
@@ -427,6 +456,132 @@ class TestScenario17:
         assert any(line.startswith(f'FAILED {SUBSET_ONLY}') for line in lines), lines
         assert scene.recorded() == {'alpha/tests/test_a.py::test_a'}
         assert len(replay_records(scene.main)) == 2
+
+
+_PASSES_ALONE = fixtures.RECORDING_PRELUDE + '''
+
+def test_a():
+    _record('alpha/tests/test_a.py::test_a')
+'''
+
+_FAILS = fixtures.RECORDING_PRELUDE + '''
+
+def test_c():
+    _record('alpha/tests/test_c.py::test_c')
+    assert False, 'test_c fails at the newer commit'
+'''
+
+
+@pytest.mark.asyncio
+class TestReplayedCommit:
+    """The replay and its confirm run on the replayed row's commit, never on main's head."""
+
+    @pytest.mark.large
+    async def test_the_replay_runs_the_rows_commit_not_a_newer_head(self, scene, capsys):
+        newer = scene.commit_on_main('test_c fails from here', {'alpha/tests/test_c.py': _FAILS})
+        await scene.move(newer, 'no-selection-run-key', left_out=None, now=MOVED_AT + timedelta(minutes=1))
+        scene.verdict(newer, 'no-selection-run-key')
+        moves = await read_newest_moves(scene.store, 50)
+        assert isinstance(moves, tuple)
+        assert (moves[0].tip_commit, moves[0].run_key, moves[0].excluded_bits) == (newer, 'no-selection-run-key', None)
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc != 0
+        (record,) = replay_records(scene.main)
+        assert record.tip_commit == scene.tip
+        assert record.failing == (SUBSET_ONLY,)
+        assert 'alpha/tests/test_c.py::test_c' in scene.recorded()
+        assert not [line for line in lines if 'test_c' in line and line.startswith('FAILED')]
+
+    @pytest.mark.large
+    async def test_a_confirm_runs_on_the_newest_records_commit_after_a_newer_landing(self, scene, capsys):
+        _write_records_today(scene, 1, tip=scene.tip)
+        newer = scene.commit_on_main('test_a passes alone from here', {'alpha/tests/test_a.py': _PASSES_ALONE})
+        await scene.move(newer, 'newer-run-key', now=MOVED_AT + timedelta(minutes=1))
+        scene.verdict(newer, 'newer-run-key')
+
+        rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,))
+
+        assert rc != 0
+        assert any(line.startswith(f'FAILED {SUBSET_ONLY}') for line in lines), lines
+
+    async def test_a_confirm_with_no_replay_record_could_not_run(self, scene, capsys):
+        rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,))
+
+        assert rc == 1
+        assert [line for line in lines if line.startswith(COULD_NOT_RUN) and 'no replay record' in line], lines
+        assert scene.recorded() == set()
+
+    async def test_a_commit_no_worktree_can_be_made_at_could_not_run(self, scene, capsys):
+        _write_records_today(scene, 1, tip='0' * 40)
+
+        rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,))
+
+        assert rc == 1
+        assert [line for line in lines if line.startswith(COULD_NOT_RUN) and '0' * 40 in line], lines
+        assert scene.recorded() == set()
+
+
+#: The env override of verify_cold_preprovision_command, which conftest.py pins empty for every test.
+PROVISION_ENV = 'ORCH_VERIFY_COLD_PREPROVISION_COMMAND'
+
+
+@pytest.mark.asyncio
+class TestReplayFailurePaths:
+    async def test_a_failed_provision_exits_1_with_no_record(self, scene, capsys, monkeypatch):
+        monkeypatch.setenv(PROVISION_ENV, 'exit 3')
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 1
+        assert [line for line in lines if 'verify_cold_preprovision_command failed' in line], lines
+        assert not [line for line in lines if line.startswith('FAILED')]
+        assert replay_records(scene.main) == ()
+        assert scene.recorded() == set()
+
+    async def test_a_malformed_replay_record_could_not_run(self, scene, capsys):
+        replays_dir(scene.main).mkdir(parents=True)
+        (replays_dir(scene.main) / '20261222T090000Z-broken.json').write_text('{"format": 1}\n')
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 1
+        assert [line for line in lines if line.startswith(COULD_NOT_RUN) and 'broken.json' in line], lines
+        assert scene.recorded() == set()
+
+    async def test_a_merge_verify_row_that_does_not_parse_could_not_run(self, scene, capsys):
+        with sqlite3.connect(runs_db(scene.main)) as conn:
+            conn.execute("UPDATE events SET data = '{not json'")
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 1
+        assert [line for line in lines if line.startswith(COULD_NOT_RUN) and 'runs.db' in line], lines
+        assert replay_records(scene.main) == ()
+
+    async def test_old_log_directories_are_pruned_when_a_replay_starts(self, scene, capsys, monkeypatch):
+        logs = replay_logs_dir(scene.main)
+        old, recent = logs / '20261101T000000Z-old', logs / '20261221T000000Z-recent'
+        for directory, at in ((old, T0 - timedelta(days=31)), (recent, T0 - timedelta(days=1))):
+            directory.mkdir(parents=True)
+            os.utime(directory, (at.timestamp(), at.timestamp()))
+        monkeypatch.setenv(PROVISION_ENV, 'exit 3')
+
+        await _replay(scene, capsys)
+
+        assert not old.exists()
+        assert recent.is_dir()
+        assert len([path for path in logs.iterdir() if path.is_dir()]) == 2
+
+    @pytest.mark.large
+    async def test_failing_ids_past_the_cap_are_counted_not_kept(self, scene, capsys, monkeypatch):
+        monkeypatch.setattr(replay, 'FAILING_CAP', 0)
+
+        await _replay(scene, capsys)
+
+        (record,) = replay_records(scene.main)
+        assert (record.failing, record.failing_overflow) == ((), 1)
 
 
 class TestReplayCli:
