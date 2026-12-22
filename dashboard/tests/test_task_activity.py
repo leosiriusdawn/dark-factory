@@ -187,6 +187,24 @@ async def test_a_store_that_cannot_be_read_is_unknown_naming_its_runs_db(tmp_pat
     assert 'no such table: events' in (datum.reason or '')
 
 
+@pytest.mark.parametrize('written', [
+    pytest.param({'events': [('yesterday', '3', 'task_started', {})]}, id='events-not-iso'),
+    pytest.param({'events': [('2026-11-04T09:00:00', '3', 'task_started', {})]}, id='events-naive'),
+    pytest.param(
+        {'task_results': [('4', 'done', '2026-11-04T09:00:00')]}, id='task-results-naive',
+    ),
+])
+async def test_a_malformed_timestamp_is_unknown_naming_it_and_the_runs_db(tmp_path, written):
+    """A row the producer could not have written fails the read, named; it is not a bug."""
+    datum = await activity_of(tmp_path, **written)
+
+    assert datum.state is DatumState.UNKNOWN
+    assert datum.value is None
+    assert str(runs_db(tmp_path)) in (datum.reason or '')
+    (timestamp,) = [row[0] if 'events' in written else row[2] for row in next(iter(written.values()))]
+    assert repr(timestamp) in (datum.reason or '')
+
+
 def test_every_events_query_is_bounded_by_an_index(tmp_path):
     """The store carries the producer's events indexes: the read model's fixture
     writer creates them, and orchestrator/tests/test_runs_read_contract.py holds

@@ -23,6 +23,13 @@ naming ``events row <id>`` (INV-2); a decode error propagates (C5 D4), and a
 consumer can catch exactly that case, as with
 shared/src/shared/runs_read/scheduler.py::MalformedSchedulerStateRow.
 
+A row's timestamp without an offset decodes naive, so a consumer reading rows
+judges it row by row (client-feed/src/client_feed/sources/events.py skips
+such a row). An aggregate's timestamp, :func:`latest_event_per_task`'s MAX
+or :func:`first_event_at`'s MIN, stands for rows no consumer sees, so it is
+decoded by shared/src/shared/runs_read/query.py::parse_producer_timestamp,
+which refuses a naive one: the rule every aggregate and task_results read uses.
+
 Stdlib-only, plus shared.run_events for the vocabulary.
 """
 from __future__ import annotations
@@ -39,6 +46,7 @@ from shared.runs_read.query import (
     TASK_ID_IN_JSON_ARRAY,
     RunsQuery,
     decode_first_timestamp,
+    parse_producer_timestamp,
     producer_timestamp,
     require_aware,
     task_ids_param,
@@ -77,11 +85,21 @@ def _event_type(value: str) -> EventType | str:
 
 
 def _parse_timestamp(where: str, raw: str) -> datetime:
-    """The module's one timestamp rule; *where* names the row or aggregate."""
+    """A row's timestamp: ISO-8601, naive when stored without an offset; *where* names the row."""
     try:
         return datetime.fromisoformat(raw)
     except (TypeError, ValueError) as exc:
         raise MalformedEventRow(f"{where}: timestamp {raw!r} is not ISO-8601") from exc
+
+
+def _aggregate_timestamp(where: str, raw: str) -> datetime:
+    """An aggregate's timestamp, through parse_producer_timestamp; *where* names the aggregate."""
+    try:
+        return parse_producer_timestamp(raw)
+    except (TypeError, ValueError) as exc:
+        raise MalformedEventRow(
+            f"{where}: timestamp {raw!r} is not ISO-8601 carrying its offset"
+        ) from exc
 
 
 def _timestamp(row_id: int, raw: str) -> datetime:
@@ -225,7 +243,7 @@ def events_of_any_type(
 
 def _decode_latest(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime]:
     return MappingProxyType({
-        row["task_id"]: _parse_timestamp(
+        row["task_id"]: _aggregate_timestamp(
             f"events latest row for task {row['task_id']}", row["latest_at"],
         )
         for row in rows

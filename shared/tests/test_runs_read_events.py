@@ -267,6 +267,16 @@ def test_a_timestamp_that_is_not_iso_names_the_row(tmp_path):
     assert "events row 1:" in str(excinfo.value)
 
 
+def test_a_row_timestamp_without_an_offset_decodes_naive(tmp_path):
+    """A row consumer judges such a row itself (client-feed skips it), so the row decodes."""
+    db = _db(tmp_path, [{"event_type": _STARTED, "timestamp": "2026-03-01T12:00:00"}])
+
+    (row,) = _read(db, events_of_any_type())
+
+    assert row.timestamp == datetime(2026, 3, 1, 12, 0)
+    assert row.timestamp.tzinfo is None
+
+
 # --- construction ------------------------------------------------------------
 
 
@@ -483,6 +493,16 @@ def test_latest_event_per_task_names_a_timestamp_that_is_not_iso(tmp_path):
         read_runs_db(db, latest_event_per_task(_STARTED))
 
     assert "'yesterday'" in str(excinfo.value)
+    assert "task 9" in str(excinfo.value)
+
+
+def test_latest_event_per_task_names_a_timestamp_without_an_offset(tmp_path):
+    """An aggregate cannot be judged row by row, so it takes parse_producer_timestamp's rule."""
+    db = _db(tmp_path, [{"event_type": _STARTED, "task_id": "9", "timestamp": "2026-03-01T12:00:00"}])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, latest_event_per_task(_STARTED))
+
     assert "task 9" in str(excinfo.value)
 
 

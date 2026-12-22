@@ -322,6 +322,37 @@ def test_latest_done_result_per_task_maps_each_task_to_its_newest_done_completio
     assert all(at.tzinfo is not None for at in latest.values())
 
 
+@pytest.mark.parametrize("completed_at", ["2026-03-01T12:00:00", "yesterday"])
+def test_latest_done_result_per_task_names_a_completion_time_that_is_not_aware_iso(
+    tmp_path, completed_at,
+):
+    """The read model's one timestamp rule: a runs.db timestamp carries its offset."""
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"task_id": "7", "outcome": DONE_OUTCOME, "completed_at": completed_at},
+    ])
+
+    with pytest.raises(ValueError) as excinfo:
+        read_runs_db(db, latest_done_result_per_task())
+
+    assert "task 7" in str(excinfo.value)
+    assert repr(completed_at) in str(excinfo.value)
+
+
+@pytest.mark.parametrize("completed_at", ["2026-03-02T12:00:00", "2026-03-02 later"])
+def test_a_task_result_whose_completion_time_is_not_aware_iso_names_the_row(
+    tmp_path, completed_at,
+):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "run-1", "task_id": "7", "completed_at": completed_at},
+    ])
+
+    with pytest.raises(ValueError) as excinfo:
+        read_runs_db(db, task_results_in_window(since=_SINCE))
+
+    assert "run run-1 task 7" in str(excinfo.value)
+    assert repr(completed_at) in str(excinfo.value)
+
+
 def test_latest_done_result_per_task_is_none_when_the_table_is_absent(tmp_path):
     db = write_runs_db_fixture(
         tmp_path / "runs.db", events=[{"event_type": EventType.task_started}]

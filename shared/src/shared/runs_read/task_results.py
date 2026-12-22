@@ -15,6 +15,10 @@ charter_class`` fallback (D4b).
 client feed's review counts read
 (client-feed/src/client_feed/sources/events.py::read_review_counts).
 
+A completion time that is not ISO-8601 carrying its offset raises ValueError
+naming the row: the read model's one timestamp rule,
+shared/src/shared/runs_read/query.py::parse_producer_timestamp.
+
 Two reads count done completions, :data:`DONE_OUTCOME` rows with a completion
 time:
 
@@ -40,6 +44,7 @@ from types import MappingProxyType
 from shared.runs_read.query import (
     TASK_ID_IN_JSON_ARRAY,
     RunsQuery,
+    parse_producer_timestamp,
     producer_timestamp,
     require_aware,
     task_ids_param,
@@ -93,6 +98,16 @@ _COLUMNS_BEFORE_CHARTER = (
 )
 
 
+def _completed_at(where: str, raw: str) -> datetime:
+    """*raw* through the read model's one timestamp rule; *where* names the row."""
+    try:
+        return parse_producer_timestamp(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{where}: completed_at {raw!r} is not ISO-8601 carrying its offset"
+        ) from exc
+
+
 def _decode_task_results(rows: Sequence[sqlite3.Row]) -> list[TaskResultRow]:
     return [
         TaskResultRow(
@@ -109,7 +124,10 @@ def _decode_task_results(rows: Sequence[sqlite3.Row]) -> list[TaskResultRow]:
             execute_iterations=row["execute_iterations"],
             verify_attempts=row["verify_attempts"],
             review_cycles=row["review_cycles"],
-            completed_at=datetime.fromisoformat(row["completed_at"]),
+            completed_at=_completed_at(
+                f"task_results row run {row['run_id']} task {row['task_id']}",
+                row["completed_at"],
+            ),
             block_reason=row["block_reason"],
             block_phase=row["block_phase"],
             charter_class=row["charter_class"],
@@ -188,7 +206,10 @@ _DONE_COMPLETION = (
 
 def _decode_latest_done(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime] | None:
     return MappingProxyType({
-        str(row["task_id"]): datetime.fromisoformat(row["latest_at"]) for row in rows
+        str(row["task_id"]): _completed_at(
+            f"task_results latest done row for task {row['task_id']}", row["latest_at"],
+        )
+        for row in rows
     })
 
 

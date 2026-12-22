@@ -88,7 +88,9 @@ async def acquire_activity(
     No runs.db is unknown: it reads the same as an unmounted volume. A
     runs.db without a ``task_results`` table carrying ``completed_at`` is a
     lower bound, its completions read from ``task_completed`` events alone. *absent_reason* says why *conn* is
-    None when the caller knows better than a missing file.
+    None when the caller knows better than a missing file. A store that
+    cannot be read, or holds a row the read model refuses to decode, is
+    unknown naming the runs.db and the failure.
     """
     store = runs_db(project_root)
 
@@ -99,7 +101,9 @@ async def acquire_activity(
             )
         try:
             return await _measure(conn, store, now)
-        except (SchemaTooOld, sqlite3.Error) as exc:
+        # ValueError: a row the producer could not have written, named by the
+        # read model's decode (MalformedEventRow among them), not a bug here.
+        except (SchemaTooOld, sqlite3.Error, ValueError) as exc:
             return unknown_datum(
                 f'runs.db at {store} could not be read: {type(exc).__name__}: {exc}',
                 ACTIVITY_FRESHNESS_BOUND_SECONDS,
