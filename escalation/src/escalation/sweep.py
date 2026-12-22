@@ -1,7 +1,12 @@
 """Sweep tool: relocate resolved/dismissed escalations from queue root to archive.
 
 ``run_startup_sweep`` also runs the backfill pass (:func:`backfill_record_facts`),
-which gives legacy records the ``cascade_parent_id`` their shape implies.
+which gives legacy records the ``cascade_parent_id`` their shape implies, and,
+first of all, pass 0 (:func:`backfill_landing_index`), which gives every record
+on disk with a task_id a line in the queue's landing index, so the archive tier
+of ``EscalationQueue.get_by_task`` can find records written by index-unaware
+code.  Pass 0 takes no per-id lock, so it leaves no sidecars; a duplicate line
+from a race with ``submit`` is absorbed by the index reader's dedup by id.
 
 ``run_startup_sweep`` runs each time an escalation server is constructed
 (``escalation/src/escalation/server.py::create_server``), before that server
@@ -41,12 +46,14 @@ from datetime import datetime
 from pathlib import Path
 
 from escalation import archive
+from escalation.landing_index import IndexEntry
 from escalation.models import TERMINAL_STATUSES, Escalation, ResolveAction
 from escalation.queue import (
     SEQ_COUNTER_SUFFIX,
     EscalationQueue,
     MutationResult,
     escalation_id_lock,
+    landing_index_for,
 )
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 
@@ -486,10 +493,53 @@ def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
     return BackfillCounts(attributed=attributed, held=held, failed=failed)
 
 
+def backfill_landing_index(queue_dir: Path) -> int:
+    """Pass 0: append a filed line for every record on disk whose id the landing index lacks.
+
+    Enumerates the root and the archive (``scan.py::iter_all_escalation_paths``)
+    and parses only records whose filename stem is not already an indexed id,
+    so a steady-state run reads the index files and parses nothing.  A record
+    with no task_id is never indexed.  Idempotent by id; takes no lock.  An
+    unreadable index, or a failed append, is a WARNING that ends the pass:
+    the next startup retries it.  Returns the number of lines appended.
+    """
+    index = landing_index_for(queue_dir)
+    try:
+        known = set(index.indexed_ids())
+    except OSError as exc:
+        logger.warning('backfill_landing_index: cannot read the landing index: %s; skipping', exc)
+        return 0
+    appended = 0
+    for path in iter_all_escalation_paths(queue_dir):
+        if path.stem in known:
+            continue
+        esc, reason = read_escalation_for_scan(
+            path, context='backfill_landing_index', parse_errors=_SWEEP_PARSE_ERRORS,
+        )
+        if reason != 'ok' or esc is None or esc.id in known:
+            continue
+        entry = IndexEntry.of(esc)
+        if entry is None:
+            continue
+        try:
+            index.append_entry(entry)
+        except OSError as exc:
+            logger.warning(
+                'backfill_landing_index: failed to index %s: %s; stopping after %d line(s), '
+                'the next startup sweep retries', entry.id, exc, appended,
+            )
+            return appended
+        known.add(entry.id)
+        appended += 1
+    return appended
+
+
 @dataclass
 class StartupSweepReport:
     """Aggregated report from a single run_startup_sweep call."""
     sweep: SweepReport
+    # Landing-index lines appended by pass 0; zero under apply=False.
+    index_backfilled: int = 0
     loose_reaped: int = 0
     pruned_dirs: int = 0
     # Records in the pruned dirs that did not parse, each tombstoned by id only.
@@ -508,9 +558,11 @@ def run_startup_sweep(
     apply: bool = True,
     now: datetime | None = None,
 ) -> StartupSweepReport:
-    """Orchestrate sweep + loose-reap + prune + lock-reap at escalation server start.
+    """Orchestrate index backfill + sweep + loose-reap + prune + lock-reap at escalation server start.
 
-    Runs five passes, in this order:
+    Runs six passes, in this order:
+      0. backfill_landing_index(…)           — index every record with no
+                                               landing-index line (apply only)
       1. sweep(queue_dir, apply=apply)       — root→archive relocation
       2. reap_loose_archive_files(…)         — archive top-level→dated subdir
       3. archive.prune_archive(…)            — drop subdirs beyond retention,
@@ -520,6 +572,9 @@ def run_startup_sweep(
                                                (apply only)
       4. reap_orphan_locks(…)                — unlink sidecar locks whose record
                                                is not in the queue root
+
+    Pass 0 runs first, so a record about to be pruned by pass 3 is indexed
+    and then tombstoned in the same run, and a history read can report it.
 
     The backfill pass runs before pass 4: its per-id locks leave a sidecar for
     every archived record it stamps, and pass 4 reaps those in the same run.
@@ -536,7 +591,7 @@ def run_startup_sweep(
         queue_dir: Root queue directory.
         retention_days: Retention threshold forwarded to prune_archive.
         apply: If False, dry-run passes 1, 2 and 4 (no disk mutations);
-            pass 3 and the backfill pass are skipped.
+            passes 0 and 3 and the backfill pass are skipped.
             CAVEAT — in dry-run ``orphan_locks_reaped`` is a LOWER BOUND, not a
             projection.  A dry-run pass 1 leaves the terminal records it would
             have relocated in the queue root, so when pass 4 looks their
@@ -548,10 +603,12 @@ def run_startup_sweep(
         now: Reference datetime for prune_archive cutoff (defaults to live UTC).
 
     Returns:
-        StartupSweepReport with nested SweepReport plus loose_reaped, pruned_dirs,
-        pruned_unparseable and orphan_locks_reaped.
+        StartupSweepReport with nested SweepReport plus index_backfilled,
+        loose_reaped, pruned_dirs, pruned_unparseable and orphan_locks_reaped.
     """
     queue_dir = Path(queue_dir)
+    # Only over an existing directory, like the backfill pass: a sweep creates nothing.
+    index_backfilled = backfill_landing_index(queue_dir) if apply and queue_dir.is_dir() else 0
     sweep_report = sweep(queue_dir, apply=apply)
     loose_reaped = reap_loose_archive_files(queue_dir, apply=apply)
     prune = (
@@ -571,6 +628,7 @@ def run_startup_sweep(
 
     report = StartupSweepReport(
         sweep=sweep_report,
+        index_backfilled=index_backfilled,
         loose_reaped=loose_reaped,
         pruned_dirs=prune.dirs_removed,
         pruned_unparseable=prune.unparseable,
@@ -578,10 +636,11 @@ def run_startup_sweep(
         backfill=backfill,
     )
     logger.info(
-        'Startup sweep %s: archived=%d reconciled(root=%d archive=%d) '
+        'Startup sweep %s: index_backfilled=%d archived=%d reconciled(root=%d archive=%d) '
         'loose_reaped=%d pruned_dirs=%d pruned_unparseable=%d orphan_locks=%d pending=%d skipped=%d '
         'vanished=%d backfill(attributed=%d held=%d failed=%d); root: %d → %d',
         'APPLIED' if apply else 'DRY-RUN',
+        index_backfilled,
         sweep_report.archived,
         sweep_report.reconciled_root_wins,
         sweep_report.reconciled_archive_wins,
