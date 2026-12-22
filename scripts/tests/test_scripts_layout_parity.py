@@ -148,3 +148,14 @@ def test_member_chain_sweep_finds_each_projects_layout_queue(tmp_path, monkeypat
     found = _load_hyphenated('member-chain-sweep').default_queues()
 
     assert [q for q in found if q.startswith(str(src))] == sorted(str(q) for q in queues)
+
+
+def test_member_chain_sweep_adds_the_layouts_recon_queue(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    recon = tmp_path / 'recon-queue'
+    recon.mkdir()
+    # ABSOLUTE, so default_project_root() / <relpath> is the tmp queue itself:
+    # a sweep that delegates finds it, one spelling the literal cannot.
+    monkeypatch.setattr(project_layout, 'RECONCILIATION_ESCALATION_QUEUE_RELPATH', str(recon))
+
+    assert _load_hyphenated('member-chain-sweep').default_queues() == [str(recon)]
