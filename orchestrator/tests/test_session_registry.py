@@ -2676,9 +2676,9 @@ class TestStdlibOnlySelfContainment:
         """
         package = _SHARED_SRC_ROOT / 'shared' / 'session'
 
-        assert {path.stem for path in package.glob('*.py') if path.stem != '__init__'} == set(
-            _SESSION_PACKAGE_MODULES
-        )
+        # A one-directory listing, not a tree sweep: nothing here is parsed.
+        listed = {path.stem for path in package.iterdir() if path.suffix == '.py'}
+        assert listed - {'__init__'} == set(_SESSION_PACKAGE_MODULES)
 
     def test_the_extracted_modules_import_only_downward(self):
         """Each shared.session module imports only the package modules below it, and never orchestrator.
