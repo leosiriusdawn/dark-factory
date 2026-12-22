@@ -116,7 +116,6 @@ from escalation.models import (
     AGENT_FILABLE_LEVELS,
     BORN_AT_L2_SEVERITIES,
     EVAL_LANE_CONTAINMENT_RESOLVER,
-    HARNESS_SENTINEL_ROLE_PREFIXES,
     KNOWN_SEVERITIES,
     NOTE_TO_FILE_CLASS,
     PRE_SUBMIT_CHECK_RESOLVER,
@@ -127,6 +126,7 @@ from escalation.models import (
     MainFixTaskRefusal,
     ResolutionClassRequired,
     ResolveAction,
+    is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
     read_caller_headers,
@@ -177,16 +177,6 @@ logger = logging.getLogger(__name__)
 # Tests monkeypatch this constant to a tiny value (e.g. 0.1) to exercise the
 # clamp+timeout branch in milliseconds.
 _MAX_WAIT_SECS: int | float = 100
-
-
-def _is_harness_sentinel_role(agent_role: str) -> bool:
-    """Return True if *agent_role* belongs to the harness sentinel namespace.
-
-    Defensively coerces *agent_role* via ``(agent_role or '')`` so that
-    ``None`` or empty strings (possible on legacy/deserialized records) fall
-    through to the downgrade path instead of raising ``AttributeError``.
-    """
-    return (agent_role or '').startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
 
 
 def _read_members(queue: EscalationQueue, member_ids: list[str]) -> dict[str, Escalation | None]:
@@ -491,7 +481,7 @@ def _warn_if_unexpected_l1_filer(agent_role: str, task_id: str, category: str) -
     ``orchestrator.agents.roles`` states the same thing to agents.
     """
     role = agent_role or ''
-    if role == _EXPECTED_L1_FILER_ROLE or _is_harness_sentinel_role(role):
+    if role == _EXPECTED_L1_FILER_ROLE or is_harness_sentinel_role(role):
         return
     logger.warning(
         'Level-1 escalation filed by agent_role=%r (task_id=%r, category=%r), '
@@ -1112,7 +1102,7 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # THE SIBLING GUARDS FILE THE SAME RECORD CLASS AT 'blocking'
 # (``orchestrator.mcp.markup_sink.file_residue``), and that is ONE rule
 # resolving two ways, not two sites disagreeing.  The rule is the sentinel-role
-# gate directly below — ``_is_harness_sentinel_role`` — which this repo applies
+# gate ``escalation/models.py::is_harness_sentinel_role`` — which this repo applies
 # wherever a born-at-L2 severity is minted: ``_chokepoint_or_submit`` downgrades
 # critical/urgent to 'blocking' for any non-sentinel role, and ``submit.py``
 # rejects a non-sentinel ``--agent-role`` outright.  This guard runs INSIDE the
@@ -2145,7 +2135,7 @@ def create_server(
         # both naturally observe 'blocking' and route the downgraded record through
         # the normal L0 + dedupe path.  Harness sentinel roles (harness-* /
         # orchestrator-*) are exempt and keep their born-at-L2 routing.
-        if esc.severity in BORN_AT_L2_SEVERITIES and not _is_harness_sentinel_role(esc.agent_role):
+        if esc.severity in BORN_AT_L2_SEVERITIES and not is_harness_sentinel_role(esc.agent_role):
             _original_severity = esc.severity
             esc.severity = 'blocking'
             # Marker appended (not prepended) so summary_dedupe_key's first-three-token

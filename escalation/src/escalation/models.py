@@ -699,6 +699,15 @@ BORN_AT_L2_SEVERITIES: frozenset[Severity] = frozenset({Severity.CRITICAL, Sever
 # A prefix check is forward-compatible: new harness sentinels are auto-exempt.
 HARNESS_SENTINEL_ROLE_PREFIXES: tuple[str, ...] = ('harness-', 'orchestrator-')
 
+
+def is_harness_sentinel_role(agent_role: str | None) -> bool:
+    """True when *agent_role* is in the harness sentinel role namespace.
+
+    ``(agent_role or '')`` makes ``None`` or ``''`` (possible on legacy or
+    deserialized records) answer False rather than raise ``AttributeError``.
+    """
+    return (agent_role or '').startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+
 # The supervised escalation watcher's wire contract (PRD
 # plans/review-all-s3-escalation-server-and-queue-boundary-prd.md, C6): the
 # connection-capability header names the harness sends and the server reads,
@@ -848,6 +857,186 @@ def is_sentinel_subject(task_id: str) -> bool:
     """True when *task_id* is a harness sentinel's dunder id, naming no store task; the shared predicate task 5501 adopts."""
     # Eventual replacement: plans/review-all-s1-one-escalation-filing-entry-point-prd.md::Sentinel
     return task_id.startswith('__')
+
+
+class Sentinel(StrEnum):
+    """Every system escalation task id: a record about no store task.
+
+    Values are byte-identical to the literals the filers wrote before this
+    registry existed, so open records keep matching on ``task_id``.  A member's
+    name is the upper-snake of its value, with dunders stripped and ``-``,
+    ``.`` and ``:`` mapped to ``_`` (``recon-`` is ``RECON_RUN``).  A member in
+    :data:`PREFIX_SENTINELS` is a prefix: the filed id is its value followed by
+    a qualifier.  ``escalation/filing.py::subject_for`` parses an id against
+    this registry, and a draft refuses a bare task id that collides with it.
+    """
+
+    # Exact dunder sentinels (one record family each).
+    ANCHOR_COVERAGE_LOW = '__anchor_coverage_low__'
+    ANCHORLESS_RATE = '__anchorless_rate__'
+    BACKFILL_OVERSTAY_RATE = '__backfill_overstay_rate__'
+    CONTINUITY_PROBE = '__continuity_probe__'
+    DESCOPE_GATE_GIT_ERROR_STORM = '__descope_gate_git_error_storm__'
+    DRIFT = '__drift__'
+    ENV_DRIFT = '__env_drift__'
+    EWA_RATE = '__ewa_rate__'
+    EWA_RATE_STREAK = '__ewa_rate_streak__'
+    FLAKE_DEBT_DUE_STALE = '__flake_debt_due_stale__'
+    FM_READ_STORM = '__fm_read_storm__'
+    INFO_L0_CONVERSION_OVERFLOW = '__info_l0_conversion_overflow__'
+    LANDING_GIT_ERROR_STORM = '__landing_git_error_storm__'
+    LANE_RECORD_DIVERGENCE = '__lane_record_divergence__'
+    LANE_RECORD_DRIFT = '__lane_record_drift__'
+    MERGE_BATCH_STATE = '__merge_batch_state__'
+    MERGE_RESOURCE_LEAK = '__merge_resource_leak__'
+    MERGE_SCAN = '__merge_scan__'
+    MERGE_SCAN_AUTO_OFF = '__merge_scan_auto_off__'
+    MERGE_SCREEN_UNAVAILABLE = '__merge_screen_unavailable__'
+    MERGE_VERIFY_BASE_DIVERGENCE = '__merge_verify_base_divergence__'
+    MERGE_WORKER_LOOP_DIED = '__merge_worker_loop_died__'
+    NO_LANDINGS_BREAKER = '__no_landings_breaker__'
+    PARK_STOP = '__park_stop__'
+    PARK_STOP_STREAK = '__park_stop_streak__'
+    POOL_STORAGE_ABSENT = '__pool_storage_absent__'
+    PROGRESS_AGE_UNREADABLE = '__progress_age_unreadable__'
+    PTODO_LIVENESS_SWEEP = '__ptodo_liveness_sweep__'
+    QUEUED_WORK_PAUSED = '__queued_work_paused__'
+    RESUME_RECORD_WRITE_FAILURE = '__resume_record_write_failure__'
+    SCHEDULER = '__scheduler__'
+    SESSION_CONFIG_DIR_AMBIGUOUS = '__session_config_dir_ambiguous__'
+    SESSION_RESUME_STORM = '__session_resume_storm__'
+    STALE_L0_STRAND_SURFACE = '__stale_l0_strand_surface__'
+    STALE_L0_STRAND_SWEEP = '__stale_l0_strand_sweep__'
+    STARVATION_AUTO_PIN_CAP = '__starvation_auto_pin_cap__'
+    TASK_META_GC = '__task_meta_gc__'
+    TRANSCRIPT_ARCHIVAL_STORM = '__transcript_archival_storm__'
+    VERIFY_CROSS_CHECK = '__verify_cross_check__'
+    WARM_BASE_HARD_DOWN = '__warm_base_hard_down__'
+    WARM_COLD_SHADOW = '__warm_cold_shadow__'
+    WARM_COLD_SHADOW_UNPARSEABLE = '__warm_cold_shadow_unparseable__'
+    WARM_LANE_STRUCTURAL_EXHAUSTION = '__warm_lane_structural_exhaustion__'
+    WATCHER_SUPERVISOR = '__watcher_supervisor__'
+    # Dunder prefixes: the id is the value followed by a qualifier.
+    BUILD_CACHE_DEGRADED = '__build_cache_degraded__'
+    COLD_BUILD_FALLBACK = '__cold_build_fallback__'
+    GATE_REAPER_STALE = '__gate_reaper_stale__'
+    LANE_DETACH_REFUSED = '__lane_detach_refused__'
+    MERGE_COALESCE_LIVE_ORIGINAL = '__merge_coalesce_live_original__'
+    MERGE_LIFECYCLE_TRANSITION_REJECTED = '__merge_lifecycle_transition_rejected__'
+    MERGE_PHANTOM_FINALIZE_HEAD = '__merge_phantom_finalize_head__'
+    MERGE_REQUEST_STUCK = '__merge_request_stuck__'
+    OFFLINE_LANE = '__offline_lane__'
+    PROGRESS_STALL = '__progress_stall__'
+    RECOVERY_VETO_STREAK = '__recovery_veto_streak__'
+    VERIFY_HOST_LOW_DISK = '__verify_host_low_disk__'
+    VERIFY_HOST_SKEW = '__verify_host_skew__'
+    VERIFY_HOST_UNREACHABLE = '__verify_host_unreachable__'
+    VERIFY_WORKTREE_CONTENTION = '__verify_worktree_contention__'
+    ZERO_PROGRESS_REQUEUE = '__zero_progress_requeue__'
+    # Exact hyphenated / dotted anchors.
+    ADJUDICATOR_BUDGET_DEFECT = 'adjudicator-budget-defect'
+    AUTO_CONSOLIDATION = 'auto-consolidation'
+    CANDIDATE_KEY_MIGRATION = 'candidate-key-migration'
+    CONFIG_UNKNOWN_KEYS_STARTUP = 'config-unknown-keys-startup'
+    DASHBOARD_WATCHDOG_RESTART_CEILING = 'dashboard-watchdog-restart-ceiling'
+    DIRTY_PROJECT_ROOT_STARTUP = 'dirty-project-root-startup'
+    DURABLE_WRITE_DEAD_LETTER = 'durable-write-dead-letter'
+    ENTITY_MINT_STORM = 'entity-mint-storm'
+    FOLLOWUP_PROMOTION_FAILURE = 'followup-promotion-failure'
+    HOST_HALF_SUCCESSOR_FAILURE = 'host-half-successor-failure'
+    INV12_OWNER_SWEEP = 'inv12-owner-sweep'
+    L2_AMENDMENT_TRUNCATION = 'l2-amendment-truncation'
+    L2_ROOT_CAUSE_OVERFOLD = 'l2-root-cause-overfold'
+    LINK_HEAL_ADJUDICATOR = 'link-heal-adjudicator'
+    LINK_HEAL_BACKLOG = 'link-heal-backlog'
+    LINK_HEAL_CALIBRATION = 'link-heal-calibration'
+    LINK_HEAL_CORRECTS_SHARE = 'link-heal-corrects-share'
+    LINK_HEAL_MISFILE_SHARE = 'link-heal-misfile-share'
+    LINK_HEAL_RUN_REPORT = 'link-heal-run-report'
+    LINK_HEAL_WRITE_FAILURE = 'link-heal-write-failure'
+    MARKUP_GUARD = 'markup-guard'
+    MARKUP_RESIDUE = 'markup-residue'
+    MARKUP_TRIPWIRE = 'markup-tripwire'
+    MCP_MARKUP_RESIDUE = 'mcp-markup-residue'
+    MCP_MARKUP_STORM = 'mcp-markup-storm'
+    MEM0_UPDATE_STORM = 'mem0-update-storm'
+    MEM0_WRITE_RETRY_BACKLOG = 'mem0-write-retry-backlog'
+    MEMORY_EVAL_PROGRAM = 'memory-eval-program'
+    MEMORY_METADATA_UNKNOWN_KEY_STORM = 'memory-metadata-unknown-key-storm'
+    MEMORY_METADATA_REJECTED = 'memory_metadata.rejected'
+    MEMORY_METADATA_SCHEMA_WARNING = 'memory_metadata.schema_warning'
+    MERGE_FLAKE_SUPPRESSION_STORM = 'merge-flake-suppression-storm'
+    ORCHESTRATOR_STARTUP_CRASH_LOOP = 'orchestrator-startup-crash-loop'
+    OVERTAKEN_CLAIMS_BACKLOG = 'overtaken-claims-backlog'
+    OVERTAKEN_CLAIMS_BATCH_FAILURES = 'overtaken-claims-batch-failures'
+    OVERTAKEN_CLAIMS_OVERTAKEN_BAND = 'overtaken-claims-overtaken-band'
+    OVERTAKEN_CLAIMS_UNCLEAR_SHARE = 'overtaken-claims-unclear-share'
+    OVERTAKEN_CLAIMS_WRITES_WITHHELD = 'overtaken-claims-writes-withheld'
+    PLAN_ROUTE_CAPPED = 'plan-route-capped'
+    PLAN_TOOLS_MARKUP_RESIDUE = 'plan-tools-markup-residue'
+    PLAN_TOOLS_MARKUP_STORM = 'plan-tools-markup-storm'
+    PROVIDER_BILLING_EXHAUSTED = 'provider-billing-exhausted'
+    REFERENT_REPAIR_STORM = 'referent-repair-storm'
+    RESERVE_ADMIT_TIERS_STARTUP = 'reserve-admit-tiers-startup'
+    RESERVE_SLOT_WAIT = 'reserve-slot-wait'
+    TASK_CURATOR = 'task-curator'
+    TASK_PATH_GUARD = 'task-path-guard'
+    TASK_PATH_GUARD_OVERRIDE = 'task-path-guard-override'
+    TRANSCRIPT_SECRET_SWEEP_SHORTFALL = 'transcript-secret-sweep-shortfall'
+    UUID_PREFIX_STORM = 'uuid-prefix-storm'
+    VERIFY_CACHE_KILL_SWITCH = 'verify-cache-kill-switch'
+    WRITE_CLASSIFIER_FALLBACK_STORM = 'write-classifier-fallback-storm'
+    WRITE_JOURNAL_INSERT_RATE_CEILING = 'write-journal-insert-rate-ceiling'
+    WRITE_JOURNAL_SIZE_CEILING = 'write-journal-size-ceiling'
+    WRITE_TRIAGE_FAIL_OPEN = 'write-triage-fail-open'
+    # Hyphenated / colon prefixes: the id is the value followed by a qualifier.
+    CURATION_BACKLOG = 'curation-backlog-'
+    GRAPH = 'graph:'
+    INV12_FINDING = 'inv12-finding:'
+    LANE_LIFECYCLE = 'lane-lifecycle-'
+    MAIN_SWEEP = 'main-sweep-'
+    MCP_PROJECT_ROOT_MISMATCH = 'mcp-project-root-mismatch-'
+    ORCHESTRATOR_CRASH_LOOP = 'orchestrator-crash-loop-'
+    ORCHESTRATOR_STARTUP = 'orchestrator-startup-'
+    PIPELINE_LANDING_TRIPWIRE = 'pipeline-landing-tripwire-'
+    RECON_RUN = 'recon-'
+    RECON_ESD_GROWTH_SWEEP = 'recon-esd-growth-sweep:'
+    REVIEW = 'review-'
+    UNVERIFIED_CLAIM = 'unverified-claim-'
+
+
+#: The Sentinel members that are prefixes rather than whole ids.
+PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
+    Sentinel.BUILD_CACHE_DEGRADED,
+    Sentinel.COLD_BUILD_FALLBACK,
+    Sentinel.GATE_REAPER_STALE,
+    Sentinel.LANE_DETACH_REFUSED,
+    Sentinel.MERGE_COALESCE_LIVE_ORIGINAL,
+    Sentinel.MERGE_LIFECYCLE_TRANSITION_REJECTED,
+    Sentinel.MERGE_PHANTOM_FINALIZE_HEAD,
+    Sentinel.MERGE_REQUEST_STUCK,
+    Sentinel.OFFLINE_LANE,
+    Sentinel.PROGRESS_STALL,
+    Sentinel.RECOVERY_VETO_STREAK,
+    Sentinel.VERIFY_HOST_LOW_DISK,
+    Sentinel.VERIFY_HOST_SKEW,
+    Sentinel.VERIFY_HOST_UNREACHABLE,
+    Sentinel.VERIFY_WORKTREE_CONTENTION,
+    Sentinel.ZERO_PROGRESS_REQUEUE,
+    Sentinel.CURATION_BACKLOG,
+    Sentinel.GRAPH,
+    Sentinel.INV12_FINDING,
+    Sentinel.LANE_LIFECYCLE,
+    Sentinel.MAIN_SWEEP,
+    Sentinel.MCP_PROJECT_ROOT_MISMATCH,
+    Sentinel.ORCHESTRATOR_CRASH_LOOP,
+    Sentinel.ORCHESTRATOR_STARTUP,
+    Sentinel.PIPELINE_LANDING_TRIPWIRE,
+    Sentinel.RECON_RUN,
+    Sentinel.RECON_ESD_GROWTH_SWEEP,
+    Sentinel.REVIEW,
+    Sentinel.UNVERIFIED_CLAIM,
+})
 
 
 @dataclass
@@ -1218,7 +1407,7 @@ class Escalation:
         # is enforced at queue submit, never on rehydration.
         with contextlib.suppress(ValueError):
             self.category = EscalationCategory(self.category)
-        _check_evidence(self.evidence, self.id)
+        check_evidence(self.evidence, self.id)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1279,7 +1468,7 @@ def _shape_error(field: str, value: object, expected: str, record_id: str) -> Un
     return UnknownEscalationValue(field, value, (), record_id, expected=expected)
 
 
-def _check_evidence(evidence: object, record_id: str) -> None:
+def check_evidence(evidence: object, record_id: str) -> None:
     """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
     if not isinstance(evidence, list):
         raise _shape_error(
