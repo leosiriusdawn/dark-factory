@@ -213,6 +213,30 @@ def _row_cells(row: ast.expr) -> list[ast.expr] | None:
     return _param_values(row)
 
 
+def _unpacked(targets: Sequence[ast.expr], row: ast.expr) -> list[tuple[ast.expr, ast.expr]] | None:
+    """Each unpacking target with the cell of the literal *row* it takes, or None.
+
+    A starred target takes the middle cells as a list. None when *row* is no literal
+    tuple or list, holds a starred cell, or has a length the targets cannot take.
+    """
+    if not isinstance(row, ast.Tuple | ast.List) or any(isinstance(e, ast.Starred) for e in row.elts):
+        return None
+    cells = list(row.elts)
+    stars = [(index, t) for index, t in enumerate(targets) if isinstance(t, ast.Starred)]
+    if not stars:
+        return list(zip(targets, cells, strict=True)) if len(cells) == len(targets) else None
+    if len(stars) > 1 or len(cells) < len(targets) - 1:
+        return None
+    ((star, starred),) = stars
+    end = len(cells) - (len(targets) - star - 1)
+    middle = ast.List(elts=cells[star:end], ctx=ast.Load())
+    return [
+        *zip(targets[:star], cells[:star], strict=True),
+        (starred.value, middle),
+        *zip(targets[star + 1 :], cells[end:], strict=True),
+    ]
+
+
 class _Binder(ast.NodeVisitor):
     """Every name binding per scope, and every text-read site with its scope."""
 
@@ -255,17 +279,27 @@ class _Binder(ast.NodeVisitor):
                         scope.bind(param.arg, binding.expr, binding.env, bound=binding.bound)
 
     def _bind_target(self, target: ast.expr, value: ast.expr, *, bound: _Bound) -> None:
-        """Bind *target* to *value*; each name an unpacking target holds is DERIVED from it.
+        """Bind *target* to *value*, splitting an unpacking target over literal rows by position.
 
-        An unpacked name is one unsplit part of the whole value (the right-hand side, or the
-        iterable of a for or comprehension), like an unsplittable parametrize row.
+        *value* is a for or comprehension's iterable when *bound* is ELEMENTS, so each of its
+        literal elements is one row. A row that cannot be split, or a value that is no literal
+        row list, binds each name the target holds DERIVED from it, as an unsplittable
+        parametrize row does.
         """
         match target:
             case ast.Name(id=name):
                 self._scope.bind(name, value, self._scope, bound=bound)
             case ast.Tuple(elts=elts) | ast.List(elts=elts):
-                for element in elts:
-                    self._bind_target(element, value, bound=_Bound.DERIVED)
+                if bound is _Bound.ELEMENTS and isinstance(value, ast.Tuple | ast.List | ast.Set):
+                    for row in value.elts:
+                        self._bind_target(target, row, bound=_Bound.VALUE)
+                    return
+                pairs = _unpacked(elts, value) if bound is _Bound.VALUE else None
+                if pairs is None:
+                    for element in elts:
+                        self._bind_target(element, value, bound=_Bound.DERIVED)
+                for part, cell in pairs or ():
+                    self._bind_target(part, cell, bound=_Bound.VALUE)
             case ast.Starred(value=inner):
                 self._bind_target(inner, value, bound=_Bound.DERIVED)
 
