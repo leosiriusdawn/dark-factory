@@ -276,6 +276,7 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
 from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.merge_test_schedule import record as schedule_record
+from orchestrator.merge_test_schedule.fit_service import model_fit_background_service
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -2737,7 +2738,8 @@ class Harness:
         warm-lane-gc, ptodo-liveness-sweep, deferred-suggestion-recovery,
         task-meta-gc, stale-service-restart, merge-heartbeat,
         verify-admission-watch, flake-debt-drain, flake-debt-resolution,
-        flake-ledger-health, progress-age, idle-workflow-reaper, shadow-settle.
+        flake-ledger-health, progress-age, idle-workflow-reaper,
+        merge-test-schedule-fit, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2758,7 +2760,8 @@ class Harness:
         the flake-debt resolution sweep, task 8409; the flake-ledger health
         sweep, task 3792, whose kill switch is read per tick; the progress-age
         detector, task 3171, and the idle-workflow reaper, task 5153, whose
-        kill switches are read per pass).
+        kill switches are read per pass). merge-test-schedule-fit is always
+        registered and reads its mode per pass (task 12429).
         """
         if self._lifecycle is not None:
             return
@@ -2965,6 +2968,10 @@ class Harness:
         ))
         registry.register(self._progress_age_service(sweep_backoff))
         registry.register(self._idle_workflow_reaper_service(sweep_backoff))
+        registry.register(model_fit_background_service(
+            lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         registry.register(BackgroundService(
             name='shadow-settle',
             pass_fn=self._run_shadow_settle_pass,
