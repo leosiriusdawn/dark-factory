@@ -17,6 +17,8 @@ import json
 import logging
 import shutil
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -221,6 +223,26 @@ def _archive_files(queue: EscalationQueue) -> list[Path]:
     return sorted((queue.queue_dir / 'archive').rglob('esc-*.json'))
 
 
+@contextmanager
+def _archive_walks(queue: EscalationQueue) -> Iterator[list[Path]]:
+    """Yield a list that, on exit, holds every ``Path.glob``/``rglob`` receiver at or under the archive.
+
+    Spies on the public filesystem seam, never on a queue method.  The root
+    tier's ``queue_dir.glob('esc-*.json')`` has the queue dir as its receiver,
+    so it is not counted.
+    """
+    original_rglob, original_glob = Path.rglob, Path.glob
+    archive_root = (queue.queue_dir / 'archive').resolve()
+    walks: list[Path] = []
+    with (
+        patch.object(Path, 'rglob', autospec=True, side_effect=original_rglob) as rglob_spy,
+        patch.object(Path, 'glob', autospec=True, side_effect=original_glob) as glob_spy,
+    ):
+        yield walks
+    receivers = [c.args[0] for c in (*rglob_spy.call_args_list, *glob_spy.call_args_list)]
+    walks.extend(p for p in receivers if p.resolve().is_relative_to(archive_root))
+
+
 class TestQueueLandingIndex:
     """submit/resolve write the index; get_by_task's archive tier reads only through it."""
 
@@ -248,21 +270,30 @@ class TestQueueLandingIndex:
         queue.submit(_esc('esc-curator-1', task_id='task curator/x'))
         assert (queue.queue_dir / 'by-task' / 't-task%20curator%2Fx.jsonl').exists()
 
-    def test_archived_record_is_read_through_the_index_with_no_archive_rglob(self, tmp_path: Path):
+    def test_a_warm_default_read_walks_no_archive(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
         queue.submit(_esc('esc-9177-1'))
-        assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
         queue.resolve('esc-9177-1', 'handled')
-        assert not (queue.queue_dir / 'esc-9177-1.json').exists()
+        fresh = EscalationQueue(queue.queue_dir)  # a cold archive-listing memo
 
-        with patch.object(
-            queue, '_iter_archive_paths', wraps=queue._iter_archive_paths,
-        ) as archive_walk:
-            results = queue.get_by_task('9177')
+        with _archive_walks(fresh) as cold_walks:
+            cold = fresh.get_by_task('9177')
+        assert cold_walks, (
+            'the spy must see the cold archive-listing build, or the zero below proves nothing'
+        )
 
-        assert [(e.id, e.status) for e in results] == [('esc-9177-1', 'resolved')]
-        assert archive_walk.call_count == 0, archive_walk.call_args_list
-        assert len(_index_of(queue).read('9177').entries) == 1, 'resolve must not duplicate the line'
+        with _archive_walks(fresh) as warm_walks:
+            warm = fresh.get_by_task('9177')
+        assert [(e.id, e.status) for e in warm] == [(e.id, e.status) for e in cold] == [
+            ('esc-9177-1', 'resolved'),
+        ]
+        assert warm_walks == [], warm_walks
+
+    def test_resolve_appends_no_second_index_line(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        queue.resolve('esc-9177-1', 'handled')
+        assert len(_index_of(queue).read('9177').entries) == 1
 
     def test_default_read_reads_no_other_tasks_archive_file(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
