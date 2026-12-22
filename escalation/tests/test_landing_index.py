@@ -84,6 +84,7 @@ class TestLandingIndexStore:
     def test_entry_round_trips_from_an_escalation(self, index: LandingIndex):
         esc = _esc('esc-9177-1', level=1, severity='critical', category='task_failure')
         entry = IndexEntry.of(esc)
+        assert entry is not None
         assert entry == IndexEntry(
             id='esc-9177-1', task_id='9177', filed_at=esc.timestamp, level=1,
             category='task_failure', severity='critical',
