@@ -38,6 +38,7 @@ from escalation.dedupe import (
     content_fingerprint_key,
     submit_or_dedupe,
 )
+from escalation.filing import FilingFailed
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
@@ -8371,7 +8372,7 @@ class TaskWorkflow:
         promoted: list[Escalation] = []
         refused: list[Escalation] = []
         for l0 in filed:
-            l1 = self._promote_architect_l0(l0)
+            l1 = await self._promote_architect_l0(l0)
             if l1 is None:
                 refused.append(l0)
             else:
@@ -8414,7 +8415,7 @@ class TaskWorkflow:
             skip_escalation=True,
         )
 
-    def _promote_architect_l0(self, l0: Escalation) -> Escalation | None:
+    async def _promote_architect_l0(self, l0: Escalation) -> Escalation | None:
         """Promote one architect L0 to L1.
 
         Returns ``None`` when its L1 cannot be filed, leaving the L0 pending
@@ -8422,7 +8423,7 @@ class TaskWorkflow:
         """
         assert self.escalation_queue is not None
         try:
-            return promote_l0_to_l1(
+            return await promote_l0_to_l1(
                 self.escalation_queue, l0,
                 agent_role='orchestrator-workflow',
                 why='architect filed it in lieu of a plan',
@@ -8430,7 +8431,7 @@ class TaskWorkflow:
                 filing_claimant_run_id=self._filing_claimant_run_id,
                 resolved_by='orchestrator-workflow',
             )
-        except (OSError, ValueError):
+        except (FilingFailed, OSError, ValueError):
             logger.warning(
                 'Task %s: could not promote architect L0 %s (%s) to L1; '
                 'leaving it pending',

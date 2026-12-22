@@ -11,13 +11,53 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from escalation.models import Escalation
+from escalation.filing import (
+    Contained,
+    EscalationDraft,
+    EscalationFiler,
+    Filed,
+    FilingFailed,
+    FilingPolicy,
+    subject_for,
+)
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
 
+#: A promotion always writes its own level-1 record.
+_PROMOTION_POLICY = FilingPolicy.none(level=1)
 
-def promote_l0_to_l1(
+
+def _l1_draft(
+    l0: Escalation,
+    *,
+    agent_role: str,
+    why: str,
+    detail_suffix: str,
+    filing_claimant_run_id: str | None,
+    summary_prefix: str,
+    worktree: str | None,
+) -> EscalationDraft:
+    return EscalationDraft(
+        subject=subject_for(l0.task_id),
+        agent_role=agent_role,
+        severity=l0.severity,
+        category=l0.category,
+        summary=f'{summary_prefix}{l0.summary}',
+        detail=f'{l0.detail}\n\n[promoted from {l0.id}: {why}]{detail_suffix}',
+        suggested_action=l0.suggested_action or 'manual_intervention',
+        worktree=worktree,
+        workflow_state=l0.workflow_state,
+        options=tuple(l0.options),
+        evidence=tuple(l0.evidence),
+        root_cause=l0.root_cause,
+        project_id=l0.project_id,
+        filing_claimant_run_id=filing_claimant_run_id,
+    )
+
+
+async def promote_l0_to_l1(
     queue: EscalationQueue,
     l0: Escalation,
     *,
@@ -29,30 +69,34 @@ def promote_l0_to_l1(
     summary_prefix: str = '',
     worktree: str | None = None,
 ) -> Escalation:
+    """File *l0*'s finding as a level-1 record, then dismiss *l0* naming it; return the L1.
+
+    Raises ``ValueError`` for a record that is not a pending L0, and
+    ``FilingFailed`` when the L1 cannot be written or confirmed, in which case
+    the L0 is left pending.
+    """
     if l0.level != 0 or l0.status != 'pending':
         raise ValueError(
             'only a pending level-0 escalation can be promoted: '
             f'{l0.id} has level={l0.level} status={l0.status!r}'
         )
-    l1 = Escalation(
-        id=queue.make_id(l0.task_id),
-        task_id=l0.task_id,
-        agent_role=agent_role,
-        severity=l0.severity,
-        category=l0.category,
-        summary=f'{summary_prefix}{l0.summary}',
-        detail=f'{l0.detail}\n\n[promoted from {l0.id}: {why}]{detail_suffix}',
-        suggested_action=l0.suggested_action or 'manual_intervention',
+    draft = _l1_draft(
+        l0, agent_role=agent_role, why=why, detail_suffix=detail_suffix,
+        filing_claimant_run_id=filing_claimant_run_id, summary_prefix=summary_prefix,
         worktree=worktree,
-        workflow_state=l0.workflow_state,
-        level=1,
-        options=list(l0.options),
-        evidence=list(l0.evidence),
-        root_cause=l0.root_cause,
-        project_id=l0.project_id,
-        filing_claimant_run_id=filing_claimant_run_id,
     )
-    queue.submit(l1)
+    outcome = await EscalationFiler(queue).file(draft, _PROMOTION_POLICY)
+    if not isinstance(outcome, Filed | Contained):
+        raise FilingFailed(
+            f'promoting {l0.id} to level 1 did not confirm a new record: {outcome!r}',
+            subject=draft.subject.task_id, category=str(draft.category),
+        )
+    l1 = queue.get(outcome.id)
+    if l1 is None:
+        raise FilingFailed(
+            f'promoting {l0.id}: level-1 record {outcome.id} was filed but cannot be read back',
+            subject=draft.subject.task_id, category=str(draft.category),
+        )
     queue.resolve(
         l0.id,
         f'Auto-promoted to level 1 as {l1.id} — {why}',

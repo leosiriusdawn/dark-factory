@@ -15752,7 +15752,7 @@ class Harness:
             # TASK-scoped, not incarnation-scoped, so this dismissal wakes the
             # live run and its note is the resolution a live agent reads on
             # resume.
-            promote_l0_to_l1(
+            await promote_l0_to_l1(
                 self._escalation_queue, esc,
                 agent_role='harness-orphan-reaper',
                 summary_prefix=f'Orphan L0 ({age_secs:.0f}s old, {liveness_note}): ',
