@@ -800,7 +800,10 @@ class EscalationQueue:
           did not answer, tombstoned ids skipped, each read through
           :meth:`get` (which retries a record moved mid-read, so a root record
           archived during the scan is still listed).  An unreadable record is
-          a WARNING and is skipped.
+          a WARNING and is skipped.  ``get()``'s archive listing is built once
+          per instance (one filename walk of the archive, no parse), so only an
+          instance's first archive-tier read walks the archive; a caller that
+          builds a fresh EscalationQueue per call pays that walk every time.
 
         A root copy answers for its id, as in ``get()``.
         """
