@@ -69,7 +69,6 @@ from dashboard.data.census import (
 )
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
 from dashboard.data.deferral_summary import carrier_ids, read_liveness, session_holders
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS
 from dashboard.data.tasks import (
     SHAPED_ROW_FIELDS,
@@ -79,6 +78,7 @@ from dashboard.data.tasks import (
     fetch_tasks,
     task_is_stranded,
 )
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +158,8 @@ unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
 designed outcome for a stall. No value the shipped budgets admit reaches a
 stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
 ``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
-that per-root budget must stay under
-``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``. Reopen the decision when the
+that per-root budget must stay under the lock bound of
+:data:`SNAPSHOT_CACHE_POLICY`. Reopen the decision when the
 rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
 
 THE BINDING READ is the active rows read. The count read that replaced the
@@ -358,12 +358,12 @@ class TaskSnapshot:
 
 # One unit per project root. ``TTLCache`` rather than a hand-rolled lock: it
 # carries the per-key single-flight that keeps two concurrent endpoint polls
-# from each issuing their own unit reads, the bounded lock bypass, and the
-# ``_evict_expired`` reclamation that every other call site already depends on.
+# from each issuing their own unit reads, and the bounded lock bypass.
 # The key space — project-root strings — is small and bounded.
-_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(
-    ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS
-)
+SNAPSHOT_CACHE_POLICY = CachePolicy(ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS)
+"""The snapshot unit cache's policy; its lock bound enters ``burndown.py``'s worst case and ``test_tasks_budget.py``'s reachability pin."""
+
+_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(SNAPSHOT_CACHE_POLICY)
 
 
 @dataclass(frozen=True, slots=True)

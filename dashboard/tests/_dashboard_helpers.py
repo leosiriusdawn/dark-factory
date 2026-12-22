@@ -37,6 +37,7 @@ from dashboard.app import lifespan
 from dashboard.background_loops import BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
+from dashboard.data.ttl_cache import SlotPhase, TTLCache
 from dashboard.loops import MetricsStore, metrics_loop
 
 
@@ -203,67 +204,79 @@ def enable_samplers(mp: pytest.MonkeyPatch) -> None:
 # Detached bypass-refresh wedging (task 5185)
 #
 # ONE definition of "put a genuinely in-flight bypass refresh on a TTLCache",
-# shared by test_mcp_fanout.py (the reaper's own unit tests) and
-# test_app_lifespan_reap.py (the lifespan that calls the reaper).  The idiom
-# reaches into TTLCache's bypass bookkeeping -- ``_locks``, ``_bypass_tasks``
-# -- which is exactly why it is confined to one place: when that bookkeeping
-# moves there is a single definition to re-verify, not one copy per test
-# module drifting apart from the other.
+# shared by test_ttl_cache.py (the reaper's own unit tests) and
+# test_app_lifespan_reap.py (the lifespan that calls the reaper).  It drives
+# only the cache's public seams -- get_or_refresh and key_state -- and the
+# cache's own CachePolicy bounds the wait it outlasts.
 # ---------------------------------------------------------------------------
 
 
-def never_resolving_refresh() -> tuple[Callable[[], Awaitable[Any]], asyncio.Event]:
+def never_resolving_refresh() -> tuple[
+    Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event,
+]:
     """Build a refresh stub that enters, signals, and then never resolves.
 
     A genuinely unresolved ``asyncio.Event``, never a sleep: a sleeping stub
     finishes on its own account and so proves nothing about whether the thing
-    under test ended it.  Returns ``(refresh, entered)``, where *entered*
-    fires once the refresh body is actually running.
+    under test ended it.  Returns ``(refresh, entered, cancelled)``: *entered*
+    fires once the refresh body is running, and *cancelled* once the refresh
+    itself has observed its cancellation.
     """
     entered = asyncio.Event()
+    cancelled = asyncio.Event()
     wedged = asyncio.Event()
 
     async def _refresh() -> Any:
         entered.set()
-        await wedged.wait()  # never set -- genuinely unresolved
+        try:
+            await wedged.wait()  # never set -- genuinely unresolved
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         raise AssertionError('unreachable: the wedged event is never set')
 
-    return _refresh, entered
+    return _refresh, entered, cancelled
+
+
+@dataclass(frozen=True)
+class WedgedBypass:
+    """One in-flight bypass refresh put on a cache by :func:`wedge_one_bypass`.
+
+    *callers* are the lock holder and the caller whose bypass it is; neither
+    returns on its own, so hand them to :func:`drain` once done.  *entered*
+    and *cancelled* are the bypass refresh's own events.
+    """
+
+    callers: tuple[asyncio.Task[Any], ...]
+    entered: asyncio.Event
+    cancelled: asyncio.Event
 
 
 async def wedge_one_bypass(
-    cache: Any,
+    cache: TTLCache[Any, Any],
     key: str = 'k',
-    refresh_and_entered: tuple[Callable[[], Awaitable[Any]], asyncio.Event] | None = None,
-) -> tuple[asyncio.Task[Any], asyncio.Task[Any]]:
-    """Put exactly one genuinely in-flight bypass task on *cache* for *key*.
+    wedged_refresh: tuple[Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event] | None = None,
+) -> WedgedBypass:
+    """Put exactly one genuinely in-flight bypass refresh on *cache* for *key*.
 
-    Holds *key*'s lock so the caller's bounded acquisition times out and it
-    takes the bypass path -- the REAL public route, through
-    ``TTLCache.get_or_refresh`` -- then waits until the bypass refresh has
-    actually been ENTERED, not merely scheduled, so the task is in flight by
-    construction rather than by timing luck.  Callers monkeypatch
-    ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS`` down first so that bounded
-    wait is quick.
+    A first caller holds *key*'s lock with a refresh that never returns, so
+    a second caller's bounded acquisition -- the cache's own
+    ``lock_acquire_timeout_seconds``, which the test builds short -- times out
+    and takes the bypass.  Returns once the bypass refresh has been ENTERED,
+    so it is in flight by construction rather than by timing luck.
 
-    *refresh_and_entered* substitutes any other ``(refresh, entered)`` pair of
-    the same shape for the parked-forever default, which is how a test can
-    vary only how a refresh ENDS while reusing this wedging idiom rather than
-    re-deriving it.
-
-    Returns ``(bypass_task, caller_task)``.  The caller is parked on the
-    shielded bypass and never returns on its own; hand it to :func:`drain`
-    once the assertions are done.
+    *wedged_refresh* substitutes any ``(refresh, entered, cancelled)`` triple
+    of the shape :func:`never_resolving_refresh` returns, which is how a test
+    varies only how the bypass refresh ENDS.
     """
-    refresh, entered = refresh_and_entered or never_resolving_refresh()
-    lock = cache._locks.setdefault(key, asyncio.Lock())
-    await lock.acquire()
-    try:
-        caller = asyncio.create_task(cache.get_or_refresh(key, refresh))
-        await asyncio.wait_for(entered.wait(), timeout=5.0)
-    finally:
-        lock.release()
-    return cache._bypass_tasks[key][1], caller
+    refresh, entered, cancelled = wedged_refresh or never_resolving_refresh()
+    hold, held, _ = never_resolving_refresh()
+    holder = asyncio.create_task(cache.get_or_refresh(key, hold))
+    await held.wait()
+    caller = asyncio.create_task(cache.get_or_refresh(key, refresh))
+    await entered.wait()
+    assert cache.key_state(key).phase is SlotPhase.BYPASSING, cache.key_state(key)
+    return WedgedBypass(callers=(holder, caller), entered=entered, cancelled=cancelled)
 
 
 async def drain(*tasks: asyncio.Task[Any]) -> None:

@@ -100,9 +100,10 @@ from dashboard.data.active_tasks import collect_tasks_with_counts
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.lock_contention import key_holders_in, lock_wanters
 from dashboard.data.mcp_client import mcp_tool_call
-from dashboard.data.mcp_fanout import TTLCache, fanout_label, first_success
+from dashboard.data.mcp_fanout import fanout_label, first_success
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_snapshot import SnapshotHealth, classify
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 from dashboard.data.utils import resolve_now
 from dashboard.project_labels import ProjectLabels
 
@@ -172,7 +173,7 @@ _RECOVERY_EVENTS_LIMIT: int = 200
 # single-config assumption in get_scheduler_snapshot's docstring below).
 _SCHEDULER_CACHE_KEY = 'scheduler'
 _scheduler_cache: TTLCache[tuple[tuple, str]] = TTLCache(
-    ttl_seconds=lambda: _SCHEDULER_TTL_SECONDS
+    CachePolicy(ttl_seconds=lambda: _SCHEDULER_TTL_SECONDS)
 )
 
 
@@ -264,13 +265,10 @@ def clear_scheduler_state() -> None:
 
 
 def _scheduler_cache_clear() -> None:
-    """Clear the scheduler snapshot TTL cache, its refresh lock, and the scheduler state.
+    """Clear the scheduler snapshot TTL cache and the scheduler state.
 
-    Test/admin hook.  Delegates to ``TTLCache.clear()``, which resets both
-    the stored entry and the per-key ``asyncio.Lock`` — preventing "got
-    Future attached to a different loop" when pytest-asyncio's
-    function-scoped loops reuse the module-level cache across successive
-    test functions.
+    Test/admin hook.  Delegates to ``TTLCache.clear()``, which forgets every
+    key, so the next call refreshes on the running loop.
     """
     _scheduler_cache.clear()
     clear_scheduler_state()

@@ -2,7 +2,7 @@
 falling back to its last good value (the pattern of ``plans/dashboard-prd-lanes-prd.md`` §4.2).
 
 No clock read: every instant is the caller's injected *now*. The TTL is
-:class:`~dashboard.data.mcp_fanout.TTLCache`'s own monotonic one.
+``dashboard/src/dashboard/data/ttl_cache.py::TTLCache``'s own monotonic one.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Any, Generic, TypeVar
 from shared.asyncio_tasks import track_task
 
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ class ServedRead(Generic[K, V]):
         freshness_bound_seconds: int,
         last_good_slot: Callable[[K], Hashable] = lambda key: key,
     ) -> None:
-        self._cache: TTLCache[Datum[V], K] = TTLCache(ttl_seconds)
+        self._cache: TTLCache[Datum[V], K] = TTLCache(CachePolicy(ttl_seconds=ttl_seconds))
         self._last_good: dict[Hashable, Datum[V]] = {}
         self._last_good_slot = last_good_slot
         self._freshness_bound_seconds = freshness_bound_seconds

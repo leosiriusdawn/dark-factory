@@ -38,7 +38,6 @@ from shared.task_statuses import TERMINAL
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_snapshot import acquire_snapshot
 from dashboard.data.tasks import (
     DEFAULT_PER_CALL_TIMEOUT,
@@ -48,6 +47,7 @@ from dashboard.data.tasks import (
     TaskRowRead,
     fetch_task,
 )
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -98,9 +98,10 @@ class _Fetched:
         return isinstance(self.outcome, dict) and self.outcome.get('status') in TERMINAL
 
 
-_lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(
-    ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS
-)
+LOOKUP_CACHE_POLICY = CachePolicy(ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS)
+"""The per-id cache's policy; ``test_tasks_budget.py`` pins its lock bound above :data:`LOOKUP_BUDGET_SECONDS`."""
+
+_lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(LOOKUP_CACHE_POLICY)
 
 
 def _lookup_cache_clear() -> None:
