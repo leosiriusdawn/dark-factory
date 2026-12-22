@@ -3016,6 +3016,8 @@ class TestSentinelRegistry:
         ('BACKFILL_OVERSTAY_RATE', '__backfill_overstay_rate__'),
         ('MCP_MARKUP_RESIDUE', 'mcp-markup-residue'),
         ('L2_AMENDMENT_TRUNCATION', 'l2-amendment-truncation'),
+        ('INFO_L0_STATUS_INFO', '__info_l0_status_info_'),
+        ('ORCHESTRATOR_SELF_REDEPLOY', 'orchestrator-self-redeploy'),
     ])
     def test_named_members_carry_todays_literal(self, name, value):
         from escalation.models import Sentinel
@@ -3052,6 +3054,19 @@ class TestSentinelRegistry:
         ):
             assert constant in values, constant
         assert Sentinel(STARTUP_STEP_SENTINEL_PREFIX) in PREFIX_SENTINELS
+
+    def test_router_status_info_aggregate_parses_as_its_prefix_member(self):
+        """The info-L0 router's per-class aggregate id, and the self-redeploy spec's id, are registered."""
+        from orchestrator.escalation_router import status_info_sentinel
+
+        from escalation.filing import SentinelSubject, subject_for
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        assert subject_for(status_info_sentinel('orchestrator-starvation-watchdog')) == SentinelSubject(
+            Sentinel.INFO_L0_STATUS_INFO, 'orchestrator-starvation-watchdog__',
+        )
+        assert Sentinel.INFO_L0_STATUS_INFO in PREFIX_SENTINELS
+        assert subject_for('orchestrator-self-redeploy') == SentinelSubject(Sentinel.ORCHESTRATOR_SELF_REDEPLOY)
 
 
 class TestCheckEvidencePublic:
