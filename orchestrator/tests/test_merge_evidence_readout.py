@@ -43,7 +43,9 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.lineage import DeathCause, NotJudgedReason
 from orchestrator.merge_lane.lineage_shadow import (
+    BaseChoiceDifference,
     CascadeDifference,
+    Chooser,
     DeathDifference,
     DependentRecord,
     FailedFinding,
@@ -97,6 +99,7 @@ NO_ROWS_KIND_BY_SECTION = {
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
 LINEAGE_SECTIONS = (
     'lineage shadow rows by week',
+    'base choices that differ from the lineage tip',
     'verify seconds run after a base died, by cause',
     'non-dependent verify seconds the cascade cancelled',
     'launches on a lineage-dead base',
@@ -1002,8 +1005,56 @@ class TestLineageShadowSections:
         report = {title: counted(sections(out)[title]) for title in LINEAGE_SECTIONS}
         assert report == {
             'lineage shadow rows by week': ['  2026-W51', '    detector failed: 1'],
+            'base choices that differ from the lineage tip': ['  none'],
             'verify seconds run after a base died, by cause': ['  none'],
             'non-dependent verify seconds the cascade cancelled': ['  none'],
             'launches on a lineage-dead base': ['  none'],
             'not judged': ['  none'],
         }
+
+    def lineage_section_of(
+        self, db: SeededDb, title: str, capsys: pytest.CaptureFixture[str],
+    ) -> list[str]:
+        return counted(sections(run_readout(db.path, capsys, window='14d', now=LINEAGE_NOW))[title])
+
+    def test_refusals_of_a_lineage_live_tip_are_counted_apart_by_chooser_and_reason(self, tmp_path, capsys):
+        """Today naming no tip where the lineage names one is a refusal; any other difference is not."""
+        db = SeededDb.at(tmp_path)
+        diff = ShadowFinding.DIFFERENCE
+        for chooser, today_tip, reason, lineage_tip in (
+            (Chooser.OFFER, None, 'tip_dead', 'sha-n'),
+            (Chooser.OFFER, None, 'tip_dead', 'sha-m'),
+            (Chooser.CLAIM, None, 'tip_dead', 'sha-n'),
+            (Chooser.DISPATCH, 'sha-a', 'live_tip', None),
+            (Chooser.DETECTOR, 'sha-a', 'live_tip', 'sha-b'),
+        ):
+            db.shadow(W51, ShadowSite.BASE_CHOICE, diff, BaseChoiceDifference(
+                chooser, None, today_tip, reason, lineage_tip, None if lineage_tip is None else 'mr-n',
+            ))
+        db.shadow(W51, ShadowSite.BASE_CHOICE, ShadowFinding.NOT_JUDGED, not_judged(NotJudgedReason.TRAIN))
+
+        assert self.lineage_section_of(db, 'base choices that differ from the lineage tip', capsys) == [
+            '  refused a lineage-live tip: 3',
+            '    offer tip_dead: 2',
+            '    claim tip_dead: 1',
+            '  other differences: 2',
+            '    detector live_tip: 1',
+            '    dispatch live_tip: 1',
+        ]
+
+    def test_a_verify_under_two_deaths_is_counted_once_under_the_earlier(self, tmp_path, capsys):
+        """A link withdrawn, then a red below it: one verify end, counted from the first death."""
+        db = SeededDb.at(tmp_path)
+        diff = ShadowFinding.DIFFERENCE
+        db.shadow(W51 + timedelta(seconds=100), ShadowSite.DEATH, diff, death(
+            DeathCause.RED, None, dependent('tx', running=True),
+        ))
+        db.shadow(W51, ShadowSite.DEATH, diff, death(
+            DeathCause.LINK_DECIDED, 'withdrawn', dependent('tx', running=True),
+        ))
+        db.verify(W51 + timedelta(seconds=500), 'tx')
+
+        assert self.lineage_section_of(db, 'verify seconds run after a base died, by cause', capsys) == [
+            '  link_decided withdrawn: 500.0s, n 1',
+            '  already counted under an earlier death: 1',
+        ]

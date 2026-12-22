@@ -43,6 +43,7 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
 from orchestrator.merge_lane.lineage_shadow import (
+    BaseChoiceDifference,
     CascadeDifference,
     DeathDifference,
     LaunchDifference,
@@ -610,10 +611,16 @@ RULE_BY_WEEK = (
     'one row per distinct difference, not-judged judgement or failed hook (the shadow writes each '
     '(site, key) once while it remembers it), per site and finding, by the ISO week (UTC) of the row'
 )
+RULE_BASE_CHOICE = (
+    'per base_choice difference row: a refusal of a lineage-live tip (today named no tip, the lineage '
+    "named one) by chooser and today's reason, apart from every other difference (today named a tip "
+    "the lineage judged dead, or another tip) by chooser and today's reason"
+)
 RULE_AFTER_DEATH = (
-    'per death row, each running dependent: seconds from the death row to the first merge_verify or '
-    'merge_verify_cancelled row of its task at or after it, summed per cause and detail; a dependent '
-    'with no such row in the window is unmatched'
+    'per death row, oldest first, each running dependent: seconds from the death row to the first '
+    'merge_verify or merge_verify_cancelled row of its task at or after it, summed per cause and detail; '
+    'each (task, verify end) counts once, under its earliest death row, and a later death row over the '
+    'same verify end is counted apart; a dependent with no such row in the window is unmatched'
 )
 RULE_CASCADE = (
     "per cascade row whose torn-down verify was running and held none of the failed head's commits: "
@@ -659,6 +666,21 @@ def rows_by_week(rows: EvidenceRows) -> list[str]:
     return [line for week, counts in sorted(weeks.items()) for line in (f'{INDENT}{week_label(week)}', *tally(counts))]
 
 
+def base_choice_label(choice: BaseChoiceDifference) -> str:
+    return f'{choice.chooser.value} {choice.today_reason}'
+
+
+def base_choices(rows: EvidenceRows) -> list[str]:
+    choices = [row.record for row in shadow_bodies(rows, BaseChoiceDifference, ShadowSite.BASE_CHOICE)]
+    refused = Counter(base_choice_label(c) for c in choices if c.today_tip is None and c.lineage_tip is not None)
+    other = Counter(base_choice_label(c) for c in choices if c.today_tip is not None or c.lineage_tip is None)
+    lines: list[str] = []
+    for title, counts in (('refused a lineage-live tip', refused), ('other differences', other)):
+        if counts:
+            lines += [f'{INDENT}{title}: {counts.total()}', *tally(counts)]
+    return lines
+
+
 def verify_ends(rows: EvidenceRows) -> dict[str, list[datetime]]:
     """Each task's merge_verify and merge_verify_cancelled row times, oldest first."""
     ends: dict[str, list[datetime]] = defaultdict(list)
@@ -684,15 +706,20 @@ def death_label(death: DeathDifference) -> str:
 def seconds_after_death(rows: EvidenceRows) -> list[str]:
     ends = verify_ends(rows)
     spent: dict[str, list[float]] = defaultdict(list)
-    unmatched = 0
-    for death in shadow_bodies(rows, DeathDifference, ShadowSite.DEATH):
+    counted: set[tuple[str, datetime]] = set()
+    unmatched = again = 0
+    for death in sorted(shadow_bodies(rows, DeathDifference, ShadowSite.DEATH), key=lambda row: row.at):
         for dependent in (d for d in death.record.dependents if d.running):
             end = first_at_or_after(ends.get(dependent.task_id, ()), death.at)
             if end is None:
                 unmatched += 1
+            elif (dependent.task_id, end) in counted:
+                again += 1
             else:
+                counted.add((dependent.task_id, end))
                 spent[death_label(death.record)].append((end - death.at).total_seconds())
     lines = [f'{INDENT}{label}: {sum(secs):.1f}s, n {len(secs)}' for label, secs in sorted(spent.items())]
+    lines += [f'{INDENT}already counted under an earlier death: {again}'] if again else []
     return lines + ([f'{INDENT}unmatched: {unmatched}'] if unmatched else [])
 
 
@@ -740,6 +767,7 @@ SECTIONS = (
     Section('queue depth by day', queue_depth_by_day),
     Section('queue wait by day', queue_wait_by_day),
     Section('lineage shadow rows by week', lineage_section(RULE_BY_WEEK, rows_by_week)),
+    Section('base choices that differ from the lineage tip', lineage_section(RULE_BASE_CHOICE, base_choices)),
     Section('verify seconds run after a base died, by cause', lineage_section(RULE_AFTER_DEATH, seconds_after_death)),
     Section('non-dependent verify seconds the cascade cancelled', lineage_section(RULE_CASCADE, cascade_seconds)),
     Section('launches on a lineage-dead base', lineage_section(RULE_LAUNCHES, launches_on_dead_bases)),
