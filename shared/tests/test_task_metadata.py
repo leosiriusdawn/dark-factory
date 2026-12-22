@@ -1268,6 +1268,16 @@ def _with_slice(
 _STUB_SLICES = _with_slice(_DEPLOY_STATE_STUB_KEY, _Stub)
 
 
+def _untyped_caller_assigns(table, key, value):
+    """A caller pyright does not check: the one a read-only table must refuse at runtime."""
+    table[key] = value
+
+
+def _untyped_caller_builds(key, model, cardinality):
+    """A caller pyright does not check, such as a hand-built test table: the one SliceSpec's guard is for."""
+    return SliceSpec(key, model, cardinality)
+
+
 class TestSliceTable:
     """SLICES: the one static table of typed metadata slices, and its injection seam."""
 
@@ -1276,12 +1286,13 @@ class TestSliceTable:
 
     def test_the_table_is_read_only(self):
         with pytest.raises(TypeError):
-            SLICES['x_stub'] = SliceSpec('x_stub', _Stub, 'dict')  # type: ignore[index]
+            _untyped_caller_assigns(SLICES, 'x_stub', SliceSpec('x_stub', _Stub, 'dict'))
 
     def test_a_slice_spec_is_frozen(self):
         spec = SliceSpec('x_stub', _Stub, 'dict')
+        field_name = 'key'
         with pytest.raises(dataclasses.FrozenInstanceError):
-            spec.key = 'other'  # type: ignore[misc]
+            setattr(spec, field_name, 'other')
 
     def test_every_row_is_keyed_by_its_own_spec_key(self):
         assert all(key == spec.key for key, spec in SLICES.items())
@@ -1339,7 +1350,7 @@ class TestSliceTable:
 
     def test_an_unknown_cardinality_is_refused(self):
         with pytest.raises(ValueError, match='set'):
-            SliceSpec('k', _Stub, 'set')  # type: ignore[arg-type]
+            _untyped_caller_builds('k', _Stub, 'set')
 
 
 class TestMilestoneSlice:
