@@ -331,11 +331,13 @@ class TestReconcileLandedOutboxSummaryVisibility:
     async def test_a_row_past_the_bound_files_one_l1(
         self, mock_orch_config, tmp_path: Path,
     ) -> None:
+        # OLD is 2h old: past the configured 1h bound, within the 24h default,
+        # so only a harness that reads the operator's bound files it.
         h, _worker = _armed_harness(mock_orch_config)
         queue = EscalationQueue(tmp_path / 'esc')
         h._escalation_queue = queue
         h.config.landed_outbox = LandedOutboxConfig(parked_row_max_age_secs=3600)
-        parked = (_parked_row('OLD', 1.0), _parked_row('NEW', time.time()))
+        parked = (_parked_row('OLD', time.time() - 2 * 3600), _parked_row('NEW', time.time()))
 
         await _reconcile_with(h, {'skipped_parked': 2}, parked)
 
@@ -344,6 +346,18 @@ class TestReconcileLandedOutboxSummaryVisibility:
         assert pending[0].category == 'landed_row_parked_overdue'
         assert 'OLD' in pending[0].detail
         assert 'NEW' not in pending[0].detail
+
+    async def test_a_row_within_the_default_bound_files_nothing(
+        self, mock_orch_config, tmp_path: Path,
+    ) -> None:
+        h, _worker = _armed_harness(mock_orch_config)
+        queue = EscalationQueue(tmp_path / 'esc')
+        h._escalation_queue = queue
+        h.config.landed_outbox = LandedOutboxConfig()
+
+        await _reconcile_with(h, {'skipped_parked': 1}, (_parked_row('OLD', time.time() - 2 * 3600),))
+
+        assert queue.get_pending() == []
 
     async def test_only_fresh_kept_rows_file_nothing(
         self, mock_orch_config, tmp_path: Path,
