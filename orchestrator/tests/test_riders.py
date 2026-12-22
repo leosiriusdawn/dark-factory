@@ -12,15 +12,18 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from _orch_helpers import mcp_tool_envelope
 
 from orchestrator.module_charter import derive_modules
 from orchestrator.riders import (
     HostView,
+    RiderLedgerWriteFailed,
     RiderOffer,
     SkipReason,
     host_view,
     offerable,
     pending_host_views,
+    recorded_rider_ids,
     select_rider_offers,
 )
 
@@ -353,6 +356,13 @@ class TestHostView:
         assert view is not None
         assert view.is_prd is True
 
+    @pytest.mark.parametrize('task_id', ['abc', None, True])
+    def test_a_task_without_an_integer_id_cannot_host(self, task_id: object) -> None:
+        task = _row(HOST, priority='high')
+        task['id'] = task_id
+
+        assert host_view(task, [A]) is None
+
 
 class TestPendingHostViews:
     def test_only_pending_medium_plus_non_deterministic_rows_are_viewed_and_asked(self) -> None:
@@ -380,3 +390,34 @@ class TestPendingHostViews:
 
 def test_the_skip_reasons_are_the_three_enumerated() -> None:
     assert {reason.value for reason in SkipReason} == {'pool_unreadable', 'selection_failed', 'ledger_write_failed'}
+
+
+class TestRecordedRiderIds:
+    """Reading the ``apply_rider_verdicts`` reply out of the JSON-RPC body ``dispatch_tool`` returns."""
+
+    def test_the_offered_outcomes_are_the_recorded_riders(self) -> None:
+        body = mcp_tool_envelope({
+            'host_id': HOST,
+            'outcomes': [
+                {'rider_id': 7, 'applied': 'offered', 'reason': None},
+                {'rider_id': '8', 'applied': 'offered', 'reason': None},
+                {'rider_id': 9, 'applied': 'skipped', 'reason': 'not_found'},
+            ],
+        })
+
+        assert recorded_rider_ids(body) == frozenset({7, 8})
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            mcp_tool_envelope({'error': 'store is down', 'error_type': 'TaskmasterError'}),
+            mcp_tool_envelope({'host_id': HOST}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': 'all of them'}),
+            {'host_id': HOST, 'outcomes': []},
+            None,
+        ],
+        ids=['error-reply', 'no-outcomes', 'outcomes-not-a-list', 'no-envelope', 'none'],
+    )
+    def test_an_unsuccessful_reply_is_a_write_failure(self, body: object) -> None:
+        with pytest.raises(RiderLedgerWriteFailed):
+            recorded_rider_ids(body)

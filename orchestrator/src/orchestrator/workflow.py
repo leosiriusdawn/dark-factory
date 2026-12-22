@@ -472,6 +472,14 @@ from orchestrator.reviewer_failure import (
     triage_reviewer_errors,
 )
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
+from orchestrator.riders import (
+    RiderOffer,
+    SkipReason,
+    host_view,
+    pending_host_views,
+    recorded_rider_ids,
+    select_rider_offers,
+)
 from orchestrator.routing import (
     DispatchedRoute,
     PlanShape,
@@ -490,6 +498,7 @@ from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
     TaskAssignment,
+    TaskStoreUnreadable,
     TerminalExitRejection,
     files_to_modules,
     normalize_lock,
@@ -6905,6 +6914,8 @@ class TaskWorkflow:
                         reconciled, current_main,
                     )
                     if skipped is not None:
+                        if skipped is WorkflowOutcome.PLANNED:
+                            await self._offer_riders()
                         return skipped
                     # A pre-flight check inside _apply_revalidation_skip declined
                     # the skip (e.g. a plan check, or plan.lock contended) —
@@ -7046,9 +7057,78 @@ class TaskWorkflow:
             )
         # self.modules/_module_configs already updated by
         # _reconcile_plan_scope on success (unchanged if the module set is).
+        await self._offer_riders()
 
         await self._write_decisions_to_memory()
         return None
+
+    async def _offer_riders(self) -> None:
+        """Offer held follow-ups to this host at its plan boundary, in observe mode (plans/followup-riders-prd.md §4.1).
+
+        Glue only: every rule is ``orchestrator/src/orchestrator/riders.py``'s. The offers are
+        recorded on each rider's ledger first, then one ``rider_offered`` row is emitted per offer
+        the ledger recorded, so runs.db and the ledgers agree. Total: every failure is one
+        ``rider_offers_skipped`` row, and the plan outcome never changes.
+        """
+        riders = self.config.riders
+        if riders.enabled is not True:
+            return
+        host = host_view(self.task, self.modules)
+        if host is None:
+            return
+        host_id = int(host.task_id)
+        try:
+            rows = await self.scheduler.read_tasks(statuses=[TaskStatus.PENDING])
+            offers = select_rider_offers(
+                host, rows, pending_host_views(rows, self.scheduler.lock_keys_for),
+                lock_depth=self.config.lock_depth,
+                max_offers=riders.max_offers,
+                exclude_prd_hosts=riders.exclude_prd_hosts,
+            )
+        except TaskStoreUnreadable as exc:
+            self._emit_rider_offers_skipped(host_id, SkipReason.POOL_UNREADABLE, exc)
+            return
+        except Exception as exc:
+            logger.warning('Task %s: rider selection failed; no riders offered', self.task_id, exc_info=True)
+            self._emit_rider_offers_skipped(host_id, SkipReason.SELECTION_FAILED, exc)
+            return
+        if not offers:
+            return
+        try:
+            recorded = recorded_rider_ids(await self.scheduler.dispatch_tool(
+                'apply_rider_verdicts',
+                {
+                    'project_root': str(self.config.project_root),
+                    'host_id': host_id,
+                    'offers': [{'rider_id': offer.rider_id, 'rank': offer.rank} for offer in offers],
+                    'mode': riders.mode.value,
+                },
+                timeout=15,
+            ))
+        except Exception as exc:
+            logger.warning('Task %s: rider offers not recorded: %s', self.task_id, exc)
+            self._emit_rider_offers_skipped(host_id, SkipReason.LEDGER_WRITE_FAILED, exc)
+            return
+        for offer in offers:
+            if offer.rider_id in recorded:
+                self._emit_rider_offered(host_id, offer)
+
+    def _emit_rider_offered(self, host_id: int, offer: RiderOffer) -> None:
+        if self.event_store:
+            self.event_store.emit(
+                EventType.rider_offered, task_id=self.task_id, phase='plan',
+                data={
+                    'host': host_id, 'rider': offer.rider_id, 'rank': offer.rank,
+                    'relation': offer.relation, 'mode': self.config.riders.mode.value,
+                },
+            )
+
+    def _emit_rider_offers_skipped(self, host_id: int, reason: SkipReason, error: BaseException) -> None:
+        if self.event_store:
+            self.event_store.emit(
+                EventType.rider_offers_skipped, task_id=self.task_id, phase='plan',
+                data={'host': host_id, 'reason': reason.value, 'error': f'{type(error).__name__}: {error}'},
+            )
 
     def _completion_prompt_builder(self) -> PromptBuilder:
         """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.

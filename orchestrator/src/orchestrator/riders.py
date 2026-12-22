@@ -29,6 +29,7 @@ from shared.followup_hold_records import (
     FollowupHold,
 )
 from shared.followup_items import FollowupBundleInvalid, task_items
+from shared.mcp_envelope import parse_tool_result, tool_write_failure
 from shared.rider_ledger import read_rider_ledger
 from shared.spawned_from import spawned_from_id
 from shared.task_fields import dependency_ids, is_deterministic
@@ -41,12 +42,14 @@ from orchestrator.module_charter import derive_modules
 
 __all__ = [
     'HostView',
+    'RiderLedgerWriteFailed',
     'RiderOffer',
     'RiderRelation',
     'SkipReason',
     'host_view',
     'offerable',
     'pending_host_views',
+    'recorded_rider_ids',
     'select_rider_offers',
 ]
 
@@ -63,6 +66,8 @@ _RIDER_OF_KEY: Final = 'rider_of'
 _PRD_PATH_KEY: Final = 'prd_path'
 _PENDING_SINCE_KEY: Final = 'pending_since'
 _SPAWNED_FROM_KEY: Final = 'spawned_from'
+#: ``apply_rider_verdicts``' outcome for an offer it recorded on the rider's ledger.
+_RECORDED: Final = 'offered'
 
 
 class SkipReason(StrEnum):
@@ -71,6 +76,10 @@ class SkipReason(StrEnum):
     POOL_UNREADABLE = 'pool_unreadable'
     SELECTION_FAILED = 'selection_failed'
     LEDGER_WRITE_FAILED = 'ledger_write_failed'
+
+
+class RiderLedgerWriteFailed(ValueError):
+    """The ``apply_rider_verdicts`` reply is not a successful one: no offer may be reported as recorded."""
 
 
 @dataclass(frozen=True)
@@ -107,11 +116,12 @@ class _Candidate:
 
 
 def host_view(task: Mapping[str, Any], keys: Iterable[str]) -> HostView | None:
-    """*task* as a host holding *keys*, or None when it may not host: below medium, or deterministic.
+    """*task* as a host holding *keys*, or None when it may not host: below medium, deterministic, or no integer id.
 
-    An absent priority reads as medium.
+    An absent priority reads as medium. The id must be an integer because a rider's ledger records
+    its host by id (``shared/src/shared/rider_ledger.py::RiderLedger.last_host``).
     """
-    if not _can_host(task):
+    if not _can_host(task) or _int_id(task) is None:
         return None
     metadata = coerce_task_metadata(task.get('metadata')) or {}
     prd_path = metadata.get(_PRD_PATH_KEY)
@@ -198,6 +208,27 @@ def select_rider_offers(
         ]
     ranked = sorted(candidates, key=_Candidate.rank_key)[:max_offers]
     return tuple(replace(candidate.offer, rank=rank) for rank, candidate in enumerate(ranked, start=1))
+
+
+def recorded_rider_ids(body: object) -> frozenset[int]:
+    """The riders whose offer the ``apply_rider_verdicts`` JSON-RPC *body* says it recorded.
+
+    Raises :class:`RiderLedgerWriteFailed` when *body* is not a successful reply or carries no
+    ``outcomes`` list, and ``KeyError`` or ``ValueError`` for an outcome with no integer
+    ``rider_id``.
+    """
+    failure = tool_write_failure(body)
+    if failure is not None:
+        raise RiderLedgerWriteFailed(failure)
+    reply, envelope_error = parse_tool_result(body, None, dict)
+    outcomes = None if envelope_error is not None else reply.get('outcomes')
+    if not isinstance(outcomes, list):
+        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no outcomes list: {reply!r}')
+    return frozenset(
+        int(outcome['rider_id'])
+        for outcome in outcomes
+        if isinstance(outcome, Mapping) and outcome.get('applied') == _RECORDED
+    )
 
 
 def _candidate(row: Mapping[str, Any], host: HostView, *, lock_depth: int) -> _Candidate | None:

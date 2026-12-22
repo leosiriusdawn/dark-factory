@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _orch_helpers import mcp_tool_envelope
 from _workflow_helpers import FakeScheduler
 from shared.cli_result import AgentResult
 
@@ -101,6 +102,14 @@ def _plan_body(**lifecycle: Any) -> dict[str, Any]:
     }
 
 
+def _over_the_wire(reply: Reply) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """*reply*, the verb's own answer, as the JSON-RPC body ``dispatch_tool`` returns; a raise passes through."""
+    def answer(arguments: dict[str, Any]) -> dict[str, Any]:
+        return mcp_tool_envelope(reply(arguments) if callable(reply) else reply)
+
+    return answer
+
+
 def offered_for_every_offer(arguments: dict[str, Any]) -> dict[str, Any]:
     """The verb's reply recording every offer it was sent."""
     return {
@@ -174,7 +183,7 @@ def _make(
     scheduler = FakeScheduler()
     scheduler.lock_depth = LOCK_DEPTH
     scheduler.task_data.update(copy.deepcopy(pool))
-    scheduler.dispatch_tool_replies['apply_rider_verdicts'] = reply
+    scheduler.dispatch_tool_replies['apply_rider_verdicts'] = _over_the_wire(reply)
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='currentmain')
@@ -182,6 +191,7 @@ def _make(
     git_ops.is_ancestor_checked = AsyncMock(return_value=True)
     git_ops.get_changed_files = AsyncMock(return_value=[])
     git_ops.get_commit_subjects = AsyncMock(return_value=[])
+    git_ops.get_rebase_distance = AsyncMock(return_value=0)
 
     escalation_queue = MagicMock()
     escalation_queue.get_by_task = MagicMock(return_value=[])
@@ -271,6 +281,11 @@ class TestOffersAtThePlanBoundary:
 
     async def test_a_selector_fault_is_a_typed_skip_and_the_plan_stands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(tmp_path, monkeypatch)
+        # A pending medium task: the one kind of row the selector asks lock keys for.
+        f.scheduler.task_data['8700'] = {
+            'id': '8700', 'title': 'Another host', 'status': 'pending', 'priority': 'medium',
+            'dependencies': [], 'metadata': {'files': [C]},
+        }
 
         def exploding(_row: object) -> list[str]:
             raise RuntimeError('lock keys exploded')
