@@ -2787,6 +2787,32 @@ class TestParkRefusedConfig:
         assert 'park_refused_emit_interval_secs' in RELOADABLE_FIELDS
 
 
+class TestPassedOverEventStrideConfig:
+    """The ``task_passed_over`` event stride (task 3825, PRD C8), a flat leaf beside park_refused."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_default_is_one_hundred(self):
+        assert OrchestratorConfig().passed_over_event_stride == 100
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_stride_rejects_non_positive(self, bad):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(passed_over_event_stride=bad)
+
+    def test_stride_is_green_tier_reloadable(self):
+        assert 'passed_over_event_stride' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_reloading_the_stride_retunes_the_live_config(self):
+        live = OrchestratorConfig()
+        assert live.passed_over_event_stride == 100, 'premise: the default before the reload'
+
+        report = apply_reload(live, OrchestratorConfig(passed_over_event_stride=7))
+
+        assert 'passed_over_event_stride' in report['applied']
+        assert live.passed_over_event_stride == 7
+
+
 class TestMainHealthFixReservedSlotsConfig:
     """Run slots outside max_concurrent_tasks that only a main-health fix may take (task 8480)."""
 

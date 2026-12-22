@@ -161,6 +161,7 @@ from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
+from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
@@ -2016,6 +2017,9 @@ class Scheduler:
         # The starvation watchdog and get_state_snapshot().skip_counts read the
         # counter; no skip count installs a park (task 12326).
         self._skip_count: dict[str, int] = {}  # task_id -> consecutive top-skip count
+        # Scans that dispatched a lower-ranked winner while the task waited
+        # above it: observability only, never a dispatch-policy input (PRD C8).
+        self._passed_over_count = PassedOverCounter()
         # Per-candidate pin_blocked cadence (task 6040): a pinned-tier
         # candidate's blocked episode ends when it dispatches or leaves the
         # pinned tier.
@@ -6764,8 +6768,8 @@ class Scheduler:
 
         Reads: ``ctx.status_map``, ``ctx.tasks_by_id``. Writes:
         ``ctx.stale_ids``. Drops ``_last_dispatch_at`` / ``_skip_count`` /
-        ``_module_cache`` entries and the age anchors for tasks that are
-        (a) in a terminal status, or (b) absent from tasks_by_id
+        ``_passed_over_count`` / ``_module_cache`` entries and the age anchors
+        for tasks that are (a) in a terminal status, or (b) absent from tasks_by_id
         (active-only filter dropped them), recording each dropped id in
         ``ctx.stale_ids``; ``AgeAnchors.record_departures`` records each
         anchor so a return restores it. Then sweeps every
@@ -6799,6 +6803,7 @@ class Scheduler:
         all_tracked: set[str] = (
             set(self._last_dispatch_at)
             | set(self._skip_count)
+            | self._passed_over_count.tracked()
             | set(self._module_cache)
             | self.age_anchors.tracked_ids()
         )
@@ -6811,6 +6816,7 @@ class Scheduler:
                 self._skip_count.pop(tid_str, None)
                 self._module_cache.pop(tid_str, None)
                 stale_ids.add(tid_str)
+        self._passed_over_count.forget(stale_ids)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
         await self._end_finished_tracked_state(ctx)
@@ -7856,12 +7862,20 @@ class Scheduler:
     async def _phase_empty_candidate_gate(self, ctx: TickContext) -> object:
         """End the tick now if no candidates survived the gates.
 
-        Reads: ``ctx.candidates``. Writes: none. Kept as a distinct phase
+        Reads: ``ctx.candidates``. Writes: none on ctx. Kept as a distinct phase
         (rather than folded into ``_phase_starvation`` or
         ``_phase_psi_gate``) to preserve the "empty check BEFORE the PSI
         sample is read" contract — an idle tick never pays for a PSI read.
-        Terminal only on the empty path.
+        On an ANY tick it first ends the passed-over count of every task
+        that is no longer a candidate: this is the first phase that sees the
+        final candidate list, and it runs before every select phase, so an
+        empty tick, or one a select phase ends before the scored phase, still
+        ends them. Terminal only on the empty path.
         """
+        # A scoped tick's candidates are filtered (task 8480), so only an ANY
+        # tick can tell that a task has left candidacy.
+        if ctx.scope is DispatchScope.ANY:
+            self._passed_over_count.retain(str(t.get('id', '')) for t in ctx.candidates)
         if not ctx.candidates:
             return TickOutcome(None)
         return _CONTINUE
@@ -8252,6 +8266,7 @@ class Scheduler:
         self._dispatched_priority[task_id] = tier
         self._settle_fairness_on_dispatch(task_id, modules, tier)
         self._settle_queued_work_on_start(task_id)
+        self._passed_over_count.forget([task_id])
 
     def _settle_queued_work_on_start(self, task_id: str) -> None:
         """*task_id* started: end its storm escape and its escalation, and drop its refusals (PRD 5.4, 5.5)."""
@@ -8463,6 +8478,9 @@ class Scheduler:
         refused for the starvation watchdog. With *top* given, a winner other
         than it bumps its skip. An entry its own plan refuses is recorded in
         ``ctx.refused_by_plan``, which every later bump this tick consults.
+        A winner records every live candidate ranked above it in the tick's
+        dispatch order as passed over (:meth:`_note_passed_over`); a scan with
+        no winner records none.
         Returns the dispatch's ``TickOutcome`` (``TickOutcome(None)`` when the
         store re-read fails), else None: the scan dispatched nothing.
         """
@@ -8524,6 +8542,7 @@ class Scheduler:
                         await self._settle_dispatch(task_id, modules, tier=entry.tier, signal=winner.signal)
                         if top is not None and task_id != top.task_id:
                             self._bump_passed_over_top(ctx, top.task_id, top_modules, top.tier)
+                        self._note_passed_over(ctx, task_id)
                         if grant is not None:
                             self._record_backfill_grant(grant)
                         return await self._finish_dispatch(task_id, winner, modules, tier=entry.tier)
@@ -8597,6 +8616,45 @@ class Scheduler:
         ):
             return
         self._bump_skip(top_id, top_modules, top_pri)
+
+    def _note_passed_over(self, ctx: TickContext, winner: str) -> None:
+        """Count one pass-over for every live candidate ranked above *winner* in the tick's dispatch order.
+
+        Observability only (plans/scheduler-dispatch-scoring-and-lock-layer-prd.md
+        C8): nothing here feeds a skip count, a lock refusal, a park or a pin.
+        Rank is the 1-based position in ``by_rank``, so a pinned-tier
+        candidate blocked in the pin phase is passed over by a scored winner.
+        Each count reaching a multiple of ``passed_over_event_stride``, read
+        at each call, emits ``task_passed_over``.
+        Fail-open: a failure is logged and never aborts the claimed dispatch.
+        """
+        try:
+            passed: list[tuple[int, str]] = []
+            for rank, entry in enumerate(self._ranking(ctx).by_rank, start=1):
+                if entry.task_id == winner:
+                    break
+                if self._live(ctx, entry.task_id):
+                    passed.append((rank, entry.task_id))
+            stride = self.config.passed_over_event_stride
+            crossings = self._passed_over_count.record_scan(passed, stride=stride)
+            if self.event_store:
+                for crossing in crossings:
+                    self.event_store.emit(
+                        EventType.task_passed_over,
+                        task_id=crossing.task_id,
+                        data={
+                            'passed_over_count': crossing.count,
+                            'stride': stride,
+                            'rank': crossing.rank,
+                            'dispatched_task_id': winner,
+                        },
+                    )
+        except Exception:
+            logger.warning(
+                'Passed-over recording for winner task_id=%s raised — dispatch continues normally',
+                winner,
+                exc_info=True,
+            )
 
     def _claim(
         self,
@@ -9250,6 +9308,7 @@ class Scheduler:
         held_by_task = self.lock_table.snapshot_held_by_task()
         return SchedulerStateSnapshot(
             skip_counts=dict(self._skip_count),
+            passed_over_counts=self._passed_over_count.snapshot(),
             parks=_park_records(self.lock_table.snapshot_parks()),
             park_stacks={
                 module: tuple(entries)

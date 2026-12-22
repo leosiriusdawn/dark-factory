@@ -561,7 +561,7 @@ _SNAPSHOT_KEYS = frozenset({
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
     'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
     'holder_roles', 'built_on', 'start_first_queue', 'active_holds',
-    'pin_orders', 'base_tiers',
+    'pin_orders', 'base_tiers', 'passed_over_counts',
 })
 
 
@@ -588,6 +588,7 @@ class TestGetStateSnapshotShape:
         scheduler.finish_startup()
         snap = scheduler.get_state_snapshot()
         assert snap.skip_counts == {}
+        assert snap.passed_over_counts == {}
         assert snap.parks == {}
         assert snap.park_stacks == {}
         assert snap.effective_priorities == {}
