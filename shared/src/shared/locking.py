@@ -13,16 +13,40 @@ enforcement point) can import them without a ``fused_memory`` dependency
 (the orchestrator must not import fused_memory; see
 ``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16``).
 
-``lock_charter_guard.py`` keeps **verbatim duplicate definitions** of these
-names so it remains self-contained in the fused-memory virtual environment
-(the editable shared package in ``.venv`` may be pinned to a release that
-predates this relocation).  The two copies are **not** connected by a
-re-export; drift between them is caught by explicit equality tests:
+This is their one Python home.  ``fused_memory.middleware.lock_charter_guard``
+(γ) imports ``FILE_EXTENSIONS``, ``EXTENSIONLESS_FILENAMES``, ``is_file_path``
+and ``directory_locks`` from here and re-exports them; it holds no copy
+(task 9204).  The tier-1 literal pin of both vectors is
+``shared/tests/test_locking.py``'s (``TestFileExtensionsDriftGuard``,
+``TestExtensionlessFilenamesDriftGuard``).
 
-- ``shared/tests/test_locking.py::TestFileExtensionsDriftGuard``
-  (pins this copy)
-- ``fused-memory/tests/test_lock_charter_guard.py::test_extension_drift_guard``
-  (pins the lock_charter_guard.py copy)
+Extension allowlist rationale (reify PRD §11 Q2):
+- PRD-explicit: rs ri toml cpp c h hpp md json yaml yml lock py sh ts tsx js txt step stl
+- Corpus-evidenced: css mjs html jsonc gcode service
+- Common source siblings: cc cxx hh mts cts cjs jsx scss svg png
+- git-ls-files sweep 2026-07-28 (reify #5726 / dark_factory #3117) — 22
+  tracked-file extensions across reify + dark-factory that this list
+  misclassified as directories; supersedes #4676's "OQ#2 resolved" completeness
+  claim FOR THIS LIST, which was a 22-extension undercount:
+  conf diff envrc example example-systemd-config gitattributes gitignore gitkeep
+  gitmodules golden grammar icns ico jq jsonl log manifest npmrc python-version
+  template timer typed
+
+Extension-LESS filename rationale (dark_factory #3248):
+- The extension allowlist above can never reach a final segment with no dot at
+  all — there is no token to look up — so every extension-less tracked FILE
+  (``LICENSE``, ``Dockerfile``, ``hooks/pre-commit``, ``hooks/project-checks``)
+  classified as a DIRECTORY.  Two distinct faults followed: γ rejected such a
+  declaration outright with a LockCharterViolation, and α — silently — stripped
+  it, so a task declaring ONLY such paths got an empty charter and fell through
+  to a per-task ``task-<id>`` synthetic lock that conflicts with nothing.
+- Fixed with a SECOND enumerated frozenset rather than a general rule, for the
+  same reason the extension list stays enumerated: "an extension-less segment
+  naming an executable is a file" is not evaluable as pure string (C-P3) and
+  would re-admit real directories.
+- Vector measured by ``git ls-files -s`` over both repos; submodule gitlinks
+  (mode 160000) deliberately excluded.  Full evidence and the admission rule
+  are on the ``EXTENSIONLESS_FILENAMES`` definition below.
 
 STATUS — cross-repo agreement on the extension-less vector (#3248)
 -------------------------------------------------------------------
@@ -37,15 +61,9 @@ opening one; no reify follow-up is owed.
 
 WHAT IS ACTUALLY ENFORCED, precisely, and where:
 
-  * Tier 1, on the gate: each Python copy against a literal in its OWN test
-    file (``shared/tests/test_locking.py`` and
-    ``fused-memory/tests/test_lock_charter_guard.py``).  These cannot see the
-    other copies.
-  * α == γ, on the gate:
-    ``fused-memory/tests/test_lock_charter_guard.py::test_gamma_vectors_match_shared_locking``
-    compares fused-memory's copy with this one directly, so an edit to one
-    Python copy plus its own literal cannot pass alone.  Both copies are
-    committed in this repo, so the verdict depends only on the commit.
+  * Tier 1, on the gate: each vector against a literal in
+    ``shared/tests/test_locking.py``.  γ re-exports these objects, so there
+    is no second Python copy to compare.
   * α/γ == bash, OFF the gate: ``scripts/check_lock_charter_drift.py``
     compares both vectors with reify's ``--list-extensions`` and
     ``--list-extensionless``, and sweeps reify's tracked corpus, nightly via
@@ -101,8 +119,7 @@ __all__ = [
 # Widened 58 -> 59 on 2026-08-06: `csv` — caught by the corpus->allowlist guard
 # (test_every_tracked_extension_is_allowlisted) once plans/evidence/
 # scheduler-scoring-2026-08-06/*.csv landed on dark-factory main (e1c51efa8d).
-# Drift guard (this shared copy): shared/tests/test_locking.py::TestFileExtensionsDriftGuard
-# Drift guard (γ copy in lock_charter_guard.py): fused-memory/tests/test_lock_charter_guard.py::test_extension_drift_guard
+# Drift guard: shared/tests/test_locking.py::TestFileExtensionsDriftGuard
 # ---------------------------------------------------------------------------
 
 FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -224,8 +241,7 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 # local one: weigh a candidate against every targeted repo, not only the two
 # that are actually swept.
 #
-# Drift guard (this shared copy): shared/tests/test_locking.py::TestExtensionlessFilenamesDriftGuard
-# Drift guard (γ copy in lock_charter_guard.py): fused-memory/tests/test_lock_charter_guard.py::test_extensionless_drift_guard
+# Drift guard: shared/tests/test_locking.py::TestExtensionlessFilenamesDriftGuard
 # Self-audit: test_every_tracked_extensionless_file_is_allowlisted sweeps this
 #   repo's tracked corpus on the gate, and check_extensionless sweeps reify's
 #   nightly, so a newly tracked extension-less file surfaces as a red test or a
@@ -311,9 +327,8 @@ def is_file_path(path: str) -> bool:
 def directory_locks(files: list[Any]) -> list[str]:
     """Return the ordered, de-duplicated list of directory-like entries in *files*.
 
-    Non-string, empty, and whitespace-only tokens are silently skipped
-    (mirrors ``_extract_metadata_files`` benign-absent convention).
-    Order is preserved from the input; duplicates are collapsed to the first
+    Non-string, empty, and whitespace-only tokens are silently skipped, as
+    ``shared.declared_files.declared_files`` drops them.  Order is preserved from the input; duplicates are collapsed to the first
     occurrence.
     """
     seen: set[str] = set()

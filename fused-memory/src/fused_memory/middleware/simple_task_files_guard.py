@@ -11,13 +11,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from shared.declared_files import DECLARED_FILES_KEY, declared_files
 from shared.task_complexity import SIMPLE_COMPLEXITY, is_simple_complexity
 
-from fused_memory.middleware.lock_charter_guard import extract_files
-
 __all__ = ['simple_task_files_error']
-
-_REQUIRED_KEY = 'files'
 
 
 def simple_task_files_error(metadata: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -25,7 +22,7 @@ def simple_task_files_error(metadata: Mapping[str, Any]) -> dict[str, Any] | Non
     the simple path but names no file in ``metadata.files``."""
     if not is_simple_complexity(metadata.get('complexity')):
         return None
-    if extract_files(dict(metadata)):
+    if declared_files(metadata):
         return None
     return {
         'error': (
@@ -35,7 +32,7 @@ def simple_task_files_error(metadata: Mapping[str, Any]) -> dict[str, Any] | Non
         ),
         'error_type': 'SimpleTaskFilesRequired',
         'complexity': SIMPLE_COMPLEXITY,
-        'required_key': _REQUIRED_KEY,
+        'required_key': DECLARED_FILES_KEY,
         'hint': (
             'Put the specific FILE paths you will edit in metadata.files (a '
             'directory is rejected by the lock-charter guard, '

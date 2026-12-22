@@ -74,7 +74,10 @@ def test_non_str_and_blank_entries_are_dropped() -> None:
 
 
 @pytest.mark.parametrize(
-    'value', [{'a/b.py': 1}, 5, {'a.py', 'b.py'}, None, True], ids=repr,
+    'value',
+    [{'a/b.py': 1}, 5, {'a.py', 'b.py'}, None, True],
+    # Named ids: a set's repr follows hash order, which differs between xdist workers.
+    ids=['dict', 'int', 'set', 'none', 'bool'],
 )
 def test_a_dict_int_set_or_other_value_declares_nothing(value: Any) -> None:
     assert declared_files({'files': value}) == ()
