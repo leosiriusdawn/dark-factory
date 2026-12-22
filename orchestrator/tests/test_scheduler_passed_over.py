@@ -133,7 +133,7 @@ async def test_a_psi_deferred_candidate_above_an_exempt_winner_is_passed_over_bu
     )
     scheduler = schedulers.own(Scheduler(
         config,
-        event_store=_RecordingEventStore(),  # type: ignore[arg-type]
+        event_store=_RecordingEventStore(),
         eligibility_clock_store=EligibilityClockStore(watchdog_db),
         mcp_session=HermeticMcpSession(),
     ))
