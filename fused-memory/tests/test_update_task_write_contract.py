@@ -394,3 +394,33 @@ async def test_a_delta_the_guard_does_not_read_lands_on_ill_formed_stored_metada
 
     assert write_failure_reason(landed) is None, landed
     assert (await seam.row(task_id))['metadata']['x_note'] == 1
+
+
+# Planning-mode submit: one resolution of the metadata, through the shared census.
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_refuses_unreadable_metadata_through_the_census(stack: Stack, caplog):
+    """The planning path's refusal is the shared reader's, so it is censused (no hand-rolled json.loads)."""
+    with caplog.at_level(logging.WARNING):
+        result = await stack.interceptor.submit_task(
+            stack.root, title='Planned', description='d', planning_mode=True, metadata='not json',
+        )
+
+    assert set(result) == {'error', 'error_type'}, result
+    assert result['error_type'] == 'ValidationError'
+    assert await stack.task_count() == 0
+    planning_lines = [line for line in _census_lines(caplog) if 'source=submit_task[planning_mode]' in line]
+    assert len(planning_lines) == 1, _census_lines(caplog)
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_lands_a_dict_payload_deferred_and_human_decomposed(stack: Stack):
+    result = await stack.interceptor.submit_task(
+        stack.root, title='Planned', description='d', planning_mode=True, metadata={'x_note': 1},
+    )
+
+    assert result['planning_mode'] is True, result
+    row = await stack.row(str(result['task_id']))
+    assert row['status'] == 'deferred'
+    assert (row['metadata']['x_note'], row['metadata']['human_decomposed']) == (1, True)
