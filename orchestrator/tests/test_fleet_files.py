@@ -1,4 +1,4 @@
-"""Tests for orchestrator.fleet_files, the file primitives the fleet-root registries share.
+"""Tests for shared.session.fleet_files, the file primitives the fleet-root registries share.
 
 Covers fleet-root resolution, the atomic writer's on-disk semantics and
 encoding, and the stable-sidecar exclusive lock.  The bare-shell import
@@ -16,14 +16,13 @@ from pathlib import Path
 
 import pytest
 from _utf8_codec import names_the_utf8_codec
-
-from orchestrator import fleet_files
+from shared.session import fleet_files
 
 pytestmark = pytest.mark.medium
 
-#: The directory that plays the role of ``orchestrator/src``, resolved from
-#: THIS FILE so the encoding child below is CWD-independent.
-_PKG_ROOT = Path(__file__).resolve().parents[1] / 'src'
+#: The checkout's ``shared/src``, resolved from THIS FILE so the encoding child
+#: below is CWD-independent.
+_SHARED_SRC_ROOT = Path(__file__).resolve().parents[2] / 'shared' / 'src'
 
 
 def test_fleet_root_defaults_to_dot_claude_fleet(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -68,7 +67,7 @@ def _utf8_child_env(**overrides: str) -> dict[str, str]:
     silently change what these pins measure, and so ``overrides`` is the ONLY
     source of each child's encoding-relevant knobs.
 
-    ``PYTHONPATH`` is derived from ``_PKG_ROOT`` rather than from the CWD, so
+    ``PYTHONPATH`` is derived from ``_SHARED_SRC_ROOT`` rather than from the CWD, so
     these behave identically under the canonical ``cd orchestrator && pytest
     tests/`` and under an ad-hoc run from the repo root.  The scrub set mirrors
     ``test_session_registry.py::_row_env``'s discipline for the same reasons
@@ -86,7 +85,7 @@ def _utf8_child_env(**overrides: str) -> dict[str, str]:
         'HOME': os.environ.get('HOME', '/tmp'),
         'PYTHONDONTWRITEBYTECODE': '1',
         'PYTHONNOUSERSITE': '1',
-        'PYTHONPATH': str(_PKG_ROOT),
+        'PYTHONPATH': str(_SHARED_SRC_ROOT),
     }
     env.update(overrides)
     return env
@@ -109,14 +108,14 @@ import pathlib
 import sys
 import warnings
 
-from orchestrator import fleet_files
+from shared.session import fleet_files
 
 target = pathlib.Path(sys.argv[1])
 
 # SCOPED to this one call, deliberately.  Promoting EncodingWarning for the
 # whole interpreter (``-W error::EncodingWarning``, which this child used to
 # rely on) makes ANY unrelated implicit-encoding text open anywhere on the
-# ``from orchestrator import fleet_files`` path fail this test with a message
+# ``from shared.session import fleet_files`` path fail this test with a message
 # about task 3387 -- a false RED pointing at the wrong line.  The import is
 # therefore left outside the block; only the write under test is strict.
 with warnings.catch_warnings():
@@ -304,7 +303,7 @@ class TestAtomicWriteSemantics:
 
         The narrow scope is the point.  Promoting it for the whole interpreter
         (``-W error::EncodingWarning``, the first shape of this pin) meant any
-        unrelated implicit-encoding open on the ``from orchestrator import
+        unrelated implicit-encoding open on the ``from shared.session import
         fleet_files`` path would fail this test with a
         message about task 3387 — a false RED aimed at the wrong line.  The
         import now happens outside the strict block.

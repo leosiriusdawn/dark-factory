@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from escalation.models import Escalation
-from orchestrator.decision_registry import (
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     DecisionRecord,
     list_decisions,

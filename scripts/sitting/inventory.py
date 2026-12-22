@@ -32,7 +32,9 @@ import _checkout as _checkout
 from _task_db_scan import discover_project_roots, tasks_db_path
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.project_layout import ESCALATION_QUEUE_RELPATH
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     DecisionRecord,
     DecisionState,
@@ -41,8 +43,6 @@ from orchestrator.decision_registry import (
     list_decisions,
     normalize_escalations_dir,
 )
-from shared.project_id import fold_project_token
-from shared.project_layout import ESCALATION_QUEUE_RELPATH
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
 RECON_QUEUE_RELPATH = Path('data', 'reconciliation', 'escalations')

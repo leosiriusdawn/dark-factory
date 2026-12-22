@@ -1,15 +1,14 @@
-"""orchestrator.decision_registry — the fleet-global DecisionRecord registry at ``<fleet_root>/decisions/<id>.json``.
+"""shared.session.decisions — the fleet-global DecisionRecord registry at ``<fleet_root>/decisions/<id>.json``.
 
 Schema, store, per-id lock, state transitions, refile merges, queue and
 project-token normalisation, reap and migrate. The decision verbs that serve
 it from a shell live behind ``session_registry.py <verb>``.
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves
-(``shared.project_id``) and its sibling ``fleet_files``. It never imports
-``session_registry``: in a bare-shell (tier-1) run session_registry is
-``__main__``, so an upward import would load a second copy of it. That
-footprint also lets task 9778 move this module into ``shared.session``
-unchanged.
+It imports only the stdlib, the stdlib-only ``shared`` leaves
+(``shared.project_id``) and its package sibling ``fleet_files``. It imports
+nothing from ``orchestrator``: decision_cli and session_registry reach it from a
+bare shell through their shared/src bootstrap. The bare-shell contract is
+pinned by ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
 from __future__ import annotations
@@ -19,31 +18,16 @@ import dataclasses
 import json
 import logging
 import re
-import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
-# test_session_registry.py::TestStdlibOnlySelfContainment.
-if (
-    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
-) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
-    sys.path.append(_CHECKOUT_SHARED_SRC)
+from typing import Any
 
 from shared.project_id import fold_project_token
-
-# Imported by the spelling this module was loaded by: relative as
-# orchestrator.decision_registry, bare as a tier-1 sibling or __main__.
-# TYPE_CHECKING points the type checker at the package arm.
-if TYPE_CHECKING or __package__:
-    from .fleet_files import atomic_write_text, exclusive_sidecar_lock, fleet_root
-else:
-    from fleet_files import atomic_write_text, exclusive_sidecar_lock, fleet_root
+from shared.session.fleet_files import atomic_write_text, exclusive_sidecar_lock, fleet_root
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +109,8 @@ class DecisionRecord:
 
     Only id/project/text/filed_at are mandatory; every other field has a
     documented default so a minimally-filed decision is still well-formed.
-    Mirrors session_leases.py::LeaseHolder's plain to_dict/from_dict/to_json/from_json shape.
+    Mirrors shared/src/shared/session/leases.py::LeaseHolder's plain
+    to_dict/from_dict/to_json/from_json shape.
 
     id: this record's identity/filename key; see decision_path_for_id.
     project: the project_id this decision concerns.
@@ -336,7 +321,7 @@ def decision_path_for_id(decision_id: str, root: Path | str | None = None) -> Pa
 
     *decision_id* is sanitized through _DECISION_ID_SANITIZE_RE first, so it
     always resolves to a single file directly inside decisions_dir (mirrors
-    session_leases.py::lease_path_for_name's path-escape guard).
+    shared/src/shared/session/leases.py::lease_path_for_name's path-escape guard).
     """
     stem = _DECISION_ID_SANITIZE_RE.sub('-', decision_id)
     return decisions_dir(root) / f'{stem}.json'
@@ -383,8 +368,8 @@ def list_decisions(root: Path | str | None = None) -> list[DecisionRecord]:
     """Read every decision under decisions_dir. Missing dir -> [] (no raise).
 
     A single corrupt or foreign ``*.json`` file is skipped (logged at ERROR)
-    rather than aborting the whole read -- mirrors session_reaper.py::reap_stale_records'
-    corrupt-body handling, so one bad file never breaks the cockpit's
+    rather than aborting the whole read -- mirrors
+    shared/src/shared/session/reaper.py::reap_stale_records' corrupt-body handling, so one bad file never breaks the cockpit's
     whole-queue read.
     """
     base = decisions_dir(root)

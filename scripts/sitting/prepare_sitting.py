@@ -33,14 +33,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import _checkout as _checkout
 from _task_db_scan import discover_project_roots
 from escalation.models import SEVERITY_RANK, Escalation
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.session.decisions import (
     DecisionState,
     decisions_dir,
     list_decisions,
 )
-from orchestrator.fleet_files import fleet_root
-from orchestrator.session_records import sessions_dir
-from shared.project_id import fold_project_token
+from shared.session.fleet_files import fleet_root
+from shared.session.records import sessions_dir
 from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
 from sitting import brief, gates, inventory, ownership, payloads
 from sitting import ledger as ledgers

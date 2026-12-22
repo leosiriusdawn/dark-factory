@@ -75,6 +75,7 @@ from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
 from shared.route_rejection import RouteRejection
+from shared.session.records import build_session_slug
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
@@ -474,7 +475,6 @@ from orchestrator.session_mcp_registration import (
     required_session_servers,
     session_mcp_loss,
 )
-from orchestrator.session_records import build_session_slug
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,

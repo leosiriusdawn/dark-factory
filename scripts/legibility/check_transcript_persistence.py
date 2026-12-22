@@ -42,8 +42,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import _checkout as _checkout
 from legibility import alarm, config, detectors, inventory
-
-from orchestrator import session_reaper, session_records
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 logger = logging.getLogger('legibility.check_transcript_persistence')
 

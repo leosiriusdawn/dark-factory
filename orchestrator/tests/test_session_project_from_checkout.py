@@ -7,9 +7,9 @@ import subprocess
 from pathlib import Path
 
 import pytest  # pyright: ignore[reportMissingImports]
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium

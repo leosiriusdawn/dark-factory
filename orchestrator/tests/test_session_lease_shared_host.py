@@ -17,8 +17,10 @@ from pathlib import Path
 
 import pytest
 from _shared_host_fixtures import REQUIRES_PROC, running_shared_host, write_legacy_host_pointer
+from shared.session import identity as session_identity
+from shared.session import leases as session_leases
+from shared.session import records as session_records
 
-from orchestrator import session_identity, session_leases, session_records
 from orchestrator import session_registry as sr
 
 pytestmark = [REQUIRES_PROC, pytest.mark.medium]

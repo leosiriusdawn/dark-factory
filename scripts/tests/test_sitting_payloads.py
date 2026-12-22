@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
 from escalation.shadow_ruling import SHADOW_RULING_MARKER
-from orchestrator.decision_registry import (
+from shared.session.decisions import (
     DecisionRecord,
     decision_path_for_id,
     decisions_dir,

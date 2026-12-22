@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from orchestrator.session_records import SessionRecord, parse_result_outcome
 from review_all_program_fixture import (
     FIXTURE_DIR,
     PROGRAM_DIR,
@@ -28,6 +27,7 @@ from review_all_program_fixture import (
     load_state,
     running_fake_store,
 )
+from shared.session.records import SessionRecord, parse_result_outcome
 
 from shared import task_statuses
 

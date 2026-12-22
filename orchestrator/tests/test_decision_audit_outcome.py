@@ -6,8 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 _PROJECT = 'dark_factory'
 _QUEUE = '/srv/df/data/escalations'

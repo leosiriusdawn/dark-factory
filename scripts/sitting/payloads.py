@@ -20,12 +20,12 @@ from typing import Any, TypeVar
 
 import _checkout as _checkout
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     DecisionCloseRefused,
     refuse_unclosable_arguments,
 )
-from shared.project_id import fold_project_token
 from sitting.inventory import OpenItem, queue_tag
 
 from orchestrator import session_registry

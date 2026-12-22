@@ -19,7 +19,7 @@ import pytest
 import suite_census_evidence
 import sweep_toolcall_markup
 import task_event_timeline
-from orchestrator.decision_registry import normalize_escalations_dir
+from shared.session.decisions import normalize_escalations_dir
 from sitting import fleet_state, inventory
 from suite_census_fixtures import flake_db, git_tree
 

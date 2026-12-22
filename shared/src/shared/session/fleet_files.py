@@ -1,12 +1,11 @@
-"""orchestrator.fleet_files — the filesystem primitives the fleet-global registries under the fleet root share.
+"""shared.session.fleet_files — the filesystem primitives the fleet-global registries under the fleet root share.
 
 Fleet-root resolution, the atomic tmp+rename text writer and the stable-sidecar
-exclusive lock, used by ``session_registry.py`` and ``decision_registry.py``.
+exclusive lock, used by ``session_registry.py`` and ``shared.session.decisions``.
 
-It is stdlib-only and imports no orchestrator sibling and no ``shared``:
-``session_registry.py`` imports it as a bare sibling when it runs by absolute
-path with no venv or PYTHONPATH, and task 9778 can move it into
-``shared.session`` unchanged. The bare-shell contract is pinned by
+It is stdlib-only and imports no other ``shared`` module: a bare shell reaches it
+through ``session_registry.py``'s shared/src bootstrap when that script runs by
+absolute path with no venv or PYTHONPATH. The bare-shell contract is pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 """
 
@@ -37,7 +36,7 @@ def fleet_root(root: Path | str | None = None) -> Path:
 ATOMIC_WRITE_TEMP_SUFFIX = '.tmp'
 """Suffix of ``atomic_write_text``'s in-flight temp file. A sweep that visits
 every entry of a dir the registries write into
-(``session_reaper.py::reap_stale_session_pointers``) keys on it to leave a
+(``shared/src/shared/session/reaper.py::reap_stale_session_pointers``) keys on it to leave a
 concurrent writer's temp file alone."""
 
 
@@ -71,9 +70,9 @@ def atomic_write_text(path: Path, text: str) -> None:
     ``session_registry.py::read_record`` raises ``CorruptSessionRecord`` (the
     decode error is a ``UnicodeDecodeError``, a ``ValueError`` subclass, so it
     lands in that function's ``except`` clause),
-    ``decision_registry.py::list_decisions`` and
-    ``session_leases.py::reap_stale_leases`` log and SKIP the file, and
-    ``decision_registry.py::_mutate_decision`` returns ``None``. (An
+    ``shared/src/shared/session/decisions.py::list_decisions`` and
+    ``shared/src/shared/session/leases.py::reap_stale_leases`` log and SKIP the file, and
+    ``shared/src/shared/session/decisions.py::_mutate_decision`` returns ``None``. (An
     earlier version of this paragraph cited
     ``shared.safe_io.load_json_or_warn``. That helper never reads session,
     decision or lease records — its callers are ``b3_gate``, ``chronic_flake``,
@@ -88,7 +87,7 @@ def atomic_write_text(path: Path, text: str) -> None:
 
     Error policy stays with the callers: session_registry.py::write_record lets
     a failure propagate (its sole caller, the CLI main(), provides the outer
-    fail-soft boundary); decision_registry.py::write_decision swallows a
+    fail-soft boundary); shared/src/shared/session/decisions.py::write_decision swallows a
     failure itself (it is called directly by
     watchers/cockpit code with no such boundary).
     """

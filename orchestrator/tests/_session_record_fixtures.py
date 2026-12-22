@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from orchestrator import session_records
+from shared.session import records as session_records
 
 
 def make_record(**overrides: object) -> session_records.SessionRecord:

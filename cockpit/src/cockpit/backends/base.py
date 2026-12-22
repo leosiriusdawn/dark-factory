@@ -26,7 +26,7 @@ _COMMAND_TIMEOUT_SECONDS = 5.0
 class DisplayTarget:
     """Where to find/focus a session's terminal.
 
-    Mirrors orchestrator.session_records.Display's field shape (kind,
+    Mirrors shared.session.records.Display's field shape (kind,
     wm_title, wm_window_id, tmux_target, t3_thread_id, t3_environment_id).
     Any object exposing these six attributes works — backends read
     attributes, not isinstance — so a real orchestrator Display satisfies

@@ -63,12 +63,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import _checkout as _checkout
 import orchestrator_projects
 from _task_db_scan import discover_project_roots
-from orchestrator.decision_registry import decisions_dir
 from orchestrator.digest import PER_DONE_RUN_LABEL, ModelRoleRow
-from orchestrator.fleet_files import fleet_root
-from orchestrator.session_records import sessions_dir
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, known_project_roots
 from shared.safe_io import atomic_write_text
+from shared.session.decisions import decisions_dir
+from shared.session.fleet_files import fleet_root
+from shared.session.records import sessions_dir
 from sitting import audits, brief, fleet_state, inventory, prepare_sitting, trigger_state
 from sitting import ledger as ledgers
 from sitting.audits import AuditDraw, ExecutorClose

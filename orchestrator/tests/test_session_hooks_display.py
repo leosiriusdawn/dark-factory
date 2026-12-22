@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 from _session_hook_fixtures import assert_hook_env_isolated, isolate_hook_env
+from shared.session import records as session_records
+from shared.session import windows as session_windows
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records, session_windows
 
 
 @pytest.fixture(autouse=True)

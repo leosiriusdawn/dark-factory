@@ -6,12 +6,14 @@ This module is the fleet registry CLI over the global, cross-project session
 registry at ``~/.claude/fleet/sessions/<slug>/record.json``: the launching,
 exit, refresh, set-display and reap verbs, the lease verbs, and the decision
 verbs through ``decision_cli``. The record schema and its store live in
-``session_records``, the leases in ``session_leases``, the sweeps and reaps in
-``session_reaper``, and THIS session's identity in ``session_identity``.
+``shared.session.records``, the leases in ``shared.session.leases``, the sweeps
+and reaps in ``shared.session.reaper``, and THIS session's identity in
+``shared.session.identity``.
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves and
-its stdlib-only siblings. Each sibling imports only downward, never this
-module; the graph is pinned by
+It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves (the
+``shared.session`` package among them) and its one orchestrator sibling,
+``decision_cli``. Each of those imports only downward, never this module; the
+graph is pinned by
 ``test_session_registry.py::TestStdlibOnlySelfContainment::test_the_extracted_modules_import_only_downward``.
 Nothing else from the orchestrator, so it can be:
 
@@ -44,8 +46,9 @@ from typing import TYPE_CHECKING
 # No third-party import, and no unguarded `from orchestrator import <sibling>`:
 # running a script by path puts only the script's OWN directory on sys.path,
 # so intra-orchestrator imports fail there even though they work for
-# consumers that import this module with PYTHONPATH set. Stdlib-only
-# siblings are imported through the load-mode block below the shared imports.
+# consumers that import this module with PYTHONPATH set. The one stdlib-only
+# sibling, decision_cli, is imported through the load-mode block below the
+# shared imports.
 # Pinned by the tier-1 (bare shell, NO PYTHONPATH) row of
 # _BARE_SHELL_ENTRYPOINTS in
 # test_session_registry.py::TestStdlibOnlySelfContainment, and mutation-tested
@@ -56,24 +59,22 @@ if (
     sys.path.append(_CHECKOUT_SHARED_SRC)
 
 from shared.project_layout import CheckoutRootError, main_checkout_of
-from shared.session_liveness import capture_for_record
+from shared.session import identity as session_identity
+from shared.session import leases as session_leases
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
+from shared.session import windows as session_windows
+from shared.session.fleet_files import fleet_root
+from shared.session.liveness import capture_for_record
 
-# Siblings are imported relative to orchestrator.session_registry, or else from this
+# decision_cli is imported relative to orchestrator.session_registry, or else from this
 # file's own directory: loaded by path, as tier-1 __main__ or under a foreign dotless
 # name, that directory is on sys.path only if Python put it there (not under -P, -I or
 # PYTHONSAFEPATH, nor for a foreign-name load), so it is borrowed for these imports
 # alone. Each mode is pinned in test_session_registry.py::TestStdlibOnlySelfContainment.
 # TYPE_CHECKING points the type checker at the package arm, the only one it can resolve.
 if TYPE_CHECKING or __package__:
-    from . import (
-        decision_cli,
-        session_identity,
-        session_leases,
-        session_reaper,
-        session_records,
-        session_windows,
-    )
-    from .fleet_files import fleet_root
+    from . import decision_cli
 else:
     _OWN_DIR = str(Path(__file__).resolve().parent)
     _OWN_DIR_BORROWED = _OWN_DIR not in sys.path
@@ -81,12 +82,6 @@ else:
         sys.path.append(_OWN_DIR)
     try:
         import decision_cli
-        import session_identity
-        import session_leases
-        import session_reaper
-        import session_records
-        import session_windows
-        from fleet_files import fleet_root
     finally:
         if _OWN_DIR_BORROWED:
             sys.path.remove(_OWN_DIR)

@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from orchestrator import session_records
+from shared.session import records as session_records
 
 
 def _make_record(**overrides):
