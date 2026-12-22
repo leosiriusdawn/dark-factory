@@ -1046,7 +1046,7 @@ class QueuedWorkSettle:
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
         evidence = await read_carry_evidence(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
-            main_ref=self._git_ops.config.main_branch,
+            main_ref=self._git_ops.config.main_branch, edge_landings={},
         )
         match evidence.kind:
             case CarryEvidenceKind.NO_MAIN_MERGE:

@@ -411,6 +411,7 @@ async def merged_scene(tmp_path: Path) -> MergedMainScene:
 async def _evidence(scene: MergedMainScene) -> CarryEvidence:
     return await read_carry_evidence(
         _run, scene.n_worktree, ledger=scene.ledger, branch=_N_BRANCH, main_ref='main',
+        edge_landings={},
     )
 
 
@@ -457,6 +458,7 @@ class TestABranchThatMergedMain:
     ) -> None:
         evidence = await read_carry_evidence(
             _run, scene.d_worktree, ledger=scene.ledger, branch=_D_BRANCH, main_ref='main',
+            edge_landings={},
         )
 
         assert evidence.kind is CarryEvidenceKind.NO_MAIN_MERGE, evidence.detail
@@ -467,6 +469,7 @@ class TestABranchThatMergedMain:
 async def _d_evidence(scene: RestackScene, *, main_ref: str = 'main') -> CarryEvidence:
     return await read_carry_evidence(
         _run, scene.d_worktree, ledger=scene.ledger, branch=_D_BRANCH, main_ref=main_ref,
+        edge_landings={},
     )
 
 
@@ -701,7 +704,8 @@ class TestCarryEvidenceOfAnEdgeThatLandedRebased:
         assert evidence.kind is CarryEvidenceKind.REJECTED
         assert 'task R' in evidence.detail
         assert scene.r_tip in evidence.detail
-        assert scene.r_left_off in evidence.detail
+        # r2 is R's tip, so name it in the missing-commits clause, not merely anywhere.
+        assert f'commits {scene.r_left_off} have no patch-equivalent' in evidence.detail
         assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
 
     async def test_no_recorded_landing_rejects(self, rebased_scene: RebasedEdgeScene) -> None:

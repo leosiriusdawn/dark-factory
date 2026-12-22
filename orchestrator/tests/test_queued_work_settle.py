@@ -622,6 +622,7 @@ class TestACarryOfResolvedMerges:
         pre_carry = await scene.tip(N)
         evidence = await read_carry_evidence(
             _run, scene.n_worktree, ledger=scene.ledger, branch=N_BRANCH, main_ref='main',
+            edge_landings={},
         )
         first = await carry_resolved_tree_onto_main(_run, evidence, ledger=scene.ledger, main_ref='main')
         assert first.outcome is CarryOutcome.COMPLETED, first.detail
