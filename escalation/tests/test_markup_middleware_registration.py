@@ -52,6 +52,7 @@ from typing import Any
 
 import pytest
 from _escalation_http import escalation_http_call
+from _submit_callers import record_submit_callers
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from shared.markup_residue_custody import (
@@ -616,6 +617,85 @@ class TestUnrepairableResidueIsPreserved:
 
         residue = self._residue(queue)
         assert payload['escalation_id'] == residue.id
+
+
+class TestTheResidueRecordFilesThroughTheDoor:
+    """Row 10: the residue record's persisted fields, and the one writer of them.
+
+    The golden half pins today's record (every persisted field but id and
+    timestamp) so moving the write onto the filing door changes nothing a
+    reader sees; the door half asserts that the write is the filer's
+    (``escalation.filing``), not a direct ``queue.submit`` from the server.
+    """
+
+    async def _refuse(self, tmp_path: Path) -> EscalationQueue:
+        record = specimen(UNREPAIRABLE)
+        queue, server = build(tmp_path)
+        async with Client(server) as client:
+            with pytest.raises(ToolError):
+                await client.call_tool(
+                    'escalate_info', {**REQUIRED, record['param']: record['value']}
+                )
+        return queue
+
+    @pytest.mark.asyncio
+    async def test_the_persisted_record_is_unchanged(self, tmp_path: Path):
+        value = specimen(UNREPAIRABLE)['value']
+        queue = await self._refuse(tmp_path)
+
+        (residue,) = queue.get_pending()
+        assert residue.task_id == 'mcp-markup-residue'
+        assert residue.agent_role == 'harness-markup-guard'
+        assert residue.severity == 'critical'
+        assert residue.level == 2
+        assert residue.category == RESIDUE_CATEGORY
+        assert residue.status == 'pending'
+        assert residue.filing_claimant_run_id is None
+        assert residue.summary == (
+            "[3441] Unrepairable MCP envelope markup in escalate_info.detail \u2014 "
+            'the call was refused; this record carries its full raw payload'
+        )
+        assert residue.suggested_action == (
+            'Recover the raw_value for the caller if it is still needed, then chase '
+            'the harness serialization leak that produced it.'
+        )
+        header = '\n'.join([
+            "subject_task_id='3441'",
+            "subject_agent_role='implementer'",
+            'agent_id=None',
+            'project=None',
+            'override_swallowed=False',
+            f'owner={RESIDUE_OWNER!r}',
+            "tool='escalate_info'",
+            "field='detail'",
+            "matched_pattern='\x3c/detail>'",
+            f'raw_value_chars={len(value)}',
+            '',
+            'THE CALL WAS REFUSED. ',
+        ])
+        assert residue.detail.startswith(header)
+        tail = '\n'.join([
+            MARKUP_REFUSAL_CUSTODY_CAVEAT,
+            '',
+            'RAW PAYLOAD, VERBATIM AND ENTIRE. Recover it for the caller if it is '
+            'still needed, then chase the harness serialization leak that produced '
+            f'it and {MARKUP_RECURRENCE_ROUTING}.',
+            '',
+            value,
+        ])
+        assert residue.detail.endswith('\n\n' + tail)
+        # Nothing the golden does not name sits between the outcome and the custody.
+        middle = residue.detail[len(header):-len(tail)]
+        assert '\n\n' in middle and middle.count('\n\n') == 1
+
+    @pytest.mark.asyncio
+    async def test_the_record_is_written_by_the_filing_door(self, tmp_path: Path, monkeypatch):
+        callers = record_submit_callers(monkeypatch)
+
+        queue = await self._refuse(tmp_path)
+
+        assert len(queue.get_pending()) == 1
+        assert callers == ['escalation.filing']
 
 
 # ---------------------------------------------------------------------------
@@ -1192,10 +1272,10 @@ class TestAnUnknownResidueKindIsFiledVisibly:
         assert sink is not None
 
         with caplog.at_level('WARNING'):
-            # Sync on this server: the queue write is blocking file I/O,
-            # matching every other write here. The middleware awaits an
-            # awaitable and takes a value as-is (``_call_sink``).
-            esc_id = sink({
+            # Async on this server: the record files through the filing
+            # door's awaited entry, and the middleware awaits an awaitable
+            # sink (``_call_sink``).
+            esc_id = await sink({
                 'error_type': 'mcp_markup_something_new',
                 'category': RESIDUE_CATEGORY,
                 'owner': RESIDUE_OWNER,
