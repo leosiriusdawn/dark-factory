@@ -9473,3 +9473,252 @@ class TestQueueWritersWriteMembers:
         filed = queue.submit_resolved(esc, 'closed at filing', resolved_by='interactive')
 
         assert filed.status is EscalationStatus.RESOLVED
+
+
+# ---------------------------------------------------------------------------
+# S1 α: the level-parameterised open-record lookup, the filer's subject locks,
+# the refresh field subset and the typed post-write observation.
+# ---------------------------------------------------------------------------
+
+
+def _seed(
+    queue: EscalationQueue, esc_id: str, task_id: str, *, level: int,
+    status: str = 'pending', category: str = 'task_failure',
+    agent_role: str = 'orchestrator', fingerprint: str | None = None,
+) -> Escalation:
+    esc = Escalation(
+        id=esc_id, task_id=task_id, agent_role=agent_role, severity='blocking',
+        category=category, summary=f'seeded {esc_id}', level=level,
+        dedupe_fingerprint=fingerprint,
+    )
+    esc.status = status
+    queue.submit(esc)
+    return esc
+
+
+class TestHasOpen:
+    """EscalationQueue.has_open: one open-record lookup for any level."""
+
+    @pytest.fixture
+    def queue(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        _seed(queue, 'esc-a-1', 'a', level=0)
+        _seed(queue, 'esc-a-2', 'a', level=1, fingerprint='fp-1')
+        _seed(queue, 'esc-a-3', 'a', level=2)
+        _seed(queue, 'esc-a-4', 'a', level=1, status='resolved', fingerprint='fp-2')
+        _seed(queue, 'esc-b-1', 'b', level=1, status='resolved')
+        _seed(queue, 'esc-b-2', 'b', level=0)
+        return queue
+
+    @pytest.mark.parametrize('level', [0, 1, 2, None])
+    def test_each_pending_level_and_none_is_open(self, queue, level):
+        assert queue.has_open('a', level=level) is True
+
+    def test_a_level_with_only_a_resolved_record_is_not_open(self, queue):
+        assert queue.has_open('b', level=1) is False
+        assert queue.has_open('b', level=2) is False
+
+    def test_category_filter_narrows(self, queue):
+        assert queue.has_open('a', level=1, category='task_failure') is True
+        assert queue.has_open('a', level=1, category='infra_issue') is False
+
+    def test_agent_role_filter_narrows(self, queue):
+        assert queue.has_open('a', level=1, agent_role='orchestrator') is True
+        assert queue.has_open('a', level=1, agent_role='steward') is False
+
+    def test_fingerprint_filter_narrows_and_ignores_resolved(self, queue):
+        assert queue.has_open('a', level=1, dedupe_fingerprint='fp-1') is True
+        assert queue.has_open('a', level=1, dedupe_fingerprint='fp-2') is False
+
+    def test_unregistered_category_raises(self, queue):
+        with pytest.raises(UnregisteredEscalationCategory):
+            queue.has_open('a', level=1, category='not-a-category')
+
+    def test_level_is_keyword_only_without_default(self, queue):
+        no_level: dict[str, Any] = {}
+        with pytest.raises(TypeError):
+            queue.has_open('a', **no_level)
+
+    @pytest.mark.parametrize('task_id', ['a', 'b', 'c'])
+    @pytest.mark.parametrize('category', [None, 'task_failure', 'infra_issue'])
+    @pytest.mark.parametrize('fingerprint', [None, 'fp-1', 'fp-2'])
+    def test_has_open_l1_forwards(self, queue, task_id, category, fingerprint):
+        assert queue.has_open_l1(
+            task_id, category=category, dedupe_fingerprint=fingerprint,
+        ) == queue.has_open(
+            task_id, level=1, category=category, dedupe_fingerprint=fingerprint,
+        )
+
+
+def _lock_factories():
+    """(factory name, key, other key) per lock; the factory is imported in the test."""
+    return [
+        pytest.param('subject_lock', 'x', 'y', id='subject_lock'),
+        pytest.param('root_cause_lock', 'disk full on host', 'clock skew', id='root_cause_lock'),
+    ]
+
+
+def _lock_factory(name: str) -> Callable[[Path, str], contextlib.AbstractContextManager[None]]:
+    from escalation import queue as queue_module
+
+    return getattr(queue_module, name)
+
+
+class TestSubjectLocks:
+    """subject_lock / root_cause_lock: per-subject exclusion built on escalation_id_lock."""
+
+    @pytest.mark.parametrize(('factory', 'key', 'other'), _lock_factories())
+    def test_same_key_is_mutually_exclusive_across_threads(self, tmp_path, factory, key, other):
+        import threading
+
+        factory = _lock_factory(factory)
+
+        trace: list[str] = []
+        first_in = threading.Event()
+        release_first = threading.Event()
+
+        def first() -> None:
+            with factory(tmp_path, key):
+                trace.append('first-enter')
+                first_in.set()
+                assert release_first.wait(30)
+                trace.append('first-exit')
+
+        def second() -> None:
+            with factory(tmp_path, key):
+                trace.append('second-enter')
+                trace.append('second-exit')
+
+        t1 = threading.Thread(target=first)
+        t1.start()
+        assert first_in.wait(30)
+        t2 = threading.Thread(target=second)
+        t2.start()
+        release_first.set()
+        t1.join(30)
+        t2.join(30)
+        assert trace == ['first-enter', 'first-exit', 'second-enter', 'second-exit']
+
+    @pytest.mark.parametrize(('factory', 'key', 'other'), _lock_factories())
+    def test_a_different_key_is_not_blocked(self, tmp_path, factory, key, other):
+        import threading
+
+        factory = _lock_factory(factory)
+
+        held = threading.Event()
+        release = threading.Event()
+        before = set(tmp_path.iterdir())
+
+        def holder() -> None:
+            with factory(tmp_path, key):
+                held.set()
+                assert release.wait(30)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        try:
+            assert held.wait(30)
+            (held_sidecar,) = set(tmp_path.iterdir()) - before
+            probes: dict[str, bool] = {}
+
+            def probe() -> None:
+                fd = os.open(str(held_sidecar), os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        probes['held'] = False
+                    else:
+                        probes['held'] = True
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+                with factory(tmp_path, other):
+                    probes['other'] = True
+
+            p = threading.Thread(target=probe)
+            p.start()
+            p.join(30)
+            assert probes == {'held': False, 'other': True}
+        finally:
+            release.set()
+            t.join(30)
+
+    def test_sidecars_sit_in_the_esc_namespace_and_are_reaped(self, tmp_path):
+        from escalation.queue import root_cause_lock, subject_lock
+        from escalation.sweep import reap_orphan_locks
+
+        with subject_lock(tmp_path, '__fm_read_storm__'):
+            pass
+        with root_cause_lock(tmp_path, 'disk full on host'):
+            pass
+        sidecars = sorted(p.name for p in tmp_path.iterdir())
+        assert len(sidecars) == 2
+        assert all(name.startswith('esc-') for name in sidecars)
+        assert list(tmp_path.glob('esc-*.json')) == []
+        assert reap_orphan_locks(tmp_path) == 2
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestRefreshPendingFields:
+    """refresh_pending(fields=...): rewrite only the named refresh fields."""
+
+    def test_summary_only_leaves_the_other_three(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        seeded = _seed(queue, 'esc-r-1', 'r', level=1)
+        before = queue.get('esc-r-1')
+        assert before is not None
+        refreshed = queue.refresh_pending(
+            'esc-r-1', level=1, summary='new summary', detail='new detail',
+            fields=frozenset({'summary'}),
+        )
+        assert refreshed is not None
+        after = queue.get('esc-r-1')
+        assert after is not None
+        assert after.summary == 'new summary'
+        assert after.detail == seeded.detail
+        assert after.timestamp == before.timestamp
+        assert after.dedupe_count == before.dedupe_count
+
+    def test_default_rewrites_all_four(self, tmp_path):
+        from escalation.queue import REFRESH_FIELDS
+
+        assert frozenset({'summary', 'detail', 'timestamp', 'dedupe_count'}) == REFRESH_FIELDS
+        queue = EscalationQueue(tmp_path)
+        _seed(queue, 'esc-r-1', 'r', level=1)
+        before = queue.get('esc-r-1')
+        assert before is not None
+        queue.refresh_pending('esc-r-1', level=1, summary='s2', detail='d2')
+        after = queue.get('esc-r-1')
+        assert after is not None
+        assert (after.summary, after.detail) == ('s2', 'd2')
+        assert after.timestamp != before.timestamp
+        assert after.dedupe_count == before.dedupe_count + 1
+
+    def test_unknown_field_is_refused_by_name(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        _seed(queue, 'esc-r-1', 'r', level=1)
+        with pytest.raises(ValueError, match='status'):
+            queue.refresh_pending(
+                'esc-r-1', level=1, summary='s', detail='d', fields=frozenset({'status'}),
+            )
+
+
+class TestObservePersisted:
+    """observe_persisted: the typed core of the post-write re-read."""
+
+    def test_just_submitted_record_is_returned(self, tmp_path):
+        from escalation.queue import observe_persisted
+
+        queue = EscalationQueue(tmp_path)
+        _seed(queue, 'esc-o-1', 'o', level=1)
+        observed = observe_persisted(queue, 'esc-o-1')
+        assert isinstance(observed, Escalation)
+        assert observed.id == 'esc-o-1'
+        assert observed.level == 1
+
+    def test_never_written_id_is_unconfirmed_absent(self, tmp_path):
+        from escalation.queue import UnconfirmedPersist, observe_persisted
+
+        queue = EscalationQueue(tmp_path)
+        assert observe_persisted(queue, 'esc-o-9') == UnconfirmedPersist('absent')
