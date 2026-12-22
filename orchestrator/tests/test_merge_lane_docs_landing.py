@@ -38,7 +38,9 @@ from orchestrator.merge_lane.docs_landing import (
     DocsHeld,
     DocsMerge,
     DocsReturned,
+    DocsRoute,
     DocsSettled,
+    docs_route,
     land_docs_request,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
@@ -445,6 +447,51 @@ class TestAHaltHoldsTheLanding:
 
         assert result == DocsAbandoned()
         assert 'advance' not in ports.names()
+
+
+# ── the busy/idle rule ──────────────────────────────────────────────────────
+
+_PICKED = 'req-d'
+
+
+def _route(
+    *, in_flight: tuple[str, ...] = (), waiting: dict[str, int] | None = None,
+    halted: frozenset[str] = frozenset(),
+) -> DocsRoute:
+    return docs_route(
+        picked_id=_PICKED, in_flight_ids=in_flight, waiting_by_lane=waiting or {},
+        lane_halted=lambda lane: lane in halted,
+    )
+
+
+class TestTheDocsRouteRule:
+    """A picked docs-lane request rides the pipeline while it is busy, and lands inline when it is idle (task 14035)."""
+
+    async def test_the_route_values_are_inline_and_pipeline(self) -> None:
+        assert [str(route) for route in DocsRoute] == ['inline', 'pipeline']
+
+    @pytest.mark.parametrize(('in_flight', 'waiting'), [
+        pytest.param((), {}, id='nothing-in-flight-nothing-waiting'),
+        pytest.param((_PICKED,), {}, id='only-the-picked-request-in-flight'),
+        pytest.param((), {'docs': 2, 'high': 0, 'normal': 0}, id='only-docs-waiting'),
+    ])
+    async def test_an_idle_lane_lands_it_inline(self, in_flight: tuple[str, ...], waiting: dict[str, int]) -> None:
+        assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.INLINE
+
+    @pytest.mark.parametrize(('in_flight', 'waiting'), [
+        pytest.param(('req-a',), {}, id='another-request-in-flight'),
+        pytest.param((_PICKED, 'req-a'), {}, id='the-picked-and-another-in-flight'),
+        pytest.param((), {'normal': 1}, id='a-normal-request-waiting'),
+        pytest.param((), {'high': 1}, id='a-high-request-waiting'),
+    ])
+    async def test_a_busy_lane_sends_it_down_the_pipeline(self, in_flight: tuple[str, ...], waiting: dict[str, int]) -> None:
+        assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.PIPELINE
+
+    async def test_a_request_waiting_in_a_halted_lane_does_not_make_it_busy(self) -> None:
+        assert _route(waiting={'normal': 1}, halted=frozenset({'normal'})) is DocsRoute.INLINE
+
+    async def test_an_unhalted_lane_waiting_beside_a_halted_one_still_makes_it_busy(self) -> None:
+        assert _route(waiting={'normal': 1, 'high': 1}, halted=frozenset({'normal'})) is DocsRoute.PIPELINE
 
 
 # ── through the real worker ─────────────────────────────────────────────────
