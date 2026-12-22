@@ -216,8 +216,8 @@ _UNSET = object()
 _VALID_STATUSES: frozenset[TaskStatus] = frozenset(TaskStatus)
 
 # `SchemaWarning.code` values that `_validate_metadata_on_write`'s enforce-mode
-# gate (below) must NOT treat as fatal when deciding whether an incoming-key
-# warning re-triggers whole-blob validation. `unknown_key` is the ONLY code
+# gate (below) must NOT raise for, even on a key the write changes.
+# `unknown_key` is the ONLY code
 # `parse_metadata(..., enforce=True)` never actually raises on: `TaskMetadata`
 # has `model_config = ConfigDict(extra='allow')`, so an unrecognised top-level
 # key is accepted into the model and its `unknown_key` warning is emitted only
@@ -3357,62 +3357,40 @@ class SqliteTaskBackend:
 
     async def _validate_metadata_on_write(
         self,
-        metadata: str | None,
+        metadata: object,
         *,
         project_root: str,
         tag: str,
         task_id: int,
         incoming_keys: set[str] | None = None,
     ) -> None:
-        """Validate a ``metadata`` JSON blob at the add_task/update_task write boundary.
+        """Validate a write's whole ``metadata`` blob (JSON text or decoded dict) in one parse.
 
-        Always parses once in warn-mode (``enforce=False``) so every
-        :class:`SchemaWarning` the blob produces — including ones that would
-        otherwise raise — is logged as one ``task_metadata.schema_warning``
-        census line (unchanged census behaviour).
-
-        In enforce-mode, a second, authoritative pass decides whether to
-        raise. ``incoming_keys`` — the top-level keys the CURRENT write
-        changes (``None`` means "unknown/whole-blob", e.g.
-        ``add_task``, which enforces every field) — scopes the raise to
-        findings the write is responsible for (task 2401): a warning whose
-        ``field`` is in ``incoming_keys``, or the whole-blob sentinel
-        (:data:`_WHOLE_METADATA_FIELD`, always fatal), re-triggers validation
-        with ``enforce=True`` so the authentic ``ValidationError`` /
-        ``ValueError`` / ``TypeError`` propagates uncaught — the caller's
-        ``_write_unit`` rolls back. This tolerates an untouched legacy field (e.g. a
-        pre-existing ``done_provenance`` missing the now-required ``kind``)
-        rather than blocking every future write to the row. An incoming-key
-        warning only opens this gate when its code is genuinely fatal (i.e.
-        not in :data:`_NON_FATAL_WRITE_WARNING_CODES`): an ``unknown_key``
-        warning is never fatal under ``enforce=True`` (``TaskMetadata``
-        accepts unrecognised top-level keys via ``extra='allow'``), so a
-        patch whose OWN keys are themselves unrecognised (e.g. a
-        reconciliation sidecar patch) must not, by itself, re-trigger
-        whole-blob validation and trip over an untouched fatal field
-        elsewhere in the row (task 2405).
-
-        ``project_root``/``tag`` are accepted but not yet read by this method
-        — the census line only carries ``task_id``/field/error. They mirror
-        ``_warn_malformed_metadata_once``'s ``(project_root, tag, task_id)``
-        triple so a future write-side census enrichment (e.g. scoping/dedup
-        by project) can use them without changing either call site's
-        signature.
+        Every :class:`SchemaWarning` is logged as one
+        ``task_metadata.schema_warning`` census line, in both modes. Under
+        enforcement the first fatal finding in scope is raised as the
+        exception ``enforce=True`` would raise for it (``ValidationError``,
+        ``ValueError`` or ``TypeError``), so the caller's ``_write_unit``
+        rolls back. In scope: every finding when ``incoming_keys`` is None
+        (``add_task``), else the whole-blob sentinel
+        (:data:`_WHOLE_METADATA_FIELD`) and the keys this write changes, so
+        an untouched legacy field never locks its row (tasks 2401, 5281).
+        ``unknown_key`` is never fatal (:data:`_NON_FATAL_WRITE_WARNING_CODES`).
+        ``project_root``/``tag`` are not read yet.
         """
         _, warnings = parse_metadata(metadata, direction='write', enforce=False)
         for warning in warnings:
             _emit_schema_warning(task_id, warning)
-        if self._task_metadata_enforce and warnings:
-            if incoming_keys is None:
-                should_reraise = True
-            else:
-                should_reraise = any(
-                    (w.field == _WHOLE_METADATA_FIELD or w.field in incoming_keys)
-                    and w.code not in _NON_FATAL_WRITE_WARNING_CODES
-                    for w in warnings
-                )
-            if should_reraise:
-                parse_metadata(metadata, direction='write', enforce=True)
+        if not self._task_metadata_enforce:
+            return
+        for warning in warnings:
+            in_scope = (
+                incoming_keys is None
+                or warning.field == _WHOLE_METADATA_FIELD
+                or warning.field in incoming_keys
+            )
+            if in_scope and warning.code not in _NON_FATAL_WRITE_WARNING_CODES:
+                raise warning.enforced_as or ValueError(warning.message)
 
     async def add_task(
         self,
@@ -3994,7 +3972,7 @@ class SqliteTaskBackend:
         written_blob = coerce_task_metadata(new_metadata)
         _assert_status_owned_keys_unchanged(stored_blob, parsed, written_blob, task_ref)
         await self._validate_metadata_on_write(
-            new_metadata, project_root=project_root, tag=tag, task_id=task_id,
+            written_blob, project_root=project_root, tag=tag, task_id=task_id,
             incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
         )
         return new_metadata
