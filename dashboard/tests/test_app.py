@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
 from _task_units import measured_unit
@@ -1398,10 +1399,13 @@ def _no_pins(monkeypatch) -> list[str]:
     calls: list[str] = []
 
     async def _pins(client, url, tool, args, **kwargs):
+        if tool != 'get_pending_escalations':
+            raise httpx.ConnectError(f'{tool} is not served here')
         calls.append(url)
         return []
 
-    monkeypatch.setattr('dashboard.data.escalations.mcp_tool_call', _pins)
+    # The escalation-URL probe's egress, called by module attribute.
+    monkeypatch.setattr('dashboard.data.mcp_client.mcp_tool_call', _pins)
     return calls
 
 

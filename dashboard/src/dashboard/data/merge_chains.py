@@ -5,7 +5,7 @@ One purpose: :func:`project_verifying_now` turns ONE orchestrator
 chain it is building, plus any reserved chain no verify row carries
 (PRD ``plans/merge-chain-visibility-prd.md`` D18, D20, §8.3). It is pure: the
 probe that holds the reply stamps the result as a Datum
-(``dashboard/src/dashboard/data/merge_queue.py::_probe_live_one``), so this
+(``dashboard/src/dashboard/data/merge_queue.py::project_live_queue``), so this
 module holds no Datum, reads no clock and imports nothing from
 ``merge_queue.py``.
 

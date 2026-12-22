@@ -38,6 +38,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from dashboard.app import app
 from dashboard.config import DashboardConfig
 from dashboard.data import (
+    escalation_probe,
     escalations,
     mcp_client,
     mcp_fanout,
@@ -55,8 +56,7 @@ _SATURATED_URL = 'http://saturated-pool.test'
 _FANOUT_LOGGER = 'dashboard.data.mcp_fanout'
 _GATHER_LOGGER = 'dashboard.data.utils'
 _METRICS_LOGGER = 'dashboard.data.metrics'
-_TASK_RUNTIME_LOGGER = 'dashboard.data.task_runtime'
-_ESCALATIONS_LOGGER = 'dashboard.data.escalations'
+_PROBE_LOGGER = 'dashboard.data.escalation_probe'
 _CURATOR_BUDGET = 'dashboard.api.curator._CURATOR_ENDPOINT_TIMEOUT_SECONDS'
 _MEMORY_BUDGET = 'dashboard.api.memory._MEMORY_ENDPOINT_TIMEOUT_SECONDS'
 _SAMPLER_BUDGET = 'dashboard.data.metrics._HTTP_SAMPLER_TIMEOUT_SECONDS'
@@ -88,14 +88,16 @@ def fresh_mcp_sessions():
 
     It is keyed by URL, so no cached session lets a test skip the saturated
     handshake, and none outlives the test. The fan-out failure streaks keyed by
-    the same URL are reset too, so no earlier test demotes an asserted
-    WARNING to DEBUG.
+    the same URL, and the escalation probe's, are reset too, so no earlier
+    test demotes an asserted WARNING to DEBUG.
     """
     mcp_client.reset_sessions()
     mcp_fanout.reset_failure_streaks()
+    escalation_probe.reset_probe_streaks()
     yield
     mcp_client.reset_sessions()
     mcp_fanout.reset_failure_streaks()
+    escalation_probe.reset_probe_streaks()
 
 
 @pytest.fixture()
@@ -103,14 +105,6 @@ async def saturated_client(fresh_mcp_sessions):
     """An ``httpx.AsyncClient`` over ``_SaturatedPoolTransport``."""
     async with httpx.AsyncClient(transport=_SaturatedPoolTransport()) as client:
         yield client
-
-
-@pytest.fixture()
-def fresh_task_runtime_log():
-    """Reset task_runtime's process-global WARNING dedupe on both sides."""
-    task_runtime.reset_probe_log_state()
-    yield
-    task_runtime.reset_probe_log_state()
 
 
 def _warnings(caplog: pytest.LogCaptureFixture, logger_name: str) -> list[str]:
@@ -230,7 +224,7 @@ async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
 
 @pytest.mark.asyncio
 async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_domain(
-    saturated_client, fresh_task_runtime_log, caplog,
+    saturated_client, caplog,
 ):
     with caplog.at_level(logging.WARNING):
         result = await task_runtime.fetch_task_runtime(
@@ -243,10 +237,11 @@ async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_doma
         "a saturated local pool is the DASHBOARD's fault domain (task 3517), "
         f"never the orchestrator's; got {result['saturated'].offline_reason!r}"
     )
-    probe = _warnings(caplog, _TASK_RUNTIME_LOGGER)
-    assert any('deadline_exceeded' in m and 'PoolTimeout' in m for m in probe), (
-        f'no task_runtime WARNING named PoolTimeout; got {probe}'
-    )
+    probe = _warnings(caplog, _PROBE_LOGGER)
+    assert any(
+        'get_task_runtime_state' in m and 'deadline' in m and 'PoolTimeout' in m for m in probe
+    ), f'no task-runtime probe WARNING named PoolTimeout; got {probe}'
+
 
 
 @pytest.mark.asyncio
@@ -282,7 +277,7 @@ async def test_live_merge_queue_probe_names_pool_timeout(saturated_client):
 
 @pytest.mark.asyncio
 async def test_pins_probe_names_pool_timeout(saturated_client, caplog):
-    with caplog.at_level(logging.DEBUG, logger=_ESCALATIONS_LOGGER):
+    with caplog.at_level(logging.WARNING, logger=_PROBE_LOGGER):
         result = await escalations.fetch_pins_recovery(
             saturated_client,
             {'saturated': f'{_SATURATED_URL}/mcp'},
@@ -290,11 +285,10 @@ async def test_pins_probe_names_pool_timeout(saturated_client, caplog):
         )
 
     assert result == {'saturated': None}, 'an unread project is UNKNOWN, never an empty map'
-    # This probe's only diagnostic is its DEBUG line, so that is what is read.
-    lines = [r.getMessage() for r in caplog.records if r.name == _ESCALATIONS_LOGGER]
-    assert any(
-        'get_pending_escalations failed' in m and 'PoolTimeout' in m for m in lines
-    ), f'no pins-probe line named PoolTimeout; got {lines}'
+    probe = _warnings(caplog, _PROBE_LOGGER)
+    assert any('get_pending_escalations' in m and 'PoolTimeout' in m for m in probe), (
+        f'no pins-probe WARNING named PoolTimeout; got {probe}'
+    )
 
 
 @pytest.mark.asyncio

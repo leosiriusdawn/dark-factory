@@ -20,7 +20,8 @@ import os
 import shutil
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+import time
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -443,7 +444,7 @@ def mcp_notify_response() -> httpx.Response:
     return httpx.Response(202, headers={'mcp-session-id': MCP_SESSION_ID})
 
 
-def _tool_result_envelope(inner: dict, request_id: int) -> dict:
+def _tool_result_envelope(inner: object, request_id: int) -> dict:
     """The JSON-RPC ``tools/call`` result carrying *inner* as JSON text content.
 
     MCP nests the tool's own payload as a JSON *string* inside
@@ -459,7 +460,7 @@ def _tool_result_envelope(inner: dict, request_id: int) -> dict:
     }
 
 
-def mcp_tool_response(inner: dict, request_id: int = 1) -> httpx.Response:
+def mcp_tool_response(inner: object, request_id: int = 1) -> httpx.Response:
     """A ``tools/call`` result carrying *inner*, framed as a JSON body."""
     return httpx.Response(
         200,
@@ -634,6 +635,116 @@ class SessionAwareHandler:
         if self.make_raw_tool_response is not None:
             return self.make_raw_tool_response()
         return mcp_tool_response(self.tool_response, request_id)
+
+
+class PerPortMcpHandler:
+    """Mock escalation MCP servers, one per port, for the escalation-URL probes.
+
+    Knobs, all keyed by port:
+
+    - ``replies``: the value every tool answers (any JSON value).
+    - ``tool_replies``: a per-``(port, tool)`` override of ``replies``.
+    - ``default_reply``: the value for a port and tool with no reply set.
+    - ``fail_ports``: raise ``httpx.ConnectError('refused')`` before dispatch.
+    - ``raise_ports``: raise that exception instance before dispatch.
+    - ``slow_ports``: ``asyncio.sleep`` that many seconds before dispatch.
+    - ``stall_ports``: ``time.sleep`` on the ``initialize`` leg only.
+    - ``error_status_ports``: answer ``tools/call`` with that HTTP status.
+    - ``hang_ports``: park ``tools/call`` forever after the handshake.
+    - ``raw_tool_responses``: answer ``tools/call`` with that factory's response.
+    - ``envelope``: how a reply is framed, ``(reply, request_id) -> Response``.
+
+    ``tool_calls`` lists each dispatched ``tools/call`` as ``(port, tool,
+    arguments)``; ``initializes(port)`` counts that port's handshakes.
+    """
+
+    def __init__(
+        self,
+        *,
+        replies: Mapping[int, object] | None = None,
+        tool_replies: Mapping[tuple[int, str], object] | None = None,
+        default_reply: object = None,
+        fail_ports: Collection[int] = (),
+        raise_ports: Mapping[int, BaseException] | None = None,
+        slow_ports: Mapping[int, float] | None = None,
+        stall_ports: Mapping[int, float] | None = None,
+        error_status_ports: Mapping[int, int] | None = None,
+        hang_ports: Collection[int] = (),
+        raw_tool_responses: Mapping[int, Callable[[], httpx.Response]] | None = None,
+        envelope: Callable[[object, int], httpx.Response] = mcp_tool_response,
+    ) -> None:
+        self.replies = dict(replies or {})
+        self.tool_replies = dict(tool_replies or {})
+        self.default_reply = {} if default_reply is None else default_reply
+        self.fail_ports = set(fail_ports)
+        self.raise_ports = dict(raise_ports or {})
+        self.slow_ports = dict(slow_ports or {})
+        self.stall_ports = dict(stall_ports or {})
+        self.error_status_ports = dict(error_status_ports or {})
+        self.hang_ports = set(hang_ports)
+        self.raw_tool_responses = dict(raw_tool_responses or {})
+        self.envelope = envelope
+        self.requests: list[tuple[int, dict]] = []
+        self._never = asyncio.Event()
+
+    @property
+    def tool_calls(self) -> list[tuple[int, str, dict]]:
+        return [
+            (port, (body.get('params') or {}).get('name', ''),
+             (body.get('params') or {}).get('arguments') or {})
+            for port, body in self.requests if body.get('method') == 'tools/call'
+        ]
+
+    def initializes(self, port: int) -> int:
+        return sum(
+            1 for p, body in self.requests
+            if p == port and body.get('method') == 'initialize'
+        )
+
+    def _reply_for(self, port: int, tool: str) -> object:
+        if (port, tool) in self.tool_replies:
+            return self.tool_replies[(port, tool)]
+        return self.replies.get(port, self.default_reply)
+
+    @pytest.mark.timing(
+        reason='slow_ports and stall_ports exist to outrun a probe deadline, the behaviour under test'
+    )
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        port = request.url.port
+        assert port is not None, f'Request to {request.url} has no port'
+        body = json.loads(request.content)
+        method = body.get('method', '')
+        request_id = body.get('id', 1)
+        if port in self.stall_ports and method == 'initialize':
+            time.sleep(self.stall_ports[port])
+        if port in self.fail_ports:
+            raise httpx.ConnectError('refused')
+        if port in self.raise_ports:
+            raise self.raise_ports[port]
+        if port in self.slow_ports:
+            await asyncio.sleep(self.slow_ports[port])
+        self.requests.append((port, body))
+        if method == 'initialize':
+            return mcp_init_response(request_id)
+        if method.startswith('notifications/'):
+            return mcp_notify_response()
+        if port in self.error_status_ports:
+            return httpx.Response(
+                self.error_status_ports[port], json={'error': 'boom'},
+                headers={'mcp-session-id': MCP_SESSION_ID},
+            )
+        if port in self.hang_ports:
+            await self._never.wait()
+            raise AssertionError('unreachable')
+        if port in self.raw_tool_responses:
+            return self.raw_tool_responses[port]()
+        tool = (body.get('params') or {}).get('name', '')
+        return self.envelope(self._reply_for(port, tool), request_id)
+
+
+def escalation_urls(*ports: int) -> dict[str, str]:
+    """``{'proj<port>': 'http://127.0.0.1:<port>/mcp'}`` for each port."""
+    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def record_invalidations(mp: pytest.MonkeyPatch, module: ModuleType) -> list[str]:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-import time
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import TypeVar
@@ -14,12 +13,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 import httpx
 import pytest
-from _dashboard_helpers import (
-    cold_session_responses,
-    mcp_init_response,
-    mcp_notify_response,
-    mcp_tool_response,
-)
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from _runs_db_fixture import runs_db_path, write_runs_db
 from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from shared.testing_virtual_clock import virtual_clock_test
@@ -2417,51 +2411,13 @@ class TestNormalizeLiveEntry:
 # imports at the top of this module.
 
 
-class _PerPortHandler:
-    """Mock httpx handler dispatching per-port behaviour for MCP calls.
-
-    ``snapshot_responses`` maps port → snapshot dict (the inner result of get_merge_queue).
-    ``fail_ports`` raise httpx.ConnectError.
-    ``slow_ports`` sleep before responding (drives the timeout path).
-    ``stall_ports`` BLOCK the loop thread (``time.sleep``) once per cold
-    probe, on its ``initialize`` leg — a starved xdist worker: host wall
-    clock moves while the loop cannot run.
-    Unlike ``slow_ports`` (an in-loop await), a stall cannot move a
-    shared/src/shared/testing_virtual_clock.py::virtual_clock_test loop clock.
-    """
-
-    def __init__(
-        self,
-        snapshot_responses: dict[int, dict] | None = None,
-        *,
-        fail_ports: set[int] | None = None,
-        slow_ports: dict[int, float] | None = None,
-        stall_ports: dict[int, float] | None = None,
-    ):
-        self.snapshot_responses = snapshot_responses or {}
-        self.fail_ports = fail_ports or set()
-        self.slow_ports = slow_ports or {}
-        self.stall_ports = stall_ports or {}
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if port in self.stall_ports and method == 'initialize':
-            time.sleep(self.stall_ports[port])
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        if port in self.slow_ports:
-            await asyncio.sleep(self.slow_ports[port])
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-        # tools/call → return snapshot
-        inner = self.snapshot_responses.get(port, {'entries': [], 'depth': 0})
-        return mcp_tool_response(inner, request_id)
+def _handler(
+    snapshot_responses: dict[int, object] | None = None, **knobs,
+) -> PerPortMcpHandler:
+    """Escalation MCP servers answering get_merge_queue with the port's snapshot."""
+    return PerPortMcpHandler(
+        replies=snapshot_responses, default_reply={'entries': [], 'depth': 0}, **knobs,
+    )
 
 
 @pytest.fixture(autouse=False)
@@ -2471,10 +2427,6 @@ def _clean_live_sessions():
     reset_sessions()
     yield
     reset_sessions()
-
-
-def _live_urls(*ports: int) -> dict[str, str]:
-    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def _snapshot(entries: list) -> dict:
@@ -2508,10 +2460,10 @@ class TestFetchLiveMergeQueues:
             {'task_id': '99', 'branch': 'task/99', 'state': 'queued', 'age_secs': 30.0,
              'position': 1, 'waiter_alive': True},
         ]
-        handler = _PerPortHandler({8200: _snapshot(entries)})
+        handler = _handler({8200: _snapshot(entries)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8200))
+            result = await fetch_live_merge_queues(client, escalation_urls(8200))
 
         assert 'proj8200' in result
         proj = result['proj8200']
@@ -2536,10 +2488,10 @@ class TestFetchLiveMergeQueues:
             {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued',
              'age_secs': 300.0, 'position': 2, 'waiter_alive': True},
         ]
-        handler = _PerPortHandler({8201: _snapshot(entries)})
+        handler = _handler({8201: _snapshot(entries)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8201))
+            result = await fetch_live_merge_queues(client, escalation_urls(8201))
 
         proj = result['proj8201']
         assert proj['reachable'] is True
@@ -2559,10 +2511,10 @@ class TestFetchLiveMergeQueues:
         """
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler({8202: _snapshot([])})
+        handler = _handler({8202: _snapshot([])})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8202))
+            result = await fetch_live_merge_queues(client, escalation_urls(8202))
 
         proj = result['proj8202']
         assert proj['reachable'] is True
@@ -2578,10 +2530,10 @@ class TestFetchLiveMergeQueues:
              'age_secs': 5.0, 'position': 0, 'waiter_alive': True},
         ]
         entries_8211 = []  # authoritative empty
-        handler = _PerPortHandler({8210: _snapshot(entries_8210), 8211: _snapshot(entries_8211)})
+        handler = _handler({8210: _snapshot(entries_8210), 8211: _snapshot(entries_8211)})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8210, 8211))
+            result = await fetch_live_merge_queues(client, escalation_urls(8210, 8211))
 
         assert set(result) == {'proj8210', 'proj8211'}
         assert result['proj8210']['reachable'] is True
@@ -2603,18 +2555,23 @@ class TestFetchLiveMergeQueuesFailure:
         """(a) Connect error → {reachable: False, entries: [], error present}."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler(
+        handler = _handler(
             {8300: _snapshot([])},
             fail_ports={8301},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8300, 8301))
+            result = await fetch_live_merge_queues(client, escalation_urls(8300, 8301))
 
         assert result['proj8300']['reachable'] is True   # control: this one is up
         assert result['proj8301']['reachable'] is False
         assert result['proj8301']['entries'] == []
-        assert 'error' in result['proj8301']
+        assert 'ConnectError' in result['proj8301']['error']
+        assert result['proj8301']['failure'] == 'unreachable'
+        assert result['proj8301']['metrics'] is None
+        datum = result['proj8301']['verifying_now']
+        assert datum.state is DatumState.UNKNOWN
+        assert result['proj8301']['error'] in (datum.reason or '')
 
     @virtual_clock_test
     async def test_timeout_yields_unreachable(self, _clean_live_sessions):
@@ -2628,7 +2585,7 @@ class TestFetchLiveMergeQueuesFailure:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         probe_deadline = 0.05
-        handler = _PerPortHandler(
+        handler = _handler(
             {8300: _snapshot([])},
             slow_ports={8302: 0.5},
             stall_ports={8300: 2 * probe_deadline},
@@ -2636,12 +2593,13 @@ class TestFetchLiveMergeQueuesFailure:
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await fetch_live_merge_queues(
-                client, _live_urls(8300, 8302), per_call_timeout=probe_deadline,
+                client, escalation_urls(8300, 8302), per_call_timeout=probe_deadline,
             )
 
         assert result['proj8300']['reachable'] is True
         assert result['proj8302']['reachable'] is False
         assert 'error' in result['proj8302']
+        assert result['proj8302']['failure'] == 'deadline'
 
     @pytest.mark.asyncio
     async def test_error_result_yields_unreachable(self, _clean_live_sessions):
@@ -2649,28 +2607,48 @@ class TestFetchLiveMergeQueuesFailure:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         error_result = {'error': 'Merge queue not available — orchestrator not running'}
-        handler = _PerPortHandler({8303: error_result})
+        handler = _handler({8303: error_result})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8303))
+            result = await fetch_live_merge_queues(client, escalation_urls(8303))
 
         proj = result['proj8303']
         assert proj['reachable'] is False
         assert proj['entries'] == []    # AC3: no fabricated rows
-        assert 'error' in proj
+        assert proj['error'] == error_result['error']
+        assert proj['failure'] == 'bad_reply'
+        assert error_result['error'] in (proj['verifying_now'].reason or '')
+
+    @pytest.mark.asyncio
+    async def test_a_non_dict_entry_yields_a_bad_reply(self, _clean_live_sessions):
+        from dashboard.data.merge_queue import fetch_live_merge_queues
+
+        handler = _handler({8304: {'entries': [{'task_id': '1'}, 'not-an-entry']}})
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_live_merge_queues(client, escalation_urls(8304))
+
+        proj = result['proj8304']
+        assert proj == {
+            'entries': [], 'reachable': False, 'metrics': None,
+            'error': proj['error'], 'failure': 'bad_reply',
+            'verifying_now': proj['verifying_now'],
+        }
+        assert 'entry 1 ' in proj['error']
+        assert proj['verifying_now'].state is DatumState.UNKNOWN
 
     @pytest.mark.asyncio
     async def test_all_known_labels_present_on_mixed_failures(self, _clean_live_sessions):
         """All project labels appear in the result regardless of per-call failure."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler(
+        handler = _handler(
             {8310: _snapshot([])},
             fail_ports={8311, 8312},
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8310, 8311, 8312))
+            result = await fetch_live_merge_queues(client, escalation_urls(8310, 8311, 8312))
 
         assert set(result) == {'proj8310', 'proj8311', 'proj8312'}
 
@@ -2679,10 +2657,10 @@ class TestFetchLiveMergeQueuesFailure:
         """AC3: unreachable orchestrator → entries=[], NOT the fallback approximation rows."""
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
-        handler = _PerPortHandler({}, fail_ports={8313})
+        handler = _handler({}, fail_ports={8313})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8313))
+            result = await fetch_live_merge_queues(client, escalation_urls(8313))
 
         assert result['proj8313']['entries'] == []
         assert result['proj8313']['reachable'] is False
@@ -3079,78 +3057,77 @@ _SAMPLE_METRICS = {
 }
 
 
-class TestProbeLiveOneMetrics:
-    """_probe_live_one and fetch_live_merge_queues must preserve the 'metrics' block.
+class TestProjectLiveQueue:
+    """project_live_queue: one get_merge_queue reply, two projections."""
 
-    RED until step-08 GREEN extends _probe_live_one to keep result['metrics'].
-    """
-
-    @pytest.mark.asyncio
-    async def test_probe_live_one_preserves_metrics_key(self, _clean_live_sessions):
-        """_probe_live_one returns 'metrics' when snapshot contains it."""
-        from dashboard.data.merge_queue import _probe_live_one
-
-        snap = _snapshot_with_metrics([], _SAMPLE_METRICS)
-        handler = _PerPortHandler({8400: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8400', timeout=5.0)
-
-        assert result['reachable'] is True
-        assert 'metrics' in result, (
-            f"_probe_live_one must carry through the snapshot 'metrics' key; "
-            f"got keys: {list(result.keys())}"
-        )
-        assert result['metrics'] == _SAMPLE_METRICS
-
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_with_entries(self, _clean_live_sessions):
-        """'metrics' is preserved when entries are present too."""
-        from dashboard.data.merge_queue import _probe_live_one
+    def test_entries_are_normalized_and_same_task_entries_both_kept(self):
+        from dashboard.data.merge_queue import project_live_queue
 
         entries = [
-            {'task_id': '7', 'branch': 'task/7', 'state': 'queued',
-             'age_secs': 10.0, 'position': 1, 'waiter_alive': True},
+            {'task_id': '3112', 'branch': 'task/3112', 'state': 'queued',
+             'age_secs': 14400, 'position': 1, 'worktree': '/w'},
+            {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued'},
         ]
-        snap = _snapshot_with_metrics(entries, _SAMPLE_METRICS)
-        handler = _PerPortHandler({8401: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8401', timeout=5.0)
+        live = project_live_queue(_snapshot(entries), now=QUEUE_NOW)
 
-        assert result['reachable'] is True
-        assert len(result['entries']) == 1
-        assert 'metrics' in result
-        assert result['metrics']['retries_per_landing'] == 1.5
+        assert live['reachable'] is True
+        assert live['entries'] == [
+            {'task_id': '3112', 'branch': 'task/3112', 'state': 'queued',
+             'age_secs': 14400.0, 'position': 1, 'waiter_alive': True},
+            {'task_id': '3112', 'branch': 'task/3112-retry', 'state': 'queued',
+             'age_secs': None, 'position': 0, 'waiter_alive': True},
+        ]
 
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_none_when_absent(self, _clean_live_sessions):
-        """When snapshot has no 'metrics', result['metrics'] is None (safe default)."""
-        from dashboard.data.merge_queue import _probe_live_one
+    def test_metrics_are_carried(self):
+        from dashboard.data.merge_queue import project_live_queue
 
-        snap = _snapshot([])  # no 'metrics' key
-        handler = _PerPortHandler({8402: snap})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8402', timeout=5.0)
+        live = project_live_queue(_snapshot_with_metrics([], _SAMPLE_METRICS), now=QUEUE_NOW)
+        assert live['metrics'] == _SAMPLE_METRICS
 
-        assert result['reachable'] is True
-        assert 'metrics' in result
-        assert result['metrics'] is None
+    def test_metrics_are_none_when_absent(self):
+        from dashboard.data.merge_queue import project_live_queue
 
-    @pytest.mark.asyncio
-    async def test_probe_live_one_metrics_none_on_unreachable(self, _clean_live_sessions):
-        """Unreachable hosts return metrics=None in the error dict."""
-        from dashboard.data.merge_queue import _probe_live_one
+        assert project_live_queue(_snapshot([]), now=QUEUE_NOW)['metrics'] is None
 
-        handler = _PerPortHandler(fail_ports={8403})
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await _probe_live_one(client, 'http://127.0.0.1:8403', timeout=5.0)
+    def test_verifying_now_is_the_same_replys_second_projection(self):
+        import copy
 
-        assert result['reachable'] is False
-        assert 'metrics' in result
-        assert result['metrics'] is None
+        from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
+
+        from dashboard.data.merge_chains import project_verifying_now
+        from dashboard.data.merge_queue import (
+            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            project_live_queue,
+        )
+
+        reply = copy.deepcopy(MERGE_QUEUE_CHAIN_REPLY)
+        live = project_live_queue(copy.deepcopy(reply), now=QUEUE_NOW)
+
+        assert live['verifying_now'] == Datum(
+            project_verifying_now(reply), QUEUE_NOW, DatumState.FRESH, None,
+            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_error_reply_is_refused_with_the_orchestrators_text_verbatim(self):
+        from dashboard.data.mcp_fanout import describe_exc
+        from dashboard.data.merge_queue import project_live_queue
+
+        message = 'Merge queue not available \u2014 orchestrator not running'
+        with pytest.raises(ValueError) as caught:
+            project_live_queue({'error': message}, now=QUEUE_NOW)
+        assert describe_exc(caught.value) == message
+
+    def test_a_non_dict_reply_is_refused_naming_its_type(self):
+        from dashboard.data.merge_queue import project_live_queue
+
+        with pytest.raises(ValueError, match='list'):
+            project_live_queue([], now=QUEUE_NOW)
+
+    def test_a_non_dict_entry_is_refused_naming_its_index(self):
+        from dashboard.data.merge_queue import project_live_queue
+
+        with pytest.raises(ValueError, match='entry 1 '):
+            project_live_queue(_snapshot([{'task_id': '1'}, 'not-an-entry']), now=QUEUE_NOW)
 
     @pytest.mark.asyncio
     async def test_fetch_live_merge_queues_preserves_metrics(self, _clean_live_sessions):
@@ -3158,47 +3135,12 @@ class TestProbeLiveOneMetrics:
         from dashboard.data.merge_queue import fetch_live_merge_queues
 
         snap = _snapshot_with_metrics([], _SAMPLE_METRICS)
-        handler = _PerPortHandler({8410: snap})
+        handler = _handler({8410: snap})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            result = await fetch_live_merge_queues(client, _live_urls(8410))
+            result = await fetch_live_merge_queues(client, escalation_urls(8410))
 
         proj = result['proj8410']
         assert proj['reachable'] is True
-        assert 'metrics' in proj
         assert proj['metrics']['retries_per_landing'] == 1.5
         assert proj['metrics']['drift_at_detection']['last'] == 3
-
-
-class TestProbeLiveOneTimeoutBudget:
-    """The live-queue probe's budget must reach client.post, not just wait_for.
-
-    Twin of ``test_merge_halt.TestProbeOneTimeoutBudget``. ``timeout=`` on
-    ``client.post`` also governs **pool acquisition** on the shared client,
-    so without threading, a probe on a 2.0s budget could still block for
-    httpx's 10s default waiting on a free connection slot.
-
-    AsyncMock rather than MockTransport deliberately: MockTransport never
-    surfaces the ``timeout`` kwarg to its handler.
-    """
-
-    @pytest.mark.asyncio
-    async def test_budget_reaches_every_post(self, _clean_live_sessions):
-        from unittest.mock import AsyncMock
-
-        from dashboard.data.merge_queue import _probe_live_one
-
-        url = 'http://127.0.0.1:8200'
-        mock_client = AsyncMock()
-        mock_client.post.side_effect = cold_session_responses(
-            _snapshot([]), url,
-        )
-
-        result = await _probe_live_one(mock_client, url, 5.0)
-
-        assert result['reachable'] is True, f'probe should have succeeded: {result}'
-        timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [5.0, 5.0, 5.0], (
-            f"the probe budget must reach every post, not httpx's 10s "
-            f'default, got {timeouts}'
-        )

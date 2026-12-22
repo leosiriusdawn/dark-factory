@@ -455,11 +455,7 @@ _KNOWN_MCP_IMPORTERS = frozenset({
     'dashboard.data.memory',
     'dashboard.data.tasks',
     'dashboard.data.scheduler',
-    'dashboard.data.merge_queue',
-    'dashboard.data.escalations',
-    'dashboard.data.task_runtime',
     'dashboard.data.metrics',
-    'dashboard.data.merge_halt',
 })
 _KNOWN_PS_IMPORTERS = frozenset({
     'dashboard.data.orchestrator',

@@ -56,6 +56,14 @@
 # Task 9807 moved the TTLCache tests out of dashboard/tests/test_mcp_fanout.py into
 # dashboard/tests/test_ttl_cache.py, on virtual_clock_test, so test_mcp_fanout.py
 # dropped from 33 to 4.
+# Task 9802 replaced the per-file mock escalation servers with
+# dashboard/tests/_dashboard_helpers.py::PerPortMcpHandler, whose latency knobs
+# carry a timing mark, and moved the probe-generic deadline tests onto
+# virtual_clock_test in dashboard/tests/test_escalation_probe.py: the
+# test_escalations_data.py, test_merge_halt.py and test_merge_queue_data.py
+# entries left, and test_task_runtime.py dropped from 3 to 1.  Every test
+# that drives a PerPortMcpHandler latency knob past a probe deadline runs on
+# virtual_clock_test, so the handler's mark hides no real-clock wait.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -407,7 +415,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_healthz_deadline.py': 7,
     'dashboard/tests/test_memory.py': 6,
     'dashboard/tests/test_active_tasks.py': 6,
-    'dashboard/tests/test_merge_queue_data.py': 6,
     'dashboard/tests/test_healthz_data_plane.py': 5,
     'dashboard/tests/test_metrics_curator.py': 5,
     'dashboard/tests/test_durability.py': 4,
@@ -417,7 +424,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_quality_snapshots.py': 3,
     'dashboard/tests/test_served_read.py': 3,
     'dashboard/tests/test_task_lookup.py': 3,
-    'dashboard/tests/test_task_runtime.py': 3,
+    'dashboard/tests/test_task_runtime.py': 1,
     'dashboard/tests/test_task_snapshot.py': 3,
     'dashboard/tests/_canned_mcp.py': 2,
     'dashboard/tests/test_api_prds.py': 2,
@@ -434,10 +441,8 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_cache_buster_freshness.py': 1,
     'dashboard/tests/test_charts_axis_labels.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,
-    'dashboard/tests/test_escalations_data.py': 1,
     'dashboard/tests/test_fixture_isolation.py': 1,
     'dashboard/tests/test_mcp_fanout_ambiguous_failure.py': 1,
-    'dashboard/tests/test_merge_halt.py': 1,
     'dashboard/tests/test_metrics_loop_harness.py': 1,
     'dashboard/tests/test_payload_budgets.py': 1,
     'dashboard/tests/test_quality_api.py': 1,
