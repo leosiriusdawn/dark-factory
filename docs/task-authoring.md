@@ -547,8 +547,7 @@ work — meaning **both** of:
   filing into, **and**
 - **no** declared deliverable path is owned by a *different* project.
 
-Declare those paths in `metadata.files` only; `files_to_modify` is retired
-(§8, S10/OQ-9).
+Declare those paths in `metadata.files` (S10/OQ-9).
 
 `metadata.modules` is retired: it is not read here, and a new submission
 carrying it is rejected (see §8 Tier-A).
@@ -2658,7 +2657,7 @@ dominant key manufactures the census noise the scan exists to surface.
 - `update_task` and `commit_planning` stay tolerant, so existing carriers can
   be re-written whole.
 - Lock derivation and the §3.2.1 attestation do not read `modules`.
-  Declare scope in `files` only; `files_to_modify` is retired (S10/OQ-9,
+  Declare scope in `metadata.files` only (S10/OQ-9,
   `plans/review-all-s10-task-write-contract-metadata-modes-success-signal-and-registry-prd.md`).
 - Quoting the key in prose, or nesting it under an `x_` key, never trips the
   guard, which is why there is no bypass flag.
