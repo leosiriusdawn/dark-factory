@@ -13,7 +13,7 @@ from shared.merge_rejoin_record import (
     RejoinKind,
     RejoinStamp,
 )
-from shared.task_metadata import parse_metadata, registered_metadata_submodel
+from shared.task_metadata import parse_metadata, registered_slices
 
 _STAMP_SLICE = {
     'request_id': 'mr-1135b7f3',
@@ -154,7 +154,7 @@ def test_from_metadata_of_a_malformed_slice_raises_the_same_typed_error() -> Non
 
 
 def test_parse_metadata_knows_the_key_and_raises_no_warning() -> None:
-    assert registered_metadata_submodel(MERGE_REJOIN_METADATA_KEY) is MergeRejoinRecord
+    assert registered_slices()[MERGE_REJOIN_METADATA_KEY].model is MergeRejoinRecord
     blob = {MERGE_REJOIN_METADATA_KEY: {'count': 1, 'stamp': dict(_STAMP_SLICE)}}
     model, warnings = parse_metadata(blob, direction='read')
     assert warnings == []

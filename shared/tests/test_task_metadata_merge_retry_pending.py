@@ -1,11 +1,10 @@
-"""Tests for the ``metadata.merge_retry_pending`` registered sub-model (task 2795).
+"""Tests for the ``metadata.merge_retry_pending`` typed slice (task 2795).
 
 ``merge_retry_pending`` is the durable record of a merge-phase resume
 obligation: when a merge-phase escalation is resolved via ``resume`` the
 orchestrator stamps ``{branch_head, base_sha, resolved_at}`` here so the
 in-place merge retry survives an orchestrator restart (Reify 5166). It is
-modelled as a *registered* metadata sub-model
-(``register_metadata_submodel('merge_retry_pending', MergeRetryPending)``)
+modelled as a typed metadata slice (a ``shared.task_metadata.SLICES`` row)
 mirroring the ``milestone`` / ``routing`` precedent — so it lands in
 ``parse_metadata``'s ``known_fields`` (no ``unknown_key`` census warning),
 is typed/validated at the fused-memory write boundary, and — unlike an

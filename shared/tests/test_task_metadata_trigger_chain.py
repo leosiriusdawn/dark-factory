@@ -17,7 +17,7 @@ from shared.task_metadata import (
     TriggerChain,
     is_known_metadata_key,
     parse_metadata,
-    registered_metadata_submodel,
+    registered_slices,
 )
 
 SKILLS = ('review', 'hotspot-survey', 'review-all')
@@ -118,10 +118,10 @@ class TestTriggerChainRegistration:
         assert TRIGGER_CHAIN_KEY == 'trigger_chain'
 
     def test_the_key_is_registered_to_the_model(self) -> None:
-        assert registered_metadata_submodel(TRIGGER_CHAIN_KEY) is TriggerChain
+        assert registered_slices()[TRIGGER_CHAIN_KEY].model is TriggerChain
 
     def test_an_unregistered_key_has_no_model(self) -> None:
-        assert registered_metadata_submodel('x_never_registered') is None
+        assert 'x_never_registered' not in registered_slices()
 
     def test_write_boundary_refuses_a_slashed_skill(self) -> None:
         with pytest.raises(ValidationError, match='no leading slash'):
@@ -170,4 +170,4 @@ class TestCapabilities:
                 assert head == 'before_done', capability
                 assert field in BeforeDone.model_fields, capability
             else:
-                assert registered_metadata_submodel(capability) is not None, capability
+                assert capability in registered_slices(), capability
