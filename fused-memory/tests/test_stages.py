@@ -16122,7 +16122,7 @@ class TestAcknowledgeResolvedStage1Markers:
 
 
 class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
-    """TaskKnowledgeSync.run() sets report.stats['stage2_flag_markers_acknowledged']
+    """TaskKnowledgeSync.after_report sets report.stats['stage2_flag_markers_acknowledged']
     from _acknowledge_resolved_stage1_markers's return value (task-2029 scenario b).
 
     Monkeypatches the module-level _acknowledge_resolved_stage1_markers helper
@@ -16148,12 +16148,11 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
 
     @pytest.mark.asyncio
     async def test_stage2_flag_markers_acknowledged_stat_set_after_run(self, mock_deps):
-        """run() calls _acknowledge_resolved_stage1_markers(self.memory,
+        """after_report calls _acknowledge_resolved_stage1_markers(self.memory,
         self.project_id, run_id, flag_deleted_records, rendered_flags) and
-        injects its return value into report.stats. Since BaseStage.run is
-        mocked wholesale here, assemble_payload never runs, so rendered_flags
-        falls back to [] (the getattr(self, '_stage2_combined_flags', [])
-        default) — this test asserts that fallback wiring, not the join logic.
+        injects its return value into report.stats. finish_stage hands it an
+        empty payload, whose carry is None, so rendered_flags is [] — this
+        test asserts that wiring, not the join logic.
         """
         from datetime import UTC, datetime
         from unittest.mock import AsyncMock as AM

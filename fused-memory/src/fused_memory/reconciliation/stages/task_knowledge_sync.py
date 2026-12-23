@@ -2587,53 +2587,6 @@ class TaskKnowledgeSync(BaseStage):
     # no-silent-caps principle.
     MAX_DONE_AUDIT_RENDERED: int = 60
 
-    # Count of Stage 2 markers with absent/empty metadata.run_id that were routed
-    # to the stale_missing_run_id bucket in the current assemble_payload() call
-    # (task 1257).  Non-zero indicates Stage 1 producer drift from a PRIOR cycle —
-    # the LLM omitted the required run_id field.  Reset to 0 at the top of run()
-    # and injected into report.stats after super().run() returns (same per-run
-    # counter reset-then-inject pattern used throughout this class).
-    # Note (task-1369): same-cycle markers with absent run_id whose Mem0 created_at
-    # is within the current run window are rescued to partition.current by
-    # _query_stage2_flags and are NOT counted here.
-    _stale_missing_run_id_markers: int = 0
-
-    # Count of Stage 2 markers rescued to partition.current by the run-window guard
-    # in _query_stage2_flags (task 1369).  Non-zero indicates Stage 1 producer drift
-    # within the CURRENT cycle — the LLM omitted or mis-stamped metadata.run_id on a
-    # flag it wrote during this run.  The marker was still surfaced to the Stage 2 LLM
-    # (not swept), but the drift is recorded here for operator observability.  Reset
-    # to 0 at the top of run() and injected into report.stats after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout this
-    # class).
-    _rescued_in_window_markers: int = 0
-
-    # Count of prior-run markers carried forward because their run's Stage 2
-    # agent did not complete (task 5984); same reset-then-inject pattern.
-    _markers_carried_forward: int = 0
-
-    # Count of systemic_pattern findings polled from the recon_report channel
-    # (task-1966) that were newly APPENDED to combined_flags in the current
-    # assemble_payload() call — i.e. survived compute_flag_signature dedup
-    # against the Mem0/Stage-1 channel.  A finding whose signature already
-    # exists in combined_flags is deduped and does NOT increment this counter.
-    # Reset to 0 at the top of run() and injected into
-    # report.stats['stage2_recon_report_systemic_polled'] after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout
-    # this class).
-    _recon_report_systemic_polled: int = 0
-
-    # Combined Stage 2 flags (Stage 1 items + surviving Mem0 active-query flags)
-    # assembled by assemble_payload() during the current run (task-2029 scenario
-    # b).  Read via getattr(self, '_stage2_combined_flags', []) by the post-run
-    # guard flow to join report.stats['flag_deleted_records'] on flag_id and
-    # recover (task_id, flag_type) for Channel-1 tagging.  Reset to [] at the
-    # top of run() (amendment round 2, reviewer finding: robustness) so that a
-    # run whose assembly is skipped/short-circuited can never leave a PRIOR
-    # run's flags visible to the join — the getattr default only covers the
-    # never-set case, not the stale-from-a-prior-run case.
-    _stage2_combined_flags: list[dict] | None = None
-
     def get_system_prompt(self) -> str:
         return build_stage2_system_prompt(self.project_id)
 
@@ -2679,21 +2632,6 @@ class TaskKnowledgeSync(BaseStage):
         ``prior_reports`` is empty, ``prior_reports[0].stage`` is not
         ``memory_consolidator``, or Stage 1's ``items_flagged`` is empty.
         """
-        # --- missing-run_id marker stat (task 1257) ---
-        # Explicit zero is required so downstream consumers never need
-        # .get(..., 0) fallbacks.
-        report.stats['stale_missing_run_id_markers'] = self._stale_missing_run_id_markers
-        # --- rescued-in-window marker stat (task-1369 amendment) ---
-        # Non-zero when the run-window guard rescued same-cycle Stage-1 markers
-        # whose run_id was omitted/mis-stamped.  They reached Stage 2 fine (not
-        # swept), but the count is observable here for operator diagnostics.
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['rescued_in_window_markers'] = self._rescued_in_window_markers
-        report.stats['stage2_markers_carried_forward'] = self._markers_carried_forward
-        # --- recon_report systemic_pattern channel poll stat (task-1966) ---
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['stage2_recon_report_systemic_polled'] = self._recon_report_systemic_polled
-
         # --- same-run Stage 1 human_operator_required dedup (task 1154) ---
         # Guard on stage identity so a future reorder of prior_reports doesn't
         # accidentally dedup against the wrong stage (suggestion 3).
@@ -2722,7 +2660,7 @@ class TaskKnowledgeSync(BaseStage):
                 report.stats['stage2_stage1_dups_suppressed'] = len(suppressed)
 
         # --- post-flight guards (task 1137) ---
-        await self._apply_post_flight_guards(report, run.run_id)
+        await self._apply_post_flight_guards(report, run.run_id, rendered_flags=payload.carry or ())
 
         # --- deterministic per-cycle summary write (task 2229 W5-λ) ---
         # Python writes the authoritative cycle_summary ledger row directly
@@ -2924,7 +2862,9 @@ class TaskKnowledgeSync(BaseStage):
                 result['failed'],
             )
 
-    async def _apply_post_flight_guards(self, report: StageReport, run_id: str) -> None:
+    async def _apply_post_flight_guards(
+        self, report: StageReport, run_id: str, *, rendered_flags: Sequence[dict] = (),
+    ) -> None:
         """Acknowledge resolved Stage 1 flag markers and ground Stage 2's counters.
 
         The flag-processing counters ``stage1_analytical_findings_processed``
@@ -2947,8 +2887,9 @@ class TaskKnowledgeSync(BaseStage):
         """
         # ── Stage-1 flag-marker acknowledgment (task-2029 scenario b) ──────────
         # flag_deleted_records names the flags Stage 2 resolved via FIX C
-        # deletion this run.  Join those against the
-        # combined_flags rendered by assemble_payload (stashed on self) to
+        # deletion this run.  Join those against *rendered_flags*, the
+        # combined_flags this run's assemble_payload rendered (its
+        # PayloadResult.carry), to
         # recover each resolved flag's (task_id, flag_type), then tag the
         # originating Channel-1 stage1_flag_marker addressed_by=run_id so it
         # no longer needs manual per-cycle disambiguation.  Additive and
@@ -2958,7 +2899,8 @@ class TaskKnowledgeSync(BaseStage):
             self.project_id,
             run_id,
             report.stats.get('flag_deleted_records', []),
-            getattr(self, '_stage2_combined_flags', []) or [],
+            # A list, not the carry's tuple: the helper short-circuits on anything else.
+            list(rendered_flags),
         )
 
         report.stats.setdefault('stage1_analytical_findings_processed', 0)
@@ -3006,15 +2948,6 @@ class TaskKnowledgeSync(BaseStage):
         prior_reports: list[StageReport],
         run: RunContext,
     ) -> PayloadResult[Any]:
-        # Reset per-run counters so cross-invocation contamination is impossible.
-        self._stale_missing_run_id_markers = 0
-        self._rescued_in_window_markers = 0
-        self._markers_carried_forward = 0
-        self._recon_report_systemic_polled = 0
-        # Reset before any early exit so a PRIOR run's combined_flags are never
-        # visible to the post-flight guard's flag_deleted_records join.
-        self._stage2_combined_flags = []
-
         stage1_report = prior_reports[0] if prior_reports else None
 
         filtered, tree_read_at = await self._resolve_task_tree(run.run_id)
@@ -3206,21 +3139,26 @@ class TaskKnowledgeSync(BaseStage):
             carry_forward_run_ids=carry_forward_run_ids,
         )
         active_flags = partition.current
-        self._stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
+        # Missing-run_id markers (task 1257): non-zero means Stage 1 producer drift
+        # from a PRIOR cycle. Same-cycle ones in the run window are rescued instead
+        # (task 1369) and counted below.
+        stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
         # Single source of truth for the rescued count: read directly from
         # partition.rescued_ids, which is populated exclusively by the run-window
         # guard branches inside _query_stage2_flags (task-1381).  Avoids re-deriving
         # the partition predicate here, so any future change to the guard logic
         # automatically flows through to this counter without drift.
-        self._rescued_in_window_markers = len(partition.rescued_ids)
-        self._markers_carried_forward = len(partition.carried_forward_ids)
-        if self._markers_carried_forward:
+        rescued_in_window_markers = len(partition.rescued_ids)
+        # Prior-run markers carried forward because their run's Stage 2 agent did
+        # not complete (task 5984).
+        markers_carried_forward = len(partition.carried_forward_ids)
+        if markers_carried_forward:
             logger.info(
                 'reconciliation.stage2_markers_carried_forward',
                 extra={
                     'project_id': self.project_id,
                     'run_id': run_id_for_markers,
-                    'count': self._markers_carried_forward,
+                    'count': markers_carried_forward,
                     'owed_run_ids': sorted(carry_forward_run_ids),
                 },
             )
@@ -3361,16 +3299,9 @@ class TaskKnowledgeSync(BaseStage):
             if fp is not None:
                 existing_content_fps.add(fp)
             appended += 1
-        self._recon_report_systemic_polled = appended
 
         flagged_text = format_flagged_items(combined_flags, run_stage='stage2')
 
-        # Stash for the post-run guard flow (task-2029 scenario b): run()'s
-        # _apply_post_flight_guards joins report.stats['flag_deleted_records']
-        # against this list on flag_id to recover (task_id, flag_type) for
-        # each FIX-C-deleted flag, so the originating Channel-1
-        # stage1_flag_marker can be tagged addressed_by=<run_id>.
-        self._stage2_combined_flags = combined_flags
 
         # Emit per-flag warnings and build the stale-flag section.
         stale_section = ''
@@ -3445,6 +3376,15 @@ class TaskKnowledgeSync(BaseStage):
         # id is kept here rather than in the prompt string so the LLM is not
         # burdened with an opaque reference it cannot look up, and the
         # traceability survives prompt rewording.
+        # Each count is explicit, zero included, so a consumer never needs .get(..., 0).
+        stats = {
+            'stale_missing_run_id_markers': stale_missing_run_id_markers,
+            'rescued_in_window_markers': rescued_in_window_markers,
+            'stage2_markers_carried_forward': markers_carried_forward,
+            # systemic_pattern findings polled from the recon_report channel
+            # (task 1966) that survived dedup and were appended.
+            'stage2_recon_report_systemic_polled': appended,
+        }
         return PayloadResult(text=f"""## Stage 2: Task-Knowledge Sync
 ## Project: {self.project_id}
 
@@ -3490,7 +3430,7 @@ FIRST** — if count > 0, skip the task entirely (no search, no write, no findin
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 For cross-project routing see "Known Projects" above.
-""", stats={}, carry=None)
+""", stats=stats, carry=tuple(combined_flags))
 
     async def _build_live_workflow_section(
         self, filtered: FilteredTaskTree, tree_read_at: datetime,
