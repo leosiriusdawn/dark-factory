@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.eval_lane import eval_lane_provenance
 
 from escalation.abandon_children import AbandonDispositions
-from escalation.action_effects import RESOLVE_ACTIONS, TaskEffect
+from escalation.action_effects import (
+    RESOLVE_ACTIONS,
+    ActionPrecondition,
+    RecordDisposition,
+    TaskEffect,
+)
 from escalation.authority import (
     PROMOTE_ALLOWED,
     ROLE_LEVEL_ALLOWLIST,
@@ -86,13 +90,6 @@ def first_refusal(gates: Sequence[Gate[_In]], ctx: _In) -> Refusal | None:
 # ---------------------------------------------------------------------------
 
 
-class ResolveBranch(StrEnum):
-    """Which write a resolve that passes every gate makes: ``queue.park`` or ``queue.resolve``."""
-
-    PARK = 'park'
-    ARCHIVE = 'archive'
-
-
 @dataclass(frozen=True)
 class ResolveGateInput:
     """The parsed resolve, read once before the first gate and shared by the gates and the effect.
@@ -103,6 +100,8 @@ class ResolveGateInput:
 
     ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
+    :attr:`record_disposition` is the row's record column, so the write a resolve makes is
+    read from ``effect`` and never from the action name.
     """
 
     action: str
@@ -115,13 +114,16 @@ class ResolveGateInput:
     members: tuple[Escalation | None, ...]
     candidates: tuple[Escalation, ...]
     effect: TaskEffect | None
-    branch: ResolveBranch
     acknowledged_pins: tuple[str, ...]
     dispositions: AbandonDispositions
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable
     queue_kind: QueueKind
     now: datetime
 
+    @property
+    def record_disposition(self) -> RecordDisposition | None:
+        """Where the row leaves the record; None for an action Table B has no row for."""
+        return None if self.effect is None else self.effect.record_disposition
 
 def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
     """The levels a connection may change; None for unrestricted (decision D7).
@@ -192,24 +194,23 @@ def sentinel_subject(ctx: ResolveGateInput) -> Refusal | None:
     return None if refusal is None else Refusal.from_response('sentinel_subject', refusal)
 
 
-def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
-    """Refuse parking a record that never pins its task.
+def _not_info_severity(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse the action on a record that never pins its task.
 
     Whether it pins is the pin chain's answer (``pins.py::classify_pins``), whose
-    non-pinning class is the info record (link 1). A park could not hold that record's
-    task (task 6578). The chain is asked with no live claimant, because the park's
-    teardown kills the run before the stranded-blocked sweep looks.
+    non-pinning class is the info record (link 1). A row that keeps the record open to
+    hold its task could not hold that record's task (task 6578). The chain is asked with
+    no live claimant, because the park's teardown kills the run before the
+    stranded-blocked sweep looks.
     """
     rec = ctx.rec
-    if ctx.branch is not ResolveBranch.PARK:
-        return None
     if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
         return None
-    return Refusal(gate='park_on_info', code='park_on_info', facts={
+    return Refusal(gate='action_preconditions', code='park_on_info', facts={
         'error': (
-            f'refusing to park info-severity escalation {rec.id} (task '
+            f'refusing to {ctx.action} info-severity escalation {rec.id} (task '
             f'{rec.task_id}): an info record never pins its task (pins.py '
-            'link 1), so the park could not hold it and the stranded-blocked '
+            f'link 1), so the {ctx.action} could not hold it and the stranded-blocked '
             'sweep would re-pend it'
         ),
         'hint': (
@@ -217,14 +218,39 @@ def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
             f'{defer_hint(rec.task_id, rec.id)} -- see {DEFER_HINT_DOC}. Otherwise leave '
             f"{rec.id} pending, or close it with action='close_only'."
         ),
+        'precondition': str(ActionPrecondition.NOT_INFO_SEVERITY),
+        'action': ctx.action,
         'escalation_id': rec.id,
         'task_id': rec.task_id,
     })
 
 
+# The check behind each ActionPrecondition a Table B row may declare; a test pins totality.
+PRECONDITION_CHECKS: Mapping[ActionPrecondition, Gate[ResolveGateInput]] = MappingProxyType({
+    ActionPrecondition.NOT_INFO_SEVERITY: _not_info_severity,
+})
+
+
+def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse an action whose row declares a precondition the record does not meet.
+
+    A new action's legality is its row's ``preconditions``, never its name. They are
+    checked in ``ActionPrecondition`` declaration order, so which refusal answers does not
+    depend on frozenset hash order.
+    """
+    if ctx.effect is None:
+        return None
+    for precondition in ActionPrecondition:
+        if precondition not in ctx.effect.preconditions:
+            continue
+        if (refusal := PRECONDITION_CHECKS[precondition](ctx)) is not None:
+            return refusal
+    return None
+
+
 def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if ctx.record_disposition is None or not ctx.record_disposition.archives:
         return None
     blocked = blocking_pin_declarations(ctx.candidates, acknowledged=ctx.acknowledged_pins)
     if not blocked:
@@ -244,7 +270,7 @@ def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
 
 def automated_seat_close(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse an automated seat archiving a record only a human may close (``policy_gate.py::AUTOMATED_SEAT_CLOSE_POLICIES``)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if ctx.record_disposition is None or not ctx.record_disposition.archives:
         return None
     refusal = automated_seat_close_refusal(ctx.identity, ctx.candidates)
     return None if refusal is None else Refusal.from_response('automated_seat_close', refusal)
@@ -255,7 +281,7 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     identity_policy,
     table_b,
     sentinel_subject,
-    park_on_info,
+    action_preconditions,
     declared_pin,
     automated_seat_close,
 )

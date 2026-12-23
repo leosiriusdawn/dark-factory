@@ -60,7 +60,7 @@ from escalation.abandon_children import (
     parse_abandon_dispositions,
     unverified,
 )
-from escalation.action_effects import WORKFLOW_ABANDON, TaskEffect, effect_for
+from escalation.action_effects import WORKFLOW_ABANDON, RecordDisposition, TaskEffect, effect_for
 from escalation.agent_tool_descriptions import (
     ESCALATE_BLOCKER_DESCRIPTION,
     ESCALATE_INFO_DESCRIPTION,
@@ -103,7 +103,6 @@ from escalation.ladder_gates import (
     PromoteCaller,
     PromoteGateInput,
     Refusal,
-    ResolveBranch,
     ResolveGateInput,
     first_refusal,
 )
@@ -133,7 +132,6 @@ from escalation.models import (
     Escalation,
     MainFixTaskRefusal,
     ResolutionClassRequired,
-    ResolveAction,
     Sentinel,
     is_harness_sentinel_role,
     max_severity,
@@ -885,11 +883,6 @@ def _project_root_refusal(identity: StoreIdentity, project_root: str) -> str | N
         f'(escalation store {identity.queue_dir}).'
     )
 
-
-# C1 action enum for resolve_issue — five valid values, two disposition buckets.
-RESOLVE_ACTIONS: tuple[str, ...] = ('resume', 'restart', 'park', 'abandon', 'close_only')
-# park is no longer dismissed — it keeps the record open at L2 (version-a).
-_DISMISS_ACTIONS: frozenset[str] = frozenset({'abandon', 'close_only'})
 
 # OUTPUT keys of a compact row — the triage-relevant subset a long-running L2
 # watcher needs to decide whether to pull a full record.  NOTE these are output
@@ -2464,7 +2457,6 @@ def create_server(
             members=members,
             candidates=tuple(cascade_candidates(rec, members)),
             effect=effect_for(action, rec.level, rec.category),
-            branch=ResolveBranch.PARK if action == ResolveAction.PARK else ResolveBranch.ARCHIVE,
             acknowledged_pins=acknowledged_pins,
             dispositions=dispositions,
             class_states=read_class_states(queue.queue_dir),
@@ -2474,6 +2466,7 @@ def create_server(
 
     def _park_issue(
         ctx: ResolveGateInput,
+        effect: TaskEffect,
         escalation_id: str,
         *,
         resolved_by: str | None,
@@ -2481,7 +2474,6 @@ def create_server(
         granted_files: list[str] | None,
     ) -> dict[str, Any]:
         """Park the record: ``queue.park`` keeps it open at L2 and fires the teardown callback."""
-        effect = _admitted_effect(ctx)
         esc = queue.park(
             escalation_id, ctx.resolution,
             resolved_by=resolved_by, resolution_turns=resolution_turns,
@@ -2497,8 +2489,10 @@ def create_server(
 
     def _archive_issue(
         ctx: ResolveGateInput,
+        effect: TaskEffect,
         escalation_id: str,
         *,
+        dismiss: bool,
         resolved_by: str | None,
         resolution_turns: int | None,
         granted_files: list[str] | None,
@@ -2506,7 +2500,6 @@ def create_server(
         recut: bool,
     ) -> dict[str, Any]:
         """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight."""
-        effect = _admitted_effect(ctx)
         rec = ctx.rec
         if ctx.action == ABANDON_ACTION and rec.status == 'pending':
             # The head archives before its members cascade, so this is the last point
@@ -2517,7 +2510,7 @@ def create_server(
         resolve_outcome = blank_resolve_outcome()
         try:
             esc = queue.resolve(
-                escalation_id, ctx.resolution, dismiss=ctx.action in _DISMISS_ACTIONS,
+                escalation_id, ctx.resolution, dismiss=dismiss,
                 resolved_by=resolved_by, resolution_turns=resolution_turns,
                 resolution_class=ctx.resolution_class,
                 granted_files=granted_files,
@@ -2592,8 +2585,12 @@ def create_server(
         |              |            | workflow effect            |                        |
         +--------------+------------+----------------------------+------------------------+
 
-        A ``park`` on an info-severity target is refused with code
-        ``park_on_info`` and the record is not touched (see Gate precedence).
+        The table's record column (``record_disposition``) picks the write:
+        ``queue.park`` keeps the record open at L2, ``queue.resolve`` archives it
+        resolved or dismissed.  A row precondition the record does not meet is
+        refused by ``ladder_gates.py::action_preconditions`` with code
+        ``park_on_info`` (a ``park`` on an info-severity target), naming the
+        ``precondition``, and the record is not touched (see Gate precedence).
 
         ``recut`` (task 5516) qualifies ``action='restart'`` only; any other
         pairing (``escalation.models.recut_action_conflict``) is refused with
@@ -2914,15 +2911,22 @@ def create_server(
         if ctx.identity is not None:
             # A connection that asserts an identity cannot spoof resolved_by.
             resolved_by = ctx.identity
-        if ctx.branch is ResolveBranch.PARK:
-            return _park_issue(
-                ctx, escalation_id, resolved_by=resolved_by,
-                resolution_turns=resolution_turns, granted_files=granted_files,
-            )
-        return _archive_issue(
-            ctx, escalation_id, resolved_by=resolved_by, resolution_turns=resolution_turns,
-            granted_files=granted_files, escalate_model=escalate_model, recut=recut,
-        )
+        effect = _admitted_effect(ctx)
+        match effect.record_disposition:
+            case RecordDisposition.KEEP_OPEN_AT_L2:
+                return _park_issue(
+                    ctx, effect, escalation_id, resolved_by=resolved_by,
+                    resolution_turns=resolution_turns, granted_files=granted_files,
+                )
+            case RecordDisposition.ARCHIVE_RESOLVED | RecordDisposition.ARCHIVE_DISMISSED:
+                return _archive_issue(
+                    ctx, effect, escalation_id,
+                    dismiss=effect.record_disposition is RecordDisposition.ARCHIVE_DISMISSED,
+                    resolved_by=resolved_by, resolution_turns=resolution_turns,
+                    granted_files=granted_files, escalate_model=escalate_model, recut=recut,
+                )
+            case unhandled:
+                assert_never(unhandled)
 
     @mcp.tool()
     async def get_pending_escalations(

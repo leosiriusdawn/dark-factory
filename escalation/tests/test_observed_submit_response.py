@@ -415,7 +415,7 @@ class TestFilerActionVocabulary:
     and the vocabulary is closed, letting the prompt's copy be pinned against
     the emission site from across the package boundary.
 
-    This is NOT `escalation.server.RESOLVE_ACTIONS`, the handler-side
+    This is NOT `escalation.action_effects.RESOLVE_ACTIONS`, the handler-side
     `resolve_issue` disposition; the two vocabularies merely share a key name.
 
     Closure is pinned where it has content — `action in FILER_ACTIONS` on each

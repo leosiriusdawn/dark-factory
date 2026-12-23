@@ -837,7 +837,7 @@ mcp__escalation__resolve_issue(
 )
 ```
 
-`close_only` is safe on a record whose `task_id` does not resolve, and every claim here is checkable by symbol: `escalation/src/escalation/server.py::RESOLVE_ACTIONS` lists it, `escalation/src/escalation/server.py::_DISMISS_ACTIONS` contains it, and the Table-B action list in `escalation/src/escalation/server.py::resolve_issue`'s docstring maps it to `target_status None` / disposition `no_effect`. The same docstring records that the one task-touching side effect (`pre_increment_routing_tier`) is NOT applied for the dismiss actions (`abandon` / `close_only`) — so closing here neither reads nor mutates a task.
+`close_only` is safe on a record whose `task_id` does not resolve, and every claim here is checkable by symbol: the `close_only` row of `escalation/src/escalation/action_effects.py::ACTION_EFFECTS` archives the record dismissed (`ARCHIVE_DISMISSED`) with `target_status None` and workflow disposition `no_effect`. The `escalation/src/escalation/server.py::resolve_issue` docstring records that the one task-touching side effect (`pre_increment_routing_tier`) is NOT applied for the dismiss actions (`abandon` / `close_only`) — so closing here neither reads nor mutates a task.
 
 **Digest — one line per record, mandatory.** Auto-closing these must never make the path-guard census invisible to an operator:
 

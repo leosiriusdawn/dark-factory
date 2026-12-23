@@ -2917,7 +2917,7 @@ mcp__escalation__resolve_issue(
 
 ### C1 — `action` semantics (single source of truth)
 
-Scope: this is `resolve_issue`'s HANDLER-side `action` parameter (`server.py::RESOLVE_ACTIONS`).
+Scope: this is `resolve_issue`'s HANDLER-side `action` parameter (`escalation/src/escalation/action_effects.py::RESOLVE_ACTIONS`).
 `escalate_blocker`'s *response* also carries an `action` key, but that is an orthogonal
 filer-facing vocabulary (`terminate_cleanly` / `keep_driving`,
 `escalation.models.FILER_ACTIONS`, described in DESIGN.md) which merely shares the key name —
