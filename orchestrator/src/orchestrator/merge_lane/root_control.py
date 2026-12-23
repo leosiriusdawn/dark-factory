@@ -3,14 +3,23 @@
 Contract: plans/rotating-merge-test-schedule-prd.md §6.6. This module holds no lane state. It
 is the one home of the test-id -> :class:`FileCheck` mapping that the arm, the control-run row
 and the control share.
+
+:func:`run_control` returns ``culprit_scan.run_tree``'s TreeRun unchanged, so its statuses are
+keyed by each FileCheck's :attr:`FileCheck.run_check` (the root-qualified id); read them back
+through :func:`failed_twice` and :func:`control_run_data`. It never raises but for a
+cancellation, which propagates once its worktree is removed.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from shared.merge_evidence import Check, CheckKind
 
+from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun, run_tree
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
     Leg,
@@ -103,3 +112,86 @@ def red_test_modules(units: Iterable[VerifyUnit]) -> frozenset[str]:
     """The modules whose test leg ran red in *units*."""
     legs = filter(None, map(module_leg_of, red_module_legs(units)))
     return frozenset(module for module, leg in legs if leg is Leg.TEST)
+
+
+#: At most this many checks are written on one control_run row; the rest are counted.
+CHECKS_CAP = 20
+
+#: The tree name the control's TreeRun carries.
+ROOT_TREE = 'root'
+
+
+async def run_control(
+    git_ops: GitOps,
+    config: OrchestratorConfig,
+    module_configs: Mapping[str, ModuleConfig],
+    sha: str,
+    checks: Collection[FileCheck],
+    *,
+    budget_secs: float,
+) -> TreeRun:
+    """Run *checks* on *sha* alone, each failure twice, within *budget_secs*; never raises but for a cancellation."""
+    return await run_tree(
+        git_ops,
+        config,
+        module_configs,
+        sha,
+        [check.run_check for check in checks],
+        budget_secs=budget_secs,
+        tree=ROOT_TREE,
+        red_test_modules=frozenset(check.module for check in checks if check.module),
+    )
+
+
+def failed_twice(run: TreeRun, checks: Collection[FileCheck]) -> frozenset[FileCheck]:
+    """The members of *checks* that read FAIL on both of *run*'s runs."""
+    return frozenset(
+        check for check in checks
+        if run.statuses.get(check.run_check) is CheckStatus.FAIL
+        and run.confirm.get(check.run_check) is CheckStatus.FAIL
+    )
+
+
+def _status_name(status: CheckStatus | None) -> str | None:
+    return None if status is None else status.name
+
+
+def _check_entry(run: TreeRun, check: FileCheck) -> dict[str, Any]:
+    status = run.statuses.get(check.run_check)
+    return {
+        'file': check.file,
+        'test_id': check.test_id,
+        'module': check.module,
+        # A check the tree never ran (it had a problem first) reads ERROR.
+        'status': _status_name(status) or CheckStatus.ERROR.name,
+        'confirm': _status_name(run.confirm.get(check.run_check)) if status is not None else None,
+    }
+
+
+def control_run_data(
+    run: TreeRun,
+    checks: Collection[FileCheck],
+    *,
+    mode: str,
+    detached: bool,
+    sha: str,
+    request_id: str | None,
+    budget_secs: float,
+    armed: int,
+) -> dict[str, Any]:
+    """The ``control_run`` event's data: exactly the keys task 12435 fixes, statuses as CheckStatus names."""
+    ordered = sorted(checks, key=lambda check: (check.file, check.test_id))
+    return {
+        'mode': mode,
+        'detached': detached,
+        'sha': sha,
+        'request_id': request_id,
+        'checks': [_check_entry(run, check) for check in ordered[:CHECKS_CAP]],
+        'checks_overflow': max(0, len(ordered) - CHECKS_CAP),
+        'secs': run.secs,
+        'budget_secs': budget_secs,
+        'over_budget': run.problem is TreeProblem.OVER_BUDGET,
+        'problem': None if run.problem is None else run.problem.value,
+        'failed_twice': len(failed_twice(run, ordered)),
+        'armed': armed,
+    }
