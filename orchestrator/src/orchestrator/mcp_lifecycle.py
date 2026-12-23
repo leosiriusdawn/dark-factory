@@ -747,11 +747,12 @@ class McpLifecycle:
             },
         }
         if escalation_url:
-            config['mcpServers']['escalation'] = {
+            escalation_block: dict = {
                 'type': 'http',
                 'url': escalation_url,
                 'headers': _identified_escalation_headers(
                     escalation_url, escalation_headers or {}, escalation_identity,
                 ),
             }
+            config['mcpServers']['escalation'] = escalation_block
         return config
