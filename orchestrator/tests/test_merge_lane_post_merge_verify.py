@@ -42,6 +42,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -120,7 +121,7 @@ async def scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
     config = OrchestratorConfig(
         project_root=repo, git=_git_config(), escalate_preexisting_main_break=False,
-        verify_cross_check_remote_green=True,
+        verify_cross_check_remote_green=True, merge_test_schedule=MergeTestScheduleConfig(),
     )
     return await _merged_scene(repo, config, {'feature.txt': 'feature\n'})
 
