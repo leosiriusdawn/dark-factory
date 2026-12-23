@@ -10,8 +10,8 @@ These tables constrain ONLY identified callers whose identity is a key of
 ``ROLE_LEVEL_ALLOWLIST`` / a member of ``PROMOTE_ALLOWED``. A header-less
 connection (no X-Escalation-Identity) — the esc-2087-2 human-channel
 guarantee — is NEVER narrowed by this module and keeps full authority.
-Policy is DATA at module scope (mirrors the existing RESOLVE_ACTIONS /
-_DISMISS_ACTIONS convention in ``escalation.server`` and
+Policy is DATA at module scope (mirrors
+``escalation/src/escalation/action_effects.py::ACTION_EFFECTS`` and
 ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES``), not an
 ``if resolved_by == watcher`` fork.
 
@@ -90,7 +90,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 
-from escalation.action_effects import ACTION_EFFECTS
+from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.categories import EscalationCategory, require_registered_category
 from escalation.models import (
     IDENTITY_HEADER,
@@ -347,7 +347,7 @@ REVERSIBLE_POLICY_ACTIONS: frozenset[PolicyAction] = frozenset({
 REVERSIBILITY_WAIVED_ACTIONS: frozenset[PolicyAction] = frozenset({PolicyAction.DONE_FLIP})
 
 
-_RESOLVE_ACTIONS: frozenset[str] = frozenset(action for action, _, _ in ACTION_EFFECTS)
+_RESOLVE_ACTIONS: frozenset[str] = frozenset(RESOLVE_ACTIONS)
 
 # A file-writing or main-moving class is audited at 100% until it has this
 # many closes (PRD §3 decisions 5 and 6).

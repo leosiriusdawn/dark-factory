@@ -66,8 +66,10 @@ Each row also declares the RECORD side of its action (PRD C2): the
 :class:`RecordDisposition` the escalation record ends in, and the
 :class:`ActionPrecondition` set the record must satisfy for the action to be
 legal. :func:`default_action` names the action a bare close implies for a
-terminal status. ``resolve_issue`` consumes these columns in a later leaf
-(S2 δ); declaring them here keeps the table the one copy of the mapping.
+terminal status. ``escalation/src/escalation/server.py::resolve_issue``
+takes its record write from ``record_disposition``, and
+``escalation/src/escalation/ladder_gates.py::action_preconditions`` evaluates
+``preconditions``, so the table is the one copy of the mapping.
 """
 
 from __future__ import annotations
@@ -132,6 +134,11 @@ class RecordDisposition(StrEnum):
     ARCHIVE_RESOLVED = 'archive_resolved'
     ARCHIVE_DISMISSED = 'archive_dismissed'
 
+    @property
+    def archives(self) -> bool:
+        """Whether the action moves the record to the archive (closes it)."""
+        return self is not RecordDisposition.KEEP_OPEN_AT_L2
+
 
 class ActionPrecondition(StrEnum):
     """A condition the record must meet for a resolve_issue action to be legal."""
@@ -184,6 +191,11 @@ ACTION_EFFECTS: dict[tuple[ResolveAction, object, object], TaskEffect] = {
 
 # The legal resolve_issue actions, in declaration order.
 RESOLVE_ACTIONS: tuple[ResolveAction, ...] = tuple(ResolveAction)
+
+# The actions whose wildcard row archives the record, in declaration order.
+CLOSING_ACTIONS: tuple[ResolveAction, ...] = tuple(
+    action for action in RESOLVE_ACTIONS if ACTION_EFFECTS[(action, ANY, ANY)].record_disposition.archives
+)
 
 # The action a bare close implies, keyed over models.TERMINAL_STATUSES.
 _DEFAULT_ACTION_BY_TERMINAL_STATUS: dict[EscalationStatus, ResolveAction] = {

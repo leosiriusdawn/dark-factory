@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-from escalation import action_effects
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
 from escalation.shadow_ruling import SHADOW_RULING_MARKER
 from shared.session.decisions import (
@@ -21,6 +20,7 @@ from shared.session.decisions import (
 from sitting import payloads as mod
 from sitting.inventory import OpenItem, decision_key, escalation_key, queue_tag
 
+from escalation import action_effects
 from orchestrator import session_registry
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -223,7 +223,7 @@ class TestResolveIntent:
         assert 'ResolveAction.' not in str(refused.value)
 
     def test_closing_actions_are_the_tables_archiving_actions(self):
-        assert mod.CLOSING_ACTIONS == tuple(str(a) for a in action_effects.CLOSING_ACTIONS)
+        assert tuple(str(a) for a in action_effects.CLOSING_ACTIONS) == mod.CLOSING_ACTIONS
         assert all(type(action) is str for action in mod.CLOSING_ACTIONS)
 
     def test_it_is_frozen(self):
