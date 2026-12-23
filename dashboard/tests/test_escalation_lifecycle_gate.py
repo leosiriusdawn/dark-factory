@@ -116,7 +116,7 @@ def _live_queue(tmp_path: Path) -> EscalationQueue:
 
 
 def _make_config(tmp_path: Path, *, known_project_roots: list[Path] | None = None) -> DashboardConfig:
-    """DashboardConfig pointed at *tmp_path* (mirrors test_tab_escalation_analytics._make_config)."""
+    """DashboardConfig pointed at *tmp_path* (mirrors test_api_escalation_analytics._make_config)."""
     return DashboardConfig(project_root=tmp_path, known_project_roots=known_project_roots or [])
 
 
