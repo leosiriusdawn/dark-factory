@@ -680,3 +680,113 @@ test('tab_tasks.jsx::TasksTab drops focus on Escape: every head returns to its u
     assert.equal(shownLabel(group(container, project)), unfocused[project], `${project}'s head after Escape`);
   }
 });
+
+// ── Layout memo (task 5116): the graph lays out on content, not on a fresh array ──
+
+const LAYOUT_FUNCTIONS = ['taskGraphLayout', 'computeNeighborhood', 'computeTiers', 'partitionComponents', 'orderRows'];
+
+// A flat project p holding A and B, B depending on A. Each call builds fresh
+// row objects, as every poll does.
+function memoRows({ titleA = 'first', statusB = 'pending', depDone = false } = {}) {
+  return [
+    taskRow({ id: '1', project: P, title: titleA, status: 'in-progress' }),
+    taskRow({ id: '2', project: P, title: 'second', status: statusB, deps: [{ id: '1', done: depDone }] }),
+  ];
+}
+
+// The Tasks tab over memoRows(), with every call through the layout functions
+// counted, and every ResizeObserver TaskGraphEdges' layout effect constructs
+// (one per run) counted in `observers.built`.
+function mountMemoGraph(t) {
+  const recorder = layoutRecorder(LAYOUT_FUNCTIONS);
+  const harness = openWindow(t, { beforeScripts: recorder.beforeScripts });
+  const { window } = harness;
+  const observers = { built: 0 };
+  const Base = window.ResizeObserver;
+  window.ResizeObserver = class extends Base {
+    constructor(callback) {
+      super(callback);
+      observers.built += 1;
+    }
+  };
+  seedTasks(window, { [P]: memoRows() });
+  const handle = mountTasks(harness);
+  const reseed = options => {
+    seedTasks(window, { [P]: memoRows(options) });
+    handle.rerender(TAB_PROPS);
+  };
+  return { window, handle, calls: recorder.calls, observers, reseed };
+}
+
+// What each counter has added since `before` (a snapshot of the counts).
+function since(before, now) {
+  return Object.fromEntries(Object.keys(before).map(key => [key, now[key] - before[key]]));
+}
+
+function snapshot(memo) {
+  return { ...memo.calls, built: memo.observers.built };
+}
+
+test('tab_tasks.jsx::TaskGraph recomputes nothing for fresh rows of the same content', t => {
+  const memo = mountMemoGraph(t);
+  assert.equal(memo.calls.taskGraphLayout, 1, 'precondition: the mount laid the graph out once');
+  const before = snapshot(memo);
+  memo.reseed();
+  const added = since(before, snapshot(memo));
+  assert.equal(added.taskGraphLayout, 0, 'layout reran for identical content');
+  assert.equal(added.computeNeighborhood, 0, 'the neighbourhood reran for identical content');
+  assert.equal(added.built, 0, 'the edge effect reran for identical content');
+});
+
+test('tab_tasks.jsx::TaskGraph keeps its layout on a title change and draws the current title', t => {
+  const memo = mountMemoGraph(t);
+  const before = snapshot(memo);
+  memo.reseed({ titleA: 'renamed' });
+  const added = since(before, snapshot(memo));
+  assert.equal(added.taskGraphLayout, 0, 'a title is not layout input');
+  assert.equal(added.built, 0, 'a title change does not rerun the edge effect');
+  const titles = [...memo.handle.container.querySelectorAll('.node .ttl')].map(ttl => ttl.textContent);
+  assert.ok(titles.includes('renamed'), `the node draws the current row object, not layout output: ${titles}`);
+});
+
+test('tab_tasks.jsx::TaskGraph lays out again when a status changes', t => {
+  const memo = mountMemoGraph(t);
+  const before = snapshot(memo);
+  memo.reseed({ statusB: 'blocked' });
+  assert.equal(since(before, snapshot(memo)).taskGraphLayout, 1);
+});
+
+test('tab_tasks.jsx::TaskGraph recomputes only the neighbourhood and the edges on a selection', t => {
+  const memo = mountMemoGraph(t);
+  const before = snapshot(memo);
+  click(memo.window, graphNode(memo.handle.container, memoRows()[1]));
+  const added = since(before, snapshot(memo));
+  assert.equal(added.computeNeighborhood, 1);
+  assert.equal(added.taskGraphLayout, 0);
+  assert.equal(added.built, 1, 'a selection restrokes the edges');
+});
+
+test("tab_tasks.jsx::TaskGraph redraws its edges when a dependency's done bit flips", t => {
+  const memo = mountMemoGraph(t);
+  const before = snapshot(memo);
+  memo.reseed({ depDone: true });
+  const added = since(before, snapshot(memo));
+  assert.equal(added.built, 1, "a dep's done bit picks the edge stroke");
+  assert.equal(added.taskGraphLayout, 0, 'a done bit is not layout input');
+});
+
+test('tab_tasks.jsx calls the layout helpers only inside taskGraphLayout, never through the window', t => {
+  const memo = mountMemoGraph(t);
+  memo.reseed();
+  memo.reseed({ titleA: 'renamed' });
+  memo.reseed({ statusB: 'blocked' });
+  click(memo.window, graphNode(memo.handle.container, memoRows()[1]));
+  assert.ok(memo.calls.taskGraphLayout >= 2, 'precondition: the graph was laid out more than once');
+  for (const name of ['computeTiers', 'partitionComponents', 'orderRows']) {
+    assert.equal(memo.calls[name], 0, `${name} was called through window.DF_GRAPH_LAYOUT`);
+  }
+});
+
+test('tab_tasks.jsx refuses to load without window.DF_GRAPH_LAYOUT', () => {
+  assertRefusesToLoad('tab_tasks.jsx', 'DF_GRAPH_LAYOUT');
+});
