@@ -54,6 +54,23 @@ export function tasksSnapshotEntry(rows, census) {
   };
 }
 
+// The body /api/v2/dashboard/tasks?terminal=<project> answers
+// (api/tasks.py): the project's terminal window, a lower_bound Datum of `rows`
+// under `key`, plus served_at. `key` is the client's
+// DF_DATA_LOADER.ON_DEMAND_KEYS.terminal.key(project). No boundary payload
+// exists for this route; the envelope and rows come from wireDatum and
+// taskRow, which boundary_wire_fixtures.test.mjs already checks.
+export function terminalWindowBody(key, rows) {
+  return { [key]: wireDatum(rows, { state: 'lower_bound', reason: 'newest 200 terminal rows' }), served_at: WIRE_AS_OF };
+}
+
+// The body /api/v2/dashboard/task/<project>/T-<id> answers
+// (api/task_prose.py::_response_for): data/tasks.py::TaskProse.to_wire() under
+// `key`, the client's DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.key(uid).
+export function taskProseBody(key, { description, details }) {
+  return { [key]: { description, details } };
+}
+
 // The endpoint data.js polls for `key`, as the key its receipt is filed under,
 // and the spec that endpoint's row declares for `key`. `loader` is data.js's
 // `window.DF_DATA_LOADER`, whose endpoint table is the one source of both.

@@ -6,20 +6,25 @@
 // render_app_shell.test.mjs, render_asset_skew.test.mjs,
 // render_overview_orchestrators.test.mjs, render_escalation_tabs.test.mjs,
 // render_escalation_analytics.test.mjs,
-// render_persisted_state_consumers.test.mjs, render_memory_tabs.test.mjs):
+// render_persisted_state_consumers.test.mjs, render_memory_tabs.test.mjs,
+// render_tasks_tab.test.mjs):
 // opening a dashboard window that must stay console.error-free, or one whose
 // contained throws the test checks itself; clicking, switching the page's tab
-// from its rail, and finding a task's graph node, its Orchestrators-table row
-// and its Tasks-tab detail pane; finding the one element carrying a
-// data-testid, the one StatTile with a label and its spark line, the one
-// panel with a title, the one button reading a text, the spans carrying a
-// badge descriptor, a ProjectGroup by its label and a toolbar filter by its
-// label; mounting the whole page on a seeded window; reading a colour back as
-// the window's CSSOM serialises it; mounting a child inside a
+// from its rail, and finding a task's graph node, its Orchestrators-table row,
+// its Tasks-tab detail pane and that pane's Module locks section; finding the
+// one element carrying a data-testid, the one StatTile with a label and its
+// spark line, the one panel with a title, the one button reading a text, the
+// spans carrying a badge descriptor, a ProjectGroup by its label and its
+// census pips, and a toolbar filter by its label; mounting the whole page on a
+// seeded window; reading a colour back as the window's CSSOM serialises it;
+// mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
-// async act() run; answering on-demand fetches by url; checking that a script
-// loaded at build time refuses to load without a global it reads; recording
-// every render of named DF_CHARTS components from load; and listing the keys
+// async act() run; answering on-demand fetches by url; making an endpoint
+// stale through data.js's own refreshOne; checking that a script
+// loaded at build time, or app.jsx at mountPage(), refuses to load without a
+// global it reads; filtering a page's reports to its one tolerated warning;
+// replacing a global, or functions on it, as it is assigned at load, and so
+// recording every render of named DF_CHARTS components; and listing the keys
 // in a window's storage, reading one stored value back, or filling storage to
 // its quota.
 import assert from 'node:assert/strict';
@@ -73,6 +78,30 @@ export function stubFetch(window, answers) {
     return Promise.resolve(answers[url]);
   };
   return asked;
+}
+
+const HOUR_MS = 3_600_000;
+
+// Fails one of `paths`' endpoints through data.js's own refreshOne until its
+// streak reaches the staleness threshold, which publishes the genuine
+// DF_DATA.__stale record. Returns that endpoint's path.
+export async function makeStale(window, paths) {
+  const loader = window.DF_DATA_LOADER;
+  const [path] = paths;
+  const [url, keySpecs] = Object.entries(loader.endpointsFor('24h')).find(([candidate]) => loader.pollKey(candidate) === path);
+  const state = loader.createPollState();
+  let now = Date.now();
+  const deps = {
+    fetchImpl: () => Promise.reject(new Error('down')),
+    now: () => now,
+    setTimeoutImpl: () => 0,
+    clearTimeoutImpl: () => {},
+  };
+  for (let attempt = 0; attempt < window.DF_ENDPOINT_STALENESS.STALE_FAILURE_THRESHOLD; attempt++) {
+    await loader.refreshOne(url, keySpecs, state, deps);
+    now += HOUR_MS;
+  }
+  return path;
 }
 
 // React's development build reports every throw a boundary catches on
@@ -132,35 +161,75 @@ export function assertRefusesToLoad(script, global) {
   );
 }
 
-// Records the props of every render of each DF_CHARTS component in `names`,
-// in seen[name]. Pass `beforeScripts` to openWindow: it traps the assignment of
-// window.DF_CHARTS (render_app_shell.test.mjs::readRecorder's idiom) and
-// replaces each named component with a wrapper that records, then renders the
-// real one. Because it wraps at load, a .jsx that destructures DF_CHARTS at
-// load (tabs.jsx) renders the wrapper too, as does one reading C.X at render
-// time. A component's own internal use of another (StatTile's Sparkline) goes
-// through its local binding and is not recorded.
-export function chartRecorder(names) {
-  const seen = Object.fromEntries(names.map(name => [name, []]));
-  function beforeScripts(window) {
-    let charts;
-    Object.defineProperty(window, 'DF_CHARTS', {
+// A page (mountPage) lands one async App update outside act() after its work,
+// so a page test tolerates exactly that React warning, and nothing else.
+export const PAGE_ACT_WARNING = 'Warning: An update to %s inside a test was not wrapped in act(...)';
+
+export function assertPageReports(consoleErrors) {
+  assert.deepEqual(consoleErrors.filter(entry => !entry.startsWith(PAGE_ACT_WARNING)), []);
+}
+
+// app.jsx runs in mountPage(), after the build, so a page bootstrapped without
+// window[global] is checked by deleting it then. The browser's Babel compiles
+// each destructure to member reads, so the TypeError names the binding read
+// off the missing module, not the module: the throw is identified by its
+// frame in app.jsx instead.
+export function assertPageRefusesToMount(t, global) {
+  const harness = openContainingWindow(t);
+  delete harness.window[global];
+
+  assert.throws(
+    () => harness.mountPage(),
+    err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
+    `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
+  );
+}
+
+// A beforeScripts that traps the assignment of window[name] and holds
+// replace(assigned, window) in its place. A script that destructures
+// window[name] when it loads, or reads it later, gets the replacement.
+export function trapAtLoad(name, replace) {
+  return window => {
+    let held;
+    Object.defineProperty(window, name, {
       configurable: true,
       enumerable: true,
-      get: () => charts,
+      get: () => held,
       set(assigned) {
-        for (const name of names) {
-          const real = assigned[name];
-          assert.equal(typeof real, 'function', `DF_CHARTS has no component ${name} to record`);
-          assigned[name] = props => {
-            seen[name].push(props);
-            return window.React.createElement(real, props);
-          };
-        }
-        charts = assigned;
+        held = replace(assigned, window);
       },
     });
-  }
+  };
+}
+
+// trapAtLoad for a module of functions: holds a copy of window[name] in which
+// each function named in `wrappers` is replaced by wrappers[fn](real, window).
+// A module's own internal calls go through its local bindings and never reach
+// a wrapper.
+export function wrapAtLoad(name, wrappers) {
+  return trapAtLoad(name, (assigned, window) => {
+    const replaced = { ...assigned };
+    for (const [fn, wrap] of Object.entries(wrappers)) {
+      assert.equal(typeof assigned[fn], 'function', `${name} has no function ${fn}`);
+      replaced[fn] = wrap(assigned[fn], window);
+    }
+    return replaced;
+  });
+}
+
+// Records the props of every render of each DF_CHARTS component in `names`,
+// in seen[name]. Pass `beforeScripts` to openWindow: it wraps each named
+// component at load (wrapAtLoad) with one that records, then renders the real
+// one, so a .jsx that destructures DF_CHARTS at load (tabs.jsx) renders the
+// wrapper too, as does one reading C.X at render time. A component's own
+// internal use of another (StatTile's Sparkline) is not recorded.
+export function chartRecorder(names) {
+  const seen = Object.fromEntries(names.map(name => [name, []]));
+  const recording = name => (real, window) => props => {
+    seen[name].push(props);
+    return window.React.createElement(real, props);
+  };
+  const beforeScripts = wrapAtLoad('DF_CHARTS', Object.fromEntries(names.map(name => [name, recording(name)])));
   return { seen, beforeScripts };
 }
 
@@ -243,6 +312,13 @@ export function group(container, label) {
   return head.closest('.panel');
 }
 
+// The census pips of a ProjectGroup panel: the last pip per census view in
+// its head's summary (the Orchestrators and Tasks tabs both draw one per view).
+export function censusPips(window, group) {
+  const pips = [...group.querySelectorAll('.proj-head .summary > .pip')];
+  return pips.slice(pips.length - window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.length);
+}
+
 // The page toolbar's filter control whose label reads `label`, if any.
 export function toolbarControl(root, label) {
   return [...root.querySelectorAll('.toolbar .multi')].find(multi => multi.querySelector('.lbl')?.textContent === label);
@@ -300,10 +376,12 @@ export function orchTaskRow(window, container, task) {
 }
 
 // By PRD is the Tasks tab's default view, and it draws no graph until a lanes
-// row opens; a test that reads graph nodes lists `project` flat first, as a
-// user who chose the list would have stored it.
-export function listFlat(window, project) {
-  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify({ [project]: 'flat' }));
+// row opens; a test that reads graph nodes lists each of `projects` flat
+// first, as a user who chose the list would have stored it. Each call replaces
+// the stored views.
+export function listFlat(window, ...projects) {
+  const views = Object.fromEntries(projects.map(project => [project, 'flat']));
+  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify(views));
 }
 
 // The Tasks tab, mounted with `tabProps`, with its detail pane opened on `task`
@@ -317,6 +395,13 @@ export function taskDetailOf(harness, task, tabProps) {
   const detail = container.querySelector('.task-detail');
   const idText = harness.window.DF_SHELL.taskId(task.id);
   return detail?.querySelector('.sub')?.textContent.includes(idText) ? detail : undefined;
+}
+
+// The "Module locks" label and the element it heads in a Task-detail pane, or
+// null when the pane draws no such section.
+export function moduleLocksSection(detail) {
+  const label = [...detail.querySelectorAll('.section-lbl')].find(lbl => lbl.textContent.startsWith('Module locks'));
+  return label ? { label, body: label.nextElementSibling } : null;
 }
 
 export const UNIT_NOTICE_TESTID = 'unit-render-failure-banner';
