@@ -1804,7 +1804,7 @@ class TestStage1CycleSummaryHarnessBackstop:
         2's re-attempt — that would fabricate a spurious Stage 1 summary
         every remediation pass."""
         from fused_memory.models.reconciliation import StageId
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         mock_memory_service.recon_ledger = ledger_store
         mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -1979,7 +1979,7 @@ class TestStage1CycleSummaryRemediationBackstop:
         """Call _run_remediation_pass with the standard args shared by every
         test in this class, so the five-argument invocation can't drift out of
         sync across cases."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         await harness._run_remediation_pass(
             'test-project',
@@ -2860,7 +2860,7 @@ class TestStage2CycleSummaryRemediationBackstop:
 
     @staticmethod
     async def _invoke_remediation(harness):
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         await harness._run_remediation_pass(
             'test-project',
@@ -5203,7 +5203,7 @@ async def test_remediation_pass_finally_persists_stage_reports_despite_a_second_
     "placed strictly before ... so the persisted copy captures whatever
     markers either arm stamped."
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -5311,7 +5311,7 @@ async def test_remediation_pass_finally_gcs_config_dir_despite_a_second_cancella
     """Task 5128: the remediation mirror of
     test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation —
     the GC must be reached and the cancellation must still propagate."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -5402,7 +5402,7 @@ def _raising_stage_run(make_error):
 
 def _remediation_pass_under_test(harness):
     """The coroutine for one remediation pass over a single actionable finding."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     return harness._run_remediation_pass(
         'test-project',
@@ -6481,7 +6481,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_sonnet(self, journal, event_buffer, mock_memory_service):
         """Buffer below opus threshold returns sonnet TierConfig."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6512,7 +6512,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_opus(self, journal, event_buffer, mock_memory_service):
         """Buffer above opus threshold returns opus TierConfig."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6543,7 +6543,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_boundary(self, journal, event_buffer, mock_memory_service):
         """Buffer size exactly at threshold returns sonnet — condition is strictly greater-than."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6577,7 +6577,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_custom_config(self, journal, event_buffer, mock_memory_service):
         """Non-default config with buffer_size_threshold=20 and opus_threshold_ratio=2.0 (threshold=40)."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config(
             buffer_size_threshold=20,
@@ -6633,7 +6633,7 @@ class TestSelectTier:
         mock_memory_service,
     ):
         """run_full_cycle applies TierConfig limits onto MemoryConsolidator before stage runs."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6686,7 +6686,7 @@ class TestSelectTier:
         mock_memory_service,
     ):
         """isinstance guard ensures episode_limit/memory_limit are NOT set on Stage 2 and 3."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6851,7 +6851,7 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     mock_memory_service,
 ):
     """_run_remediation_pass applies TierConfig limits onto MemoryConsolidator."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6902,7 +6902,7 @@ async def test_remediation_sets_project_id_and_root_on_all_stages(
     mock_memory_service,
 ):
     """_run_remediation_pass sets project_id and project_root on every stage."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -6950,7 +6950,7 @@ async def test_remediation_sets_remediation_mode_on_task_knowledge_sync(
     mock_memory_service,
 ):
     """_run_remediation_pass sets remediation_mode=True on TaskKnowledgeSync."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6990,7 +6990,7 @@ async def test_remediation_forwards_tier_model_to_stage_run(
     mock_memory_service,
 ):
     """_run_remediation_pass forwards tier.model as the model kwarg to each stage.run()."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -7949,7 +7949,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass wires filtered_task_tree to MemoryConsolidator."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -7998,7 +7998,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass wires filtered_task_tree to TaskKnowledgeSync."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -8108,7 +8108,8 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass calls _configure_task_sync with remediation_mode=True for Stage 2."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import ReconciliationHarness, TierConfig
+        from fused_memory.reconciliation.harness import ReconciliationHarness
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -8177,7 +8178,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass uses a supplied filtered_task_tree and skips _fetch_filtered_task_tree."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8253,7 +8254,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass calls _fetch_filtered_task_tree exactly once when no tree supplied."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8427,7 +8428,7 @@ class TestHarnessFilteredTaskTreeWiring:
         mock_memory_service,
     ):
         """_run_remediation_pass hands Stage 2 the read instant of the tree it was given."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8506,7 +8507,7 @@ class TestHarnessFilteredTaskTreeWiring:
         mock_memory_service,
     ):
         """_run_remediation_pass hands Stage 1 the read instant of the tree it was given."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -10802,7 +10803,7 @@ async def test_backlog_iterator_files_a_chunk_failure_off_the_loop(
     harness, esc_queue = _make_completing_harness(
         journal, event_buffer, mock_memory_service, tmp_path,
     )
-    harness.run_full_cycle = AsyncMock(side_effect=RuntimeError('chunk exploded'))
+    harness.drive = AsyncMock(side_effect=RuntimeError('chunk exploded'))
     await event_buffer.push(_make_event())
     probe = LoopFreedomProbe()
     probe_escalation_queue_io(monkeypatch, probe)
@@ -10856,6 +10857,88 @@ async def test_backlog_iterator_deadline_restores_only_the_in_flight_chunk(
     assert await event_buffer.count_buffered('test-project') == 2
 
 
+@pytest.mark.asyncio
+async def test_backlog_iterator_chunk_drains_follow_their_run_rows(
+    journal, event_buffer, mock_memory_service, tmp_path,
+):
+    """Task 9757 (C1 invariant 1): every drain_by_ids of a backlog run finds
+    that chunk's run row already written and running."""
+    harness, _ = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    for _ in range(3):
+        await event_buffer.push(_make_event())
+    original_drain_by_ids = event_buffer.drain_by_ids
+    rows_at_drain: list[tuple[str, str] | None] = []
+
+    async def drain_by_ids_spy(*args, **kwargs):
+        row = await journal.get_run(kwargs['run_id'])
+        rows_at_drain.append(None if row is None else (str(row.status), row.trigger_reason))
+        return await original_drain_by_ids(*args, **kwargs)
+
+    event_buffer.drain_by_ids = drain_by_ids_spy
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        await BacklogIterator(
+            harness.config, harness.journal, harness.buffer, harness,
+        ).run('test-project')
+
+    assert rows_at_drain, 'no chunk was drained; this test has lost its subject.'
+    assert all(
+        row is not None and row[0] == 'running' and row[1].startswith('backlog_chunk:')
+        for row in rows_at_drain
+    ), rows_at_drain
+
+
+@pytest.mark.asyncio
+async def test_backlog_iterator_deadline_restores_the_in_flight_chunk_once_before_raising(
+    journal, event_buffer, mock_memory_service, tmp_path,
+):
+    """Task 9757 (C1 invariant 9): when the iteration deadline fires in chunk
+    2, that chunk's run restores its own events exactly once, in its
+    cancellation arm, before TimeoutError reaches the iterator's caller; the
+    completed chunk is never restored."""
+    deadline = _ManualDeadline()
+    harness, _ = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    _first_stage_completes_once_then(harness, _expiring_stage_run(deadline))
+    for _ in range(3):
+        await event_buffer.push(_make_event())
+    original_restore = event_buffer.restore_drained
+    restored_run_ids: list[str] = []
+
+    async def restore_spy(project_id, *args, **kwargs):
+        restored_run_ids.append(kwargs['run_id'])
+        return await original_restore(project_id, *args, **kwargs)
+
+    event_buffer.restore_drained = restore_spy
+
+    restored_when_raised: list[str] | None = None
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        try:
+            await BacklogIterator(
+                harness.config, harness.journal, harness.buffer, harness,
+                iteration_deadline=deadline.arm,
+            ).run('test-project')
+        except TimeoutError:
+            restored_when_raised = list(restored_run_ids)
+
+    assert restored_when_raised is not None, 'TimeoutError did not propagate'
+    runs = await journal.get_recent_runs('test-project')
+    [completed_chunk] = [r for r in runs if r.status == 'completed']
+    [in_flight_chunk] = [r for r in runs if r.status == 'failed']
+    assert restored_when_raised == [in_flight_chunk.id]
+    assert restored_run_ids == [in_flight_chunk.id]
+    assert completed_chunk.id not in restored_run_ids
+
+
 # ── Tests for Task 2040: bound BacklogIterator with a cumulative budget ────
 
 
@@ -10884,17 +10967,21 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
     for _ in range(3):
         await event_buffer.push(_make_event('dark_factory'))
 
-    run_full_cycle_calls: list[str] = []
+    drive_calls: list[str] = []
 
-    async def fake_run_full_cycle(project_id, trigger_reason, **kwargs):
-        run_full_cycle_calls.append(trigger_reason)
+    async def fake_drive(request):
+        # Models the driver's own drain: the chunk's ids, under its run id.
+        drive_calls.append(request.trigger_reason)
+        await event_buffer.drain_by_ids(
+            request.project_id, list(request.events.ids), run_id=request.run_id,
+        )
         return ReconciliationRun(
-            id=str(uuid.uuid4()),
-            project_id=project_id,
+            id=request.run_id,
+            project_id=request.project_id,
             run_type=RunType.full,
-            trigger_reason=trigger_reason,
+            trigger_reason=request.trigger_reason,
             started_at=datetime.now(UTC),
-            events_processed=len(kwargs.get('events') or []),
+            events_processed=len(request.events.ids),
             status=RunStatus.completed,
         )
 
@@ -10918,7 +11005,7 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
     event_buffer.restore_drained = spy_restore
 
     with (
-        patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
+        patch.object(harness, 'drive', side_effect=fake_drive),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
             side_effect=_one_event_per_chunk_assembler,
@@ -10932,8 +11019,8 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
 
     # Exactly one chunk executed — the budget check stopped a 2nd chunk from
     # launching, and no final-consolidation cycle ran either.
-    assert run_full_cycle_calls == ['backlog_chunk:1:1'], (
-        f'Expected exactly one chunk cycle before the budget yield, got {run_full_cycle_calls!r}'
+    assert drive_calls == ['backlog_chunk:1:1'], (
+        f'Expected exactly one chunk cycle before the budget yield, got {drive_calls!r}'
     )
 
     # The 2 unprocessed events remain buffered (net-drain of exactly 1 event).
@@ -11048,17 +11135,21 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
     for _ in range(total_events):
         await event_buffer.push(_make_event('dark_factory'))
 
-    run_full_cycle_calls: list[str] = []
+    drive_calls: list[str] = []
 
-    async def fake_run_full_cycle(project_id, trigger_reason, **kwargs):
-        run_full_cycle_calls.append(trigger_reason)
+    async def fake_drive(request):
+        # Models the driver's own drain: the chunk's ids, under its run id.
+        drive_calls.append(request.trigger_reason)
+        await event_buffer.drain_by_ids(
+            request.project_id, list(request.events.ids), run_id=request.run_id,
+        )
         return ReconciliationRun(
-            id=str(uuid.uuid4()),
-            project_id=project_id,
+            id=request.run_id,
+            project_id=request.project_id,
             run_type=RunType.full,
-            trigger_reason=trigger_reason,
+            trigger_reason=request.trigger_reason,
             started_at=datetime.now(UTC),
-            events_processed=len(kwargs.get('events') or []),
+            events_processed=len(request.events.ids),
             status=RunStatus.completed,
         )
 
@@ -11090,7 +11181,7 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
     )
 
     with (
-        patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
+        patch.object(harness, 'drive', side_effect=fake_drive),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
             side_effect=_one_event_per_chunk_assembler,
@@ -11103,11 +11194,11 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
         expected_chunk_calls = [
             'backlog_chunk:1:1', 'backlog_chunk:2:1', 'backlog_chunk:3:1', 'backlog_chunk:4:1',
         ]
-        assert run_full_cycle_calls == expected_chunk_calls, (
+        assert drive_calls == expected_chunk_calls, (
             f'Expected exactly 4 bounded chunk cycles before the budget yield '
-            f'(no final consolidation), got {run_full_cycle_calls!r}'
+            f'(no final consolidation), got {drive_calls!r}'
         )
-        assert len(run_full_cycle_calls) < total_events, (
+        assert len(drive_calls) < total_events, (
             'Chunk count must be strictly bounded below the total backlog size.'
         )
 
@@ -11147,12 +11238,12 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
         caplog.clear()
 
         # --- Invocation 2: continued draining converges below the threshold ---
-        run_full_cycle_calls.clear()
+        drive_calls.clear()
         await iterator.run('dark_factory')
 
-        assert run_full_cycle_calls == expected_chunk_calls, (
+        assert drive_calls == expected_chunk_calls, (
             f'Expected invocation 2 to also bound itself to 4 chunk cycles, '
-            f'got {run_full_cycle_calls!r}'
+            f'got {drive_calls!r}'
         )
         stats = await event_buffer.get_buffer_stats('dark_factory')
         assert stats['size'] == total_events - 8, (
@@ -12212,7 +12303,7 @@ async def test_remediation_pass_uses_threaded_project_root_over_registry(
     All three stage.project_root captures must equal '/path/A', proving the threaded
     value wins and the registry is not consulted by _run_remediation_pass itself.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_harness_with_known_projects(
         journal, event_buffer, mock_memory_service,
@@ -12977,12 +13068,12 @@ async def test_project_loop_pre_completion_timeout_restores_only_the_timed_out_r
 
 
 @pytest.mark.asyncio
-async def test_project_loop_full_cycle_raising_before_its_run_row_restores_its_events(
+async def test_project_loop_full_cycle_whose_run_row_fails_never_drains_its_events(
     journal, event_buffer, mock_memory_service, tmp_path,
 ):
-    """Task 6453: run_full_cycle raising after its drain but before its own
-    failure arms (journal.start_run) leaves no run row to fail; the loop's
-    bounded call still re-buffers that run's events, and only those."""
+    """Task 9757: the run row is written before the drain, so a run whose
+    journal.start_run raises leaves no row and never drains its events; they
+    stay buffered, and an earlier run's drained events are untouched (task 6453)."""
     harness, _ = _make_completing_harness(
         journal, event_buffer, mock_memory_service, tmp_path,
     )
@@ -14557,7 +14648,7 @@ async def test_run_remediation_pass_never_gates_a_superseded_finding(
     simply stopped being reached in this fixture, proving nothing about the
     filter.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     superseded = _make_superseded_finding()
@@ -16481,8 +16572,8 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-            TierConfig,
         )
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness, esc_queue = _make_queued_test_harness(
             journal, event_buffer, mock_memory_service, tmp_path,
@@ -19030,7 +19121,8 @@ class TestConfigureConsolidatorTreeReadInstant:
         mock_memory_service,
     ):
         """The read instant travels with its tree; a configure call without one clears it."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness, TierConfig
+        from fused_memory.reconciliation.harness import ReconciliationHarness
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
         from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
@@ -19726,7 +19818,7 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
     — no findings list of its own) remediation re-derivation, so gating it
     there covers both stages with one edit.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
@@ -19838,7 +19930,7 @@ async def test_remediation_pass_short_circuits_when_all_fresh(
     the incident described — an all-fresh remediation batch must never reach
     a stage.run() call (no LLM subprocess launches).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -19914,7 +20006,7 @@ async def test_remediation_pass_runs_stages_when_findings_remain_after_precheck(
     """Guard against an over-eager short-circuit: when the pre-check keeps at
     least one finding in to_reinvestigate, every stage MUST still run.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -19974,7 +20066,7 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
     pre-check itself misbehaved (task 2417 amendment: reviewer test_coverage
     finding).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_harness_with_known_projects(
@@ -20034,7 +20126,7 @@ async def test_remediation_pass_logs_skipped_task_refs(
     freshness-confirmed skip stays observable (task 2417 amendment: reviewer
     test_coverage finding).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -20116,7 +20208,7 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
     re-flag would have (task 2417 amendment — reviewer finding
     behavior_change).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -20243,8 +20335,8 @@ async def test_perpetually_fresh_thread_escalates_within_bounded_cycles(
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import (
         _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-        TierConfig,
     )
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness, esc_queue = _make_queued_test_harness(
@@ -20319,9 +20411,10 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
     journal, event_buffer, mock_memory_service,
 ):
     """run_full_cycle must stamp drained_by_run_id on the events it drains,
-    in both the self-drain path and the iterator-fed (pre-drained events=)
-    path, so a later run-scoped restore_drained can target exactly this
-    run's events (task 2711 / E7)."""
+    in both the self-drain path and the iterator-fed (events=) path, which
+    drains exactly those ids by id under the run's own id (task 9757), so a
+    later run-scoped restore_drained can target exactly this run's events
+    (task 2711 / E7)."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     for stage in harness.stages:
         _mock_stage_run(stage)
@@ -20344,24 +20437,20 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
     # 'buffered' set.
     await event_buffer.drain('test-project', run_id='scenario-a-cleanup')
 
-    # (b) Iterator-fed path: events pre-drained by the caller must be
-    # attributed via buffer.mark_drained_run_id(project_id, event_ids, run_id).
-    original_mark = event_buffer.mark_drained_run_id
-    harness.buffer.mark_drained_run_id = AsyncMock(side_effect=original_mark)
-
-    pre_drained = [_make_event(), _make_event()]
-    for e in pre_drained:
+    # (b) Iterator-fed path: the run drains the events it is handed by id,
+    # under its own run id, after writing its row.
+    chunk = [_make_event(), _make_event()]
+    for e in chunk:
         await event_buffer.push(e)
-    # Pre-drained under another run's id, as BacklogIterator's drain_by_ids
-    # does; run_full_cycle must re-attribute them to its own run.
-    await event_buffer.drain('test-project', run_id='pre-drain-chunk')
 
     run_b = await harness.run_full_cycle(
-        'test-project', 'backlog_chunk:1:2', events=pre_drained,
+        'test-project', 'backlog_chunk:1:2', events=chunk,
     )
 
-    harness.buffer.mark_drained_run_id.assert_awaited_once_with(
-        'test-project', [e.id for e in pre_drained], run_b.id,
+    restored_b = await event_buffer.restore_drained('test-project', run_id=run_b.id)
+    assert restored_b == 2, (
+        f'Expected run_full_cycle to drain the 2 events it was handed under '
+        f'run_id={run_b.id!r}; restore_drained(run_id=run_b.id) restored {restored_b}'
     )
 
 
@@ -20494,7 +20583,7 @@ class TestPerRunConfigDirGC:
     ):
         """The third driver reaches the destroyer through the shared tail; moving
         the GC out of that tail must not silently drop remediation archival."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         _mock_stage_run(harness.stages[0])
@@ -20812,7 +20901,7 @@ def _remediation_harness(journal, event_buffer, mock_memory_service, *, buffer_s
 
 
 async def _call_maybe_remediate(harness, parent_run, project_id: str = 'test-project'):
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     await harness._maybe_remediate(
         project_id,

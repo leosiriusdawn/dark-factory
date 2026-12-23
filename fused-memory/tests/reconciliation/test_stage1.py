@@ -666,7 +666,7 @@ class TestReconEscalationDedup:
             StageId,
             StageReport,
         )
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness, queue_dir = _make_dedup_harness(tmp_path)
 
@@ -902,7 +902,7 @@ class TestReconEscalationDedup:
         from escalation.dedupe import compute_content_fingerprint
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness, queue_dir = _make_dedup_harness(tmp_path)
         # Override journal with AsyncMock so start_run/complete_run/etc. are awaitable

@@ -406,6 +406,19 @@ class ReconciliationJournal:
                 ),
             )
 
+    async def set_events_processed(self, run_id: str, n: int) -> None:
+        """Record a started run's drained count; the only writer of runs.events_processed besides start_run."""
+        async with self._require_access().write() as db:
+            cursor = await db.execute(
+                'UPDATE runs SET events_processed = ? WHERE id = ?', (n, run_id),
+            )
+            updated = cursor.rowcount
+        if updated != 1:
+            raise ValueError(
+                f'set_events_processed: no run row {run_id!r}; a run row is written '
+                'before any event is drained under it'
+            )
+
     async def complete_run(self, run_id: str, status: str) -> None:
         async with self._require_access().write() as db:
             await db.execute(

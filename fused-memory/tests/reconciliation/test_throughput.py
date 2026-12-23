@@ -12,6 +12,7 @@ import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 import pytest_asyncio  # strict-mode async fixtures land here in later steps
@@ -20,6 +21,9 @@ from fused_memory.models.reconciliation import (
     EventSource,
     EventType,
     ReconciliationEvent,
+    ReconciliationRun,
+    RunStatus,
+    RunType,
 )
 from fused_memory.recon_state.coalescing import (
     COALESCED_COUNT_KEY,
@@ -759,6 +763,33 @@ async def test_drain_stats_does_not_classify_final_consolidation_as_a_chunk(reco
     assert modes['backlog_chunk']['run_count'] == 0
     assert modes['steady_state']['run_count'] == 1
     assert modes['steady_state']['events'] == 12
+
+
+@pytest.mark.asyncio
+async def test_drain_stats_reads_the_count_set_events_processed_writes(recon_db):
+    """The throughput reader sees the count the driver records after its drain (task 9757)."""
+    db = recon_db._db_path
+    journal = ReconciliationJournal(Path(db).parent)
+    await journal.initialize()
+    try:
+        run_id = str(uuid.uuid4())
+        await journal.start_run(ReconciliationRun(
+            id=run_id,
+            project_id='reify',
+            run_type=RunType.full,
+            trigger_reason='quiescence',
+            started_at=datetime.now(UTC),
+            events_processed=0,
+            status=RunStatus.running,
+        ))
+        await journal.set_events_processed(run_id, 5)
+        await journal.complete_run(run_id, 'completed')
+    finally:
+        await journal.close()
+
+    steady = drain_stats(db, 'reify')['modes']['steady_state']
+    assert steady['run_count'] == 1
+    assert steady['events'] == 5
 
 
 @pytest.mark.asyncio
