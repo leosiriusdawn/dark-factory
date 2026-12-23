@@ -123,6 +123,11 @@ class TestAnInjectedRow:
         assert (stored.status, stored.level) == ('pending', 2)
 
     async def test_a_resume_row_that_keeps_the_record_open(self, queue, server, monkeypatch) -> None:
+        """KEEP_OPEN_AT_L2 is queue.park's write, and it records the park action whatever the row's.
+
+        A held record is known by its park stamp, so a non-park row that keeps the record
+        open resolves as a park; see action_effects.py::RecordDisposition.
+        """
         rec = _seed(queue, '9758-iii')
         monkeypatch.setitem(
             ACTION_EFFECTS, (ResolveAction.RESUME, 1, rec.category),
@@ -134,3 +139,4 @@ class TestAnInjectedRow:
         assert 'code' not in result, result
         stored = _stored(queue, rec)
         assert (stored.status, stored.level) == ('pending', 2)
+        assert stored.resolution_action == ResolveAction.PARK

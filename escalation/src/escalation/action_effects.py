@@ -129,7 +129,17 @@ TEARDOWN_DISPOSITIONS: frozenset[str] = frozenset({WORKFLOW_RESTART, WORKFLOW_PA
 
 
 class RecordDisposition(StrEnum):
-    """Where a resolve_issue action leaves the escalation record."""
+    """Where a resolve_issue action leaves the escalation record.
+
+    KEEP_OPEN_AT_L2 is ``escalation/src/escalation/queue.py::EscalationQueue.park``'s
+    write, and park stamps ``resolution_action='park'`` whatever the row's action. A
+    held record is known by that stamp (park's own idempotency guard,
+    ``escalation/src/escalation/sweep.py::backfill_record_facts``), and the resolve
+    callback's event carries it as the action. So a row other than ``park`` that
+    declares KEEP_OPEN_AT_L2 resolves as a park, as
+    ``escalation/tests/test_resolve_issue_record_disposition.py::TestAnInjectedRow``
+    pins; giving such a row its own action is a change to ``park`` and its readers.
+    """
 
     KEEP_OPEN_AT_L2 = 'keep_open_at_l2'
     ARCHIVE_RESOLVED = 'archive_resolved'
