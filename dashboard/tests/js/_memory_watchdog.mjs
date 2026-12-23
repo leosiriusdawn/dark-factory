@@ -11,6 +11,9 @@ const POLL_MS = 200;
 export function memoryCeilingMib(env = process.env) {
   const value = env[MEMORY_CEILING_ENV];
   if (value === undefined || value === '') return DEFAULT_MEMORY_CEILING_MIB;
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Error(`${MEMORY_CEILING_ENV}=${JSON.stringify(value)} is not a positive whole number of MiB`);
+  }
   return Number(value);
 }
 
