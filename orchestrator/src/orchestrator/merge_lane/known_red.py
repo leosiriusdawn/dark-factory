@@ -198,6 +198,11 @@ def task_owner_status(client: TaskReader) -> OwnerStatus:
 #: ``is_ancestor(ancestor, descendant)``: True or False, None when it cannot be told.
 Ancestry = Callable[[str, str], bool | None]
 
+
+def unknown_ancestry(ancestor: str, descendant: str) -> bool | None:
+    """An :data:`Ancestry` that can never tell, so nothing is covered; leaf B3 supplies the git-backed one."""
+    return None
+
 #: The fix task's brief from an episode's entries and the search's note.
 BriefComposer = Callable[[Sequence[KnownRed], str | None], str]
 

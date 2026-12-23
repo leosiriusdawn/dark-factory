@@ -1117,6 +1117,7 @@ class TestKnownRedTick:
         harness._build_lifecycle_registry()
         assert harness._lifecycle is not None
         [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
+        assert isinstance(service, BackgroundService)
         return service
 
     async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
