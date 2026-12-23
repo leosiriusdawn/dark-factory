@@ -11,7 +11,11 @@ the lifecycle and the authority:
   settles what a crash left owed (``server/triage_worker.py::WorkerPasses.reconcile``)
   before the observer starts. A live epoch with no freeze is UNTRUSTED_EPOCH,
   one whose freeze differs is DRIFT; either latches the fault and the stop
-  flag, enqueues one alert and stops the epoch.
+  flag, enqueues one alert and stops the epoch. A failure anywhere after the
+  stores open closes them before it propagates.
+* :func:`open_or_baseline` is how the server opens it: a failed open is logged,
+  escalated once (``server/triage_alerts.py::emit_triage_startup_fault_escalation``)
+  and answered with None, so the server serves baseline rather than exiting.
 * :meth:`TriageController.run_tick`: the WORKER beat, the worker passes and
   their PRODUCER beat, the latch of any fault (which stops the epoch), the due
   evaluation, and alert delivery (``server/triage_alerts.py``). A tick never
@@ -70,8 +74,10 @@ from fused_memory.maintenance.triage_gates import GATE_POLICY
 from fused_memory.maintenance.triage_readers import RouteRefused, build_routes, reader_call
 from fused_memory.maintenance.triage_rollout_status import LIVE_PHASES, RolloutStatus, read_status
 from fused_memory.server.triage_alerts import (
+    FILING_TIMEOUT_SECONDS,
     AlertFacts,
     deliver_due_alerts,
+    emit_triage_startup_fault_escalation,
     escalation_emitter,
     fault_alert_key,
 )
@@ -115,6 +121,7 @@ __all__ = [
     'current_freeze',
     'epoch_scope',
     'mem0_parent_reader',
+    'open_or_baseline',
 ]
 
 #: The phases in which a write may be overridden; the others keep every write baseline.
@@ -284,6 +291,18 @@ async def _open_stores(
     return store, control, ledger
 
 
+async def _close_stores(store: TriageStore, control: TriageControlStore, ledger: AuditLedger) -> None:
+    """Close what :func:`_open_stores` opened, in :meth:`TriageController.aclose`'s order; a failure is logged, never raised.
+
+    It runs while another failure propagates, which a close failure must not displace.
+    """
+    for close in (control.close, store.close, functools.partial(asyncio.to_thread, ledger.close)):
+        try:
+            await close()
+        except Exception as exc:
+            logger.warning('triage controller: a store did not close after a failed open (%s)', type(exc).__name__)
+
+
 class TriageController:
     """The supervised trial: construct with :meth:`from_config`, ``start()``, and ``await aclose()``."""
 
@@ -344,25 +363,31 @@ class TriageController:
         if not config.triage_rollout.enabled:
             return None
         data_dir = Path(data_dir)
-        store, control, ledger = await _open_stores(config, data_dir)
-        observer = TriageObserver(store, parent_reader=mem0_parent_reader(memory_service), journal=journal, clock=clock)
-        if model_call is None:
-            model_call = candidate_model_call(candidate_client_kwargs(memory_service))
-        if inputs is None:
-            inputs = await asyncio.to_thread(  # its expectations read the deployed prompt files
-                _production_inputs,
-                config, data_dir=data_dir, store=store, control=control, ledger=ledger,
-                memory_service=memory_service, clock=clock,
-            )
-        controller = cls(
-            config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
-            observer=observer, passes=WorkerPasses(store, observer, model_call, config=config.triage_rollout),
-            inputs=inputs, operator_root=None if operator_root is None else str(operator_root), clock=clock,
-        )
+        store, control, ledger = await _open_stores(config, data_dir)  # closes what it opened on failure
+        controller: TriageController | None = None
         try:
+            observer = TriageObserver(
+                store, parent_reader=mem0_parent_reader(memory_service), journal=journal, clock=clock,
+            )
+            if model_call is None:
+                model_call = candidate_model_call(candidate_client_kwargs(memory_service))
+            if inputs is None:
+                inputs = await asyncio.to_thread(  # its expectations read the deployed prompt files
+                    _production_inputs,
+                    config, data_dir=data_dir, store=store, control=control, ledger=ledger,
+                    memory_service=memory_service, clock=clock,
+                )
+            controller = cls(
+                config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
+                observer=observer, passes=WorkerPasses(store, observer, model_call, config=config.triage_rollout),
+                inputs=inputs, operator_root=None if operator_root is None else str(operator_root), clock=clock,
+            )
             await controller._startup()
         except BaseException:
-            await controller.aclose()
+            if controller is not None:
+                await controller.aclose()
+            else:
+                await _close_stores(store, control, ledger)
             raise
         observer.start()
         return controller
@@ -632,3 +657,42 @@ class TriageController:
         await self.control.close()
         await self.store.close()
         await asyncio.to_thread(self.audit_ledger.close)
+
+
+def _reason_value(exc: BaseException) -> str | None:
+    """The enum reason a store refusal carries, or None: never the message, which a foreign exception may fill with text."""
+    reason = getattr(exc, 'reason', None)
+    return reason.value if isinstance(reason, StrEnum) else None
+
+
+async def open_or_baseline(
+    config: FusedMemoryConfig,
+    *,
+    data_dir: Path,
+    memory_service: Any,
+    journal: WriteJournal,
+    operator_root: Path | str | None,
+    clock: Callable[[], datetime] = _utc_now,
+) -> TriageController | None:
+    """:meth:`TriageController.from_config`, or None after a failed open is logged and escalated, so the server serves baseline.
+
+    The log line and the escalation carry the failure's class and reason value
+    only. Filing runs off the loop under ``FILING_TIMEOUT_SECONDS``, and its
+    own failure is logged, never raised. Cancellation propagates.
+    """
+    try:
+        return await TriageController.from_config(
+            config, data_dir=data_dir, memory_service=memory_service, journal=journal,
+            operator_root=operator_root, clock=clock,
+        )
+    except Exception as exc:
+        fault_class, reason = type(exc).__name__, _reason_value(exc)
+        logger.error('triage controller: open failed (%s, reason=%s); serving baseline', fault_class, reason)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(
+                emit_triage_startup_fault_escalation,
+                operator_root, fault_class=fault_class, reason=reason, data_dir=data_dir,
+            ), FILING_TIMEOUT_SECONDS)
+        except Exception as filing:
+            logger.warning('triage controller: the startup fault was not escalated (%s)', type(filing).__name__)
+        return None

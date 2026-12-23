@@ -1410,15 +1410,17 @@ async def run_server():
 async def start_triage_controller(
     config: FusedMemoryConfig, *, memory_service: Any, journal: WriteJournal, operator_root: str | Path | None,
 ) -> TriageController | None:
-    """The write-triage rollout controller over the resolved data dir, or None under the default config.
+    """The write-triage rollout controller over the resolved data dir, or None under the default config or a failed open.
 
-    ``server/triage_controller.py::TriageController.from_config`` builds it with
-    the production candidate call and inputs; nothing is created unless
-    ``triage_rollout.enabled``.
+    ``server/triage_controller.py::open_or_baseline`` builds it with the
+    production candidate call and inputs; nothing is created unless
+    ``triage_rollout.enabled``. A failed open degrades to baseline: it is
+    logged, escalated once to *operator_root*, and answered with None, so the
+    server keeps serving.
     """
-    from fused_memory.server.triage_controller import TriageController
+    from fused_memory.server.triage_controller import open_or_baseline
 
-    return await TriageController.from_config(
+    return await open_or_baseline(
         config, data_dir=resolve_data_dir(config), memory_service=memory_service, journal=journal,
         operator_root=operator_root,
     )

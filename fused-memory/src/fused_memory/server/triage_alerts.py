@@ -12,8 +12,13 @@ store, behind ``triage_rollout.py remediation <report_id>``.
 :func:`deliver_due_alerts` is the one home of the delivery policy: filing off
 the loop under a timeout, exponential back-off from :data:`RETRY_FLOOR_SECONDS`
 capped at ``triage_rollout.alert_retry_max_seconds``, and one reminder per
-``alert_reminder_hours`` while the incident stands. Operations: ``OPERATIONS.md``
-§"Write-triage rollout controller (PRD write-triage-shadow η)".
+``alert_reminder_hours`` while the incident stands.
+
+:func:`emit_triage_startup_fault_escalation` is the controller's failed open:
+no store may be readable then, so it files directly, under one fixed anchor
+(:data:`STARTUP_FAULT_ANCHOR`) that every restart over the same damage folds
+into. Operations: ``OPERATIONS.md`` §"Write-triage rollout controller (PRD
+write-triage-shadow η)".
 """
 
 from __future__ import annotations
@@ -23,17 +28,26 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
+from fused_memory.maintenance.triage_audit_ledger import AUDIT_LEDGER_FILENAME
 from fused_memory.middleware._folded_escalation import file_folded_escalation
-from fused_memory.services.triage_control_store import TriageControlStore, TriageControlUnavailable
+from fused_memory.services.triage_control_store import (
+    CONTROL_FILENAME,
+    TriageControlStore,
+    TriageControlUnavailable,
+)
 from fused_memory.services.triage_controls import AlertKind, AlertRecord, ControlFault
+from fused_memory.services.triage_store import STORE_FILENAME
 
 logger = logging.getLogger(__name__)
 
 ANCHOR_PREFIX: Final = 'write-triage-rollout'
+#: The one anchor of a failed controller open: a restart over the same damage folds into its open record.
+STARTUP_FAULT_ANCHOR: Final = f'{ANCHOR_PREFIX}-startup-fault'
 AGENT_ROLE: Final = 'fused-memory/write-triage-rollout'
 CATEGORY: Final = 'write_triage_rollout_stop'
 #: The first retry of an undelivered alert waits this long; each further one doubles.
@@ -142,6 +156,42 @@ def emit_triage_rollout_escalation(
         logger=logger,
         log_label='triage_alerts',
         context=f'rollout alert {alert.dedup_key}',
+        level=1,
+    )
+
+
+def emit_triage_startup_fault_escalation(
+    project_root: str | Path | None, *, fault_class: str, reason: str | None, data_dir: Path | str,
+) -> str | None:
+    """File (or fold into the open) escalation for a controller that failed to open; its id, or None. Never raises.
+
+    The detail is text-free: the failure's class, its reason value, the data
+    dir and the store filenames there. The server keeps serving baseline.
+    """
+    detail = '\n'.join([
+        f'fault_class={fault_class}',
+        f'reason={reason or "(none)"}',
+        f'data_dir={data_dir}',
+        f'stores: {STORE_FILENAME}, {CONTROL_FILENAME}, {AUDIT_LEDGER_FILENAME}',
+        '',
+        'The write-triage rollout controller did not open, so this server serves baseline: no trial is '
+        'observed and no write is overridden. Recovery, on the fused-memory host:',
+        '  triage_rollout.py status  (names the store that cannot be read)',
+        '  repair or move that store aside, then restart the server',
+        f'Runbook: {_RUNBOOK}.',
+    ])
+    return file_folded_escalation(
+        None if project_root is None else str(project_root),
+        anchor_task_id=STARTUP_FAULT_ANCHOR,
+        agent_role=AGENT_ROLE,
+        category=CATEGORY,
+        severity='blocking',
+        summary=f'write-triage rollout controller failed to open ({fault_class}: {reason or "(none)"})',
+        detail=detail,
+        suggested_action='run triage_rollout.py status; repair or move aside the store it names, then restart',
+        logger=logger,
+        log_label='triage_alerts',
+        context=f'controller startup fault {fault_class}',
         level=1,
     )
 
