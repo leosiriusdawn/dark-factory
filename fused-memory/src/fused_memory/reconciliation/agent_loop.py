@@ -346,6 +346,8 @@ class AgentLoop:
                 f'the claude_cli provider needs the terminal tool {self.terminal_tool!r} '
                 'in tools: its parameters are the CLI output schema'
             )
+        # Default cap patience: the only user, verify.py::CodebaseVerifier, runs
+        # after its run row settles (targeted.py::TargetedReconciler.reconcile_task).
         result = await invoke_with_cap_retry(
             usage_gate=self._usage_gate,
             label=f'Reconciliation agent ({self.config.agent_llm_model})',

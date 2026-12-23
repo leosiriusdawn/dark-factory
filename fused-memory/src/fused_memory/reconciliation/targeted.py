@@ -7,7 +7,7 @@ import logging
 import uuid as uuid_mod
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from shared.cancel_dispositions import (
     CHILD_CANCELLING_ACTIONS,
@@ -179,6 +179,11 @@ _STALE_ECHO_DELETE_LIMIT = 25
 _STAGE2_SUPPRESS_KEY = 'stage2_suppress'
 
 
+class _DoneSteps(NamedTuple):
+    result: dict
+    knowledge_sparse: bool
+
+
 class TargetedReconciler:
     """Lightweight reconciliation triggered by task state transitions."""
 
@@ -281,18 +286,22 @@ class TargetedReconciler:
         )
         await self.journal.start_run(run)
 
+        knowledge_sparse = False
         try:
             require_project_root(project_root)
             scope = ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
 
             handler = {
-                'done': self._on_task_done,
                 'blocked': self._on_task_blocked,
                 'cancelled': self._on_task_cancelled,
                 'deferred': self._on_task_deferred,
             }.get(transition)
 
-            if handler is None:
+            if transition == 'done':
+                result, knowledge_sparse = await self._on_task_done(
+                    task_id, scope, task_before, run_id,
+                )
+            elif handler is None:
                 result = {'task_id': task_id, 'actions': [], 'note': f'No handler for {transition}'}
             else:
                 # Only _on_task_cancelled consumes cancel_cause; threading it via
@@ -316,7 +325,6 @@ class TargetedReconciler:
                     'actions': len(result.get('actions', [])),
                 },
             )
-            return result
 
         except InputValidationError as e:
             logger.warning(f'Targeted reconciliation rejected invalid input: {e}')
@@ -328,6 +336,16 @@ class TargetedReconciler:
             await self.journal.complete_run(run_id, 'failed')
             logger.error(f'Targeted reconciliation failed: {e}')
             return {'error': str(e), 'task_id': task_id}
+
+        if knowledge_sparse:
+            # This verify waits out a usage cap with the default patience, so
+            # the row settles first: harness.py::ReconciliationHarness._recover_stale_runs
+            # reaps every status='running' row older than
+            # stale_run_recovery_seconds, whatever its run_type.
+            result['actions'].extend(await self._verify_completion_claim(
+                task_id, _extract_task(task_before), scope, run_id,
+            ))
+        return result
 
     async def _should_withhold_batch_promotion(
         self,
@@ -468,8 +486,12 @@ class TargetedReconciler:
 
     async def _on_task_done(
         self, task_id: str, scope: ProjectScope, task_before: dict, run_id: str
-    ) -> dict:
-        """Task completed. Verify knowledge capture, note dependent unblocks."""
+    ) -> _DoneSteps:
+        """Task completed. Capture knowledge, unblock dependents.
+
+        The codebase verify of a sparse-knowledge completion runs after the run
+        row settles, in reconcile_task; ``knowledge_sparse`` says it is due.
+        """
         task = _extract_task(task_before)
         result: dict = {'task_id': task_id, 'actions': []}
 
@@ -739,8 +761,8 @@ class TargetedReconciler:
 
         # 2. Check dependent tasks: observe already-pending ones, and durably
         #    unblock ones stuck at 'blocked' whose dependencies are now done.
-        #    Ahead of the verify (task 14768): the verify waits out a usage cap
-        #    with the default patience, and unblocking must not wait behind it.
+        #    The codebase verify runs after the run row settles (task 14768),
+        #    so unblocking never waits behind it.
         try:
             all_tasks_data = await self.taskmaster.get_tasks(project_root=scope.project_root)
             all_tasks = all_tasks_data.get('tasks', [])
@@ -754,168 +776,179 @@ class TargetedReconciler:
         except Exception as e:
             logger.warning(f'Dependency check failed: {e}')
 
-        # 3. If sparse knowledge, verify against codebase and write findings
-        if len(related) < 2:
-            # Declared OUTSIDE the try so the except arm can always read it:
-            # False means the verifier itself never produced an outcome, True
-            # means the outcome row already landed and any later raise belongs
-            # to a downstream stage (the memory write), not to the verifier.
-            verify_audited = False
-            try:
-                verification = await self.verifier.verify(
-                    claim=f"Task '{title}' has been completed",
-                    context=f'Task details: {task.get("details") or description}',
-                    scope_hints=_extract_scope_hints(task),
-                    # PRD D3 (task 4722): the task's OWN project root, taken
-                    # from the scope this run already validated — not the
-                    # process-global `explore_codebase_root`.  58% of
-                    # historical gate openings were for non-dark_factory
-                    # projects, every one of them verified against the wrong
-                    # tree.
-                    codebase_root=Path(scope.project_root),
-                    ledger=InvocationLedger.or_none(
-                        self._cost_store, LedgerRole.RECON_VERIFY, run_id, scope.project_id,
+        return _DoneSteps(result=result, knowledge_sparse=len(related) < 2)
+
+    async def _verify_completion_claim(
+        self, task_id: str, task: dict, scope: ProjectScope, run_id: str,
+    ) -> list[dict]:
+        """Verify a sparse-knowledge completion claim against the codebase.
+
+        Records the outcome under *run_id* and writes the verdict memory;
+        returns the actions it took. reconcile_task runs it after the run row
+        has settled.
+        """
+        title = task.get('title', '')
+        description = task.get('description', '')
+        actions: list[dict] = []
+        # Declared OUTSIDE the try so the except arm can always read it:
+        # False means the verifier itself never produced an outcome, True
+        # means the outcome row already landed and any later raise belongs
+        # to a downstream stage (the memory write), not to the verifier.
+        verify_audited = False
+        try:
+            verification = await self.verifier.verify(
+                claim=f"Task '{title}' has been completed",
+                context=f'Task details: {task.get("details") or description}',
+                scope_hints=_extract_scope_hints(task),
+                # PRD D3 (task 4722): the task's OWN project root, taken
+                # from the scope this run already validated — not the
+                # process-global `explore_codebase_root`.  58% of
+                # historical gate openings were for non-dark_factory
+                # projects, every one of them verified against the wrong
+                # tree.
+                codebase_root=Path(scope.project_root),
+                ledger=InvocationLedger.or_none(
+                    self._cost_store, LedgerRole.RECON_VERIFY, run_id, scope.project_id,
+                ),
+            )
+            # ── verify/codebase audit row contract (task 4343) ──────────
+            # Exactly ONE *outcome* row per invocation of this branch, so
+            # the record is a complete census by construction:
+            #   action_type='verify', target='codebase'
+            #   operation ∈ {confirmed, contradicted, inconclusive,
+            #                agent_failed}  from here, plus 'error' from
+            #                the except arm below when the verifier itself
+            #                raised before producing any outcome.
+            # The except arm may ALSO emit a non-outcome 'post_verify_error'
+            # row — when the verifier answered and a later stage inside this
+            # same try (the memory write) raised.  So the outcome census is
+            #   SELECT operation, COUNT(*) FROM run_actions
+            #    WHERE action_type='verify' AND operation != 'post_verify_error'
+            # and it stays exact: no invocation is missing, none double-counted.
+            # Recording only the failure outcomes would leave "the agent
+            # failed" distinguishable from "genuinely inconclusive" solely
+            # by a row being present vs absent — and absence already means
+            # "this branch never opened" for the overwhelming majority of
+            # runs.  Mirrors task 1184's distinct-verb precedent below.
+            outcome = 'agent_failed' if verification.agent_failed else str(verification.verdict)
+            audit_detail = {'task_id': task_id, 'verdict': str(verification.verdict)}
+            if verification.failure_token:
+                audit_detail['failure_token'] = verification.failure_token
+            await self.journal.add_run_action(
+                run_id, 'verify', 'codebase', outcome, audit_detail,
+                causation_id=run_id,
+            )
+            verify_audited = True
+
+            # An agent that never produced a parseable verdict returns the
+            # caller-supplied default ('inconclusive'), which collides with
+            # a legitimate healthy verdict — so this branch MUST be tested
+            # before any branch that reads `verdict`, and MUST read the
+            # structured `agent_failed` flag rather than sniffing the
+            # 'agent-failed:' prefix out of `summary` prose (INV-2
+            # structured-facts-at-failure).
+            if verification.agent_failed:
+                logger.warning(
+                    'verification_agent_failed task=%s token=%s summary=%s',
+                    task_id, verification.failure_token, verification.summary,
+                )
+                actions.append({
+                    'type': 'verification_agent_failed',
+                    'failure_token': verification.failure_token,
+                })
+            elif verification.verdict in _VERDICT_MEMORY_TEMPLATES:
+                # The mapping IS the branch condition — see its definition
+                # at the top of this module.  Membership answers "does this
+                # verdict write a memory", and the same entry answers "what
+                # does it say", so the two cannot drift apart.
+                if verification.verdict == VerificationVerdict.contradicted:
+                    # Task 4723 / PRD D7.  Ordered BEFORE the memory write
+                    # deliberately: a Mem0/Qdrant outage must never suppress
+                    # the human alert.  (The reverse independence — a broken
+                    # escalation queue not suppressing the memory write — is
+                    # the containment inside _escalate_contradicted_l1.)
+                    #
+                    # No second `not verification.agent_failed` check is
+                    # needed: the `if verification.agent_failed:` branch
+                    # above already claims that case, so this arm is only
+                    # reachable when the agent really produced a verdict.
+                    esc_action = await self._escalate_contradicted_l1(
+                        task_id=task_id,
+                        run_id=run_id,
+                        project_root=scope.project_root,
+                        title=title,
+                        confidence=verification.confidence,
+                        evidence=verification.evidence,
+                    )
+                    if esc_action is not None:
+                        actions.append(esc_action)
+                    # _escalate_contradicted_l1 journals the escalation as
+                    # a write|skip escalation/submit row, never as a verify
+                    # row, so task 4343's one-outcome-row census holds.
+                written = await self._fenced_add_memory(
+                    content=_VERDICT_MEMORY_TEMPLATES[verification.verdict].format(
+                        title=title, summary=verification.summary,
                     ),
-                )
-                # ── verify/codebase audit row contract (task 4343) ──────────
-                # Exactly ONE *outcome* row per invocation of this branch, so
-                # the record is a complete census by construction:
-                #   action_type='verify', target='codebase'
-                #   operation ∈ {confirmed, contradicted, inconclusive,
-                #                agent_failed}  from here, plus 'error' from
-                #                the except arm below when the verifier itself
-                #                raised before producing any outcome.
-                # The except arm may ALSO emit a non-outcome 'post_verify_error'
-                # row — when the verifier answered and a later stage inside this
-                # same try (the memory write) raised.  So the outcome census is
-                #   SELECT operation, COUNT(*) FROM run_actions
-                #    WHERE action_type='verify' AND operation != 'post_verify_error'
-                # and it stays exact: no invocation is missing, none double-counted.
-                # Recording only the failure outcomes would leave "the agent
-                # failed" distinguishable from "genuinely inconclusive" solely
-                # by a row being present vs absent — and absence already means
-                # "this branch never opened" for the overwhelming majority of
-                # runs.  Mirrors task 1184's distinct-verb precedent below.
-                outcome = 'agent_failed' if verification.agent_failed else str(verification.verdict)
-                audit_detail = {'task_id': task_id, 'verdict': str(verification.verdict)}
-                if verification.failure_token:
-                    audit_detail['failure_token'] = verification.failure_token
-                await self.journal.add_run_action(
-                    run_id, 'verify', 'codebase', outcome, audit_detail,
+                    category='observations_and_summaries',
+                    project_id=scope.project_id,
+                    metadata={
+                        'source': TARGETED_RECONCILIATION_SOURCE,
+                        'task_id': task_id,
+                        RECONCILIATION_VERDICT_KEY: verification.verdict,
+                    },
                     causation_id=run_id,
                 )
-                verify_audited = True
-
-                # An agent that never produced a parseable verdict returns the
-                # caller-supplied default ('inconclusive'), which collides with
-                # a legitimate healthy verdict — so this branch MUST be tested
-                # before any branch that reads `verdict`, and MUST read the
-                # structured `agent_failed` flag rather than sniffing the
-                # 'agent-failed:' prefix out of `summary` prose (INV-2
-                # structured-facts-at-failure).
-                if verification.agent_failed:
-                    logger.warning(
-                        'verification_agent_failed task=%s token=%s summary=%s',
-                        task_id, verification.failure_token, verification.summary,
-                    )
-                    result['actions'].append({
-                        'type': 'verification_agent_failed',
-                        'failure_token': verification.failure_token,
-                    })
-                elif verification.verdict in _VERDICT_MEMORY_TEMPLATES:
-                    # The mapping IS the branch condition — see its definition
-                    # at the top of this module.  Membership answers "does this
-                    # verdict write a memory", and the same entry answers "what
-                    # does it say", so the two cannot drift apart.
-                    if verification.verdict == VerificationVerdict.contradicted:
-                        # Task 4723 / PRD D7.  Ordered BEFORE the memory write
-                        # deliberately: a Mem0/Qdrant outage must never suppress
-                        # the human alert.  (The reverse independence — a broken
-                        # escalation queue not suppressing the memory write — is
-                        # the containment inside _escalate_contradicted_l1.)
-                        #
-                        # No second `not verification.agent_failed` check is
-                        # needed: the `if verification.agent_failed:` branch
-                        # above already claims that case, so this arm is only
-                        # reachable when the agent really produced a verdict.
-                        esc_action = await self._escalate_contradicted_l1(
-                            task_id=task_id,
-                            run_id=run_id,
-                            project_root=scope.project_root,
-                            title=title,
-                            confidence=verification.confidence,
-                            evidence=verification.evidence,
-                        )
-                        if esc_action is not None:
-                            result['actions'].append(esc_action)
-                        # _escalate_contradicted_l1 journals the escalation as
-                        # a write|skip escalation/submit row, never as a verify
-                        # row, so task 4343's one-outcome-row census holds.
-                    written = await self._fenced_add_memory(
-                        content=_VERDICT_MEMORY_TEMPLATES[verification.verdict].format(
-                            title=title, summary=verification.summary,
-                        ),
-                        category='observations_and_summaries',
-                        project_id=scope.project_id,
-                        metadata={
-                            'source': TARGETED_RECONCILIATION_SOURCE,
-                            'task_id': task_id,
-                            RECONCILIATION_VERDICT_KEY: verification.verdict,
-                        },
-                        causation_id=run_id,
-                    )
-                    action_type = 'knowledge_captured' if written else 'knowledge_deferred'
-                    result['actions'].append({
-                        'type': action_type,
-                        'verification': verification.verdict,
-                    })
-                    await self.journal.add_run_action(
-                        run_id, 'write', 'memory', 'add_memory',
-                        {'task_id': task_id, 'type': 'verification', 'verdict': verification.verdict,
-                         'deferred': not written},
-                        causation_id=run_id,
-                    )
-                else:
-                    # Honest inconclusive: the agent looked and found nothing
-                    # either way.  No memory write (there is no finding to
-                    # record) and deliberately NO warning — this is a healthy
-                    # outcome, not an error.  The audit row above is what
-                    # separates it from the agent_failed case that used to be
-                    # byte-identical to it.
-                    result['actions'].append({'type': 'verification_inconclusive'})
-            except Exception as e:
-                logger.warning(f'Verification failed for task {task_id}: {e}')
-                # Task 4343: the RAISED failure path is the live one —
-                # agent_llm_provider defaults to 'claude_cli' and _call_llm_cli
-                # raises RuntimeError(build_failure_message(...)) when the CLI
-                # reports failure — and until now it left nothing durable.
-                # add_run_action swallows its own exceptions internally
-                # (journal.py:828+), so recording here cannot escalate a verify
-                # failure into a crash.  The try boundary above is deliberately
-                # NOT widened: _fenced_add_memory stays inside it and keeps
-                # failing closed exactly as before.
-                #
-                # But `_fenced_add_memory` is INSIDE this try and genuinely can
-                # raise (unguarded self.memory.add_memory / buffer.defer_write
-                # network calls), so this arm is reachable with the outcome row
-                # already written.  Attributing that to the verifier would both
-                # double-count the census and blame the wrong stage — the
-                # verifier answered 'confirmed'; it was the write that failed.
-                # Hence the distinct operation + explicit 'stage' in detail.
-                if verify_audited:
-                    stage, operation = 'post_verify_write', 'post_verify_error'
-                    action_kind = 'post_verification_error'
-                else:
-                    stage, operation = 'verify', 'error'
-                    action_kind = 'verification_error'
-                result['actions'].append({'type': action_kind, 'error': str(e)[:200]})
+                action_type = 'knowledge_captured' if written else 'knowledge_deferred'
+                actions.append({
+                    'type': action_type,
+                    'verification': verification.verdict,
+                })
                 await self.journal.add_run_action(
-                    run_id, 'verify', 'codebase', operation,
-                    {'task_id': task_id, 'error': str(e)[:500], 'stage': stage},
+                    run_id, 'write', 'memory', 'add_memory',
+                    {'task_id': task_id, 'type': 'verification', 'verdict': verification.verdict,
+                     'deferred': not written},
                     causation_id=run_id,
                 )
-
-        return result
+            else:
+                # Honest inconclusive: the agent looked and found nothing
+                # either way.  No memory write (there is no finding to
+                # record) and deliberately NO warning — this is a healthy
+                # outcome, not an error.  The audit row above is what
+                # separates it from the agent_failed case that used to be
+                # byte-identical to it.
+                actions.append({'type': 'verification_inconclusive'})
+        except Exception as e:
+            logger.warning(f'Verification failed for task {task_id}: {e}')
+            # Task 4343: the RAISED failure path is the live one —
+            # agent_llm_provider defaults to 'claude_cli' and _call_llm_cli
+            # raises RuntimeError(build_failure_message(...)) when the CLI
+            # reports failure — and until now it left nothing durable.
+            # add_run_action swallows its own exceptions internally
+            # (journal.py:828+), so recording here cannot escalate a verify
+            # failure into a crash.  The try boundary above is deliberately
+            # NOT widened: _fenced_add_memory stays inside it and keeps
+            # failing closed exactly as before.
+            #
+            # But `_fenced_add_memory` is INSIDE this try and genuinely can
+            # raise (unguarded self.memory.add_memory / buffer.defer_write
+            # network calls), so this arm is reachable with the outcome row
+            # already written.  Attributing that to the verifier would both
+            # double-count the census and blame the wrong stage — the
+            # verifier answered 'confirmed'; it was the write that failed.
+            # Hence the distinct operation + explicit 'stage' in detail.
+            if verify_audited:
+                stage, operation = 'post_verify_write', 'post_verify_error'
+                action_kind = 'post_verification_error'
+            else:
+                stage, operation = 'verify', 'error'
+                action_kind = 'verification_error'
+            actions.append({'type': action_kind, 'error': str(e)[:200]})
+            await self.journal.add_run_action(
+                run_id, 'verify', 'codebase', operation,
+                {'task_id': task_id, 'error': str(e)[:500], 'stage': stage},
+                causation_id=run_id,
+            )
+        return actions
 
     async def _delete_stale_completion_echoes(
         self, task_id: str, scope: ProjectScope, run_id: str,

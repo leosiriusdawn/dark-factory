@@ -1957,7 +1957,7 @@ class TestHandlersAcceptProjectScope:
             'description': 'Test suite',
         }
 
-        result = await reconciler._on_task_done('1', scope, task_before, 'run-1')
+        result = (await reconciler._on_task_done('1', scope, task_before, 'run-1')).result
 
         assert any(a['type'] == 'knowledge_captured_fast' for a in result.get('actions', []))
         assert any(
