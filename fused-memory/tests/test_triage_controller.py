@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -43,6 +45,9 @@ from _triage_gate_fixtures import (
 )
 from _triage_observer_fixtures import (
     PARENT_TEXT,
+    REPLAY_WINDOW,
+    T_HIGH,
+    T_LOW,
     CandidateTransport,
     SettableClock,
     ShadowMem0,
@@ -51,14 +56,20 @@ from _triage_observer_fixtures import (
     journal_intent,
     journal_write_op,
     open_journal,
+    sequential_id,
     store_at,
 )
 
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import ledger_path
 from fused_memory.maintenance.triage_cohort import Arm, RolloutInputs
 from fused_memory.maintenance.triage_rollout_status import RENDERER_CURRENT, RENDERER_UNITS
+from fused_memory.server.add_memory_replay import AddMemoryReplay
+from fused_memory.server.background_loops import collect_checkpoint_targets
+from fused_memory.server.main import start_triage_controller
+from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, TargetRecord
 from fused_memory.server.triage_controller import (
     OverrideGrant,
@@ -208,10 +219,11 @@ class Rig:
     clock: SettableClock
     transport: CandidateTransport = field(default_factory=CandidateTransport)
     controllers: list[TriageController] = field(default_factory=list)
+    #: Where controllers open their stores; a wiring test points it at the server's resolved data dir.
+    data_dir: Path = field(init=False)
 
-    @property
-    def data_dir(self) -> Path:
-        return self.tmp_path / 'data'
+    def __post_init__(self) -> None:
+        self.data_dir = self.tmp_path / 'data'
 
     @property
     def operator_root(self) -> Path:
@@ -910,3 +922,113 @@ class TestParentReader:
         assert await read(PROJECT, 'mem-root') == TargetRecord('mem-root', 'a root note', None)
         assert await read(PROJECT, 'mem-absent') is None
         assert await read('elsewhere', 'mem-child') is None
+
+
+# ---------------------------------------------------------------------------
+# The serving wiring (server/main.py::start_triage_controller).
+# ---------------------------------------------------------------------------
+
+_AGENT = 'claude-task-14601'
+_PARENT_ID = sequential_id(7)
+_PARENT_BODY = 'Rotate the signing key only after the worker queue has drained.'
+
+
+def _triaged(config: FusedMemoryConfig) -> FusedMemoryConfig:
+    """*config* with write triage on and judge off, so a fresh add is triaged and offered to an observer."""
+    triage = config.write_triage
+    triage.enabled = True
+    triage.t_high = T_HIGH
+    triage.t_low = T_LOW
+    triage.min_parent_cosine = None
+    triage.hoist_max_cosine_gap = None
+    triage.judge_enabled = False
+    return config
+
+
+def _mem0_with_parent(mem0: ShadowMem0) -> ShadowMem0:
+    mem0.put(_PARENT_ID, _PARENT_BODY, category='procedural_knowledge')
+    mem0.score(_PARENT_ID, 0.97)
+    return mem0
+
+
+async def _add(server: Any, content: str = _PARENT_BODY) -> dict:
+    return await server._tool_manager.call_tool('add_memory', {
+        'content': content, 'category': 'procedural_knowledge', 'agent_id': _AGENT, 'project_id': PROJECT,
+    })
+
+
+@asynccontextmanager
+async def _served(
+    data_dir: Path, config: FusedMemoryConfig, build_memory_service: Any, clock: SettableClock, **server_kwargs: Any,
+) -> AsyncIterator[Any]:
+    """A server over a fresh journal and Mem0, as run_server builds it, with *server_kwargs* passed through."""
+    journal = await open_journal(data_dir / 'journal')
+    service = build_memory_service(config, mem0=_mem0_with_parent(ShadowMem0()), write_journal=journal)
+    replay = AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf, clock=clock)
+    try:
+        yield create_mcp_server(service, write_journal=journal, add_memory_replay=replay, **server_kwargs)
+    finally:
+        await journal.close()
+
+
+def _target_names(rig: Rig, triage_targets: Any) -> list[str]:
+    return [name for name, _ in collect_checkpoint_targets(
+        taskmaster=None, recon_journal=None, event_buffer=None, ticket_store=None,
+        write_journal=rig.journal, memory_service=rig.service, triage_targets=triage_targets,
+    )]
+
+
+class TestServingWiring:
+    @pytest.mark.asyncio
+    async def test_default_config_serves_no_controller(self, rig, build_memory_service):
+        config = _triaged(rig.config)
+
+        controller = await start_triage_controller(
+            config, memory_service=rig.service, journal=rig.journal, operator_root=rig.operator_root,
+        )
+
+        assert controller is None
+        data_dir = resolve_data_dir(config)
+        assert not (data_dir / STORE_FILENAME).exists() and not (data_dir / CONTROL_FILENAME).exists()
+        assert not any(name.startswith('write_triage') for name in _target_names(rig, ()))
+        start = SettableClock(rig.clock.now)
+        async with _served(rig.tmp_path / 'baseline', config, build_memory_service, start) as server:
+            baseline = [await _add(server), await _add(server), await _add(server, 'Invoices batch hourly.')]
+        start = SettableClock(rig.clock.now)
+        async with _served(
+            rig.tmp_path / 'wired', config, build_memory_service, start, triage_observer=None,
+        ) as server:
+            wired = [await _add(server), await _add(server), await _add(server, 'Invoices batch hourly.')]
+        assert baseline[0].get('canonical_id') == _PARENT_ID, baseline[0]
+        assert json.dumps(wired, sort_keys=True) == json.dumps(baseline, sort_keys=True)
+
+    @pytest.mark.asyncio
+    async def test_enabled_controller_serves_its_observer_and_stores(self, rig):
+        config = _triaged(rig.config)
+        _mem0_with_parent(rig.mem0)
+        rig.data_dir = resolve_data_dir(config)
+        assert rig.tmp_path in rig.data_dir.parents
+        await rig.arm(Phase.SHADOW)
+        config.triage_rollout = TriageRolloutConfig(enabled=True)
+
+        controller = await start_triage_controller(
+            config, memory_service=rig.service, journal=rig.journal, operator_root=rig.operator_root,
+        )
+
+        assert controller is not None
+        rig.controllers.append(controller)
+        replay = AddMemoryReplay(rig.journal, window=REPLAY_WINDOW, deadline_seconds=math.inf, clock=rig.clock)
+        server = create_mcp_server(
+            rig.service, write_journal=rig.journal, add_memory_replay=replay, triage_observer=controller.observer,
+        )
+        ack = await _add(server)
+        await controller.observer.drained()
+        assert ack.get('canonical_id') == _PARENT_ID, ack
+        assert len(await controller.store.unsettled(10)) == 1
+        names = _target_names(rig, controller.checkpoint_targets())
+        assert {'write_triage', 'write_triage_audit', 'write_triage_control'} <= set(names)
+
+        await controller.aclose()
+
+        with pytest.raises(TriageStoreUnavailable):
+            await controller.store.current_epoch()
