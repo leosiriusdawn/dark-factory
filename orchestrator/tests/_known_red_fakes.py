@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,15 @@ from orchestrator.event_store import EventStore
 from orchestrator.main_health_fix_owner import FixOwner, MainBreak
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun
-from orchestrator.merge_lane.known_red import ArmEvidence, ClearReason, KnownRed, KnownRedBook
+from orchestrator.merge_lane.known_red import (
+    ArmEvidence,
+    BookLoad,
+    BookRow,
+    ClearReason,
+    KnownRed,
+    KnownRedBook,
+    KnownRedTables,
+)
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
 
@@ -100,11 +109,18 @@ class FakeEscalations:
     def __init__(self) -> None:
         self.filed: list[Escalation] = []
         self.status: dict[str, str] = {}
+        #: The task id of each get_by_task lookup, in order.
+        self.lookups: list[str] = []
+        #: Submits that raise before the next one files.
+        self.failing_submits = 0
 
     def make_id(self, key: str) -> str:
         return f'esc-{key}-{len(self.filed) + 1}'
 
     def submit(self, escalation: Escalation) -> str:
+        if self.failing_submits:
+            self.failing_submits -= 1
+            raise ConnectionError('escalation queue unavailable')
         self.filed.append(escalation)
         self.status[escalation.id] = 'pending'
         return escalation.id
@@ -112,6 +128,7 @@ class FakeEscalations:
     def get_by_task(
         self, task_id: str, status: str | None = None, level: int | None = None, agent_role: str | None = None,
     ) -> list[Escalation]:
+        self.lookups.append(task_id)
         return [
             esc for esc in self.filed
             if esc.task_id == task_id
@@ -131,6 +148,38 @@ class FakeEscalations:
 
     def of_category(self, category: str) -> list[Escalation]:
         return [esc for esc in self.filed if esc.category == category]
+
+
+class GatedLoadTables:
+    """*store* whose load, once :attr:`gated`, sets :attr:`loaded` after its read and waits on :attr:`release`.
+
+    The wait is in the load's own thread, so the event loop runs on while the book holds a stale read.
+    """
+
+    def __init__(self, store: KnownRedStore) -> None:
+        self.store = store
+        self.gated = False
+        self.loaded = threading.Event()
+        self.release = threading.Event()
+
+    def load(self, *, armed_since: datetime | None = None, keep: Collection[int] = ()) -> BookLoad:
+        loaded = self.store.load(armed_since=armed_since, keep=keep)
+        if self.gated:
+            self.loaded.set()
+            self.release.wait()
+        return loaded
+
+    def insert_open(self, entry: KnownRed, **kwargs: Any) -> BookRow | None:
+        return self.store.insert_open(entry, **kwargs)
+
+    def update_open(self, entry_id: int, changes: Mapping[str, Any]) -> bool:
+        return self.store.update_open(entry_id, changes)
+
+    def bump_release(self, request_id: str) -> int:
+        return self.store.bump_release(request_id)
+
+    def clear_open(self, file: str, **kwargs: Any) -> tuple[BookRow, ...]:
+        return self.store.clear_open(file, **kwargs)
 
 
 @dataclass
@@ -186,9 +235,9 @@ class BookScene:
     #: Set by reopen, which make_book calls before handing the scene out.
     book: KnownRedBook = field(init=False)
 
-    async def reopen(self) -> KnownRedBook:
-        """A fresh book over the same stores and fakes, as a restart builds one."""
-        self.book = await _open(self)
+    async def reopen(self, tables: KnownRedTables | None = None) -> KnownRedBook:
+        """A fresh book over the same stores and fakes (or over *tables*), as a restart builds one."""
+        self.book = await _open(self, self.store if tables is None else tables)
         return self.book
 
     def events(self, transition: str | None = None) -> list[tuple[str | None, dict[str, Any]]]:
@@ -201,9 +250,9 @@ class BookScene:
         return [row for row in decoded if transition is None or row[1]['transition'] == transition]
 
 
-async def _open(scene: BookScene) -> KnownRedBook:
+async def _open(scene: BookScene, tables: KnownRedTables) -> KnownRedBook:
     return await KnownRedBook.load(
-        tables=scene.store,
+        tables=tables,
         event_store=scene.event_store,
         settings=lambda: MergeKnownRedConfig(**scene.settings),
         escalation_queue=scene.escalations,

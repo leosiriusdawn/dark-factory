@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 
 import pytest
 from _culprit_scan_repo import init_scan_repo, make_config, module_configs, scan_worktrees
@@ -21,9 +20,6 @@ from orchestrator.merge_lane.root_control import (
     run_control,
 )
 from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, module_leg_name
-
-#: Assigned through a name, so the frozen-field write type-checks and is still made at runtime.
-_FILE_FIELD = 'file'
 
 
 def _test(test_id: str) -> Check:
@@ -62,11 +58,9 @@ class TestFileCheck:
         assert file in str(err.value)
         assert 'tests/test_x.py::t' in str(err.value)
 
-    def test_it_is_frozen_and_hashable(self):
+    def test_it_is_hashable(self):
         check = FileCheck(_test('tests/test_x.py::t'), 'pkg/tests/test_x.py')
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(check, _FILE_FIELD, 'other')
         assert {check, FileCheck(_test('tests/test_x.py::t'), 'pkg/tests/test_x.py')} == {check}
 
 

@@ -124,6 +124,18 @@ class TestClear:
         assert 'pkg/tests/test_nowhere.py' in result.output
         assert _cleared_rows(tmp_path) == []
 
+    def test_a_runs_db_that_cannot_be_written_exits_one_saying_so(self, tmp_path):
+        config = _project(tmp_path)
+        db = runs_db(tmp_path)
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b'not a database ' * 256)
+
+        result = _invoke(config, 'clear', FILE, '--reason', 'x')
+
+        assert result.exit_code == 1
+        assert 'cannot be written' in result.output
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+
     def test_the_running_book_drops_the_cleared_entries_at_its_next_tick(self, tmp_path):
         config = _project(tmp_path)
         scene = _armed(tmp_path)

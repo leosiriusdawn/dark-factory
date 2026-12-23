@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class KnownRedMode(StrEnum):
-    """off: no book activity; log: record every red verify's root control and arm nothing; on: act on the book."""
+    """What the known-red book may do; in every mode the book is built and its tick keeps its record.
+
+    off: no root control runs, nothing is armed, covered or released; the tick still re-reads the
+    tables, expires, replaces owners and files due fix tasks for entries already recorded.
+    log: as off, and every red verify's root control runs and is recorded; nothing is armed.
+    on: act on the book.
+    """
 
     OFF = 'off'
     LOG = 'log'
@@ -24,7 +30,10 @@ class MergeKnownRedConfig(BaseModel):
 
     mode: KnownRedMode = Field(
         default=KnownRedMode.OFF,
-        description='off: nothing; log: run and record the root control of every red verify, arm nothing; on: act.',
+        description=(
+            "off: no control, arm, cover or release; log: also run and record each red verify's root control; "
+            'on: act.'
+        ),
     )
     root_control_budget_secs: float = Field(
         default=600, gt=0, description='Wall-clock budget of one control run of the red checks on the root commit.',

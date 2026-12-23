@@ -4,13 +4,17 @@ plans/rotating-merge-test-schedule-prd.md §6.7, §7 rows 32 and 40; invariants 
 """
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+from datetime import timedelta
 
 import pytest
-from _known_red_fakes import ROOT, evidence, file_check, make_book
+from _known_red_fakes import OTHER, ROOT, GatedLoadTables, evidence, file_check, make_book
+from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.merge_lane.known_red import ArmSource, ClearReason
+from orchestrator.merge_lane.known_red import STORM_SENTINEL, ArmSource, ClearReason
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 
@@ -95,6 +99,35 @@ class TestScenario32UnloadableBook:
         assert status['reason']
         assert len(scene.escalations.of_category('known_red_book_unloadable')) == 1
 
+    async def test_scenario_32_unloadable_book_tables_that_cannot_be_opened_refuse_an_arm_quietly(self, tmp_path):
+        broken = tmp_path / 'book.db'
+        broken.write_bytes(b'not a database ' * 256)
+        scene = await make_book(tmp_path, tables_db=broken)
+
+        assert await _arm(scene, [T]) == ()
+        assert await scene.book.note_release('r1') == 1
+
+        assert scene.book.open() == ()
+        assert scene.book.status(scene.clock())['ok'] is False
+        assert scene.events('armed') == []
+        assert len(scene.escalations.of_category('known_red_book_unloadable')) == 1
+
+    async def test_scenario_32_unloadable_book_a_red_of_the_unloaded_check_itself_stays_unarmed(self, tmp_path):
+        seeded = await make_book(tmp_path)
+        await _arm(seeded, [T])
+        with sqlite3.connect(seeded.db) as conn:
+            conn.execute("UPDATE main_known_red SET armed_by = 'GUESSWORK'")
+        scene = await make_book(tmp_path)
+
+        # K9: the corrupt row still holds T's one open slot, so T is not armed and nothing covers it;
+        # its red takes today's path and the unloadable L1 is the one signal.
+        assert await _arm(scene, [T]) == ()
+
+        assert scene.book.cover_for(ROOT, member_task_ids=frozenset()).checks == ()
+        assert scene.book.status(scene.clock())['ok'] is False
+        assert len(scene.events('armed')) == 1  # the seeding arm's
+        assert len(scene.escalations.of_category('known_red_book_unloadable')) == 1
+
     async def test_scenario_32_unloadable_book_next_red_is_a_first_sighting(self, tmp_path):
         seeded = await make_book(tmp_path)
         await _arm(seeded, [T])
@@ -139,6 +172,33 @@ class TestExpiry:
         assert l2.level == 2
         assert '42' in l2.detail
         assert 'in-progress' in l2.detail
+
+    async def test_a_failed_l2_filing_is_retried_at_the_next_tick_and_expires_once(self, tmp_path):
+        scene = await make_book(tmp_path)
+        await _arm(scene, [T], source=ArmSource.PROBE, fix_task_id='42')
+        scene.escalations.failing_submits = 1
+
+        await scene.book.tick(scene.clock.advance(hours=25))
+        assert scene.escalations.of_category('known_red_expired') == []
+        assert scene.book.open()[0].expired_at is None
+        assert scene.events('expired') == []
+
+        await scene.book.tick(scene.clock.advance(minutes=1))
+        await scene.book.tick(scene.clock.advance(minutes=1))
+
+        assert len(scene.escalations.of_category('known_red_expired')) == 1
+        assert scene.book.open()[0].expired_at is not None
+        assert len(scene.events('expired')) == 1
+
+    async def test_a_failed_l2_filing_does_not_stop_the_rest_of_the_tick(self, tmp_path):
+        scene = await make_book(tmp_path)
+        await _arm(scene, [T], source=ArmSource.PROBE, fix_task_id='42')
+        scene.owners.statuses['42'] = 'done'
+        scene.escalations.failing_submits = 1
+
+        await scene.book.tick(scene.clock.advance(hours=25))
+
+        assert scene.book.open()[0].fix_task_id == '1001'
 
 
 class TestOwners:
@@ -227,6 +287,69 @@ class TestFiling:
         await _arm(scene, [V])
 
         assert scene.escalations.filed == []
+
+
+def _waits_on_a_lock(task: asyncio.Task) -> bool:
+    """Whether *task* is suspended in ``asyncio.Lock.acquire``, read down its coroutine's await chain."""
+    awaited = task.get_coro()
+    while awaited is not None:
+        if getattr(awaited, 'cr_code', None) is asyncio.Lock.acquire.__code__:
+            return True
+        awaited = getattr(awaited, 'cr_await', None)
+    return False
+
+
+async def test_a_clear_made_while_a_tick_reads_the_tables_is_kept_and_told_once(tmp_path):
+    scene = await make_book(tmp_path)
+    await _arm(scene, [T])
+    gated = GatedLoadTables(scene.store)
+    book = await scene.reopen(tables=gated)
+    gated.gated = True
+
+    tick = asyncio.create_task(book.tick(scene.clock.advance(seconds=1)))
+    try:
+        await wait_responsive(asyncio.to_thread(gated.loaded.wait), label='the tick to read the tables')
+        moved = asyncio.create_task(book.note_moved(OTHER, reported_files={T.file}, still_failing=frozenset()))
+        # The clear either lands in the gap (no lock: the race) or waits for the tick (the lock).
+        await poll_responsive(
+            lambda: T not in {entry.check for entry in book.open()} or _waits_on_a_lock(moved),
+            label='the clear to land or wait for the tick',
+        )
+    finally:
+        gated.release.set()
+    await tick
+    cleared = await moved
+    gated.gated = False
+
+    assert [entry.check for entry in cleared] == [T]
+    assert book.open() == ()
+    await book.tick(scene.clock.advance(seconds=1))
+    assert book.open() == ()
+    assert [entries[0].check for entries, _ in scene.observer.cleared] == [T]
+
+
+class TestTheTickReadsOnlyWhatItUses:
+    async def test_an_old_cleared_row_is_not_reloaded_but_a_clear_outside_of_an_old_entry_is_seen(self, tmp_path):
+        scene = await make_book(tmp_path)
+        await _arm(scene, [T, U], source=ArmSource.PROBE)
+        await scene.book.clear(U, reason=ClearReason.OPERATOR, by='leo', note='env')
+        scene.clock.advance(hours=30)
+        loaded = scene.store.load(armed_since=scene.clock() - timedelta(hours=24), keep=())
+        assert [row.entry.check for row in loaded.rows] == [T]
+
+        scene.store.clear_open(T.file, reason=ClearReason.OPERATOR, by='leo', note='env', at=scene.clock())
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        assert scene.book.open() == ()
+        assert [entries[0].check for entries, _ in scene.observer.cleared] == [U, T]
+
+    async def test_a_calm_book_looks_the_storm_l1_up_once_after_a_load(self, tmp_path):
+        scene = await make_book(tmp_path)
+
+        for _ in range(3):
+            await scene.book.tick(scene.clock.advance(minutes=1))
+
+        assert scene.escalations.lookups.count(STORM_SENTINEL) == 1
 
 
 async def test_an_operator_clear_from_the_tables_lands_at_the_next_tick(tmp_path):

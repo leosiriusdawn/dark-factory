@@ -7,6 +7,7 @@ outcome is today's, and no verify host is held for the control (K12). Driven thr
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import sqlite3
 from collections.abc import AsyncIterator
@@ -143,6 +144,18 @@ class TestScenario48RedOutcome:
         ((task_id, data),) = _control_rows(log.db)
         assert (task_id, data['mode'], data['sha'], data['armed']) == ('77', 'log', ROOT, 0)
         assert log.book.open() == ()
+
+    async def test_scenario_48_red_outcome_a_control_that_cannot_start_leaves_the_outcome_as_today(self, scenes):
+        log, off = scenes[KnownRedMode.LOG], scenes[KnownRedMode.OFF]
+        controls = MagicMock(spec=LogControls)
+        controls.start.side_effect = RuntimeError('the control could not start')
+        context = dataclasses.replace(log.context(), known_red=KnownRedHandles(log.book, controls))
+
+        broken = await red_verify_outcome(_RED, context)
+        today = await red_verify_outcome(_RED, off.context())
+
+        assert _shape(broken) == _shape(today)
+        controls.start.assert_called_once()
 
     async def test_scenario_48_red_outcome_on_runs_as_log(self, scenes):
         on = scenes[KnownRedMode.ON]

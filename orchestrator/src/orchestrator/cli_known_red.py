@@ -79,6 +79,7 @@ def clear_command(
     # Deferred for the same reason as in _open_items.
     from orchestrator.merge_lane.known_red import (
         ClearReason,
+        KnownRedWriteError,
         Transition,
         group_by_episode_file,
         known_red_event_data,
@@ -89,9 +90,13 @@ def clear_command(
         raise click.BadParameter('a reason text is required', param_hint='--reason')
     operator = by or getpass.getuser()
     db = runs_db(config.project_root)
-    cleared = () if not db.exists() else KnownRedStore(db).clear_open(
-        file, test_id=test_id, reason=ClearReason.OPERATOR, by=operator, note=reason, at=datetime.now(UTC),
-    )
+    try:
+        cleared = () if not db.exists() else KnownRedStore(db).clear_open(
+            file, test_id=test_id, reason=ClearReason.OPERATOR, by=operator, note=reason, at=datetime.now(UTC),
+        )
+    except KnownRedWriteError as exc:
+        click.echo(f'Error: the known-red book cannot be written: {exc}', err=True)
+        sys.exit(1)
     if not cleared:
         target = file if test_id is None else f'{file} ({test_id})'
         click.echo(f'Error: no open known-red entry for {target}', err=True)

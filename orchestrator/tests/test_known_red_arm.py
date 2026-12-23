@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from unittest.mock import MagicMock
 
 import pytest
-from _known_red_fakes import ROOT, GatedRunner, make_book
+from _known_red_fakes import OTHER, ROOT, GatedRunner, make_book
 from shared.merge_evidence import (
     Check,
     CheckKind,
@@ -17,10 +18,13 @@ from shared.merge_evidence import (
     VerdictFacts,
 )
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_known_red_config import KnownRedMode
 from orchestrator.merge_lane.culprit_scan import TreeProblem
 from orchestrator.merge_lane.known_red_arm import (
+    SKIPPED_AT_CAP,
     ArmCandidate,
     ArmDecision,
     ArmRefusal,
@@ -103,9 +107,9 @@ def _rows(db) -> list[tuple[str | None, dict]]:
 
 def _start(controls, event_store, *, mode=KnownRedMode.LOG, root=ROOT, decision=None) -> bool:
     return controls.start(
-        decision or arm_decision(_candidate(root_commit=root)), mode=mode, git_ops=None, config=None,
-        module_configs={}, event_store=event_store, root_commit=root, request_id='req-1', task_id='77',
-        budget_secs=600.0,
+        decision or arm_decision(_candidate(root_commit=root)), mode=mode, git_ops=MagicMock(spec=GitOps),
+        config=OrchestratorConfig(project_root=event_store.db_path.parent), module_configs={},
+        event_store=event_store, root_commit=root, request_id='req-1', task_id='77', budget_secs=600.0,
     )
 
 
@@ -150,6 +154,40 @@ class TestLogControls:
         runner.release.set()
         await asyncio.gather(*tasks)
         assert len(_rows(tmp_path / 'runs.db')) == 1
+
+    async def test_a_control_past_the_cap_is_not_started_and_is_recorded_as_skipped(self, tmp_path):
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+        tasks: set[asyncio.Task] = set()
+        runner = GatedRunner()
+        controls = LogControls(tasks, run=runner, max_running=1)
+
+        assert _start(controls, store) is True
+        assert _start(controls, store, root=OTHER) is False
+        await asyncio.sleep(0)
+        assert [sha for sha, _, _ in runner.calls] == [ROOT]
+
+        runner.release.set()
+        await asyncio.gather(*tasks)
+        by_sha = {data['sha']: data for _, data in _rows(tmp_path / 'runs.db')}
+        assert by_sha[ROOT]['problem'] is None
+        skipped = by_sha[OTHER]
+        assert (skipped['problem'], skipped['secs'], skipped['failed_twice'], skipped['armed']) == (
+            SKIPPED_AT_CAP, 0.0, 0, 0,
+        )
+        assert [check['test_id'] for check in skipped['checks']] == [TEST_ID]
+
+    async def test_a_finished_control_frees_its_place_under_the_cap(self, tmp_path):
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+        tasks: set[asyncio.Task] = set()
+        runner = GatedRunner()
+        runner.release.set()
+        controls = LogControls(tasks, run=runner, max_running=1)
+
+        assert _start(controls, store) is True
+        await asyncio.gather(*tasks)
+
+        assert _start(controls, store, root=OTHER) is True
+        await asyncio.gather(*tasks)
 
     async def test_scenario_48_log_mode_off_starts_nothing(self, tmp_path):
         store = EventStore(tmp_path / 'runs.db', run_id='t')

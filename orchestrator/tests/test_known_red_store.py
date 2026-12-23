@@ -7,7 +7,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from shared.merge_evidence import Check, CheckKind
 
-from orchestrator.merge_lane.known_red import ArmSource, ClearReason, KnownRed, KnownRedLoadError
+from orchestrator.merge_lane.known_red import (
+    ArmSource,
+    ClearReason,
+    KnownRed,
+    KnownRedLoadError,
+    KnownRedWriteError,
+)
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
 
@@ -157,6 +163,52 @@ def test_garbage_bytes_fail_the_load_naming_the_cause(db):
     with pytest.raises(KnownRedLoadError) as err:
         KnownRedStore(db).load()
     assert str(err.value)
+
+
+@pytest.mark.parametrize('write', [
+    lambda store: store.insert_open(_entry(_check('test_t'))),
+    lambda store: store.update_open(1, {'passed_over': 1}),
+    lambda store: store.bump_release('r1'),
+    lambda store: store.clear_open('pkg/tests/test_x.py', reason=ClearReason.OPERATOR, by='leo', note='n', at=NOW),
+])
+def test_garbage_bytes_fail_every_write_with_the_book_s_own_error(db, write):
+    db.write_bytes(b'this is not a sqlite database at all, just bytes' * 64)
+
+    with pytest.raises(KnownRedWriteError, match='DatabaseError'):
+        write(KnownRedStore(db))
+
+
+def test_a_clear_returns_exactly_the_rows_it_closed_with_their_clear(db):
+    store = KnownRedStore(db)
+    store.insert_open(_entry(_check('test_u')))
+    store.insert_open(_entry(_check('test_t')))
+
+    cleared = store.clear_open('pkg/tests/test_x.py', reason=ClearReason.OPERATOR, by='leo', note='n', at=NOW)
+
+    assert [row.entry_id for row in cleared] == [1, 2]
+    assert {(row.cleared_at, row.cleared_reason, row.cleared_by, row.cleared_note) for row in cleared} == {
+        (NOW, ClearReason.OPERATOR, 'leo', 'n'),
+    }
+    assert store.clear_open('pkg/tests/test_x.py', reason=ClearReason.OPERATOR, by='leo', note='n', at=NOW) == ()
+
+
+def test_a_windowed_load_reads_open_recent_and_kept_rows_only(db):
+    store = KnownRedStore(db)
+    old = NOW - timedelta(hours=48)
+    store.insert_open(_entry(_check('test_open'), armed_at=old))
+    store.insert_open(_entry(_check('test_old'), armed_at=old))
+    store.insert_open(_entry(_check('test_kept'), armed_at=old))
+    store.insert_open(_entry(_check('test_recent'), armed_at=NOW - timedelta(hours=1)))
+    for name in ('test_old', 'test_kept', 'test_recent'):
+        store.clear_open(
+            'pkg/tests/test_x.py', test_id=f'tests/test_x.py::{name}', reason=ClearReason.OPERATOR, by='leo',
+            note='n', at=NOW,
+        )
+
+    loaded = store.load(armed_since=NOW - timedelta(hours=24), keep=[3])
+
+    assert [row.entry.check.test_id.split('::')[1] for row in loaded.rows] == ['test_open', 'test_kept', 'test_recent']
+    assert len(store.load().rows) == 4
 
 
 def test_a_row_of_an_unknown_source_fails_the_load_naming_it(db):

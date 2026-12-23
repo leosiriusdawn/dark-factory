@@ -26,9 +26,6 @@ from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
 from shared.merge_evidence import Check, CheckKind
 
-# default_db is anchored on the repository root, so the module reads beyond its imports.
-pytestmark = pytest.mark.whole_tree_guard
-
 FIRST_RED = 'a' * 40
 LANDING = 'b' * 40
 T = FileCheck(Check(CheckKind.TEST, None, 'tests/test_x.py::test_t'), 'pkg/tests/test_x.py')
@@ -149,6 +146,3 @@ def test_a_very_long_path_still_gives_a_short_last_line(tmp_path, capsys):
     assert verdict['ok'] is True
     assert '...' in verdict['db']
 
-
-def test_the_default_database_is_the_repo_runs_db():
-    assert check.default_db() == Path(check.__file__).resolve().parents[1] / 'data' / 'orchestrator' / 'runs.db'

@@ -1,0 +1,66 @@
+{
+  "task_id": "12435",
+  "reason": "B1 review amendments: the known-red book's lock, its write-failure and L2-retry guards, the windowed reread, the bounded log-mode controls and the guarded control start are net-additive error handling (task 12435)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py",
+      "baseline": 158,
+      "current": 163
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::_insert",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::_reread",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::_update",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::note_release",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py",
+      "baseline": 25,
+      "current": 28
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py::LogControls::start",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_store.py",
+      "baseline": 18,
+      "current": 21
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 58,
+      "current": 59
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6973,
+      "current": 6985
+    }
+  ]
+}

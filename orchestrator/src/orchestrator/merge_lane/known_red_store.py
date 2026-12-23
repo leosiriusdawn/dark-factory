@@ -3,14 +3,15 @@
 Contract: plans/rotating-merge-test-schedule-prd.md §6.7 (State; K9, K10). Every method opens
 its own connection and provisions the schema on it, as ``orchestrator/flake_ledger.py::_open``
 does, so the operator CLI can write the tables with no orchestrator running. Every write to an
-existing row is guarded by ``cleared_at IS NULL``, so nothing here reopens a cleared row. The
-methods block; the book calls them through ``asyncio.to_thread``.
+existing row is guarded by ``cleared_at IS NULL``, so nothing here reopens a cleared row. A write
+the database refuses raises :class:`KnownRedWriteError`, never a raw sqlite3 error. The methods
+block; the book calls them through ``asyncio.to_thread``.
 """
 from __future__ import annotations
 
 import contextlib
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -26,6 +27,7 @@ from orchestrator.merge_lane.known_red import (
     ClearReason,
     KnownRed,
     KnownRedLoadError,
+    KnownRedWriteError,
 )
 from orchestrator.merge_lane.root_control import FileCheck
 
@@ -155,11 +157,27 @@ class KnownRedStore:
         finally:
             conn.close()
 
-    def load(self) -> BookLoad:
-        """Every row and release count; raises KnownRedLoadError naming the cause when they cannot be read."""
+    @contextlib.contextmanager
+    def _writing(self) -> Iterator[sqlite3.Connection]:
+        """A write transaction; a refused write raises KnownRedWriteError, an IntegrityError passes through."""
         try:
             with self._connect() as conn:
-                rows = conn.execute(f'{_SELECT} ORDER BY entry_id').fetchall()
+                yield conn
+        except sqlite3.IntegrityError:
+            raise
+        except (sqlite3.Error, RuntimeError) as exc:
+            raise KnownRedWriteError(f'{self.db_path}: {type(exc).__name__}: {exc}') from exc
+
+    def load(self, *, armed_since: datetime | None = None, keep: Collection[int] = ()) -> BookLoad:
+        """The rows and every release count; raises KnownRedLoadError naming the cause when they cannot be read.
+
+        With *armed_since* None every row; otherwise the open rows, the rows armed after
+        *armed_since*, and the rows *keep* names, whatever their state.
+        """
+        where, params = self._load_filter(armed_since, keep)
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(f'{_SELECT}{where} ORDER BY entry_id', params).fetchall()
                 releases = conn.execute('SELECT request_id, releases FROM main_known_red_release').fetchall()
         except (sqlite3.Error, RuntimeError) as exc:
             raise KnownRedLoadError(f'{self.db_path}: {type(exc).__name__}: {exc}') from exc
@@ -167,6 +185,17 @@ class KnownRedStore:
             rows=_decode_all(rows),
             releases={str(row['request_id']): int(row['releases']) for row in releases},
         )
+
+    @staticmethod
+    def _load_filter(armed_since: datetime | None, keep: Collection[int]) -> tuple[str, list[object]]:
+        if armed_since is None:
+            return '', []
+        # julianday() reads the stored ISO-8601 offsets, so the comparison is in UTC whatever the offset.
+        where = ' WHERE cleared_at IS NULL OR julianday(armed_at) > julianday(?)'
+        ids = sorted(set(keep))
+        if ids:
+            where += f' OR entry_id IN ({", ".join("?" for _ in ids)})'
+        return where, [armed_since.isoformat(), *ids]
 
     def insert_open(
         self,
@@ -196,7 +225,7 @@ class KnownRedStore:
         names = ', '.join(values)
         marks = ', '.join('?' for _ in values)
         try:
-            with self._connect() as conn:
+            with self._writing() as conn:
                 cursor = conn.execute(
                     f'INSERT INTO main_known_red ({names}) VALUES ({marks})', [_encode(v) for v in values.values()],
                 )
@@ -217,7 +246,7 @@ class KnownRedStore:
         if not changes:
             return False
         assignments = ', '.join(f'{column} = ?' for column in changes)
-        with self._connect() as conn:
+        with self._writing() as conn:
             cursor = conn.execute(
                 f'UPDATE main_known_red SET {assignments} WHERE entry_id = ? AND cleared_at IS NULL',
                 [*(_encode(value) for value in changes.values()), entry_id],
@@ -226,7 +255,7 @@ class KnownRedStore:
 
     def bump_release(self, request_id: str) -> int:
         """Count one more release of *request_id* and return the persisted total."""
-        with self._connect() as conn:
+        with self._writing() as conn:
             row = conn.execute(
                 'INSERT INTO main_known_red_release (request_id, releases) VALUES (?, 1) '
                 'ON CONFLICT (request_id) DO UPDATE SET releases = releases + 1 RETURNING releases',
@@ -237,20 +266,17 @@ class KnownRedStore:
     def clear_open(
         self, file: str, *, test_id: str | None = None, reason: ClearReason, by: str, note: str | None, at: datetime,
     ) -> tuple[BookRow, ...]:
-        """Close every open row of *file* (or only *test_id*'s) and return them as cleared."""
+        """Close every open row of *file* (or only *test_id*'s) and return them as cleared.
+
+        One UPDATE ... RETURNING, so a row another writer inserts meanwhile is either cleared and
+        returned or left open, never cleared unreported.
+        """
         where = 'file = ? AND cleared_at IS NULL' + ('' if test_id is None else ' AND test_id = ?')
         params: list[object] = [file] if test_id is None else [file, test_id]
-        with self._connect() as conn:
-            rows = conn.execute(f'{_SELECT} WHERE {where} ORDER BY entry_id', params).fetchall()
-            conn.execute(
+        with self._writing() as conn:
+            rows = conn.execute(
                 f'UPDATE main_known_red SET cleared_at = ?, cleared_reason = ?, cleared_by = ?, cleared_note = ? '
-                f'WHERE {where}',
+                f'WHERE {where} RETURNING {", ".join(_COLUMNS)}',
                 [_encode(at), _encode(reason), by, note, *params],
-            )
-        return tuple(
-            BookRow(
-                entry_id=row.entry_id, entry=row.entry, search_done_at=row.search_done_at, brief_note=row.brief_note,
-                replacements=row.replacements, cleared_at=at, cleared_reason=reason, cleared_by=by, cleared_note=note,
-            )
-            for row in _decode_all(rows)
-        )
+            ).fetchall()
+        return tuple(sorted(_decode_all(rows), key=lambda row: row.entry_id))

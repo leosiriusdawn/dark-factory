@@ -536,8 +536,15 @@ class RedVerifyContext:
         """Start the detached root control of this red when the arm would take it; True when one started.
 
         Mode ``log`` records the control and nothing more (plans/rotating-merge-test-schedule-prd.md
-        §6.7): the red's outcome never depends on it.
+        §6.7): the red's outcome never depends on it, so any failure here is logged and swallowed.
         """
+        try:
+            return self._start_known_red_control(verify)
+        except Exception:
+            logger.exception('known-red: starting the root control of %s failed; the red is unchanged', self.req.task_id)
+            return False
+
+    def _start_known_red_control(self, verify: VerifyResult) -> bool:
         known_red = self.known_red
         settings = self.req.config.merge_known_red
         decision = arm_decision(ArmCandidate(
@@ -631,6 +638,9 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             f'and did not clear after retry. {verify.summary}',
         )
 
+    # The known-red book's control (task 12435): detached, recorded, and never steering this outcome.
+    ctx.start_known_red_control(verify)
+
     # Main-health probe: classify whether this failure is pre-existing on bare
     # main HEAD rather than introduced by this merge.  The merge worktree is
     # already cleaned up; the probe builds its own _mainprobe- worktree and
@@ -642,8 +652,6 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     # host lease — for its full duration (task 2564, the reify 5067 stall).
     # The task-fault outcome spawns it as a detached background task instead.
     # SYNCHRONOUS mode (handles is None): unchanged behaviour from before 2564.
-    # The known-red book's control (task 12435): detached, recorded, and never steering this outcome.
-    ctx.start_known_red_control(verify)
     main_health_outcome = await ctx.classify_main_health(verify)
     if main_health_outcome is not None:
         return main_health_outcome
