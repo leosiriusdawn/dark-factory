@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { caughtFrom } from './_caught.mjs';
 import {
   UNIT_NOTICE_TESTID,
+  assertPageRefusesToMount,
   assertReportsOnlyContainedThrows,
   assertSiblingRenders,
   click,
@@ -22,6 +23,7 @@ import {
   openTab,
   openWindow,
   railButton,
+  trapAtLoad,
 } from './_render_helpers.mjs';
 import { buildDashboardWindow, seedDashboardData } from './dom_harness.mjs';
 import {
@@ -136,21 +138,10 @@ test('a rail switch to a tab that does not offer the chosen window announces it 
 });
 
 // ── app.jsx has no fallback for the modules it binds when it loads ────────
-// The browser's Babel compiles each destructure to member reads, so the
-// TypeError names the binding read off the missing module, not the module:
-// the throw is identified by its frame in app.jsx instead.
+// (_render_helpers.mjs::assertPageRefusesToMount identifies the throw.)
 
 for (const global of ['DF_DATA_LOADER', 'DF_RENDER_FAILURE']) {
-  test(`app.jsx refuses to load without window.${global}`, t => {
-    const harness = openContainingWindow(t);
-    delete harness.window[global];
-
-    assert.throws(
-      () => harness.mountPage(),
-      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
-      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
-    );
-  });
+  test(`app.jsx refuses to load without window.${global}`, t => assertPageRefusesToMount(t, global));
 }
 
 // ── Every tab polls what it reads, and the chrome reads its endpoints everywhere ──
@@ -163,22 +154,12 @@ function readRecorder() {
   let measuring = atLoad;
   return {
     atLoad,
-    beforeScripts(window) {
-      let recorded;
-      Object.defineProperty(window, 'DF_DATA', {
-        configurable: true,
-        enumerable: true,
-        get: () => recorded,
-        set(data) {
-          recorded = new window.Proxy(data, {
-            get(target, key, receiver) {
-              if (measuring && typeof key === 'string' && !key.startsWith('__')) measuring.keys.add(key);
-              return Reflect.get(target, key, receiver);
-            },
-          });
-        },
-      });
-    },
+    beforeScripts: trapAtLoad('DF_DATA', (data, window) => new window.Proxy(data, {
+      get(target, key, receiver) {
+        if (measuring && typeof key === 'string' && !key.startsWith('__')) measuring.keys.add(key);
+        return Reflect.get(target, key, receiver);
+      },
+    })),
     loaded() {
       measuring = null;
     },

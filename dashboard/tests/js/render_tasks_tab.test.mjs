@@ -12,11 +12,14 @@ import path from 'node:path';
 import { REDUX_DIR } from './_served_bundle.mjs';
 import {
   allowAsyncAct,
+  assertPageRefusesToMount,
+  assertPageReports,
   assertRefusesToLoad,
   censusPips,
   click,
   graphNode,
   group,
+  listFlat,
   makeStale,
   moduleLocksSection,
   oneByTestId,
@@ -28,6 +31,7 @@ import {
   styledColor,
   taskDetailOf,
   view,
+  wrapAtLoad,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -82,16 +86,9 @@ function seedTasks(window, rowsByProject, { censusCounts = {} } = {}) {
   });
 }
 
-// Every seeded project listed flat, as _render_helpers.mjs::listFlat lists
-// one (each of its writes replaces the stored map).
-function listAllFlat(window) {
-  const map = Object.fromEntries(window.DF_DATA.PROJECTS.map(p => [p.id, 'flat']));
-  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify(map));
-}
-
 // The Tasks tab with every seeded project listed flat, so each draws its graph.
 function mountTasks(harness, props = {}) {
-  listAllFlat(harness.window);
+  listFlat(harness.window, ...harness.window.DF_DATA.PROJECTS.map(p => p.id));
   return harness.mount(harness.window.DF_TASKS.TasksTab, { ...TAB_PROPS, ...props });
 }
 
@@ -538,26 +535,11 @@ test('tab_tasks.jsx refuses to load without window.DF_TASK_SNAPSHOT', () => {
 // bindings and are not counted.
 function layoutRecorder(names) {
   const calls = Object.fromEntries(names.map(name => [name, 0]));
-  function beforeScripts(window) {
-    let layout;
-    Object.defineProperty(window, 'DF_GRAPH_LAYOUT', {
-      configurable: true,
-      enumerable: true,
-      get: () => layout,
-      set(assigned) {
-        const wrapped = { ...assigned };
-        for (const name of names) {
-          const real = assigned[name];
-          assert.equal(typeof real, 'function', `DF_GRAPH_LAYOUT has no function ${name}`);
-          wrapped[name] = (...args) => {
-            calls[name] += 1;
-            return real(...args);
-          };
-        }
-        layout = wrapped;
-      },
-    });
-  }
+  const counting = name => real => (...args) => {
+    calls[name] += 1;
+    return real(...args);
+  };
+  const beforeScripts = wrapAtLoad('DF_GRAPH_LAYOUT', Object.fromEntries(names.map(name => [name, counting(name)])));
   return { calls, beforeScripts };
 }
 
@@ -1099,26 +1081,9 @@ test("tab_tasks.jsx::TaskDetail ignores a row's own description and shows only t
 // a swap after the build cannot reach them. These cases install their
 // sentinels through a beforeScripts accessor on window.DF_TASK_ROW_CELLS.
 
-// A beforeScripts that traps the assignment of window.DF_TASK_ROW_CELLS and
-// replaces the named functions with wrap[name](real), keeping the rest.
-function rowCellsTrap(wrap) {
-  return window => {
-    let cells;
-    Object.defineProperty(window, 'DF_TASK_ROW_CELLS', {
-      configurable: true,
-      enumerable: true,
-      get: () => cells,
-      set(assigned) {
-        const replaced = { ...assigned };
-        for (const [name, wrapper] of Object.entries(wrap)) {
-          assert.equal(typeof assigned[name], 'function', `DF_TASK_ROW_CELLS has no function ${name}`);
-          replaced[name] = wrapper(assigned[name]);
-        }
-        cells = replaced;
-      },
-    });
-  };
-}
+// A beforeScripts that replaces the named functions of window.DF_TASK_ROW_CELLS
+// with wrap[name](real) as it is assigned, keeping the rest.
+const rowCellsTrap = wrap => wrapAtLoad('DF_TASK_ROW_CELLS', wrap);
 
 // A task locking two paths in project p, which the scheduler measured unless
 // `offlineProjects` lists it.
@@ -1207,15 +1172,9 @@ test("tab_tasks.jsx::TaskDetail leaves offline_projects to schedulerLocksDatum",
 
 // ── Staleness: app.jsx's per-tab notices over the Tasks tab (task 7907) ──
 // Page cases run app.jsx through mountPage() and assert the window's reports in
-// the test body. A page lands one async App update outside act() after its
-// work, so exactly that React warning is tolerated, and nothing else.
+// the test body (_render_helpers.mjs::assertPageReports).
 
 const STALE_PATH = '/api/v2/dashboard/invariants';
-const PAGE_ACT_WARNING = 'Warning: An update to %s inside a test was not wrapped in act(...)';
-
-function assertPageReports(consoleErrors) {
-  assert.deepEqual(consoleErrors.filter(entry => !entry.startsWith(PAGE_ACT_WARNING)), []);
-}
 
 function staleBanners(root) {
   return [...root.querySelectorAll('.body [data-testid="endpoint-stale-banner"]')];
@@ -1331,6 +1290,7 @@ test('app.jsx draws one loading notice for the Tasks tab, however many of its pa
   });
   assert.ok(loading, 'precondition: the Tasks tab starts undelivered');
   assert.deepEqual(loadingBanners(page.root).map(banner => banner.textContent), [loading.text]);
+  assert.ok(tasksBodyRendered(window, page.root), 'the loading notice replaced the Tasks tab body');
 
   const receivedAt = Date.now();
   for (const path of TAB_ENDPOINTS.tasks) {
@@ -1342,14 +1302,5 @@ test('app.jsx draws one loading notice for the Tasks tab, however many of its pa
 });
 
 for (const global of ['DF_ENDPOINT_STALENESS', 'DF_POLL_SCOPE']) {
-  test(`app.jsx refuses to load without window.${global}`, t => {
-    const harness = openContainingWindow(t);
-    delete harness.window[global];
-
-    assert.throws(
-      () => harness.mountPage(),
-      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
-      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
-    );
-  });
+  test(`app.jsx refuses to load without window.${global}`, t => assertPageRefusesToMount(t, global));
 }

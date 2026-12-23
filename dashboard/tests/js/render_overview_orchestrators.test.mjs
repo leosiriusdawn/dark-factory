@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 
 import {
   allowAsyncAct,
+  assertPageRefusesToMount,
   assertRefusesToLoad,
   censusPips,
   click,
@@ -843,16 +844,7 @@ for (const { arm, seed, expected } of [
 }
 
 for (const global of ['DF_TASK_SNAPSHOT', 'DF_SPEND_READINGS']) {
-  test(`app.jsx refuses to load without window.${global}`, t => {
-    const harness = openContainingWindow(t);
-    delete harness.window[global];
-
-    assert.throws(
-      () => harness.mountPage(),
-      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
-      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
-    );
-  });
+  test(`app.jsx refuses to load without window.${global}`, t => assertPageRefusesToMount(t, global));
 }
 
 test('the loaded page defines none of the retired interim modules\' globals', t => {

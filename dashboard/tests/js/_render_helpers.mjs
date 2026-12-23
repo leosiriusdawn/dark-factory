@@ -21,8 +21,10 @@
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; answering on-demand fetches by url; making an endpoint
 // stale through data.js's own refreshOne; checking that a script
-// loaded at build time refuses to load without a global it reads; recording
-// every render of named DF_CHARTS components from load; and listing the keys
+// loaded at build time, or app.jsx at mountPage(), refuses to load without a
+// global it reads; filtering a page's reports to its one tolerated warning;
+// replacing a global, or functions on it, as it is assigned at load, and so
+// recording every render of named DF_CHARTS components; and listing the keys
 // in a window's storage, reading one stored value back, or filling storage to
 // its quota.
 import assert from 'node:assert/strict';
@@ -159,35 +161,75 @@ export function assertRefusesToLoad(script, global) {
   );
 }
 
-// Records the props of every render of each DF_CHARTS component in `names`,
-// in seen[name]. Pass `beforeScripts` to openWindow: it traps the assignment of
-// window.DF_CHARTS (render_app_shell.test.mjs::readRecorder's idiom) and
-// replaces each named component with a wrapper that records, then renders the
-// real one. Because it wraps at load, a .jsx that destructures DF_CHARTS at
-// load (tabs.jsx) renders the wrapper too, as does one reading C.X at render
-// time. A component's own internal use of another (StatTile's Sparkline) goes
-// through its local binding and is not recorded.
-export function chartRecorder(names) {
-  const seen = Object.fromEntries(names.map(name => [name, []]));
-  function beforeScripts(window) {
-    let charts;
-    Object.defineProperty(window, 'DF_CHARTS', {
+// A page (mountPage) lands one async App update outside act() after its work,
+// so a page test tolerates exactly that React warning, and nothing else.
+export const PAGE_ACT_WARNING = 'Warning: An update to %s inside a test was not wrapped in act(...)';
+
+export function assertPageReports(consoleErrors) {
+  assert.deepEqual(consoleErrors.filter(entry => !entry.startsWith(PAGE_ACT_WARNING)), []);
+}
+
+// app.jsx runs in mountPage(), after the build, so a page bootstrapped without
+// window[global] is checked by deleting it then. The browser's Babel compiles
+// each destructure to member reads, so the TypeError names the binding read
+// off the missing module, not the module: the throw is identified by its
+// frame in app.jsx instead.
+export function assertPageRefusesToMount(t, global) {
+  const harness = openContainingWindow(t);
+  delete harness.window[global];
+
+  assert.throws(
+    () => harness.mountPage(),
+    err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
+    `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
+  );
+}
+
+// A beforeScripts that traps the assignment of window[name] and holds
+// replace(assigned, window) in its place. A script that destructures
+// window[name] when it loads, or reads it later, gets the replacement.
+export function trapAtLoad(name, replace) {
+  return window => {
+    let held;
+    Object.defineProperty(window, name, {
       configurable: true,
       enumerable: true,
-      get: () => charts,
+      get: () => held,
       set(assigned) {
-        for (const name of names) {
-          const real = assigned[name];
-          assert.equal(typeof real, 'function', `DF_CHARTS has no component ${name} to record`);
-          assigned[name] = props => {
-            seen[name].push(props);
-            return window.React.createElement(real, props);
-          };
-        }
-        charts = assigned;
+        held = replace(assigned, window);
       },
     });
-  }
+  };
+}
+
+// trapAtLoad for a module of functions: holds a copy of window[name] in which
+// each function named in `wrappers` is replaced by wrappers[fn](real, window).
+// A module's own internal calls go through its local bindings and never reach
+// a wrapper.
+export function wrapAtLoad(name, wrappers) {
+  return trapAtLoad(name, (assigned, window) => {
+    const replaced = { ...assigned };
+    for (const [fn, wrap] of Object.entries(wrappers)) {
+      assert.equal(typeof assigned[fn], 'function', `${name} has no function ${fn}`);
+      replaced[fn] = wrap(assigned[fn], window);
+    }
+    return replaced;
+  });
+}
+
+// Records the props of every render of each DF_CHARTS component in `names`,
+// in seen[name]. Pass `beforeScripts` to openWindow: it wraps each named
+// component at load (wrapAtLoad) with one that records, then renders the real
+// one, so a .jsx that destructures DF_CHARTS at load (tabs.jsx) renders the
+// wrapper too, as does one reading C.X at render time. A component's own
+// internal use of another (StatTile's Sparkline) is not recorded.
+export function chartRecorder(names) {
+  const seen = Object.fromEntries(names.map(name => [name, []]));
+  const recording = name => (real, window) => props => {
+    seen[name].push(props);
+    return window.React.createElement(real, props);
+  };
+  const beforeScripts = wrapAtLoad('DF_CHARTS', Object.fromEntries(names.map(name => [name, recording(name)])));
   return { seen, beforeScripts };
 }
 
@@ -334,10 +376,12 @@ export function orchTaskRow(window, container, task) {
 }
 
 // By PRD is the Tasks tab's default view, and it draws no graph until a lanes
-// row opens; a test that reads graph nodes lists `project` flat first, as a
-// user who chose the list would have stored it.
-export function listFlat(window, project) {
-  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify({ [project]: 'flat' }));
+// row opens; a test that reads graph nodes lists each of `projects` flat
+// first, as a user who chose the list would have stored it. Each call replaces
+// the stored views.
+export function listFlat(window, ...projects) {
+  const views = Object.fromEntries(projects.map(project => [project, 'flat']));
+  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify(views));
 }
 
 // The Tasks tab, mounted with `tabProps`, with its detail pane opened on `task`
