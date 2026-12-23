@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import signal
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -115,3 +117,73 @@ def test_off_heap_growth_passes_the_heap_cap_and_stops_at_the_data_limit() -> No
     assert bounded.returncode != 0, bounded_output
     assert 'Array buffer allocation failed' in bounded_output, bounded_output
     assert 'ESCAPED' not in bounded_output, bounded_output
+
+
+@pytest.mark.large
+@pytest.mark.timing(reason='a run outliving its wall-clock deadline is the behaviour under test')
+def test_a_run_past_its_deadline_is_group_killed_and_leaves_no_per_file_child(tmp_path: Path) -> None:
+    """The per-file timeout outlasts the deadline, so only the deadline can stop the spinner.
+
+    The spinner is a per-file child of ``node --test``: the process
+    ``subprocess.run``'s own timeout kill never reaches.
+    """
+    pid_file = tmp_path / 'spinner.pid'
+    bounds = NodeBounds(deadline_s=3, file_timeout_s=600, heap_mib=256, data_limit_mib=1024)
+    pid = None
+    try:
+        run = run_node_tests(
+            node_path(),
+            [_FIXTURES / 'spins.mjs'],
+            cwd=_FIXTURES,
+            env={'NODE_SUITE_PID_FILE': str(pid_file)},
+            bounds=bounds,
+        )
+        pid = _read_pid(pid_file)
+
+        assert run.timed_out, run.report()
+        assert pid is not None, f'the spinner never recorded its pid\n{run.report()}'
+        assert wait_pid_gone(pid, timeout=5.0), f'spinner pid {pid} outlived the run\'s deadline'
+    finally:
+        _kill_if_running(pid if pid is not None else _read_pid(pid_file))
+
+
+class _Interrupted(Exception):
+    """Raised by a signal handler inside the runner's wait, as pytest-timeout's signal method raises."""
+
+
+@pytest.mark.large
+@pytest.mark.timing(reason='a wait interrupted mid-run by a signal-raised exception is the behaviour under test')
+def test_an_exception_raised_mid_run_still_kills_the_whole_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / 'spinner.pid'
+    bounds = NodeBounds(deadline_s=120, file_timeout_s=60, heap_mib=256, data_limit_mib=1024)
+
+    def _raise(signum: int, frame: object) -> None:
+        raise _Interrupted
+
+    def _signal_once_the_spinner_runs() -> None:
+        give_up_at = time.monotonic() + 60
+        while time.monotonic() < give_up_at:
+            if _read_pid(pid_file) is not None:
+                os.kill(os.getpid(), signal.SIGUSR1)
+                return
+            time.sleep(0.05)
+
+    previous = signal.signal(signal.SIGUSR1, _raise)
+    pid = None
+    try:
+        threading.Thread(target=_signal_once_the_spinner_runs, daemon=True).start()
+        with pytest.raises(_Interrupted):
+            run_node_tests(
+                node_path(),
+                [_FIXTURES / 'spins.mjs'],
+                cwd=_FIXTURES,
+                env={'NODE_SUITE_PID_FILE': str(pid_file)},
+                bounds=bounds,
+            )
+        pid = _read_pid(pid_file)
+
+        assert pid is not None, 'the spinner never recorded its pid'
+        assert wait_pid_gone(pid, timeout=5.0), f'spinner pid {pid} outlived an exception raised mid-run'
+    finally:
+        signal.signal(signal.SIGUSR1, previous)
+        _kill_if_running(pid if pid is not None else _read_pid(pid_file))
