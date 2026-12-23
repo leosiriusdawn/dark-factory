@@ -11,8 +11,8 @@
 //            for one week counting each tier once.
 // Both are read in the jsdom harness over the real scripts (dom_harness.mjs).
 //
-// Exits 2 on a missing or malformed tier list, and 1 when no tier-absorption
-// chart was drawn or the window wrote to console.error.
+// Exits 2 on a missing or malformed tier list, and 1 when the tab did not draw
+// exactly one tier-absorption chart or the window wrote to console.error.
 //
 // A helper module, not a test: the `*.test.mjs` glob skips it.
 import { buildDashboardWindow, seedDashboardData } from './dom_harness.mjs';
@@ -46,9 +46,11 @@ try {
   window.localStorage.setItem('df.escanalytics.window', JSON.stringify('all'));
   const C = window.DF_CHARTS;
   const real = C.StackedAreaChart;
+  // The tier-absorption chart is the one labelled by ISO week; the Origin
+  // chart, drawn when a fixture serves daily_by_source, is labelled by date.
   const drawn = [];
   C.StackedAreaChart = props => {
-    drawn.push(props.stacks);
+    if ((props.labels || []).some(label => /-W\d\d$/.test(label))) drawn.push(props.stacks);
     return window.React.createElement(real, props);
   };
   const week = { [`${date.slice(0, 4)}-W41`]: Object.fromEntries(tiers.map(tier => [tier, 1])) };
@@ -58,9 +60,9 @@ try {
   });
   harness.mount(window.DF_TABS.EscalationAnalyticsTab, { projectFilter: [] });
 
-  if (drawn.length === 0) fail(1, 'the analytics tab drew no tier-absorption chart');
+  if (drawn.length !== 1) fail(1, `the analytics tab drew ${drawn.length} tier-absorption charts, not one`);
   if (harness.consoleErrors.length > 0) fail(1, `the window wrote to console.error: ${harness.consoleErrors.join('\n')}`);
-  report = { flow: [...flow], stacks: drawn.at(-1).map(({ key, color }) => ({ key, color })) };
+  report = { flow: [...flow], stacks: drawn[0].map(({ key, color }) => ({ key, color })) };
 } finally {
   harness.close();
 }

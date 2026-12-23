@@ -5,7 +5,7 @@
  * node:test suite (dashboard/tests/js/esc_flow_layout.test.mjs). This file is
  * a THIN React/SVG render shell with no aggregation/geometry logic of its
  * own; its mount in the Workflow panel is rendered in a jsdom window by
- * dashboard/tests/js/render_escalation_tabs.test.mjs.
+ * dashboard/tests/js/render_escalation_analytics.test.mjs.
  *
  * Load order: esc_flow_layout.js (classic script) -> charts.jsx ->
  * esc_flow_diagram.jsx -> tab_escalation_analytics.jsx (see index.html) —

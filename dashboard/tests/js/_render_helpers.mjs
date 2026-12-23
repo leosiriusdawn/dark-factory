@@ -5,17 +5,21 @@
 // jsx_render_escalations.test.mjs, jsx_render_merge.test.mjs,
 // render_app_shell.test.mjs, render_asset_skew.test.mjs,
 // render_overview_orchestrators.test.mjs, render_escalation_tabs.test.mjs,
+// render_escalation_analytics.test.mjs,
 // render_persisted_state_consumers.test.mjs): opening a dashboard
 // window that must stay console.error-free, or one whose contained throws the
 // test checks itself; clicking, switching the page's tab from its rail, and
 // finding a task's graph node, its Orchestrators-table row and its Tasks-tab
 // detail pane; finding the one element carrying a data-testid, the one
-// StatTile with a label and the one panel with a title; reading a colour back
+// StatTile with a label, the one panel with a title, the one button reading a
+// text, a ProjectGroup by its label and a toolbar filter by its label; mounting
+// the whole page on a seeded window; reading a colour back
 // as the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; answering on-demand fetches by url; checking that a
 // script loaded at build time refuses to load without a global it reads; and
-// listing the keys in a window's storage, or filling it to its quota.
+// listing the keys in a window's storage, reading one stored value back, or
+// filling storage to its quota.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -148,6 +152,44 @@ export function panelTitled(container, prefix) {
   return titles[0].closest('.panel');
 }
 
+// The one button whose whole text reads `text`.
+export function buttonReading(container, text) {
+  const found = [...container.querySelectorAll('button')].filter(button => button.textContent === text);
+  assert.equal(found.length, 1, `expected exactly one "${text}" button, found ${found.length}`);
+  return found[0];
+}
+
+// Every ProjectGroup head (tabs.jsx::ProjectGroup), in rendered order.
+export function groupHeads(container) {
+  return [...container.querySelectorAll('.proj-head')];
+}
+
+// Each ProjectGroup's label, in rendered order.
+export function groupLabels(container) {
+  return groupHeads(container).map(head => head.querySelector('.name').textContent);
+}
+
+// The panel of the ProjectGroup labelled `label`.
+export function group(container, label) {
+  const head = groupHeads(container).find(candidate => candidate.querySelector('.name').textContent === label);
+  assert.ok(head, `no group labelled ${label}`);
+  return head.closest('.panel');
+}
+
+// The page toolbar's filter control whose label reads `label`, if any.
+export function toolbarControl(root, label) {
+  return [...root.querySelectorAll('.toolbar .multi')].find(multi => multi.querySelector('.lbl')?.textContent === label);
+}
+
+// The whole page mounted on a window `seed` filled first: a harness plus the
+// #root its mountPage() returned, as `root`, the shape openTab takes. The test
+// asserts the window's reports itself (openContainingWindow).
+export function openPage(t, seed) {
+  const harness = openContainingWindow(t);
+  seed(harness.window);
+  return { ...harness, root: harness.mountPage() };
+}
+
 // A colour as the window's CSSOM serialises a style value: oklch(0.80 ...)
 // reads back as oklch(0.8 ...).
 export function styledColor(window, color) {
@@ -236,6 +278,12 @@ export function assertSiblingRenders(container) {
 export function storedKeys(window) {
   const { localStorage } = window;
   return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+}
+
+// The value stored under `key`, parsed, or null when the key is absent.
+export function storedValue(window, key) {
+  const raw = window.localStorage.getItem(key);
+  return raw === null ? null : JSON.parse(raw);
 }
 
 // Fills storage until jsdom's own quota refuses a single character more, and

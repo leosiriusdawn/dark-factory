@@ -5,7 +5,7 @@ of malformed regime markers, and the corpus-cache rule it serves under: a
 reached or partially scanned archive is served from cache, an unreached one
 is not pinned for the TTL, and a new corpus generation is derived afresh.
 Moved verbatim from test_tab_escalation_analytics.py, whose source-text
-tests became render tests (dashboard/tests/js/render_escalation_tabs.test.mjs).
+tests became render tests (dashboard/tests/js/render_escalation_analytics.test.mjs).
 """
 
 from __future__ import annotations

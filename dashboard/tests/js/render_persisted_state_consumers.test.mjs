@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { click, fillStorageToQuota, openWindow, storedKeys } from './_render_helpers.mjs';
+import { buttonReading, click, fillStorageToQuota, groupHeads, openWindow, storedKeys } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   escalationAnalytics,
@@ -33,14 +33,9 @@ function seed(window, patch) {
   seedDashboardData(window, { __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)), ...patch });
 }
 
-function buttonReading(container, text) {
-  const found = [...container.querySelectorAll('button')].filter(button => button.textContent === text);
-  assert.equal(found.length, 1, `expected exactly one "${text}" button, found ${found.length}`);
-  return found[0];
-}
-
+// The head of the one ProjectGroup the consumer draws.
 function groupHead(container) {
-  const heads = container.querySelectorAll('.proj-head');
+  const heads = groupHeads(container);
   assert.equal(heads.length, 1, `expected one group, found ${heads.length}`);
   return heads[0];
 }

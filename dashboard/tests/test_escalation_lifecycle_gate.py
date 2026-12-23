@@ -692,8 +692,9 @@ class TestFrontendPayloadContract:
 
     Pins the producer (γ) to its three consumers: the fields asserted here
     are exactly those read by the analytics tab (δ), the StatTile strip (ε)
-    and the mini-Sankey flow diagram (ζ), all three rendered in
-    dashboard/tests/js/render_escalation_tabs.test.mjs. A subset (``<=``) check per object so a
+    and the mini-Sankey flow diagram (ζ), rendered in
+    dashboard/tests/js/render_escalation_analytics.test.mjs (δ, ζ) and
+    dashboard/tests/js/render_escalation_tabs.test.mjs (ε). A subset (``<=``) check per object so a
     render-when-present extra (e.g. ``triage_segments``, ``samples_downsampled``)
     never trips the contract, while a DROPPED consumed key fails loudly.
     """

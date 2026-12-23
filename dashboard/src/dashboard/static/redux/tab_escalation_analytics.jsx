@@ -1,7 +1,7 @@
 /* Escalation Analytics tab — Origin / Lifespan / Workflow lifecycle panels.
  *
  * Its render decisions are exercised in a jsdom window by
- * dashboard/tests/js/render_escalation_tabs.test.mjs (the panels, the window
+ * dashboard/tests/js/render_escalation_analytics.test.mjs (the panels, the window
  * toggle, the flow slot), dashboard/tests/js/jsx_render.test.mjs (the
  * open-item pinning chip) and dashboard/tests/js/jsx_render_quality.test.mjs
  * (regime markers on the time charts); the pure decisions lifted OUT of this
