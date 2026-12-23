@@ -22,6 +22,7 @@ from shared.task_statuses import TaskStatus
 from escalation.action_effects import (
     ACTION_EFFECTS,
     ANY,
+    CLOSING_ACTIONS,
     RESOLVE_ACTIONS,
     WORKFLOW_DISPOSITIONS,
     ActionPrecondition,
@@ -170,6 +171,41 @@ class TestTypedActionVocabulary:
             assert effect.preconditions == frozenset({ActionPrecondition.NOT_INFO_SEVERITY})
         else:
             assert effect.preconditions == frozenset()
+
+
+# Which record dispositions archive the record, written out independently of
+# RecordDisposition.archives so that an edit to the predicate must edit this pin.
+_EXPECTED_ARCHIVES: dict[RecordDisposition, bool] = {
+    RecordDisposition.KEEP_OPEN_AT_L2: False,
+    RecordDisposition.ARCHIVE_RESOLVED: True,
+    RecordDisposition.ARCHIVE_DISMISSED: True,
+}
+
+
+class TestClosingActions:
+    """The table's archiving actions are derived from its record column (PRD C2)."""
+
+    def test_the_pin_covers_every_disposition(self) -> None:
+        assert set(_EXPECTED_ARCHIVES) == set(RecordDisposition)
+
+    @pytest.mark.parametrize('disposition', list(RecordDisposition))
+    def test_archives_per_disposition(self, disposition: RecordDisposition) -> None:
+        assert disposition.archives is _EXPECTED_ARCHIVES[disposition]
+
+    def test_closing_actions_are_the_archiving_rows_in_declaration_order(self) -> None:
+        assert CLOSING_ACTIONS == (
+            ResolveAction.RESUME,
+            ResolveAction.RESTART,
+            ResolveAction.ABANDON,
+            ResolveAction.CLOSE_ONLY,
+        )
+
+    def test_closing_actions_are_resolve_action_members(self) -> None:
+        for action in CLOSING_ACTIONS:
+            assert type(action) is ResolveAction, f'{action!r} is not a ResolveAction member'
+
+    def test_park_is_not_a_closing_action(self) -> None:
+        assert ResolveAction.PARK not in CLOSING_ACTIONS
 
 
 class TestDefaultAction:
