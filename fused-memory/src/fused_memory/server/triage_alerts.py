@@ -20,7 +20,9 @@ controller's and ``watch``'s) passes to it.
 :func:`emit_triage_startup_fault_escalation` is the controller's failed open:
 no store may be readable then, so it files directly, under one fixed anchor
 (:data:`STARTUP_FAULT_ANCHOR`) that every restart over the same damage folds
-into. Operations: ``OPERATIONS.md`` §"Write-triage rollout controller (PRD
+into. :func:`emit_triage_control_store_escalation` is ``watch``'s answer to a
+control store it cannot read: the outbox lives in that store, so it files
+directly too, under :data:`CONTROL_STORE_ANCHOR`. Operations: ``OPERATIONS.md`` §"Write-triage rollout controller (PRD
 write-triage-shadow η)".
 """
 
@@ -53,6 +55,8 @@ logger = logging.getLogger(__name__)
 ANCHOR_PREFIX: Final = 'write-triage-rollout'
 #: The one anchor of a failed controller open: a restart over the same damage folds into its open record.
 STARTUP_FAULT_ANCHOR: Final = f'{ANCHOR_PREFIX}-startup-fault'
+#: The one anchor of a control store ``watch`` cannot read: every later watch over the same damage folds into its open record.
+CONTROL_STORE_ANCHOR: Final = f'{ANCHOR_PREFIX}-control-store-unavailable'
 _UNSAFE: Final = re.compile(r'[^A-Za-z0-9_.]+')
 _SLUG_MAX: Final = 80
 _DIGEST_LEN: Final = 12
@@ -251,6 +255,41 @@ def emit_triage_startup_fault_escalation(
         logger=logger,
         log_label='triage_alerts',
         context=f'controller startup fault {fault_class}',
+        level=1,
+    )
+
+
+def emit_triage_control_store_escalation(project_root: str | Path | None, *, data_dir: Path | str) -> str | None:
+    """File (or fold into the open) escalation for a control store ``watch`` cannot read; its id, or None. Never raises.
+
+    The alert outbox lives in that store, so this alert cannot be queued there.
+    Override authority is refused while the store cannot answer, so every write
+    keeps its baseline decision; the escalation is what makes the loss seen.
+    The detail is text-free: the data dir and the store's filename.
+    """
+    detail = '\n'.join([
+        f'store={CONTROL_FILENAME}',
+        f'data_dir={data_dir}',
+        '',
+        'triage_rollout.py watch could not read the rollout control store, which holds the stop flag, the '
+        'sticky faults, the beats, the alert outbox and each epoch\'s freeze. No override is authorized '
+        'while it cannot answer, so writes keep baseline. Recovery, on the fused-memory host:',
+        '  triage_rollout.py status  (names the store that cannot be read)',
+        '  repair or move that store aside, then restart the server',
+        f'Runbook: {_RUNBOOK}.',
+    ])
+    return file_folded_escalation(
+        None if project_root is None else str(project_root),
+        anchor_task_id=CONTROL_STORE_ANCHOR,
+        agent_role=AGENT_ROLE,
+        category=CATEGORY,
+        severity='blocking',
+        summary=f'write-triage rollout control store unreadable ({CONTROL_FILENAME})',
+        detail=detail,
+        suggested_action='run triage_rollout.py status; repair or move aside the store it names, then restart',
+        logger=logger,
+        log_label='triage_alerts',
+        context='rollout control store unavailable',
         level=1,
     )
 

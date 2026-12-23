@@ -10946,6 +10946,15 @@ is the control-store outbox key:
 Each key has one home in `server/triage_alerts.py`: `stop_alert_key`,
 `fault_alert_key`, and `watch_alert_prefix` with `watch_alert_key`.
 
+A control store `watch` cannot read is the exception, because the outbox
+lives in that store. `watch` then files one level-1 escalation directly,
+under the fixed `write-triage-rollout-control-store-unavailable` anchor
+(`server/triage_alerts.py::emit_triage_control_store_escalation`), and
+prints its id as `alerts.control_store_escalation`. Every later watch over
+the same damage folds into that one open record. No override is authorized
+meanwhile (`store_unavailable`), so writes keep baseline. Recover as for a
+controller that fails to open, above.
+
 An undelivered alert is retried from 60 s, doubling, capped at
 `alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what
 is still owed. While its incident stands, a delivered alert is reminded once

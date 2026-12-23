@@ -29,10 +29,10 @@ from shared.project_layout import escalation_queue_dir
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.maintenance.triage_rollout_status import STATUS_VERSION
 from fused_memory.middleware import _folded_escalation
-from fused_memory.server.triage_alerts import fault_alert_key, stop_alert_key
+from fused_memory.server.triage_alerts import CONTROL_STORE_ANCHOR, fault_alert_key, stop_alert_key
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_controller import current_freeze
-from fused_memory.services.triage_control_store import TriageControlStore
+from fused_memory.services.triage_control_store import CONTROL_FILENAME, TriageControlStore
 from fused_memory.services.triage_controls import AlertKind, ControlFault, Pulse, StopReason
 from fused_memory.services.triage_evidence import (
     ArmRequest,
@@ -140,8 +140,14 @@ class Workspace:
         return self.read(go)
 
     def corrupt_evidence_store(self) -> None:
-        """Leave a private sqlite file of a schema version the store does not know at the store's path."""
-        path = self.data_dir / STORE_FILENAME
+        self._corrupt(self.data_dir / STORE_FILENAME)
+
+    def corrupt_control_store(self) -> None:
+        self._corrupt(self.data_dir / CONTROL_FILENAME)
+
+    @staticmethod
+    def _corrupt(path: Path) -> None:
+        """Leave a private sqlite file of a schema version no store of ours knows at *path*."""
         path.touch(mode=0o600)
         with sqlite3.connect(path) as conn:
             conn.execute('PRAGMA user_version = 99')
@@ -566,3 +572,44 @@ class TestWatch:
 
         assert code == EXIT_UNREADABLE, record
         assert 'store_unavailable' in _findings(record)
+
+    def test_an_unreadable_evidence_store_is_alerted_through_the_outbox(self, ws, capsys):
+        ws.corrupt_evidence_store()
+
+        ws.main('watch', capsys=capsys)
+
+        async def alerts():
+            control = TriageControlStore.in_data_dir(ws.data_dir)
+            await control.open()
+            try:
+                return await control.alerts(limit=8)
+            finally:
+                await control.close()
+
+        assert [alert.kind for alert in asyncio.run(alerts())] == [AlertKind.WATCH]
+        assert all(filed['task_id'] != CONTROL_STORE_ANCHOR for filed in ws.filed())
+
+    @_needs_escalation
+    def test_an_unreadable_control_store_is_escalated_directly_and_folds_across_watches(self, ws, capsys):
+        """The outbox lives in the control store, so its loss is filed off the outbox, once per open record."""
+        ws.write_config(enabled=True, release_id=FIRST_RELEASE)
+        ws.arm(to=Phase.SHADOW)
+        ws.corrupt_control_store()
+
+        code, record = ws.main('watch', capsys=capsys)
+
+        assert code == EXIT_UNREADABLE, record
+        assert 'store_unavailable' in _findings(record)
+        [filed] = ws.filed()
+        assert filed['task_id'] == CONTROL_STORE_ANCHOR
+        assert filed['category'] == 'write_triage_rollout_stop'
+        assert filed['level'] == 1
+        assert CONTROL_FILENAME in filed['detail']
+        assert record['alerts']['control_store_escalation'] == filed['id']
+
+        ws.now += timedelta(minutes=5)
+        code, again = ws.main('watch', capsys=capsys)
+
+        assert code == EXIT_UNREADABLE, again
+        assert [record['id'] for record in ws.filed()] == [filed['id']], 'a later watch folds into the open record'
+        assert again['alerts']['control_store_escalation'] == filed['id']

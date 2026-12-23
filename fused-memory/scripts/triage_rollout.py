@@ -19,7 +19,9 @@ wrote nothing, and 3 when a store could not be read:
   watchdog's pass. It judges each unit's raw renderer witness against
   ``triage_audit.renderer_version`` and records the verdicts, records a
   release's first sighting, raises one alert per
-  incident of each alert-class finding and attempts delivery once. It never
+  incident of each alert-class finding and attempts delivery once. A control
+  store it cannot read holds the outbox itself, so that loss is filed directly
+  (``server/triage_alerts.py::emit_triage_control_store_escalation``). It never
   transitions an epoch or touches an override.
 
 No note text is printed. Operations: ``OPERATIONS.md`` §"Write-triage rollout
@@ -39,6 +41,7 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import json
 import re
@@ -77,9 +80,11 @@ from fused_memory.maintenance.triage_rollout_status import (
     watch_findings,
 )
 from fused_memory.server.triage_alerts import (
+    FILING_TIMEOUT_SECONDS,
     AlertFacts,
     Emit,
     deliver_due_alerts,
+    emit_triage_control_store_escalation,
     escalation_emitter,
     fault_alert_key,
     incident_standing,
@@ -157,6 +162,8 @@ class CommandDeps:
     audit_ledger: AuditLedger | None
     unopened: tuple[str, ...]
     emit: Emit
+    #: Files the loss of the control store, off the outbox that store holds; the escalation id or None.
+    emit_control_store_lost: Callable[[], str | None]
     clock: Callable[[], datetime]
 
     async def status(self, now: datetime) -> RolloutStatus:
@@ -207,6 +214,9 @@ async def open_deps(
         yield CommandDeps(
             config=config, data_dir=data_dir, store=store, control=control, audit_ledger=ledger,
             unopened=tuple(unopened), emit=emit or escalation_emitter(rollout.operator_project_root),
+            emit_control_store_lost=functools.partial(
+                emit_triage_control_store_escalation, rollout.operator_project_root, data_dir=data_dir,
+            ),
             clock=clock,
         )
     finally:
@@ -415,6 +425,19 @@ async def _note_release(deps: CommandDeps, now: datetime) -> None:
         await deps.control.note_release(release, at=now)
 
 
+async def _escalate_control_store_lost(deps: CommandDeps) -> str | None:
+    """File the control store's loss directly: the outbox that would carry its alert is in that store.
+
+    Its fixed anchor folds every later watch over the same damage into the open
+    record, as a failed controller open does.
+    """
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(deps.emit_control_store_lost), FILING_TIMEOUT_SECONDS)
+    except Exception as exc:  # the next watch files again
+        print(f'triage_rollout: control store escalation not filed ({type(exc).__name__})', file=sys.stderr)
+        return None
+
+
 async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     now = deps.clock()
     # A control store that cannot answer is reported by the status below, never raised.
@@ -439,6 +462,7 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         return incident_standing(alert, stop=stop_flag, watch_prefixes=prefixes)
 
     delivery = await deliver_due_alerts(deps.control, deps.emit, now, deps.config.triage_rollout, standing=standing)
+    lost = await _escalate_control_store_lost(deps) if STORE_CONTROL in reading.unavailable else None
     epoch = reading.epoch
     return (EXIT_UNREADABLE if reading.unavailable else EXIT_OK), {
         'status_version': STATUS_VERSION,
@@ -450,7 +474,7 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
         'audit_deadline_seconds': reading.audit_deadline_seconds,
         'required_renderer_version': required,
         'unavailable': list(reading.unavailable),
-        'alerts': {'enqueued': raised.enqueued, 'resolved': raised.resolved},
+        'alerts': {'enqueued': raised.enqueued, 'resolved': raised.resolved, 'control_store_escalation': lost},
         'delivery': dataclasses.asdict(delivery),
     }
 
