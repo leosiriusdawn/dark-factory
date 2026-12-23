@@ -606,8 +606,9 @@ function TasksTab({ projectFilter, search }) {
   // single global notice and never evaluates the other kinds — so a probe
   // notice routed through it would vanish during precisely the fused-memory
   // outage we must not gate on, which is when an operator is already
-  // mid-triage and least able to afford a missing signal. Pinned by
-  // test_tab_tasks_runtime.py::test_probe_banner_is_not_a_tasksbannernotices_kind.
+  // mid-triage and least able to afford a missing signal. Rendered by
+  // dashboard/tests/js/render_tasks_tab.test.mjs (the probe banner beside the
+  // offline notice).
   //
   // Computed over the UNFILTERED rows, and deliberately NOT narrowable.
   // `selfInflicted` is an assertion about the DASHBOARD's own health — that it
