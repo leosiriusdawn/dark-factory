@@ -4,7 +4,8 @@ TestMcpConfigServerSet — mcp_config_json() assembles exactly fused-memory,
 plus escalation when a URL is given, and no other server.
 
 TestMcpConfigEscalationIdentity — every escalation block carries an identity
-header; a URL without one is refused (task 9817, S2 PRD mu, C6).
+header; a URL without one is refused (task 9817, S2 PRD mu, C6). The tracked
+.mcp.json files expand ESCALATION_IDENTITY_ENV with a human default.
 
 TestManagedRuntimeDataDirs — managed_runtime_data_dirs() pure helper: XDG
 override, home fallback, and not-under-project-root (task 2439 step-1/step-2).
@@ -26,6 +27,7 @@ scheduler.py and agents/memory_recall.py, so no second copy can drift
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,12 +35,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import shared.mcp_envelope
 from _orch_helpers import pydantic_spec
-from escalation.authority import watcher_connection_headers
+from escalation.authority import HUMAN_IDENTITIES, watcher_connection_headers
 from escalation.models import IDENTITY_HEADER
 
 import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp_lifecycle import (
+    ESCALATION_IDENTITY_ENV,
     plan_tools_mcp_server,
     verdict_tools_mcp_server,
 )
@@ -164,6 +167,26 @@ class TestMcpConfigEscalationIdentity:
         )
 
         assert with_identity['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
+
+
+# ---------------------------------------------------------------------------
+# Tracked client configs expand ESCALATION_IDENTITY_ENV (task 9817, row 27)
+# ---------------------------------------------------------------------------
+
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize('relpath', ['.mcp.json', 'recon-watch/mcp.json'])
+def test_tracked_config_escalation_entry_expands_the_spawn_identity_variable(relpath):
+    """The variable every spawn sets is the one each tracked config expands,
+    and an unset variable falls back to a human identity."""
+    servers = json.loads((_CHECKOUT_ROOT / relpath).read_text())['mcpServers']
+
+    default = 'interactive'
+    assert servers['escalation']['headers'] == {
+        IDENTITY_HEADER: '${' + ESCALATION_IDENTITY_ENV + ':-' + default + '}',
+    }
+    assert default in HUMAN_IDENTITIES
 
 
 # ---------------------------------------------------------------------------
