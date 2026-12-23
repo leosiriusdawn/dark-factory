@@ -2,11 +2,13 @@
 
 Validates and injects ``task_kind`` at the fused-memory ``submit_task``
 boundary, blocking ill-formed deterministic task submissions with a clear
-diagnostic before any persistence happens. ``update_task`` judges the
-metadata a write would leave behind with :func:`deterministic_task_violations`
-whenever its delta touches a key this guard reads, and refuses every violation
-one of whose keys the delta touches; there the script is stat'ed only when the
-delta touches ``task_kind`` or ``before_done``.
+diagnostic before any persistence happens. This module also owns the
+``update_task`` scoping rule, :func:`judge_update_write`: whenever a write's
+delta touches a key this guard reads, the metadata it would leave behind is
+judged clause by clause, the first violation reading a key the delta touches is
+refused, and violations reading only untouched keys are returned as legacy and
+let through. There the script is stat'ed only when the delta touches
+``task_kind`` or ``before_done``.
 
 ## Contract (PRD §4 decisions 1-3, §11.1; §5 decisions 1,7,8; boundary
 scenarios B10, B11)

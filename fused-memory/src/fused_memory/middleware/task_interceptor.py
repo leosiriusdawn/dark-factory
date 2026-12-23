@@ -7735,7 +7735,7 @@ async def _deterministic_update_refusal(
     kwargs: Mapping[str, Any],
     known_row: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """``deterministic_task_error``'s refusal of the metadata this update leaves behind, or None.
+    """``judge_update_write``'s refusal of the metadata this update leaves behind, or None.
 
     Runs only when the delta touches a key the guard reads, on the stored row merged with the
     delta under the call's mode (*known_row* reused when the call already read it), through
