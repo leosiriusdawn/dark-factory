@@ -340,7 +340,8 @@ has an {0,1} ceiling and the task-2630 `close_only` carve-out. The executor
 `off → shadow → live → shadow` only, and the storm escape drops a live class
 back to `shadow`. η flips classes live. The coordinator
 `interactive:coordinator` has full levels and is denied only on a record that
-carries a fresh executor claim. A header-less interactive connection is never
+carries a fresh executor claim on a class live on that queue. The executor
+drops its own claim with `release_policy_class`. A header-less interactive connection is never
 narrowed by that module — its own docstring says so, and that is the esc-2087-2
 human-channel guarantee.
 
