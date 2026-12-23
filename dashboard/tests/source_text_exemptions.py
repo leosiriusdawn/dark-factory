@@ -35,7 +35,6 @@ _LISTED: tuple[str, ...] = (
     'test_tab_memory.py',
     'test_tab_memory_evals.py',
     # task 9886 (π5 escalations and analytics)
-    'test_resolver_tier_vocabulary_mirror.py',
     # task 9887 (π6 scheduler, recon, curator, merge)
     'test_boundary_js.py',
     'test_chip_list_hooks.py',
@@ -77,7 +76,6 @@ SOURCE_TEXT_EXEMPTIONS = governed_exceptions(
         'test_tab_burndown.py': Debt(TaskRef(9884)),
         'test_tab_memory.py': Debt(TaskRef(9885)),
         'test_tab_memory_evals.py': Debt(TaskRef(9885)),
-        'test_resolver_tier_vocabulary_mirror.py': Debt(TaskRef(9886)),
         'test_boundary_js.py': Debt(TaskRef(9887)),
         'test_chip_list_hooks.py': Debt(TaskRef(9887)),
         'test_lock_chip_state.py': Debt(TaskRef(9887)),
