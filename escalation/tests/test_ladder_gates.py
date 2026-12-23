@@ -63,6 +63,7 @@ from escalation.ladder_gates import (
 from escalation.models import CallerChannel, CallerIdentity, Escalation, ResolveAction
 from escalation.policy_gate import cascade_candidates, read_class_states
 from escalation.policy_state import PolicyStateUnreadable
+from escalation.task_status import TaskStatusLookup, TaskStatusUnavailable
 
 
 class TestRefusal:
@@ -165,6 +166,17 @@ def _sweep_l2() -> Escalation:
     )
 
 
+def _no_task_store(task_id: str) -> str | None:
+    raise TaskStatusUnavailable(f'no task store in this test; asked for task {task_id!r}')
+
+
+def _store_reading(status: str | None) -> TaskStatusLookup:
+    def read(_task_id: str) -> str | None:
+        return status
+
+    return read
+
+
 def _resolve_input(
     tmp_path: Path,
     *,
@@ -181,6 +193,7 @@ def _resolve_input(
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable | None = None,
     duplicate_of: str | None = None,
     survivor: Escalation | None = None,
+    task_status: TaskStatusLookup = _no_task_store,
 ) -> ResolveGateInput:
     rec = rec if rec is not None else _rec()
     return ResolveGateInput(
@@ -200,6 +213,7 @@ def _resolve_input(
         now=_NOW,
         duplicate_of=duplicate_of,
         survivor=survivor,
+        task_status=task_status,
     )
 
 
@@ -296,6 +310,22 @@ class TestCapabilityCeiling:
         )
         assert capability_ceiling(ctx) is None
 
+    def test_a_stale_close_is_admitted_when_the_task_store_reads_done(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_rec(level=2, category='task_failure'), identity=WATCHER_AUTO_IDENTITY,
+            resolution='get_task 100 -> status: done', task_status=_store_reading('done'),
+        )
+        assert capability_ceiling(ctx) is None
+
+    def test_a_stale_close_is_level_forbidden_when_the_task_store_reads_pending(
+        self, tmp_path,
+    ) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_rec(level=2, category='task_failure'), identity=WATCHER_AUTO_IDENTITY,
+            resolution='get_task 100 -> status: done', task_status=_store_reading('pending'),
+        )
+        assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
+
 
 class TestIdentityPolicy:
     def test_the_executor_must_state_a_resolution_class(self, tmp_path) -> None:
@@ -317,6 +347,22 @@ class TestIdentityPolicy:
 
     def test_a_header_less_connection_is_not_gated(self, tmp_path) -> None:
         assert identity_policy(_resolve_input(tmp_path, ruled_by_human=True)) is None
+
+    def test_the_executor_stale_close_on_a_pending_task_is_not_corroborated(self, tmp_path) -> None:
+        rec = _rec(
+            level=2, category='task_failure', policy_class='stale_task_scoped',
+            claimed_by=EXECUTOR_IDENTITY, claimed_at=_NOW.isoformat(),
+        )
+        ctx = _resolve_input(
+            tmp_path, rec=rec, identity=EXECUTOR_IDENTITY, resolution_class='benign',
+            resolution='get_task 100 -> status: done',
+            class_states={'stale_task_scoped': ClassSwitch.LIVE},
+            task_status=_store_reading('pending'),
+        )
+        refusal = _refused_by(identity_policy, ctx)
+        assert refusal.code == 'level_forbidden'
+        assert refusal.facts['policy_refusal'] == 'not_corroborated'
+        assert identity_policy(replace(ctx, task_status=_store_reading('done'))) is None
 
 
 class TestTableB:

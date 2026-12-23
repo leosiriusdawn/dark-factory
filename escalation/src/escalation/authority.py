@@ -35,13 +35,15 @@ above-ceiling ``close_only`` carve-out for the auto-watcher at L2 (see
 gate — ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults the carve-out when
 the ceiling would otherwise deny the call (``rec.level not in effective``),
 so a non-``close_only`` action, a non-watcher identity, or a level other
-than 2 never reaches it. The carve-out enforces STRUCTURAL evidence
+than 2 never reaches it. Two of its classes enforce STRUCTURAL evidence
 presence — case-insensitive regex markers required in the resolution text —
 not semantic verification: the escalation server cannot itself run a git
-merge-base, probe live infra, or call ``get_task``, so it can only require
-that the watcher QUOTED the proof, trusting the read-only watcher to have
-done the check. The denylist (``L2_AUTO_CLOSE_DENY_CATEGORIES`` /
-``L2_AUTO_CLOSE_DENY_ROLES``) is applied BEFORE the allowlist, guaranteeing
+merge-base or probe live infra, so for those it can only require that the
+watcher QUOTED the proof, trusting the read-only watcher to have done the
+check. The third, ``stale_task_scoped``, is decided by the server's own read
+of the task store (task 9765, :func:`corroboration_refusal`). The denylist
+(``L2_AUTO_CLOSE_DENY_CATEGORIES`` / ``L2_AUTO_CLOSE_DENY_ROLES``) is applied
+BEFORE the allowlist, guaranteeing
 the born-at-L2 human gates (the design_concern / milestone_gate /
 milestone_check_failed / milestone_check_stalled / curator_adjudication_missing
 / review_due categories, and the ``orchestrator-deterministic`` sentinel role)
@@ -68,9 +70,10 @@ rule, and task 3171 the progress-age alarm.
 Task 8422 adds ``POLICY_TABLE`` (PRD ``plans/decision-stream-prd.md`` §5.1):
 the ONE enumeration of escalation policy classes. Each :class:`PolicyRow`
 names the records it applies to, the acts it authorises, and the
-presence-only evidence the resolution must quote, exactly as the 2630
-carve-out above does; the carve-out's three classes are rows of that table
-rather than a second copy of their regexes. Whether a class may act on a
+presence-only evidence the resolution must quote or the task-store fact
+that must hold, exactly as the 2630 carve-out above does; the carve-out's
+three classes are rows of that table rather than a second copy of them.
+Whether a class may act on a
 given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
@@ -87,8 +90,9 @@ merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE
 
 from __future__ import annotations
 
+import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -106,7 +110,15 @@ from escalation.models import (
     Escalation,
 )
 from escalation.store_identity import QueueKind
+from escalation.task_status import (
+    CORROBORATION_BUDGET_S,
+    TERMINAL_TASK_STATUSES,
+    TaskStatusLookup,
+    within_budget,
+)
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
+
+logger = logging.getLogger(__name__)
 
 # The escalation executor rotation (PRD plans/decision-stream-prd.md §3
 # decision 3): levels {0,1,2}, every act class-gated by executor_refusal below.
@@ -309,8 +321,9 @@ PROMOTE_SENTINEL_BOUND_ROLES: frozenset[str] = frozenset({
 
 
 # ---------------------------------------------------------------------------
-# L2 auto-close carve-out (task 2630) — a narrow, evidence-gated exception
-# ABOVE the {0,1} ceiling above, scoped to the auto-watcher identity only.
+# L2 auto-close carve-out (task 2630) — a narrow exception, gated by quoted
+# evidence or by the task store (task 9765), ABOVE the {0,1} ceiling above,
+# scoped to the auto-watcher identity only.
 # ---------------------------------------------------------------------------
 
 # The only resolve_issue action ever carved out above the ceiling. Every
@@ -481,11 +494,15 @@ class PolicyMatch:
 
 @dataclass(frozen=True)
 class PolicyRow:
-    """One policy class: the records it covers, its acts, and its evidence.
+    """One policy class: the records it covers, its acts, and what authorises them.
 
     Every evidence pattern must search-match the resolution text; that is
     presence of quoted proof, not verification of it (see the 2630 paragraph
-    in this module's docstring).
+    in this module's docstring). A ``corroborate`` predicate is a fact read
+    from the task store instead, and a row with one authorises only when it
+    holds (:func:`corroboration_refusal`). A row needs evidence or a predicate.
+    ``corroborated_fact`` says what the predicate needs of a record, for the
+    refusal to name; a row has one exactly when it has a predicate.
     """
 
     policy_class: str
@@ -495,6 +512,8 @@ class PolicyRow:
     file_writing: bool = False
     queue_kind: QueueKind = 'project'
     initial_state: ClassSwitch = ClassSwitch.SHADOW
+    corroborate: Callable[[Escalation, TaskStatusLookup], bool] | None = None
+    corroborated_fact: str = ''
 
     def __post_init__(self) -> None:
         slug = self.policy_class
@@ -507,8 +526,17 @@ class PolicyRow:
                 f'policy row {slug!r} allows no resolve_issue action; '
                 f'got {sorted(map(str, self.actions))}'
             )
-        if not self.evidence:
-            raise ValueError(f'policy row {slug!r} requires evidence; got {self.evidence!r}')
+        if not self.evidence and self.corroborate is None:
+            raise ValueError(
+                f'policy row {slug!r} requires evidence or a corroborate predicate; '
+                f'got evidence={self.evidence!r} and no corroborate'
+            )
+        if (self.corroborate is None) != (not self.corroborated_fact):
+            raise ValueError(
+                f'policy row {slug!r} needs a corroborated_fact exactly when it has a corroborate '
+                f'predicate; got corroborate={self.corroborate!r} and '
+                f'corroborated_fact={self.corroborated_fact!r}'
+            )
         for pattern in self.evidence:
             if not isinstance(pattern, re.Pattern):
                 raise ValueError(
@@ -551,6 +579,15 @@ def _categories(*members: EscalationCategory) -> PolicyMatch:
 
 def _actions(*members: PolicyAction) -> frozenset[PolicyAction]:
     return frozenset(members)
+
+
+def subject_task_terminal(record: Escalation, task_status: TaskStatusLookup) -> bool:
+    """True iff the task store reads *record*'s own task done or cancelled."""
+    return task_status(record.task_id) in TERMINAL_TASK_STATUSES
+
+
+# What subject_task_terminal needs of a record, as a refusal names it.
+SUBJECT_TASK_TERMINAL_FACT = f"the record's task to read one of {sorted(TERMINAL_TASK_STATUSES)}"
 
 
 _C = EscalationCategory
@@ -633,74 +670,18 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
         'self_cleared_infra', _categories(_C.INFRA_ISSUE), _actions(_A.CLOSE_ONLY),
         (_any_of(_PROBE_TOKEN),),
     ),
-    # stale_task_scoped — category-agnostic, requires a live get_task citation
-    # showing the subject task went terminal / was re-scoped / was
-    # re-dispatched. All THREE alternatives are citation-anchored (task 4192):
-    # the terminal-status one on a 'status=' / 'status:' shape rather than a
-    # free-standing "is done" English phrase, and the two moved-on ones on an
-    # explicit preposition ('to'/'into'/'as' for re-scoped, 'as' only for
-    # re-dispatched) plus a task/run identifier. So neither "the work is done"
-    # nor "was rescoped last week" nor "re-dispatched it this morning" can
-    # satisfy it — the identity that writes this text is the LLM-driven watcher
-    # rotation, whose free-form close prose is exactly where such phrasing
-    # appears incidentally.
-    #
-    # Precisely what the identifier requires, so the anchor is not read as
-    # stronger than it is: a token containing a DIGIT, optionally wrapped in
-    # '#' / quotes / backticks. It is not validated as a real task or run id,
-    # and a bare number counts — so count-shaped prose that happens to use the
-    # same preposition ("re-scoped into 2 subtasks") still matches. The
-    # load-bearing part is the preposition+token STRUCTURE, which the casual
-    # phrasing this anchor exists to reject never produces.
-    #
-    # This class shares its INTENT with the harness moot sweep
-    # (orchestrator/src/orchestrator/escalation_moot.py::judge, applied by
-    # orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep) — a
-    # subject that has gone terminal or moved on moots the escalation — but is
-    # NOT a mirror of it, in three ways (task 3587):
-    #   - Independent mechanism, no shared code: the harness sweep closes
-    #     IN-PROCESS via queue.resolve(...) under the
-    #     'harness-escalation-revalidation-sweep' role, at L1 and L2. It never
-    #     issues an HTTP resolve_issue, so it never reaches
-    #     l2_auto_close_class at all.
-    #   - Strictly wider on CATEGORY: the harness sweep is ALLOWLIST-gated on
-    #     config.escalation_revalidation_allowlist (default {task_failure,
-    #     stranded_blocked, milestone_gate}) plus harness-filed landing-keyed
-    #     infra_issue records and successor-owned or human-ruled info
-    #     records, and closes a cluster L2 only when every pending
-    #     member is moot on its own task; this class is category-AGNOSTIC
-    #     modulo L2_AUTO_CLOSE_DENY_CATEGORIES.
-    #   - Strictly wider on EVIDENCE: the harness closes only on a live
-    #     get_statuses read showing the subject done or cancelled, or on a
-    #     merge marker for a branch no workflow is still finishing; this
-    #     class also accepts a cited re-scoped / re-dispatched citation, which
-    #     the harness never checks.
-    # It is therefore the WIDEST auto-close door in the carve-out — weigh any
-    # further loosening of it against that.
-    #
-    # FOLLOW-UP (open, deliberate — not an oversight): this class gates
-    # categories with a DENYLIST (L2_AUTO_CLOSE_DENY_CATEGORIES) while the
-    # harness revalidation sweep gates with an ALLOWLIST. Task 2724 has landed
-    # on main, so that divergence is a fact today, not a future one. Aligning
-    # the two models is a behaviour change with its own blast radius — it would
-    # narrow which L2s the watcher can auto-close at all — and was scoped OUT of
-    # task 4192 by the 2026-08-12 operator ruling; it wants its own task and
-    # review.
+    # stale_task_scoped — category-agnostic modulo L2_AUTO_CLOSE_DENY_CATEGORIES /
+    # _ROLES, and authorised only by the task store reading the task of every
+    # record the close archives done or cancelled
+    # (plans/review-all-s2-typed-escalation-record-facts-prd.md D10, sitting ruling
+    # S2-1; task 9765). The close text, a re-scoped / re-dispatched citation and
+    # resolve_issue's cited_task_id are audit annotations: none authorises it.
+    # Still open, deliberately: it gates categories with a denylist while the
+    # harness moot sweep (orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep)
+    # gates with an allowlist (the 2026-08-12 operator ruling scoped that out of task 4192).
     PolicyRow(
-        'stale_task_scoped', _ANY_RECORD, _actions(_A.CLOSE_ONLY),
-        (
-            _any_of(
-                r'status\s*[=:]\s*(done|cancelled)',
-                # The optional [#`"'] wrappers admit the spellings this repo
-                # actually writes task references in — 'task #3821', a
-                # markdown-quoted `3821`, a quoted "task 3821". They relax only
-                # the citation's PUNCTUATION, never its structure: an explicit
-                # preposition plus an identifier containing a digit is still
-                # required, so every casual-prose negative stays rejected.
-                r'''re-?scoped\s+(?:to|into|as)\s+[#`"']?(?:task\s+)?[#`"']?[a-z0-9_.:-]*\d''',
-                r'''re-?dispatched\s+as\s+[#`"']?(?:run|task)?[- ]?[#`"']?[a-z0-9_.:-]*\d''',
-            ),
-        ),
+        'stale_task_scoped', _ANY_RECORD, _actions(_A.CLOSE_ONLY), (),
+        corroborate=subject_task_terminal, corroborated_fact=SUBJECT_TASK_TERMINAL_FACT,
     ),
     # Item 6's carve-out half and item 7: the PRD's "applies a named ruling"
     # key. A ruling citation lives in the resolution text, so it is evidence
@@ -858,15 +839,15 @@ L2_AUTO_CLOSE_ALLOWLIST: tuple[PolicyRow, ...] = tuple(
 def l2_auto_close_class(
     *,
     identity: str | None,
-    level: int,
     action: str,
-    category: str,
-    agent_role: str,
+    record: Escalation,
+    candidates: Sequence[Escalation],
     resolution: str | None,
+    task_status: TaskStatusLookup,
 ) -> str | None:
-    """Return the allowlisted auto-close class name matched by this call, or ``None``.
+    """Return the allowlisted auto-close class name matched by this close of *record*, or ``None``.
 
-    Re-gates on ``identity``/``level``/``action`` even though
+    Re-gates on ``identity``/``action`` and the record's level even though
     ``escalation/src/escalation/ladder_gates.py::capability_ceiling`` only consults this
     function when the ceiling would deny: a header-less human connection
     (``identity is None``) or any identity/level/action combination outside
@@ -877,20 +858,29 @@ def l2_auto_close_class(
     is applied BEFORE the allowlist, so a born-at-L2 human gate is never
     auto-closable even when a class predicate would otherwise match (e.g. an
     ``orchestrator-deterministic``-filed ``infra_issue`` is blocked by the
-    role denylist despite matching ``self_cleared_infra``'s category). The
-    rows' ``queue_kind`` is ignored here, exactly as before the table existed.
+    role denylist despite matching ``self_cleared_infra``'s category), and
+    the task store is never read for it. A row is admitted when it matches the
+    record, its evidence is present in *resolution*, and
+    :func:`corroboration_refusal` finds its predicate holding over *record* and
+    the pending cascade *candidates* (read through *task_status*). The rows'
+    ``queue_kind`` is ignored here, exactly as before the table existed.
 
     Returns the matched row's ``policy_class`` (for the caller's audit trail /
     rotation-digest line) or ``None`` when no class matches — the caller
     (``ladder_gates.py::capability_ceiling``) treats ``None`` as "stay forbidden".
     """
-    if identity != WATCHER_AUTO_IDENTITY or level != 2 or action != L2_AUTO_CLOSE_ACTION:
+    if identity != WATCHER_AUTO_IDENTITY or record.level != 2 or action != L2_AUTO_CLOSE_ACTION:
         return None
+    category, agent_role = record.category, record.agent_role
     if category in L2_AUTO_CLOSE_DENY_CATEGORIES or agent_role in L2_AUTO_CLOSE_DENY_ROLES:
         return None
     text = resolution or ''
     for row in L2_AUTO_CLOSE_ALLOWLIST:
-        if row.match.matches(category, agent_role) and row.evidence_present(text):
+        if (
+            row.match.matches(category, agent_role)
+            and row.evidence_present(text)
+            and corroboration_refusal(row, record, candidates, task_status) is None
+        ):
             return row.policy_class
     return None
 
@@ -913,12 +903,72 @@ class RefusalCode(StrEnum):
     CLASS_OFF = 'class_off'
     ALREADY_CLAIMED = 'already_claimed'
     PROJECT_ROOT_DIRTY = 'project_root_dirty'
+    NOT_CORROBORATED = 'not_corroborated'
+    CORROBORATION_UNAVAILABLE = 'corroboration_unavailable'
 
 
 @dataclass(frozen=True)
 class PolicyRefusal:
     code: RefusalCode
     detail: str
+
+
+def corroboration_refusal(
+    row: PolicyRow,
+    record: Escalation,
+    candidates: Sequence[Escalation],
+    task_status: TaskStatusLookup,
+    *,
+    budget_s: float = CORROBORATION_BUDGET_S,
+) -> PolicyRefusal | None:
+    """Why *row*'s corroborate predicate does not hold for a close of *record*, or ``None``.
+
+    The one enforcement of a row's task-store fact; both closing doors call it
+    (:func:`l2_auto_close_class`, :func:`executor_refusal`). A row with no predicate is
+    never refused. The predicate is applied to *record*, then to every other pending
+    cascade candidate, since the close archives them all; *record* is always judged, so
+    a cascade with no pending candidates is never corroborated vacuously. Each task is
+    read once, no read starts once *budget_s* is spent, and the first failure answers.
+    A predicate that raises (no lookup wired, a timeout, a spent budget, a call off a
+    worker thread, a bug in the predicate) is CORROBORATION_UNAVAILABLE, logged at
+    WARNING since it can be systemic; one that does not hold is NOT_CORROBORATED,
+    naming the row's ``corroborated_fact`` and what the predicate read.
+    """
+    predicate = row.corroborate
+    if predicate is None:
+        return None
+    budgeted = within_budget(task_status, budget_s=budget_s)
+    cache: dict[str, str | None] = {}
+    asked: list[tuple[str, str | None]] = []
+
+    def read_once(task_id: str) -> str | None:
+        if task_id not in cache:
+            cache[task_id] = budgeted(task_id)
+        asked.append((task_id, cache[task_id]))
+        return cache[task_id]
+
+    for subject in (record, *(c for c in candidates if c.id != record.id)):
+        first_read = len(asked)
+        try:
+            holds = predicate(subject, read_once)
+        except Exception as exc:
+            logger.warning(
+                'corroboration unavailable: %r could not corroborate %s (task %r): %s: %s',
+                row.policy_class, subject.id, subject.task_id, type(exc).__name__, exc,
+                exc_info=True,
+            )
+            return PolicyRefusal(
+                RefusalCode.CORROBORATION_UNAVAILABLE,
+                f'{row.policy_class!r} could not corroborate {subject.id} '
+                f'(task {subject.task_id!r}): {type(exc).__name__}: {exc}',
+            )
+        if not holds:
+            return PolicyRefusal(
+                RefusalCode.NOT_CORROBORATED,
+                f'{row.policy_class!r} is not corroborated for {subject.id}: it needs '
+                f'{row.corroborated_fact}; the task store read {dict(asked[first_read:])!r}',
+            )
+    return None
 
 
 def _claim_is_fresh(record: Escalation, now: datetime) -> bool:
@@ -978,13 +1028,17 @@ def executor_refusal(
     *,
     now: datetime,
     queue_kind: QueueKind,
+    candidates: Sequence[Escalation],
+    task_status: TaskStatusLookup,
 ) -> PolicyRefusal | None:
     """Why the executor may not resolve *record* with *action*, or ``None``.
 
     Checked in PRD §5.1 order: deny lists, a fresh executor claim, the claimed
     row's match and queue kind, the row's actions, the class being live on
     this queue (*state*; a class absent from it is at its row's initial
-    state), and every evidence pattern present in *resolution*.
+    state), every evidence pattern present in *resolution*, and last the row's
+    corroborate predicate over *record* and the pending cascade *candidates*
+    (:func:`corroboration_refusal`, read through *task_status*).
     """
     if (denied := _denied(record)) is not None:
         return denied
@@ -1013,7 +1067,7 @@ def executor_refusal(
             RefusalCode.EVIDENCE_MISSING,
             f'{row.policy_class!r} resolution lacks required evidence: ' + '; '.join(missing),
         )
-    return None
+    return corroboration_refusal(row, record, candidates, task_status)
 
 
 def executor_policy_class(
@@ -1024,10 +1078,13 @@ def executor_policy_class(
     *,
     now: datetime,
     queue_kind: QueueKind,
+    candidates: Sequence[Escalation],
+    task_status: TaskStatusLookup,
 ) -> str | None:
     """The class the executor acts under, or ``None`` meaning level_forbidden (PRD §5.1)."""
     refusal = executor_refusal(
         record, action, resolution, state, now=now, queue_kind=queue_kind,
+        candidates=candidates, task_status=task_status,
     )
     return record.policy_class if refusal is None else None
 

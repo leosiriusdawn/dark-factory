@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import logging
 import pathlib
 import re
 import types
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from shared.cancel_dispositions import rows_to_json
@@ -52,6 +53,7 @@ from escalation.authority import (
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
     RULED_BY_HUMAN_FORBIDDEN,
+    SUBJECT_TASK_TERMINAL_FACT,
     SUPERVISOR_OUTAGE_ROLES,
     Attribution,
     ClassSwitch,
@@ -66,6 +68,7 @@ from escalation.authority import (
     check_class_transition,
     claim_refusal,
     coordinator_denied,
+    corroboration_refusal,
     effective_levels,
     executor_policy_class,
     executor_refusal,
@@ -76,6 +79,7 @@ from escalation.authority import (
     residue_close_blockers,
     resolve_attribution,
     storm_escape_target,
+    subject_task_terminal,
     watcher_connection_headers,
 )
 from escalation.categories import EscalationCategory
@@ -88,6 +92,7 @@ from escalation.models import (
     Escalation,
 )
 from escalation.store_identity import QueueKind
+from escalation.task_status import TaskStatusLookup, TaskStatusUnavailable
 
 
 class TestRoleLevelAllowlistShape:
@@ -289,14 +294,72 @@ class TestPromoteSentinelBoundRoles:
         assert PROMOTE_SENTINEL_BOUND_ROLES.isdisjoint(L2_AUTO_CLOSE_DENY_ROLES)
 
 
+class _StatusReads:
+    """A sync task-status read over *statuses* that records every task id it is asked."""
+
+    def __init__(self, statuses: dict[str, str | None]) -> None:
+        self._statuses = statuses
+        self.asked: list[str] = []
+
+    def __call__(self, task_id: str) -> str | None:
+        self.asked.append(task_id)
+        return self._statuses.get(task_id)
+
+
+def _reads(statuses: dict[str, str | None]) -> _StatusReads:
+    return _StatusReads(statuses)
+
+
+def _unavailable(task_id: str) -> str | None:
+    raise TaskStatusUnavailable(f'test store cannot read task {task_id!r}')
+
+
+def _store_raises(task_id: str) -> str | None:
+    raise RuntimeError(f'task store connection reset reading {task_id}')
+
+
+_SUBJECT_TASK = '604'
+
+
+def _member(esc_id: str, task_id: str) -> Escalation:
+    return Escalation(
+        id=esc_id, task_id=task_id, agent_role='some-agent', severity='blocking',
+        category='task_failure', summary='member', level=0,
+    )
+
+
+def _auto_close(
+    *,
+    category: str,
+    agent_role: str,
+    resolution: str | None,
+    level: int = 2,
+    action: str = 'close_only',
+    identity: str | None = WATCHER_AUTO_IDENTITY,
+    members: tuple[Escalation, ...] = (),
+    task_status: TaskStatusLookup = _unavailable,
+) -> str | None:
+    """``l2_auto_close_class`` on a record about task 604, judged with its pending *members*."""
+    record = Escalation(
+        id=f'esc-{_SUBJECT_TASK}-1', task_id=_SUBJECT_TASK, agent_role=agent_role,
+        severity='blocking', category=category, summary='auto-close test record', level=level,
+    )
+    return l2_auto_close_class(
+        identity=identity, action=action, record=record, candidates=(record, *members),
+        resolution=resolution, task_status=task_status,
+    )
+
+
 class TestL2AutoCloseClass:
     """``l2_auto_close_class`` — the narrow above-ceiling ``close_only`` carve-out.
 
     Task 2630: identity ``WATCHER_AUTO_IDENTITY`` may resolve a
     level-2 record with ``action='close_only'`` ONLY when the record matches
-    one of three allowlisted classes AND the resolution text carries that
-    class's required structural evidence. Everything else at L2 stays
-    forbidden (returns ``None`` — the caller falls back to ``level_forbidden``).
+    one of three allowlisted classes AND that class's authorising fact holds:
+    the quoted evidence for superseded_main_sweep and self_cleared_infra, the
+    task store's read of every subject task for stale_task_scoped (task 9765).
+    Everything else at L2 stays forbidden (returns ``None`` — the caller falls
+    back to ``level_forbidden``).
     """
 
     WATCHER = WATCHER_AUTO_IDENTITY
@@ -309,30 +372,27 @@ class TestL2AutoCloseClass:
             'main advanced and verifies clean; swept SHA of this record is-ancestor '
             'of the clean tip.'
         )
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        reads = _reads({})
+        result = _auto_close(
             category='infra_issue', agent_role='orchestrator-main-sweep',
-            resolution=resolution,
+            resolution=resolution, task_status=reads,
         )
         assert result == 'superseded_main_sweep', f'Expected match, got: {result!r}'
+        assert reads.asked == [], 'an uncorroborable row never reads the task store'
 
     def test_superseded_main_sweep_missing_sweep_id_no_match(self) -> None:
         """Ancestor/green proof present but no newer-sweep-escalation id -> no match."""
         resolution = 'main advanced and verifies clean; swept SHA is-ancestor of the clean tip.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='orchestrator-main-sweep',
-            resolution=resolution,
+        result = _auto_close(
+            category='infra_issue', agent_role='orchestrator-main-sweep', resolution=resolution,
         )
         assert result is None, f'Expected no match (missing sweep-id evidence), got: {result!r}'
 
     def test_superseded_main_sweep_missing_ancestor_proof_no_match(self) -> None:
         """Newer-sweep-escalation id present but no ancestor/green proof -> no match."""
         resolution = 'Superseded by newer main-sweep escalation esc-main-sweep-b2c3d4e5f6a7-1.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='orchestrator-main-sweep',
-            resolution=resolution,
+        result = _auto_close(
+            category='infra_issue', agent_role='orchestrator-main-sweep', resolution=resolution,
         )
         assert result is None, (
             f'Expected no match (missing ancestor-proof evidence), got: {result!r}'
@@ -342,20 +402,17 @@ class TestL2AutoCloseClass:
 
     def test_self_cleared_infra_with_probe_token(self) -> None:
         resolution = 'live probe: curator paused=false — transient infra self-cleared.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='some-agent',
-            resolution=resolution,
+        reads = _reads({})
+        result = _auto_close(
+            category='infra_issue', agent_role='some-agent', resolution=resolution,
+            task_status=reads,
         )
         assert result == 'self_cleared_infra', f'Expected match, got: {result!r}'
+        assert reads.asked == [], 'an uncorroborable row never reads the task store'
 
     def test_self_cleared_infra_without_probe_token_no_match(self) -> None:
         resolution = 'infra looks fine now.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='some-agent',
-            resolution=resolution,
-        )
+        result = _auto_close(category='infra_issue', agent_role='some-agent', resolution=resolution)
         assert result is None, f'Expected no match (no probe token), got: {result!r}'
 
     def test_self_cleared_infra_arbitrary_key_value_no_match(self) -> None:
@@ -363,11 +420,7 @@ class TestL2AutoCloseClass:
         must NOT satisfy the evidence requirement — only a recognized probe
         key (paused/ActiveState/MainPID/ActiveEnterTimestamp) counts."""
         resolution = 'note=ok, config a=b was wrong but infra_issue closed anyway.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='some-agent',
-            resolution=resolution,
-        )
+        result = _auto_close(category='infra_issue', agent_role='some-agent', resolution=resolution)
         assert result is None, (
             f'Expected no match (arbitrary key=value is not a probe token), got: {result!r}'
         )
@@ -376,263 +429,129 @@ class TestL2AutoCloseClass:
         """Other allowlisted probe keys (ActiveState, MainPID) also count,
         including the '>' comparison harness.py itself emits (MainPID>0)."""
         resolution = 'Live unit healthy: MainPID>0, ActiveState=active.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='infra_issue', agent_role='some-agent',
-            resolution=resolution,
-        )
+        result = _auto_close(category='infra_issue', agent_role='some-agent', resolution=resolution)
         assert result == 'self_cleared_infra', f'Expected match, got: {result!r}'
 
-    # -- (3) class (c): stale_task_scoped — category-agnostic, status citation required --
+    # -- (3) class (c): stale_task_scoped — category-agnostic, the task store decides --
 
-    def test_stale_task_scoped_status_citation(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result == 'stale_task_scoped', f'Expected match, got: {result!r}'
-
-    def test_stale_task_scoped_status_colon_citation(self) -> None:
-        """The anchored 'status=' alternative also accepts the ':' spelling —
-        untouched by the task-4192 tightening, pinned here as a regression guard."""
-        resolution = 'probe: get_task 604 -> status: cancelled'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result == 'stale_task_scoped', f'Expected match, got: {result!r}'
-
-    def test_stale_task_scoped_rescoped_citation(self) -> None:
-        resolution = 'get_task 3821 -> re-scoped to task 3821; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result == 'stale_task_scoped', f'Expected match, got: {result!r}'
-
-    def test_stale_task_scoped_redispatched_citation(self) -> None:
-        resolution = 'Subject task re-dispatched as run-abc123/3821 per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+    @pytest.mark.parametrize('status', ('done', 'cancelled'))
+    def test_stale_task_scoped_closes_when_the_store_reads_the_task_terminal(
+        self, status: str,
+    ) -> None:
+        """The store's read is the only authorising fact: a resolution citing nothing still closes."""
+        result = _auto_close(
+            category='task_failure', agent_role='some-agent', resolution='closing',
+            task_status=_reads({_SUBJECT_TASK: status}),
         )
         assert result == 'stale_task_scoped', f'Expected match, got: {result!r}'
 
     @pytest.mark.parametrize(
-        'resolution',
+        'task_status',
         (
-            're-scoped into 3821',
-            're-scoped as task 3821',
-            'rescoped to 3821',
-            're-dispatched as task 3821',
-            'redispatched as run abc123',
-            # '#'-prefixed / quoted spellings: how this repo idiomatically
-            # writes a task reference ('Task #841'), so the watcher will reach
-            # for them. Punctuation must not disqualify an otherwise-good
-            # citation, or a legitimate close silently fails level_forbidden.
-            're-scoped to task #3821',
-            're-scoped to #3821',
-            're-scoped to `3821`',
-            're-scoped to "task 3821"',
-            're-dispatched as run #abc123',
-            're-dispatched as `run-abc123`',
+            pytest.param(_reads({_SUBJECT_TASK: 'pending'}), id='pending'),
+            pytest.param(_reads({}), id='no-such-task'),
+            pytest.param(_unavailable, id='unavailable'),
+            pytest.param(_store_raises, id='lookup-raises'),
         ),
     )
-    def test_stale_task_scoped_cited_spelling_variants(self, resolution: str) -> None:
-        """The accepted citation spellings: 're-scoped' takes to/into/as,
-        're-dispatched' takes 'as' only; the 'task' word, the '-' between a
-        run/task keyword and its identifier, and a '#'/quote/backtick wrapper
-        around the identifier are all optional.
-
-        Parametrized rather than looped so every spelling is reported
-        independently — a loop would abort the matrix at the first failure.
-        """
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+    def test_stale_task_scoped_stays_forbidden_unless_the_store_reads_terminal(
+        self, task_status: TaskStatusLookup,
+    ) -> None:
+        """No resolution text authorises it: the citations that once did now refuse."""
+        result = _auto_close(
             category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+            resolution='get_task 604 -> status: done; re-scoped to task 3821',
+            task_status=task_status,
         )
-        assert result == 'stale_task_scoped', (
-            f'Expected cited variant {resolution!r} to match, got: {result!r}'
-        )
+        assert result is None, f'Expected no match (store did not read terminal), got: {result!r}'
 
-    def test_stale_task_scoped_casual_rescoped_prose_no_match(self) -> None:
-        """Casual 're-scoped' prose with no concrete task identifier is NOT a
-        live get_task citation — it must not satisfy the evidence requirement."""
-        resolution = 'The concern was rescoped last week.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+    def test_stale_task_scoped_reads_the_records_own_task(self) -> None:
+        reads = _reads({_SUBJECT_TASK: 'done', '3821': 'done'})
+        _auto_close(
             category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+            resolution='re-scoped to task 3821', task_status=reads,
         )
-        assert result is None, (
-            f'Expected no match (casual "rescoped" prose cites no task), got: {result!r}'
-        )
+        assert reads.asked == [_SUBJECT_TASK]
 
-    def test_stale_task_scoped_casual_redispatched_prose_no_match(self) -> None:
-        """Casual 're-dispatched' prose with no concrete run/task identifier is
-        NOT a live get_task citation."""
-        resolution = 're-dispatched it this morning, all good.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+    def test_stale_task_scoped_a_pending_members_open_task_refuses(self) -> None:
+        """A cascade would dismiss the member, so its own task must read terminal too."""
+        reads = _reads({_SUBJECT_TASK: 'done', '701': 'pending'})
+        result = _auto_close(
+            category='task_failure', agent_role='some-agent', resolution='closing',
+            members=(_member('esc-701-1', '701'),), task_status=reads,
         )
-        assert result is None, (
-            f'Expected no match (casual "re-dispatched" prose cites no run/task), got: {result!r}'
-        )
+        assert result is None, f'Expected no match (member task pending), got: {result!r}'
 
-    def test_stale_task_scoped_uncited_rescoped_no_match(self) -> None:
-        """Naming get_task without quoting WHAT it returned is not evidence:
-        this exact string was blessed before task 4192 and must no longer pass."""
-        resolution = 'Subject task was re-scoped per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+    def test_stale_task_scoped_closes_when_every_members_task_is_terminal(self) -> None:
+        reads = _reads({_SUBJECT_TASK: 'done', '701': 'cancelled', '702': 'done'})
+        members = (
+            _member('esc-701-1', '701'), _member('esc-702-1', '702'),
+            _member('esc-604-2', _SUBJECT_TASK),
         )
-        assert result is None, (
-            f'Expected no match (re-scoped with no task citation), got: {result!r}'
+        result = _auto_close(
+            category='task_failure', agent_role='some-agent', resolution='closing',
+            members=members, task_status=reads,
         )
-
-    def test_stale_task_scoped_uncited_redispatched_no_match(self) -> None:
-        """The re-dispatched counterpart of the above — also blessed before
-        task 4192, also no longer sufficient."""
-        resolution = 'Subject task was re-dispatched per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result is None, (
-            f'Expected no match (re-dispatched with no run/task citation), got: {result!r}'
-        )
-
-    def test_stale_task_scoped_redispatched_wrong_preposition_no_match(self) -> None:
-        """The asymmetry is deliberate and load-bearing: 're-scoped' admits
-        to/into/as but 're-dispatched' admits 'as' ONLY. Pinned here because
-        the other re-dispatched negatives all fail for the missing-identifier
-        reason, so widening the alternative to (?:to|into|as) would otherwise
-        pass the whole suite while silently dropping the documented contract.
-        """
-        resolution = 'Subject task re-dispatched to task 3821 per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result is None, (
-            f'Expected no match ("re-dispatched TO" is not the admitted '
-            f'preposition — only "as" is), got: {result!r}'
-        )
-
-    def test_stale_task_scoped_digitless_identifier_no_match(self) -> None:
-        """The citation's identifier must contain a digit — a word-shaped
-        'identifier' that is really just more prose is not a citation. The
-        symmetric counterpart of the wrong-preposition guard above: here the
-        preposition IS right and only the identifier fails."""
-        resolution = 'Subject task re-scoped to task abc per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result is None, (
-            f'Expected no match (identifier carries no digit), got: {result!r}'
-        )
-
-    def test_stale_task_scoped_no_status_citation_no_match(self) -> None:
-        resolution = 'Looks stale but no live status was checked.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result is None, f'Expected no match (no status citation), got: {result!r}'
-
-    def test_stale_task_scoped_casual_is_done_phrasing_no_match(self) -> None:
-        """A free-standing 'is done' English phrase is NOT a live get_task
-        citation — it must not satisfy the evidence requirement, even though
-        it reads as plausible closure prose."""
-        resolution = 'The work is done, closing this out.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
-        )
-        assert result is None, (
-            f'Expected no match (casual "is done" phrasing is not a status citation), '
-            f'got: {result!r}'
+        assert result == 'stale_task_scoped', f'Expected match, got: {result!r}'
+        assert sorted(reads.asked) == sorted([_SUBJECT_TASK, '701', '702']), (
+            f'each task is read once, got: {reads.asked!r}'
         )
 
     # -- (4) GATING: non-watcher identity / level != 2 / action != close_only --
 
-    def test_non_watcher_identity_no_match_even_with_full_evidence(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity='some-other-agent', level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
-            resolution=resolution,
+    def test_non_watcher_identity_no_match_even_with_a_terminal_task(self) -> None:
+        result = _auto_close(
+            identity='some-other-agent', category='task_failure', agent_role='some-agent',
+            resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, f'Expected no match (non-watcher identity), got: {result!r}'
 
     def test_level_not_2_no_match(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
         for level in (0, 1, 3):
-            result = l2_auto_close_class(
-                identity=self.WATCHER, level=level, action='close_only',
-                category='task_failure', agent_role='some-agent',
-                resolution=resolution,
+            result = _auto_close(
+                level=level, category='task_failure', agent_role='some-agent',
+                resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
             )
             assert result is None, f'Expected no match at level={level}, got: {result!r}'
 
     def test_non_close_only_action_no_match(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
         for action in ('resume', 'restart', 'park', 'abandon'):
-            result = l2_auto_close_class(
-                identity=self.WATCHER, level=2, action=action,
-                category='task_failure', agent_role='some-agent',
-                resolution=resolution,
+            result = _auto_close(
+                action=action, category='task_failure', agent_role='some-agent',
+                resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
             )
             assert result is None, f'Expected no match for action={action!r}, got: {result!r}'
 
     # -- (5) DENYLIST-first: applied BEFORE the allowlist --
 
-    def test_design_concern_denied_even_with_valid_class_c_evidence(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='design_concern', agent_role='some-agent',
-            resolution=resolution,
+    def test_design_concern_denied_even_with_a_terminal_task(self) -> None:
+        result = _auto_close(
+            category='design_concern', agent_role='some-agent', resolution='closing',
+            task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, f'Expected denylist to block design_concern, got: {result!r}'
 
-    def test_design_concern_denied_even_with_cited_rescoped_evidence(self) -> None:
-        """The denylist beats class (c)'s re-scoped citation too, not just its
-        'status=' alternative — every other denylist test uses 'status=done',
-        so nothing else pins this second door shut."""
-        resolution = 're-scoped to task 3821'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='design_concern', agent_role='some-agent',
-            resolution=resolution,
+    @pytest.mark.parametrize(
+        ('category', 'agent_role'),
+        (
+            *((category, 'some-agent') for category in sorted(L2_AUTO_CLOSE_DENY_CATEGORIES)),
+            ('task_failure', 'orchestrator-deterministic'),
+        ),
+    )
+    def test_the_denylist_refuses_before_any_task_store_read(
+        self, category: str, agent_role: str,
+    ) -> None:
+        reads = _reads({_SUBJECT_TASK: 'done'})
+        result = _auto_close(
+            category=category, agent_role=agent_role, resolution='closing', task_status=reads,
         )
-        assert result is None, (
-            f'Expected denylist to block design_concern despite cited re-scoped '
-            f'evidence, got: {result!r}'
-        )
+        assert result is None, f'Expected denylist to block {category}/{agent_role}, got: {result!r}'
+        assert reads.asked == [], f'the denylist must refuse before the store is read: {reads.asked!r}'
 
     def test_milestone_gate_denied(self) -> None:
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
-            category='milestone_gate', agent_role='some-agent',
-            resolution=resolution,
+        result = _auto_close(
+            category='milestone_gate', agent_role='some-agent', resolution='closing',
+            task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, f'Expected denylist to block milestone_gate, got: {result!r}'
 
@@ -640,11 +559,9 @@ class TestL2AutoCloseClass:
         """'milestone_check_failed' is blocked by CATEGORY (not just the
         orchestrator-deterministic role denylist) — defense-in-depth so a
         future filing under a different role stays blocked too."""
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        result = _auto_close(
             category='milestone_check_failed', agent_role='some-other-role',
-            resolution=resolution,
+            resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, (
             f'Expected denylist to block milestone_check_failed, got: {result!r}'
@@ -654,11 +571,9 @@ class TestL2AutoCloseClass:
         """'milestone_check_stalled' is blocked by CATEGORY alone, exactly as
         'milestone_check_failed' above: the stall of a re-arming predicate
         waits for a human to choose resume or abandon."""
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        result = _auto_close(
             category='milestone_check_stalled', agent_role='some-other-role',
-            resolution=resolution,
+            resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, (
             f'Expected denylist to block milestone_check_stalled, got: {result!r}'
@@ -674,16 +589,14 @@ class TestL2AutoCloseClass:
         the task-3181 phantom-done hazard the category exists to stop
         (esc-3181-1 was auto-resolved by the watcher whose own resolution text
         said the curator work was "deliberately NOT executed"). Class (c)
-        ``stale_task_scoped`` is both category- AND role-agnostic and accepts
-        a bare ``status=done`` marker, so without this denylist entry a filing
-        under any role other than ``orchestrator-deterministic`` sails
-        straight through — defense-in-depth, exactly as for
-        'milestone_check_failed' above."""
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        ``stale_task_scoped`` is both category- AND role-agnostic and closes
+        whenever the task store reads the subject task done, so without this
+        denylist entry a filing under any role other than
+        ``orchestrator-deterministic`` sails straight through —
+        defense-in-depth, exactly as for 'milestone_check_failed' above."""
+        result = _auto_close(
             category='curator_adjudication_missing', agent_role='some-other-role',
-            resolution=resolution,
+            resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, (
             f'Expected denylist to block curator_adjudication_missing, got: {result!r}'
@@ -693,11 +606,9 @@ class TestL2AutoCloseClass:
         """'review_due' is the human gate of a trigger chain (PRD
         completion-driven-triggers C4): Leo decides whether to run the review,
         so the category alone blocks an auto-close under any role."""
-        resolution = 'Subject task status=done per get_task; escalation moot.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        result = _auto_close(
             category='review_due', agent_role='some-other-role',
-            resolution=resolution,
+            resolution='closing', task_status=_reads({_SUBJECT_TASK: 'done'}),
         )
         assert result is None, (
             f'Expected denylist to block review_due, got: {result!r}'
@@ -705,8 +616,7 @@ class TestL2AutoCloseClass:
 
     def test_orchestrator_deterministic_role_denied_even_for_infra_issue(self) -> None:
         resolution = 'live probe: curator paused=false — transient infra self-cleared.'
-        result = l2_auto_close_class(
-            identity=self.WATCHER, level=2, action='close_only',
+        result = _auto_close(
             category='infra_issue', agent_role='orchestrator-deterministic',
             resolution=resolution,
         )
@@ -781,6 +691,33 @@ class TestPolicyRowInvariants:
             _row(policy_class='no_evidence', evidence=())
         assert 'no_evidence' in str(excinfo.value)
         assert '()' in str(excinfo.value)
+
+    def test_a_row_with_no_evidence_but_a_corroborate_predicate_constructs(self) -> None:
+        row = _row(
+            policy_class='store_read', evidence=(), corroborate=subject_task_terminal,
+            corroborated_fact=SUBJECT_TASK_TERMINAL_FACT,
+        )
+        assert row.corroborate is subject_task_terminal
+        assert row.evidence == ()
+
+    def test_a_predicate_without_a_corroborated_fact_is_refused(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _row(policy_class='mute_read', evidence=(), corroborate=subject_task_terminal)
+        message = str(excinfo.value)
+        assert 'mute_read' in message and 'corroborated_fact' in message
+
+    def test_a_corroborated_fact_without_a_predicate_is_refused(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _row(policy_class='orphan_fact', corroborated_fact='its task to read done')
+        message = str(excinfo.value)
+        assert 'orphan_fact' in message and 'its task to read done' in message
+
+    def test_a_row_with_neither_names_the_slug_and_both_requirements(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _row(policy_class='bare_row', evidence=(), corroborate=None)
+        message = str(excinfo.value)
+        assert 'bare_row' in message
+        assert 'evidence or a corroborate predicate' in message
 
     def test_string_evidence_entry_refused(self) -> None:
         with pytest.raises(ValueError) as excinfo:
@@ -935,6 +872,20 @@ class TestPolicyTableRows:
         for row in L2_AUTO_CLOSE_ALLOWLIST:
             assert any(row is table_row for table_row in POLICY_TABLE), row.policy_class
 
+    def test_stale_task_scoped_is_authorised_by_the_task_store_alone(self) -> None:
+        row = policy_row('stale_task_scoped')
+        assert row is not None
+        assert row.evidence == ()
+        assert row.corroborate is subject_task_terminal
+
+    @pytest.mark.parametrize('slug', ('superseded_main_sweep', 'self_cleared_infra'))
+    def test_the_uncorroborable_carve_out_rows_keep_presence_only_evidence(self, slug: str) -> None:
+        """D10: the server cannot read a merge-base or a live probe, so these rows stay text-gated."""
+        row = policy_row(slug)
+        assert row is not None
+        assert row.corroborate is None
+        assert row.evidence
+
 
 _NOW = datetime(2026, 11, 4, 12, 0, tzinfo=UTC)
 _FRESH = (_NOW - timedelta(minutes=10)).isoformat()
@@ -969,10 +920,13 @@ def _executor(
     resolution: str = _FOUND_ON_MAIN_TEXT,
     state: dict[str, ClassSwitch] | None = None,
     queue_kind: QueueKind = 'project',
+    candidates: tuple[Escalation, ...] | None = None,
+    task_status: TaskStatusLookup = _unavailable,
 ) -> PolicyRefusal | None:
     return executor_refusal(
         record, action, resolution, _LIVE if state is None else state,
         now=_NOW, queue_kind=queue_kind,
+        candidates=(record,) if candidates is None else candidates, task_status=task_status,
     )
 
 
@@ -1127,10 +1081,10 @@ class TestExecutorIdentity:
         assert timedelta(hours=6) == CLAIM_TTL
 
     def test_carve_out_stays_watcher_only(self) -> None:
-        assert l2_auto_close_class(
-            identity=EXECUTOR_IDENTITY, level=2, action='close_only',
-            category='task_failure', agent_role='some-agent',
+        assert _auto_close(
+            identity=EXECUTOR_IDENTITY, category='task_failure', agent_role='some-agent',
             resolution='Subject task status=done per get_task; escalation moot.',
+            task_status=_reads({_SUBJECT_TASK: 'done'}),
         ) is None
 
 
@@ -1142,6 +1096,7 @@ class TestExecutorRefusal:
         assert _executor(record) is None
         assert executor_policy_class(
             record, 'close_only', _FOUND_ON_MAIN_TEXT, _LIVE, now=_NOW, queue_kind='project',
+            candidates=(record,), task_status=_unavailable,
         ) == 'landing_provenance'
 
     def test_deny_category_is_denied(self) -> None:
@@ -1236,9 +1191,233 @@ class TestExecutorRefusal:
             assert pattern in refusal.detail
 
     def test_any_refusal_projects_to_no_class(self) -> None:
+        record = _record()
         assert executor_policy_class(
-            _record(), 'resume', _FOUND_ON_MAIN_TEXT, _LIVE, now=_NOW, queue_kind='project',
+            record, 'resume', _FOUND_ON_MAIN_TEXT, _LIVE, now=_NOW, queue_kind='project',
+            candidates=(record,), task_status=_unavailable,
         ) is None
+
+    # -- stale_task_scoped: corroborated by the task store, checked last --
+
+    _STALE_LIVE: ClassVar[dict[str, ClassSwitch]] = {'stale_task_scoped': ClassSwitch.LIVE}
+
+    @staticmethod
+    def _stale() -> Escalation:
+        return _record(category='task_failure', policy_class='stale_task_scoped')
+
+    def test_a_stale_close_is_admitted_when_the_store_reads_the_task_done(self) -> None:
+        reads = _reads({'8422': 'done'})
+        refusal = _executor(
+            self._stale(), resolution='status: done', state=self._STALE_LIVE, task_status=reads,
+        )
+        assert refusal is None
+        assert reads.asked == ['8422']
+        assert executor_policy_class(
+            self._stale(), 'close_only', 'status: done', self._STALE_LIVE, now=_NOW,
+            queue_kind='project', candidates=(self._stale(),), task_status=reads,
+        ) == 'stale_task_scoped'
+
+    def test_a_stale_close_on_a_pending_task_is_not_corroborated(self) -> None:
+        refusal = _executor(
+            self._stale(), resolution='status: done', state=self._STALE_LIVE,
+            task_status=_reads({'8422': 'pending'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        assert '8422' in refusal.detail and "'pending'" in refusal.detail
+
+    def test_a_stale_close_with_a_pending_members_open_task_is_not_corroborated(self) -> None:
+        record = self._stale()
+        refusal = _executor(
+            record, resolution='status: done', state=self._STALE_LIVE,
+            candidates=(record, _member('esc-701-1', '701')),
+            task_status=_reads({'8422': 'done', '701': 'pending'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        assert 'esc-701-1' in refusal.detail
+
+    def test_a_stale_close_the_store_cannot_answer_is_corroboration_unavailable(self) -> None:
+        refusal = _executor(
+            self._stale(), resolution='status: done', state=self._STALE_LIVE,
+            task_status=_store_raises,
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        assert 'task store connection reset reading 8422' in refusal.detail
+
+    def test_a_shadow_stale_class_is_not_live_without_reading_the_store(self) -> None:
+        reads = _reads({'8422': 'done'})
+        refusal = _executor(
+            self._stale(), resolution='status: done',
+            state={'stale_task_scoped': ClassSwitch.SHADOW}, task_status=reads,
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CLASS_NOT_LIVE
+        assert reads.asked == []
+
+
+def _stale_row() -> PolicyRow:
+    row = policy_row('stale_task_scoped')
+    assert row is not None
+    return row
+
+
+def _head(task_id: str = _SUBJECT_TASK) -> Escalation:
+    return Escalation(
+        id=f'esc-{task_id}-1', task_id=task_id, agent_role='some-agent', severity='blocking',
+        category='task_failure', summary='corroboration test head', level=2,
+    )
+
+
+class TestCorroborationRefusal:
+    """corroboration_refusal: the one enforcement of a row's corroborate predicate, on both doors."""
+
+    def test_a_row_without_a_predicate_is_never_refused_and_reads_nothing(self) -> None:
+        row = policy_row('self_cleared_infra')
+        assert row is not None
+        reads = _reads({})
+        head = _head()
+        assert corroboration_refusal(row, head, candidates=(head,), task_status=reads) is None
+        assert reads.asked == []
+
+    @pytest.mark.parametrize('status', ('done', 'cancelled'))
+    def test_a_terminal_read_is_corroborated(self, status: str) -> None:
+        head = _head()
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: status}),
+        )
+        assert refusal is None
+
+    @pytest.mark.parametrize('status', ('pending', 'in-progress', 'blocked', None))
+    def test_a_non_terminal_read_is_not_corroborated_naming_what_was_read(
+        self, status: str | None,
+    ) -> None:
+        head = _head()
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: status}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        for fragment in ('stale_task_scoped', head.id, _SUBJECT_TASK, repr(status)):
+            assert fragment in refusal.detail, (fragment, refusal.detail)
+
+    def test_a_raising_lookup_is_corroboration_unavailable_naming_the_exception(self) -> None:
+        head = _head()
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head,), task_status=_store_raises,
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        for fragment in ('stale_task_scoped', head.id, _SUBJECT_TASK, 'RuntimeError',
+                         'task store connection reset reading 604'):
+            assert fragment in refusal.detail, (fragment, refusal.detail)
+
+    def test_the_head_is_judged_even_when_no_candidate_is_pending(self) -> None:
+        """A cascade with no pending candidates is never corroborated vacuously."""
+        head = _head()
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(), task_status=_reads({_SUBJECT_TASK: 'pending'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+
+    def test_a_pending_members_open_task_names_the_member(self) -> None:
+        head = _head()
+        member = _member('esc-701-1', '701')
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head, member),
+            task_status=_reads({_SUBJECT_TASK: 'done', '701': 'pending'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        assert 'esc-701-1' in refusal.detail and '701' in refusal.detail
+
+    def test_a_task_shared_by_head_and_member_is_read_once(self) -> None:
+        head = _head()
+        reads = _reads({_SUBJECT_TASK: 'done'})
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head, _member('esc-604-2', _SUBJECT_TASK)),
+            task_status=reads,
+        )
+        assert refusal is None
+        assert reads.asked == [_SUBJECT_TASK]
+
+    def test_reads_stop_at_the_first_failure(self) -> None:
+        head = _head()
+        reads = _reads({_SUBJECT_TASK: 'pending', '701': 'done'})
+        corroboration_refusal(
+            _stale_row(), head, candidates=(head, _member('esc-701-1', '701')), task_status=reads,
+        )
+        assert reads.asked == [_SUBJECT_TASK]
+
+    def test_a_refusal_names_the_rows_own_fact_and_what_its_predicate_read(self) -> None:
+        """The enforcement is generic: the row, not corroboration_refusal, says what must hold."""
+        fact = "the record's task to read 'done'"
+        row = _row(
+            policy_class='done_only', evidence=(), corroborated_fact=fact,
+            corroborate=lambda record, read: read(record.task_id) == 'done',
+        )
+        head = _head()
+        refusal = corroboration_refusal(
+            row, head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: 'cancelled'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        assert fact in refusal.detail, refusal.detail
+        assert "{'604': 'cancelled'}" in refusal.detail, refusal.detail
+        assert SUBJECT_TASK_TERMINAL_FACT not in refusal.detail
+
+    def test_an_unavailable_read_is_logged_at_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        head = _head()
+        with caplog.at_level(logging.WARNING, logger='escalation.authority'):
+            corroboration_refusal(_stale_row(), head, candidates=(head,), task_status=_store_raises)
+        warnings = [r for r in caplog.records if r.name == 'escalation.authority']
+        assert len(warnings) == 1, warnings
+        assert warnings[0].levelno == logging.WARNING
+        message = warnings[0].getMessage()
+        for fragment in ('stale_task_scoped', head.id, _SUBJECT_TASK, 'RuntimeError',
+                         'task store connection reset reading 604'):
+            assert fragment in message, (fragment, message)
+
+    def test_a_predicate_that_does_not_hold_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        head = _head()
+        with caplog.at_level(logging.WARNING, logger='escalation.authority'):
+            corroboration_refusal(
+                _stale_row(), head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: 'pending'}),
+            )
+        assert [r for r in caplog.records if r.name == 'escalation.authority'] == []
+
+    def test_a_bug_in_the_predicate_is_unavailable_naming_the_exception(self) -> None:
+        def broken(record: Escalation, read: TaskStatusLookup) -> bool:
+            raise AttributeError("'Escalation' object has no attribute 'subject'")
+
+        row = _row(
+            policy_class='broken_read', evidence=(), corroborate=broken,
+            corroborated_fact='a fact the predicate never reaches',
+        )
+        head = _head()
+        refusal = corroboration_refusal(row, head, candidates=(head,), task_status=_reads({}))
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        assert "AttributeError: 'Escalation' object has no attribute 'subject'" in refusal.detail
+
+    def test_no_read_starts_once_the_budget_is_spent(self) -> None:
+        head = _head()
+        reads = _reads({_SUBJECT_TASK: 'done'})
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head,), task_status=reads, budget_s=0.0,
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        assert 'TimeoutError' in refusal.detail, refusal.detail
+        assert reads.asked == []
+
+    def test_subject_task_terminal_reads_the_records_own_task(self) -> None:
+        reads = _reads({_SUBJECT_TASK: 'cancelled'})
+        assert subject_task_terminal(_head(), reads) is True
+        assert reads.asked == [_SUBJECT_TASK]
+        assert subject_task_terminal(_head(), _reads({_SUBJECT_TASK: 'pending'})) is False
 
 
 class TestClaimRefusal:

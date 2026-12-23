@@ -1,4 +1,8 @@
-"""The ordered, pure refusal gates of ``resolve_issue`` and ``promote_to_l2`` over frozen inputs."""
+"""The ordered refusal gates of ``resolve_issue`` and ``promote_to_l2`` over frozen inputs.
+
+The gates are pure over those inputs bar one read port: ``ResolveGateInput.task_status``,
+the blocking task-store read a corroborated policy row calls (task 9765).
+"""
 
 from __future__ import annotations
 
@@ -38,6 +42,7 @@ from escalation.policy_gate import automated_seat_close_refusal, identity_resolv
 from escalation.policy_state import PolicyStateUnreadable
 from escalation.ruling_target import DEFER_HINT_DOC, defer_hint, sentinel_ruling_refusal
 from escalation.store_identity import QueueKind
+from escalation.task_status import TaskStatusLookup
 
 _RESERVED_FACT_KEYS = frozenset({'code', 'gate'})
 
@@ -113,6 +118,8 @@ class ResolveGateInput:
     read from ``effect`` and never from the action name.
     ``survivor`` is the record ``duplicate_of`` names, as read from either tier; None when
     no duplicate_of was given or it names no record.
+    ``task_status`` is the blocking task-store read the corroborated policy rows call
+    (``authority.py::corroboration_refusal``); it raises when the store cannot answer.
     """
 
     action: str
@@ -131,6 +138,7 @@ class ResolveGateInput:
     now: datetime
     duplicate_of: str | None
     survivor: Escalation | None
+    task_status: TaskStatusLookup
 
     @property
     def identity(self) -> str | None:
@@ -158,8 +166,8 @@ def capability_ceiling(ctx: ResolveGateInput) -> Refusal | None:
     if effective is None or rec.level in effective:
         return None
     if l2_auto_close_class(
-        identity=ctx.identity, level=rec.level, action=ctx.action,
-        category=rec.category, agent_role=rec.agent_role, resolution=ctx.resolution,
+        identity=ctx.identity, action=ctx.action, record=rec, candidates=ctx.candidates,
+        resolution=ctx.resolution, task_status=ctx.task_status,
     ) is not None:
         return None
     return Refusal(
@@ -174,6 +182,7 @@ def identity_policy(ctx: ResolveGateInput) -> Refusal | None:
         ctx.identity, ctx.rec, action=ctx.action, resolution=ctx.resolution,
         resolution_class=ctx.resolution_class, ruled_by_human=ctx.ruled_by_human,
         class_states=ctx.class_states, queue_kind=ctx.queue_kind, now=ctx.now,
+        candidates=ctx.candidates, task_status=ctx.task_status,
     )
     return None if refusal is None else Refusal.from_response('identity_policy', refusal)
 

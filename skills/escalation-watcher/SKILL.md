@@ -3035,7 +3035,8 @@ item, or a `promote_to_l2` call:
   or its `agent_role` is in `escalation/src/escalation/authority.py::L2_AUTO_CLOSE_DENY_ROLES`: the
   human-judgment gates the denylist exists to protect, checked before the allowlist), or it matches
   none of the allowlisted classes, or its `resolution` does not quote the matched class's required
-  evidence, per `skills/escalation-watcher-auto/SKILL.md` §"Auto-closing a rubber-stamp L2".
+  evidence or, for `stale_task_scoped`, the task store did not read every subject task done or
+  cancelled, per `skills/escalation-watcher-auto/SKILL.md` §"Auto-closing a rubber-stamp L2".
 
 Possible causes: a guard regression, bypassed connection headers, or a stale pre-guard
 orchestrator/server pair that hasn't been restarted onto the fix yet.
