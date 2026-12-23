@@ -45,13 +45,9 @@ task 5283. Read the REPORT, not only the status::
 
 * **"Is there DEAD-LANE WORK PENDING?"** — the EXIT CODE. :data:`EXIT_CLEAN`
   when nothing actionable remains, :data:`EXIT_REPAIRABLE_REMAINS` when some
-  does. NOTHING observed about a REFUSED file feeds it (see
-  :meth:`Summary.exit_code`) — not ``skipped``, not
-  :attr:`Summary.skipped_with_markup`, and not
-  :attr:`Summary.skipped_did_not_converge` — so a file this sweep refuses to
-  write can never redden the status. That is a property of the counters, not of
-  the scan: since the scan now runs BEFORE the gates it sees those files, and
-  each refused observation is banked into a report-only counter of its own.
+  does. Nothing observed about a refused file feeds the status, so a file this
+  sweep refuses to write can never redden it; the rule is stated once, at
+  :meth:`Summary.with_file`.
 * **"Is it STILL HAPPENING?"** — ``strings_detected``,
   :attr:`Summary.skipped_with_markup` and
   :attr:`Summary.skipped_did_not_converge`. Every LOADED target is scanned,
@@ -905,8 +901,8 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
     would matter.
 
     LOUDLY means all the way to the operator, not merely into this return
-    value: :func:`run_sweep` counts it into ``Summary.did_not_converge``,
-    :func:`main` prints it, and it forces :data:`EXIT_DID_NOT_CONVERGE`. The
+    value: :meth:`Summary.with_file` counts it into ``did_not_converge`` (or
+    ``skipped_did_not_converge`` for a refused file), :func:`main` prints it, and it forces :data:`EXIT_DID_NOT_CONVERGE`. The
     outcome has never been OBSERVED on either live corpus, which is precisely
     why the wiring has to exist BEFORE something makes it reachable — a
     tripwire connected to nothing is not a tripwire. Never observed is all it
@@ -926,8 +922,8 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
     # Extending both (the original blanket `outcomes.extend`) emitted every
     # refusal once per round. That is a corrupted report rather than a cosmetic
     # defect: the residue counts ARE the human-adjudication queue this sweep
-    # exists to produce. It also broke the diff-stability run_sweep's docstring
-    # claims — a document mixing repairs with refusals loops twice on run 1 and
+    # exists to produce. It also broke the report's run-to-run diff stability
+    # — a document mixing repairs with refusals loops twice on run 1 and
     # once on run 2, so an operator diffing the runs saw residue DROP with no
     # repair to explain it, reading as if unrepairable residue had been
     # silently fixed.
@@ -1467,22 +1463,14 @@ class Summary(NamedTuple):
     repaired_not_written: int = 0
     #: Documents that were still changing when the round bound ran out.
     did_not_converge: int = 0
-    #: Files a write gate refused that WERE carrying repairable markup. This is
-    #: what makes "not looked at" distinguishable from "clean": a corrupt plan
-    #: under a live lane and a clean one used to produce the same report.
-    #: Deliberately NOT read by :meth:`exit_code` — the status answers "is
-    #: there DEAD-lane work pending", and this counter answers "is it still
-    #: happening". Defaulted and trailing, so every positional construction
-    #: keeps working.
+    #: Files a write gate refused that WERE carrying repairable markup: what
+    #: makes "not looked at" distinguishable from "clean". Routing:
+    #: :meth:`with_file`. Defaulted and trailing, so every positional
+    #: construction keeps working.
     skipped_with_markup: int = 0
-    #: Non-convergence observed on a file a write gate then REFUSED. The same
-    #: split as :attr:`skipped_with_markup`, for the same reason: the scan now
-    #: runs before the gates, so it SEES documents this sweep will never write,
-    #: and folding their stalls into :attr:`did_not_converge` would hand
-    #: :meth:`exit_code` a red it can never clear — a non-converging plan under
-    #: a LIVE lane would redden the periodic check on every run forever, with
-    #: no action the sweep is permitted to take. Report-only, like every other
-    #: counter describing a refused file.
+    #: Non-convergence observed on a file a gate then REFUSED, kept apart from
+    #: :attr:`did_not_converge`. Routing: :meth:`with_file`. Defaulted and
+    #: trailing, like :attr:`skipped_with_markup`.
     skipped_did_not_converge: int = 0
 
     def as_dict(self) -> dict:
@@ -1580,14 +1568,8 @@ class Summary(NamedTuple):
         exiting 0 there would be exactly the false "second run reports 0"
         signal this task is measured by.
 
-        A REFUSED file is outside every clause above. Nothing this status
-        reports can be true of a document the sweep declines to write, so
-        non-convergence seen on one goes to
-        :attr:`skipped_did_not_converge` and is read off the report — the same
-        rule ``skipped`` and :attr:`skipped_with_markup` already follow. It has
-        to be a separate counter rather than a narrower read here, because by
-        this point the two populations are indistinguishable: one integer
-        cannot say which of its stalls belonged to a writable file.
+        Which counters a refused file feeds is decided by
+        :meth:`with_file`, never here.
         """
         if self.did_not_converge:
             return EXIT_DID_NOT_CONVERGE
