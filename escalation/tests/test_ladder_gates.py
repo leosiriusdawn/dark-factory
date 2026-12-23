@@ -18,7 +18,15 @@ import pytest
 from _ladder_fixtures import EVAL_FIXTURE_ID, SWEEP_EVIDENCE
 
 from escalation.abandon_children import AbandonDispositions
-from escalation.action_effects import effect_for
+from escalation.action_effects import (
+    ACTION_EFFECTS,
+    ANY,
+    WORKFLOW_PARK,
+    ActionPrecondition,
+    RecordDisposition,
+    TaskEffect,
+    effect_for,
+)
 from escalation.authority import (
     EXECUTOR_IDENTITY,
     L2_AUTO_CLOSE_ALLOWLIST,
@@ -27,6 +35,7 @@ from escalation.authority import (
     ClassSwitch,
 )
 from escalation.ladder_gates import (
+    PRECONDITION_CHECKS,
     PROMOTE_CALLER_GATES,
     PROMOTE_GATES,
     RESOLVE_GATES,
@@ -34,24 +43,24 @@ from escalation.ladder_gates import (
     PromoteCaller,
     PromoteGateInput,
     Refusal,
-    ResolveBranch,
     ResolveGateInput,
+    action_preconditions,
     already_clustered,
     automated_seat_close,
     capability_ceiling,
     declared_pin,
+    duplicate_of_survivor,
     eval_lane_members,
     eval_lane_task,
     first_refusal,
     identity_policy,
     info_only,
-    park_on_info,
     promote_identity,
     sentinel_subject,
     sentinel_task_id,
     table_b,
 )
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
 from escalation.policy_gate import cascade_candidates, read_class_states
 from escalation.policy_state import PolicyStateUnreadable
 
@@ -169,6 +178,8 @@ def _resolve_input(
     ruled_by_human: bool | None = None,
     acknowledged_pins: tuple[str, ...] = (),
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable | None = None,
+    duplicate_of: str | None = None,
+    survivor: Escalation | None = None,
 ) -> ResolveGateInput:
     rec = rec if rec is not None else _rec()
     return ResolveGateInput(
@@ -182,12 +193,13 @@ def _resolve_input(
         members=members,
         candidates=tuple(cascade_candidates(rec, members)),
         effect=effect_for(action, rec.level, rec.category),
-        branch=ResolveBranch.PARK if action == 'park' else ResolveBranch.ARCHIVE,
         acknowledged_pins=acknowledged_pins,
         dispositions=AbandonDispositions(),
         class_states=class_states if class_states is not None else read_class_states(tmp_path),
         queue_kind='project',
         now=_NOW,
+        duplicate_of=duplicate_of,
+        survivor=survivor,
     )
 
 
@@ -320,21 +332,134 @@ class TestSentinelSubject:
         assert sentinel_subject(ctx) is None
 
 
-class TestParkOnInfo:
+class TestRecordDispositionInput:
+    """The input's record disposition is the row's, not a copy keyed on the action name."""
+
+    @pytest.mark.parametrize('action', [ResolveAction.PARK, ResolveAction.CLOSE_ONLY, ResolveAction.RESUME])
+    def test_it_is_the_rows_record_disposition(self, tmp_path, action: ResolveAction) -> None:
+        ctx = _resolve_input(tmp_path, action=action)
+        assert ctx.record_disposition is ACTION_EFFECTS[(action, ANY, ANY)].record_disposition
+
+    def test_an_illegal_action_has_none(self, tmp_path) -> None:
+        assert _resolve_input(tmp_path, action='bogus').record_disposition is None
+
+    @pytest.mark.parametrize(('action', 'archives'), [
+        ('resume', True), ('restart', True), ('abandon', True), ('close_only', True),
+        ('park', False), ('bogus', False),
+    ])
+    def test_archives_is_the_rows_answer(self, tmp_path, action: str, archives: bool) -> None:
+        assert _resolve_input(tmp_path, action=action).archives is archives
+
+
+class TestActionPreconditions:
     def test_parking_an_info_record_is_refused(self, tmp_path) -> None:
         info = _rec(severity='info', level=1)
-        refusal = _refused_by(park_on_info, _resolve_input(tmp_path, action='park', rec=info))
+        refusal = _refused_by(action_preconditions, _resolve_input(tmp_path, action='park', rec=info))
         assert refusal.code == 'park_on_info'
+        assert refusal.facts['precondition'] == 'not_info_severity'
+        assert refusal.facts['action'] == 'park'
         assert refusal.facts['escalation_id'] == info.id
         assert refusal.facts['task_id'] == info.task_id
         assert 'deferred' in refusal.facts['hint']
+        assert info.id in refusal.facts['error']
 
-    def test_the_archive_branch_abstains(self, tmp_path) -> None:
+    def test_a_row_without_the_precondition_admits_an_info_record(self, tmp_path) -> None:
         info = _rec(severity='info', level=1)
-        assert park_on_info(_resolve_input(tmp_path, action='close_only', rec=info)) is None
+        assert action_preconditions(_resolve_input(tmp_path, action='close_only', rec=info)) is None
 
     def test_parking_a_blocking_record_is_admitted(self, tmp_path) -> None:
-        assert park_on_info(_resolve_input(tmp_path, action='park', rec=_rec(level=1))) is None
+        assert action_preconditions(_resolve_input(tmp_path, action='park', rec=_rec(level=1))) is None
+
+    def test_legality_is_read_from_the_row_not_the_action_name(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        unconditional_park = TaskEffect('blocked', WORKFLOW_PARK, RecordDisposition.KEEP_OPEN_AT_L2)
+        assert action_preconditions(replace(ctx, effect=unconditional_park)) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        assert action_preconditions(replace(ctx, effect=None)) is None
+
+    def test_every_precondition_has_a_check(self) -> None:
+        assert set(PRECONDITION_CHECKS) == set(ActionPrecondition)
+
+    def test_a_check_answers_its_finding_and_the_gate_names_itself(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        unmet = PRECONDITION_CHECKS[ActionPrecondition.NOT_INFO_SEVERITY](ctx)
+        assert unmet is not None
+        assert not isinstance(unmet, Refusal)
+        assert unmet.code == 'park_on_info'
+        assert {'gate', 'precondition', 'action'}.isdisjoint(unmet.facts)
+        refusal = _refused_by(action_preconditions, ctx)
+        assert refusal.response() == {
+            **unmet.facts, 'precondition': 'not_info_severity', 'action': 'park',
+            'code': 'park_on_info', 'gate': 'action_preconditions',
+        }
+
+
+class TestDuplicateOfSurvivor:
+    _SURVIVOR = _rec(id='esc-100-0', status='dismissed')
+
+    def _input(self, tmp_path, action: str, **kw: Any) -> ResolveGateInput:
+        kw.setdefault('duplicate_of', self._SURVIVOR.id)
+        kw.setdefault('survivor', self._SURVIVOR)
+        return _resolve_input(tmp_path, action=action, **kw)
+
+    def _assert_refused(self, ctx: ResolveGateInput) -> Refusal:
+        refusal = _refused_by(duplicate_of_survivor, ctx)
+        assert refusal.code == 'invalid_duplicate_of'
+        assert set(refusal.facts) == {'error', 'escalation_id', 'duplicate_of', 'action'}
+        assert refusal.facts['escalation_id'] == ctx.rec.id
+        assert refusal.facts['duplicate_of'] == ctx.duplicate_of
+        assert refusal.facts['action'] == ctx.action
+        return refusal
+
+    def test_no_duplicate_of_abstains(self, tmp_path) -> None:
+        assert duplicate_of_survivor(_resolve_input(tmp_path, action='resume')) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'bogus')
+        assert ctx.effect is None
+        assert duplicate_of_survivor(ctx) is None
+
+    @pytest.mark.parametrize('action', ['close_only', 'abandon'])
+    def test_a_dismissing_row_naming_another_record_is_admitted(self, tmp_path, action) -> None:
+        assert duplicate_of_survivor(self._input(tmp_path, action)) is None
+
+    @pytest.mark.parametrize(('action', 'disposition'), [
+        ('resume', 'archive_resolved'),
+        ('restart', 'archive_resolved'),
+        ('park', 'keep_open_at_l2'),
+    ])
+    def test_a_row_that_does_not_dismiss_is_refused(self, tmp_path, action, disposition) -> None:
+        refusal = self._assert_refused(self._input(tmp_path, action))
+        assert disposition in refusal.facts['error']
+
+    def test_naming_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=rec.id, survivor=rec)
+        assert rec.id in self._assert_refused(ctx).facts['error']
+
+    def test_a_survivor_in_neither_tier_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of='esc-nowhere-1', survivor=None)
+        assert 'esc-nowhere-1' in self._assert_refused(ctx).facts['error']
+
+    def test_a_path_alias_of_the_survivor_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of=f'./{self._SURVIVOR.id}')
+        error = self._assert_refused(ctx).facts['error']
+        assert repr(self._SURVIVOR.id) in error
+
+    def test_a_path_alias_of_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=f'./{rec.id}', survivor=rec)
+        assert 'itself' in self._assert_refused(ctx).facts['error']
+
+    def test_a_non_dismissing_row_names_the_dismissing_actions(self, tmp_path) -> None:
+        error = self._assert_refused(self._input(tmp_path, 'resume')).facts['error']
+        assert 'dismiss=' not in error
+        assert 'abandon or close_only' in error
 
 
 class TestDeclaredPin:
@@ -394,7 +519,7 @@ class TestResolveTable:
     def test_the_documented_precedence(self) -> None:
         assert (
             capability_ceiling, identity_policy, table_b, sentinel_subject,
-            park_on_info, declared_pin, automated_seat_close,
+            action_preconditions, duplicate_of_survivor, declared_pin, automated_seat_close,
         ) == RESOLVE_GATES
 
     def test_the_input_is_frozen(self, tmp_path) -> None:

@@ -2,7 +2,7 @@
 
 Boundary row 17: ``create_server(resolve_gates=...)`` is the injection seam; an
 injected gate's refusal surfaces with the gate's name and nothing is written; the
-park/archive branch is chosen before any gate. ``promote_to_l2``'s refusals name
+record disposition is the action row's, read before any gate. ``promote_to_l2``'s refusals name
 their gate too, its caller gates run before argument validation, and a fold that
 loses its race is re-judged as a create. Driven through the public tool surface;
 observed through ``queue.get``, the queue's files and the resolve callback.
@@ -20,12 +20,12 @@ from _ladder_fixtures import EVAL_FIXTURE_ID, SWEEP_EVIDENCE
 from _resolve_issue_call import call_resolve_issue
 
 from escalation import server as escalation_server
+from escalation.action_effects import RecordDisposition
 from escalation.authority import watcher_connection_headers
 from escalation.ladder_gates import (
     RESOLVE_GATES,
     Gate,
     Refusal,
-    ResolveBranch,
     ResolveGateInput,
 )
 from escalation.models import Escalation, ResolutionEvent
@@ -113,24 +113,26 @@ class TestTableOrder:
         assert seen == [RESOLVE_GATES[0].__name__, RESOLVE_GATES[1].__name__, 'extra_gate']
 
 
-class TestBranch:
-    @pytest.mark.parametrize(('action', 'branch'), [
-        ('park', ResolveBranch.PARK),
-        ('close_only', ResolveBranch.ARCHIVE),
-        ('resume', ResolveBranch.ARCHIVE),
+class TestRecordDisposition:
+    @pytest.mark.parametrize(('action', 'disposition'), [
+        ('park', RecordDisposition.KEEP_OPEN_AT_L2),
+        ('close_only', RecordDisposition.ARCHIVE_DISMISSED),
+        ('resume', RecordDisposition.ARCHIVE_RESOLVED),
     ])
-    async def test_the_branch_is_chosen_before_any_gate(self, queue, action, branch) -> None:
+    async def test_the_rows_disposition_is_read_before_any_gate(
+        self, queue, action, disposition,
+    ) -> None:
         rec = seed_escalation(queue, level=1, task_id='9181')
-        branches: list[ResolveBranch] = []
+        seen: list[RecordDisposition | None] = []
 
         def first(ctx: ResolveGateInput) -> Refusal | None:
-            branches.append(ctx.branch)
+            seen.append(ctx.record_disposition)
             return None
 
         server = _server(queue, (first, *RESOLVE_GATES))
         await _close(server, rec, action)
 
-        assert branches == [branch]
+        assert seen == [disposition]
 
 
 class TestRealRefusalsNameTheirGate:
@@ -148,7 +150,8 @@ class TestRealRefusalsNameTheirGate:
         result = await _close(_server(queue), rec, 'park')
 
         assert result['code'] == 'park_on_info'
-        assert result['gate'] == 'park_on_info'
+        assert result['gate'] == 'action_preconditions'
+        assert result['precondition'] == 'not_info_severity'
 
 
 class TestTheCarveOut:

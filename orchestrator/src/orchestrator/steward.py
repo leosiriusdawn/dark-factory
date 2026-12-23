@@ -1400,7 +1400,8 @@ def _dismissal_was_overtaken(stored: Escalation) -> bool:
 
     BOTH terminal states count.  A winning ``resolve_issue`` lands
     ``'resolved'`` for ``resume``/``restart`` but ``'dismissed'`` for the
-    dismissing actions (``abandon`` / ``close_only``, ``server._DISMISS_ACTIONS``),
+    dismissing actions (``abandon`` / ``close_only``, the ``ARCHIVE_DISMISSED`` rows of
+    ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS``),
     and the steward's own call was an atomic no-op either way — reading only
     ``'resolved'`` would report a deliberate agent abandon as a steward
     interruption and tell the workflow to resume the plan for it, the same

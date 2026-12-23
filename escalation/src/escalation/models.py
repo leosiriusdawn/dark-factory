@@ -1449,6 +1449,10 @@ class Escalation:
     original_severity: str | None = None
     # The filer's causal diagnosis, kept apart from the observations.
     hypothesis: str | None = None
+    # The survivor this dismissed record duplicates (S2 PRD C5). Sole writer:
+    # EscalationQueue.resolve on a dismissing close; never inherited by cascade
+    # members. Zero migration via the from_dict filter.
+    duplicate_of: str | None = None
 
     def __post_init__(self) -> None:
         # The closed fields are parsed here, so a record holding a value
@@ -1616,6 +1620,66 @@ def recut_action_conflict(resolution_action: str | None, recut: bool) -> str | N
     if not recut or resolution_action == 'restart':
         return None
     return f"recut=True applies only to action='restart'; got action={resolution_action!r}"
+
+
+# The wire code of every refusal of a duplicate_of (S2 PRD C5).
+INVALID_DUPLICATE_OF_CODE: str = 'invalid_duplicate_of'
+
+
+class DuplicateOfRefused(ValueError):
+    """A close named a ``duplicate_of`` it cannot carry; raised before anything is written.
+
+    :attr:`code` is the wire code ``escalation/src/escalation/server.py::resolve_issue``
+    answers with.
+    """
+
+    code = INVALID_DUPLICATE_OF_CODE
+
+
+def duplicate_of_conflict(record_id: str, duplicate_of: str | None, *, dismiss: bool) -> str | None:
+    """Why *record_id* cannot be stamped ``duplicate_of=``*duplicate_of*, else None.
+
+    The one definition of the structural rule (S2 PRD C5): only a dismissing close
+    names a survivor, and never the record itself. Whether the survivor exists, and
+    what it is, is :func:`duplicate_of_survivor_conflict`'s question.
+    """
+    if duplicate_of is None:
+        return None
+    if not dismiss:
+        return (
+            f'duplicate_of={duplicate_of!r} on escalation {record_id}: only a dismissing '
+            'close may name the record it duplicates'
+        )
+    if duplicate_of == record_id:
+        return f'duplicate_of on escalation {record_id} names the record itself'
+    return None
+
+
+def duplicate_of_survivor_conflict(
+    record_id: str, duplicate_of: str, survivor: Escalation | None,
+) -> str | None:
+    """Why *survivor*, the record a store read for *duplicate_of*, cannot be *record_id*'s survivor, else None.
+
+    The one definition of the survivor rule (S2 PRD C5), judged on the id the survivor
+    carries, never on the caller's string. A store finds a record through the
+    filesystem, so an alias such as ``./<id>`` reads a record whose id differs from it.
+    Such a reference is refused, so a stamped ``duplicate_of`` is always a record id,
+    and an alias of the record itself is caught. *survivor* None means the read found
+    no record, pending or archived.
+    """
+    if survivor is None:
+        return (
+            f'duplicate_of={duplicate_of!r} on escalation {record_id} names no record '
+            'in this store, pending or archived'
+        )
+    if survivor.id == record_id:
+        return f'duplicate_of={duplicate_of!r} on escalation {record_id} names the record itself'
+    if survivor.id != duplicate_of:
+        return (
+            f'duplicate_of={duplicate_of!r} on escalation {record_id} is not a record id: '
+            f'it reads record {survivor.id!r}; name that id'
+        )
+    return None
 
 
 # The wire code of every refusal for a close that states no resolution_class.

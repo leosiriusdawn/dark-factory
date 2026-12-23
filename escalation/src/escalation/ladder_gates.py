@@ -5,14 +5,19 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.eval_lane import eval_lane_provenance
 
 from escalation.abandon_children import AbandonDispositions
-from escalation.action_effects import RESOLVE_ACTIONS, TaskEffect
+from escalation.action_effects import (
+    DISMISSING_ACTIONS,
+    RESOLVE_ACTIONS,
+    ActionPrecondition,
+    RecordDisposition,
+    TaskEffect,
+)
 from escalation.authority import (
     PROMOTE_ALLOWED,
     ROLE_LEVEL_ALLOWLIST,
@@ -20,7 +25,12 @@ from escalation.authority import (
     l2_auto_close_class,
 )
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
-from escalation.models import Escalation
+from escalation.models import (
+    INVALID_DUPLICATE_OF_CODE,
+    Escalation,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
+)
 from escalation.pins import classify_pins
 from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
 from escalation.policy_state import PolicyStateUnreadable
@@ -86,13 +96,6 @@ def first_refusal(gates: Sequence[Gate[_In]], ctx: _In) -> Refusal | None:
 # ---------------------------------------------------------------------------
 
 
-class ResolveBranch(StrEnum):
-    """Which write a resolve that passes every gate makes: ``queue.park`` or ``queue.resolve``."""
-
-    PARK = 'park'
-    ARCHIVE = 'archive'
-
-
 @dataclass(frozen=True)
 class ResolveGateInput:
     """The parsed resolve, read once before the first gate and shared by the gates and the effect.
@@ -103,6 +106,10 @@ class ResolveGateInput:
 
     ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
+    :attr:`record_disposition` is the row's record column, so the write a resolve makes is
+    read from ``effect`` and never from the action name.
+    ``survivor`` is the record ``duplicate_of`` names, as read from either tier; None when
+    no duplicate_of was given or it names no record.
     """
 
     action: str
@@ -115,12 +122,23 @@ class ResolveGateInput:
     members: tuple[Escalation | None, ...]
     candidates: tuple[Escalation, ...]
     effect: TaskEffect | None
-    branch: ResolveBranch
     acknowledged_pins: tuple[str, ...]
     dispositions: AbandonDispositions
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable
     queue_kind: QueueKind
     now: datetime
+    duplicate_of: str | None
+    survivor: Escalation | None
+
+    @property
+    def record_disposition(self) -> RecordDisposition | None:
+        """Where the row leaves the record; None for an action Table B has no row for."""
+        return None if self.effect is None else self.effect.record_disposition
+
+    @property
+    def archives(self) -> bool:
+        """Whether the row archives the record; False for an action Table B has no row for."""
+        return self.record_disposition is not None and self.record_disposition.archives
 
 
 def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
@@ -192,24 +210,41 @@ def sentinel_subject(ctx: ResolveGateInput) -> Refusal | None:
     return None if refusal is None else Refusal.from_response('sentinel_subject', refusal)
 
 
-def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
-    """Refuse parking a record that never pins its task.
+@dataclass(frozen=True)
+class UnmetPrecondition:
+    """What a precondition check found: the wire *code* and its facts.
+
+    ``action_preconditions`` turns it into its own Refusal, adding the precondition and
+    the action, so a check never names the gate that asks it.
+    """
+
+    code: str
+    facts: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'facts', MappingProxyType(dict(self.facts)))
+
+
+PreconditionCheck = Callable[[ResolveGateInput], UnmetPrecondition | None]
+
+
+def _not_info_severity(ctx: ResolveGateInput) -> UnmetPrecondition | None:
+    """Find the action on a record that never pins its task.
 
     Whether it pins is the pin chain's answer (``pins.py::classify_pins``), whose
-    non-pinning class is the info record (link 1). A park could not hold that record's
-    task (task 6578). The chain is asked with no live claimant, because the park's
-    teardown kills the run before the stranded-blocked sweep looks.
+    non-pinning class is the info record (link 1). A row that keeps the record open to
+    hold its task could not hold that record's task (task 6578). The chain is asked with
+    no live claimant, because the park's teardown kills the run before the
+    stranded-blocked sweep looks.
     """
     rec = ctx.rec
-    if ctx.branch is not ResolveBranch.PARK:
-        return None
     if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
         return None
-    return Refusal(gate='park_on_info', code='park_on_info', facts={
+    return UnmetPrecondition(code='park_on_info', facts={
         'error': (
-            f'refusing to park info-severity escalation {rec.id} (task '
+            f'refusing to {ctx.action} info-severity escalation {rec.id} (task '
             f'{rec.task_id}): an info record never pins its task (pins.py '
-            'link 1), so the park could not hold it and the stranded-blocked '
+            f'link 1), so the {ctx.action} could not hold it and the stranded-blocked '
             'sweep would re-pend it'
         ),
         'hint': (
@@ -222,9 +257,63 @@ def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
     })
 
 
+# The check behind each ActionPrecondition a Table B row may declare; a test pins totality.
+PRECONDITION_CHECKS: Mapping[ActionPrecondition, PreconditionCheck] = MappingProxyType({
+    ActionPrecondition.NOT_INFO_SEVERITY: _not_info_severity,
+})
+
+
+def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse an action whose row declares a precondition the record does not meet.
+
+    A new action's legality is its row's ``preconditions``, never its name. They are
+    checked in ``ActionPrecondition`` declaration order, so which refusal answers does not
+    depend on frozenset hash order.
+    """
+    if ctx.effect is None:
+        return None
+    for precondition in ActionPrecondition:
+        if precondition not in ctx.effect.preconditions:
+            continue
+        if (unmet := PRECONDITION_CHECKS[precondition](ctx)) is not None:
+            return Refusal(gate='action_preconditions', code=unmet.code, facts={
+                **unmet.facts, 'precondition': str(precondition), 'action': ctx.action,
+            })
+    return None
+
+
+def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse a ``duplicate_of`` the row cannot carry, or one no survivor answers to (S2 PRD C5).
+
+    Both rules are the ones ``EscalationQueue.resolve`` enforces too: only a dismissing
+    row names a survivor (``models.py::duplicate_of_conflict``), and the survivor, of
+    any status, is judged by its own id (``models.py::duplicate_of_survivor_conflict``),
+    so an alias of a record, or of the record itself, is refused.
+    """
+    if ctx.duplicate_of is None or ctx.effect is None:
+        return None
+    rec = ctx.rec
+    disposition = ctx.effect.record_disposition
+    if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=disposition.dismisses)) is not None:
+        error = conflict if disposition.dismisses else (
+            f'{conflict}; action {ctx.action!r} leaves the record {disposition}, and only '
+            f"{' or '.join(DISMISSING_ACTIONS)} dismiss it"
+        )
+    elif (conflict := duplicate_of_survivor_conflict(rec.id, ctx.duplicate_of, ctx.survivor)) is not None:
+        error = conflict
+    else:
+        return None
+    return Refusal(gate='duplicate_of_survivor', code=INVALID_DUPLICATE_OF_CODE, facts={
+        'error': error,
+        'escalation_id': rec.id,
+        'duplicate_of': ctx.duplicate_of,
+        'action': ctx.action,
+    })
+
+
 def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if not ctx.archives:
         return None
     blocked = blocking_pin_declarations(ctx.candidates, acknowledged=ctx.acknowledged_pins)
     if not blocked:
@@ -244,7 +333,7 @@ def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
 
 def automated_seat_close(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse an automated seat archiving a record only a human may close (``policy_gate.py::AUTOMATED_SEAT_CLOSE_POLICIES``)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if not ctx.archives:
         return None
     refusal = automated_seat_close_refusal(ctx.identity, ctx.candidates)
     return None if refusal is None else Refusal.from_response('automated_seat_close', refusal)
@@ -255,7 +344,8 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     identity_policy,
     table_b,
     sentinel_subject,
-    park_on_info,
+    action_preconditions,
+    duplicate_of_survivor,
     declared_pin,
     automated_seat_close,
 )

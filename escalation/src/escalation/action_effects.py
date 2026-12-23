@@ -66,12 +66,15 @@ Each row also declares the RECORD side of its action (PRD C2): the
 :class:`RecordDisposition` the escalation record ends in, and the
 :class:`ActionPrecondition` set the record must satisfy for the action to be
 legal. :func:`default_action` names the action a bare close implies for a
-terminal status. ``resolve_issue`` consumes these columns in a later leaf
-(S2 δ); declaring them here keeps the table the one copy of the mapping.
+terminal status. ``escalation/src/escalation/server.py::resolve_issue``
+takes its record write from ``record_disposition``, and
+``escalation/src/escalation/ladder_gates.py::action_preconditions`` evaluates
+``preconditions``, so the table is the one copy of the mapping.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -126,11 +129,31 @@ TEARDOWN_DISPOSITIONS: frozenset[str] = frozenset({WORKFLOW_RESTART, WORKFLOW_PA
 
 
 class RecordDisposition(StrEnum):
-    """Where a resolve_issue action leaves the escalation record."""
+    """Where a resolve_issue action leaves the escalation record.
+
+    KEEP_OPEN_AT_L2 is ``escalation/src/escalation/queue.py::EscalationQueue.park``'s
+    write, and park stamps ``resolution_action='park'`` whatever the row's action. A
+    held record is known by that stamp (park's own idempotency guard,
+    ``escalation/src/escalation/sweep.py::backfill_record_facts``), and the resolve
+    callback's event carries it as the action. So a row other than ``park`` that
+    declares KEEP_OPEN_AT_L2 resolves as a park, as
+    ``escalation/tests/test_resolve_issue_record_disposition.py::TestAnInjectedRow``
+    pins; giving such a row its own action is a change to ``park`` and its readers.
+    """
 
     KEEP_OPEN_AT_L2 = 'keep_open_at_l2'
     ARCHIVE_RESOLVED = 'archive_resolved'
     ARCHIVE_DISMISSED = 'archive_dismissed'
+
+    @property
+    def archives(self) -> bool:
+        """Whether the action moves the record to the archive (closes it)."""
+        return self is not RecordDisposition.KEEP_OPEN_AT_L2
+
+    @property
+    def dismisses(self) -> bool:
+        """Whether the action archives the record dismissed rather than resolved."""
+        return self is RecordDisposition.ARCHIVE_DISMISSED
 
 
 class ActionPrecondition(StrEnum):
@@ -184,6 +207,33 @@ ACTION_EFFECTS: dict[tuple[ResolveAction, object, object], TaskEffect] = {
 
 # The legal resolve_issue actions, in declaration order.
 RESOLVE_ACTIONS: tuple[ResolveAction, ...] = tuple(ResolveAction)
+
+
+def actions_whose_rows_all(
+    holds: Callable[[RecordDisposition], bool],
+    effects: Mapping[tuple[ResolveAction, object, object], TaskEffect] = ACTION_EFFECTS,
+) -> tuple[ResolveAction, ...]:
+    """The actions with a row in *effects*, every row of which has a record disposition *holds* admits.
+
+    Every row counts, not only the wildcard one: :func:`effect_for` prefers a specific
+    row, so an action is only safe to classify by what all its rows say. An action with
+    no row at all is left out. The answer is in ``ResolveAction`` declaration order.
+    """
+    dispositions: dict[ResolveAction, list[RecordDisposition]] = {}
+    for (action, _level_class, _category), effect in effects.items():
+        dispositions.setdefault(action, []).append(effect.record_disposition)
+    return tuple(
+        action for action in RESOLVE_ACTIONS
+        if action in dispositions and all(holds(d) for d in dispositions[action])
+    )
+
+
+# The actions that always archive the record, in declaration order.
+CLOSING_ACTIONS: tuple[ResolveAction, ...] = actions_whose_rows_all(lambda d: d.archives)
+
+# The actions that always dismiss the record, in declaration order: the only ones
+# that may name a duplicate_of survivor (S2 PRD C5).
+DISMISSING_ACTIONS: tuple[ResolveAction, ...] = actions_whose_rows_all(lambda d: d.dismisses)
 
 # The action a bare close implies, keyed over models.TERMINAL_STATUSES.
 _DEFAULT_ACTION_BY_TERMINAL_STATUS: dict[EscalationStatus, ResolveAction] = {
