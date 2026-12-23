@@ -35,6 +35,7 @@ import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _known_red_fakes import evidence, file_check, make_book
 from _l0_sweep_harness import pending_l0
 from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
@@ -66,6 +67,7 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason
 from orchestrator.merge_test_schedule.model import Mode, ModelFit
 from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -124,6 +126,7 @@ _CANONICAL_ORDER = [
     'progress-age',
     'idle-workflow-reaper',
     'merge-test-schedule-fit',
+    'known-red-tick',
     'shadow-settle',
 ]
 
@@ -1099,3 +1102,38 @@ class TestMergeWorkerLaunchedAfterStartup:
 
         stop.assert_not_called()
         on_shutdown.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The known-red book's tick (task 12435)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedTick:
+    @staticmethod
+    def _tick(harness: Harness) -> BackgroundService:
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
+        return service
+
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await self._tick(harness).pass_fn()
+
+    async def test_a_pass_ticks_the_harness_book(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        scene = await make_book(tmp_path / 'book')
+        check = file_check('t')
+        await scene.book.arm(
+            [check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]),
+        )
+        harness._known_red_book = scene.book
+        scene.store.clear_open(check.file, reason=ClearReason.OPERATOR, by='leo', note='env', at=scene.clock())
+
+        await self._tick(harness).pass_fn()
+
+        assert scene.book.open() == ()
