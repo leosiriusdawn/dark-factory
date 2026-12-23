@@ -877,3 +877,32 @@ def test_main_warns_but_does_not_refuse_for_an_unusable_tiebreak_queue(
     assert f'UNUSABLE-TIEBREAK-QUEUE {typo}' in proc.stderr
     assert 'unusable tiebreak queues: 1' in proc.stdout
     assert _stamps(fleet)['dec-unique'] == dr.normalize_escalations_dir(orch)
+
+
+_MEMBERSHIP_ID = 'esc-3640-1'
+
+
+@pytest.mark.parametrize(
+    ('layout', 'held'),
+    [
+        ('', True),
+        ('archive/2026-01-01', True),
+        ('archive/stray', False),
+        ('archive/2026-01-01/sub', False),
+        (None, False),
+    ],
+    ids=['root', 'dated-archive', 'stray-archive', 'nested-below-dated', 'absent'],
+)
+def test_backfill_and_reaper_share_one_notion_of_membership(
+    tmp_path: Path, layout: str | None, held: bool,
+) -> None:
+    """queues_holding and read_escalation_status agree on every queue layout."""
+    queue = tmp_path / 'escalations'
+    queue.mkdir()
+    if layout is not None:
+        where = queue / layout
+        where.mkdir(parents=True, exist_ok=True)
+        (where / f'{_MEMBERSHIP_ID}.json').write_text(json.dumps({'status': 'resolved'}))
+
+    assert bool(queues_holding(_MEMBERSHIP_ID, [queue])) is held
+    assert (dr.read_escalation_status(queue, _MEMBERSHIP_ID) is not None) is held
