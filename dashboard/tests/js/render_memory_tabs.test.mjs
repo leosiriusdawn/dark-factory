@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import {
   assertRefusesToLoad,
   click,
+  metaOf,
   oneByTestId,
   openPage,
   openTab,
@@ -38,6 +39,7 @@ import {
   sparkLine,
   statTile,
   storedValue,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -64,16 +66,8 @@ import {
 // Assertions compare text, counts and booleans, never a DOM element: a failing
 // assert.equal on a jsdom element inspects the whole window to print its diff.
 
-function view(window, datum, format) {
-  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
-}
-
 // The tab's count formatter: a grouped count, so 1234 reads 1,234.
 const COUNT = n => n.toLocaleString();
-
-function metaOf(panel) {
-  return panel.querySelector('.panel-head > .meta');
-}
 
 // ── MemoryTab (tabs.jsx::MemoryTab) ───────────────────────────────────────
 
@@ -112,12 +106,13 @@ const REFERENT_WINDOW = Object.freeze({
 });
 
 // MemoryTab's data as the polls would land it; each named part replaces its
-// default.
-function seedMemoryTab(window, { status, ops, referents } = {}) {
+// default, and `extra` lands further DF_DATA keys beside them.
+function seedMemoryTab(window, { status, ops, referents } = {}, extra = {}) {
   const patch = {
     MEMORY_STATUS: status ?? memoryStatus({ queue: busyQueue() }),
     MEMORY_OPS: ops ?? measuredOps(),
     REFERENT_SOURCE_COUNTS: wireDatum(referents ?? REFERENT_WINDOW),
+    ...extra,
   };
   seedDashboardData(window, { ...patch, __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)) });
 }
@@ -451,31 +446,6 @@ test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdict
   assert.ok(rows[1].tr.textContent.includes(limitRef), 'limit_ref renders on the metric row, not an item row');
 });
 
-const THREE_RUN_STAMPS = ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'];
-
-// The one metric row of a card over THREE_RUN_STAMPS whose metric carries `values`.
-function mountMetricOverThreeRuns(t, values) {
-  const metrics = [memoryEvalMetric({ trend: { values } })];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics, THREE_RUN_STAMPS)] });
-  const { container } = mountMemoryEvals(t, payload);
-  return metricRowElements(container, metrics)[0].tr;
-}
-
-test("tab_memory_evals.jsx::MemoryEvalMetricRow draws a metric's trend over its eval card's run_stamps", t => {
-  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8, 0.9]);
-  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
-  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
-});
-
-test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disagree with its card's run_stamps", t => {
-  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8]);
-  assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
-  const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
-  assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
-  const footers = [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
-  assert.deepEqual(footers, ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
-});
-
 // ── The section's structure and data ─────────────────────────────────────
 
 const MEMORY_EVALS_PATH = '/api/v2/dashboard/memory-evals';
@@ -652,6 +622,8 @@ function trendStates(tr) {
   return TREND_STATES.filter(testId => tr.querySelector(`[data-testid="${testId}"]`));
 }
 
+const THREE_RUN_STAMPS = ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'];
+
 // The trend cell's 'N pts' footer lines.
 function trendFooters(tr) {
   return [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
@@ -672,6 +644,20 @@ function mountTrendRow(t, metric, runStamps = THREE_RUN_STAMPS) {
   const values = mounted.window.DF_DATA.MEMORY_EVALS.evals[0].metrics[0].trend.values;
   return { ...mounted, tr, values };
 }
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow draws a metric's trend over its eval card's run_stamps", t => {
+  const { tr } = mountTrendRow(t, memoryEvalMetric({ trend: { values: [0.9, 0.8, 0.9] } }));
+  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
+  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
+});
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disagree with its card's run_stamps", t => {
+  const { tr } = mountTrendRow(t, memoryEvalMetric({ trend: { values: [0.9, 0.8] } }));
+  assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
+  const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
+  assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
+  assert.deepEqual(trendFooters(tr), ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
+});
 
 for (const { kind, primitive, other, values } of [
   { kind: 'proportion', primitive: 'Sparkline', other: 'StepSpark', values: [0.9, 0.7, 0.8] },
@@ -783,9 +769,13 @@ test('a verdict badge is verdictBadge of its verdict and parity alone, whatever 
   for (const { metric, tr, verdicts } of metricRowElements(container, [...alarms, ...calm])) {
     const [entry] = verdicts;
     const badge = verdictBadge({ verdict: entry.verdict, parity: entry.parity });
-    assert.equal(
-      spansDescribedBy(tr, { ...badge, title: entry.verdict_detail }).length, 1,
-      `${metric.metric_id} does not render "${badge.label}" as ${badge.cls}`,
+    const drawn = spansDescribedBy(tr, { ...badge, title: entry.verdict_detail });
+    assert.equal(drawn.length, 1, `${metric.metric_id} does not render "${badge.label}" as ${badge.cls}`);
+    // spansDescribedBy accepts a superset of the classes; a class added from
+    // the metric values (a `bad` past the limit) must not pass.
+    assert.deepEqual(
+      [...drawn[0].classList].sort(), badge.cls.split(' ').sort(),
+      `${metric.metric_id}'s badge carries classes verdictBadge does not give it`,
     );
   }
 });
@@ -1177,14 +1167,7 @@ function linkedEvals(queue) {
 
 // The Memory tab's data plus MEMORY_EVALS and `extra`, as the polls would land it.
 function seedMemoryPage(window, extra = {}) {
-  const patch = {
-    MEMORY_STATUS: memoryStatus({ queue: busyQueue() }),
-    MEMORY_OPS: measuredOps(),
-    REFERENT_SOURCE_COUNTS: wireDatum(REFERENT_WINDOW),
-    MEMORY_EVALS: linkedEvals(PA),
-    ...extra,
-  };
-  seedDashboardData(window, { ...patch, __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)) });
+  seedMemoryTab(window, {}, { MEMORY_EVALS: linkedEvals(PA), ...extra });
 }
 
 const sectionLabels = root => [...root.querySelectorAll('span')].filter(span => span.textContent === 'memory evals');

@@ -15,6 +15,7 @@ import {
   allowAsyncAct,
   assertRefusesToLoad,
   click,
+  metaOf,
   openContainingWindow,
   openWindow,
   orchTaskRow,
@@ -25,6 +26,7 @@ import {
   statTile,
   stubFetch,
   styledColor,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -126,14 +128,6 @@ function seededOverview(t, arm) {
   const harness = openWindow(t);
   seedOverview(harness.window, arm);
   return { window: harness.window, container: mountOverview(harness) };
-}
-
-function view(window, datum, format) {
-  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
-}
-
-function metaOf(panel) {
-  return panel.querySelector('.panel-head > .meta');
 }
 
 // ── OverviewTab ───────────────────────────────────────────────────────────

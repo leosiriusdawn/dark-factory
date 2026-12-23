@@ -201,6 +201,17 @@ export function sparkLine(tile) {
   return paths.length === 0 ? null : paths[paths.length - 1].getAttribute('d');
 }
 
+// What datum.js::datumView reads of `datum` now under `format`: the expected
+// text and tooltip of a DatumReading drawn from it.
+export function view(window, datum, format) {
+  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
+}
+
+// A panel head's meta slot (the caption beside its title).
+export function metaOf(panel) {
+  return panel.querySelector('.panel-head > .meta');
+}
+
 // The one panel whose title starts with `prefix`.
 export function panelTitled(container, prefix) {
   const titles = [...container.querySelectorAll('.panel-head > .title')].filter(title => title.textContent.startsWith(prefix));
