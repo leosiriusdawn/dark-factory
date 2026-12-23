@@ -2684,24 +2684,31 @@ def create_server(
         plan or branch itself is in question; a plain restart keeps committed
         branch work.  The archived record carries ``recut``.
 
-        **Policy-table identities** (task 8422).  The executor
+        **Policy-table identities** (tasks 8422, 8477).  The executor
         (``authority.EXECUTOR_IDENTITY``) must pass ``resolution_class`` and
         act under a fresh claim on a live class whose evidence the resolution
         quotes (``escalation/src/escalation/authority.py::executor_refusal``,
         the reason behind ``executor_policy_class``); otherwise it gets
         ``level_forbidden`` with a ``policy_refusal`` code.  The coordinator
-        (``authority.COORDINATOR_IDENTITY``) gets ``claimed_by_executor`` on a
-        record carrying a fresh executor claim.  Both answers are shaped by
+        (``authority.COORDINATOR_IDENTITY``) gets ``claimed_by_executor`` only
+        on a record carrying a fresh executor claim whose class is live on this
+        queue (``escalation/src/escalation/policy_gate.py::coordinator_must_wait``);
+        a shadow-class claim, or an unreadable ``policy-table-state.json``,
+        leaves it free.  Both answers are shaped by
         ``escalation/src/escalation/policy_gate.py::identity_resolve_refusal``.
         A row with a corroborate predicate authorises only on the task store's
         read (``escalation/src/escalation/authority.py::corroboration_refusal``).
-        Both gates judge a SNAPSHOT: the record as read before the per-id
-        lock, and the class switches as read before ``queue.resolve`` takes
-        it.  A claim landing, or a class leaving live, inside that window is
-        not seen, so the executor/coordinator disjointness is advisory, not
-        strict.  Making it strict means re-checking under
-        ``escalation_id_lock`` inside ``queue.resolve``, as
-        ``EscalationQueue.claim_policy_class``'s *refuse* callback does.
+        Both identities are judged on the snapshot, then again inside
+        ``queue.resolve`` under ``escalation_id_lock``, on the record as
+        re-read there (its members read again), with freshly read class
+        switches and a fresh clock (:func:`_identity_guard`), so a claim
+        landing, a release, or a class leaving live mid-call is honoured and
+        the close-path executor/coordinator disjointness is strict.  The
+        re-check does no task-store I/O: it replays the snapshot's reads
+        (``escalation/src/escalation/task_status.py::RecordedReads``), and a
+        task the snapshot never read refuses ``corroboration_unavailable``.
+        ``park`` is judged on the snapshot only.  The executor drops its own
+        fresh claim with ``release_policy_class``.
 
         **Resolution text** reaches the agent only on the L0 live-resume path
         (``action='resume'``).  For all other actions the text is stored on the
@@ -3445,7 +3452,7 @@ def create_server(
         ``level_forbidden``.  A successful claim writes ``policy_class``,
         ``claimed_at`` and ``claimed_by`` and returns the full record.  The
         executor's later ``resolve_issue`` acts only under such a claim, and
-        the coordinator is refused ``claimed_by_executor`` while it is fresh.
+        the coordinator is refused ``claimed_by_executor`` while it is fresh on a live class.
 
         Refused with ``claim_refused`` and a ``policy_refusal`` code when the
         record already carries a fresh claim (``already_claimed``, naming that
