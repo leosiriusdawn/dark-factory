@@ -40,7 +40,7 @@ from typing import Any, Protocol
 import pytest
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer, param_opener
-from _markup_sink_rig import seed_plan
+from _markup_sink_rig import channels_rooted_at, seed_plan
 from escalation.queue import EscalationQueue
 from escalation.server import create_server as create_escalation_server
 from fastmcp import Client, FastMCP
@@ -163,7 +163,7 @@ class VerdictTools:
         self.root = tmp_path / 'main'
         self.root.mkdir()
         self.server = verdict_tools.create_server(
-            self.artifacts, REVIEWER_ROLE, resolve_project_root=lambda _worktree: self.root,
+            self.artifacts, REVIEWER_ROLE, channels=channels_rooted_at(self.root),
         )
 
     async def deliver(self, tool: str, arguments: dict[str, Any]) -> Mapping[str, Any]:

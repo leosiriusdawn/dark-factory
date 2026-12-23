@@ -17,6 +17,7 @@ filed, which is not a loss.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from collections.abc import Callable
@@ -27,7 +28,7 @@ import _plan_markup_fixtures
 import pytest
 from _git_checkouts import git
 from _markup_corpus import corpus_specimen
-from _markup_sink_rig import QUEUE_LOSS_SHAPES, RecordingQueue, seed_plan
+from _markup_sink_rig import QUEUE_LOSS_SHAPES, RecordingQueue, channels_rooted_at, seed_plan
 from escalation.filing import EscalationFiler
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -48,6 +49,7 @@ from orchestrator.mcp import (
     plan_tools,
     verdict_tools,
 )
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.review_issue_contract import REVIEW_ISSUE_OFF_CONTRACT_FACT
 
 pytestmark = pytest.mark.medium
@@ -311,11 +313,9 @@ class TestTheLossVocabularyIsItsOwn:
 
 
 async def refuse_a_verdict(
-    artifacts: TaskArtifacts, resolve_project_root: Callable[[Path], Path | None],
+    artifacts: TaskArtifacts, channels: MarkupChannels,
 ) -> dict[str, Any]:
-    server = verdict_tools.create_server(
-        artifacts, REVIEWER_ROLE, resolve_project_root=resolve_project_root,
-    )
+    server = verdict_tools.create_server(artifacts, REVIEWER_ROLE, channels=channels)
     async with Client(server) as client:
         with pytest.raises(ToolError) as excinfo:
             await client.call_tool('submit_review_verdict', {
@@ -343,7 +343,7 @@ class TestVerdictToolsJournalsItsLosses:
         artifacts = task_artifacts(tmp_path)
         block_the_queue(tmp_path)
 
-        payload = await refuse_a_verdict(artifacts, lambda worktree: tmp_path)
+        payload = await refuse_a_verdict(artifacts, channels_rooted_at(tmp_path))
 
         assert payload['escalation_id'] is None
         (fact,) = lines_of(tmp_path, 'verdict-tools', FACT_MARKUP_DETECTED)
@@ -364,7 +364,9 @@ class TestVerdictToolsJournalsItsLosses:
         journal would re-resolve, get nothing, and write nothing."""
         artifacts = task_artifacts(tmp_path)
 
-        await refuse_a_verdict(artifacts, succeeds_once(tmp_path))
+        await refuse_a_verdict(artifacts, dataclasses.replace(
+            MarkupChannels.production(), resolve_project_root=succeeds_once(tmp_path),
+        ))
 
         (loss,) = loss_lines(tmp_path, 'verdict-tools')
         assert loss['cause'] == 'project_root_unresolved'
