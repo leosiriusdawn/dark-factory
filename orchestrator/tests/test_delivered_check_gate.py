@@ -2054,6 +2054,25 @@ class TestDeliveredChecksConfig:
     def test_max_record_fetches_per_tick_is_hot_reloadable(self):
         assert 'delivered_checks.max_record_fetches_per_tick' in RELOADABLE_FIELDS
 
+    # --- task 6656: re-validation interval for checks-carrying dep records ---
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_record_revalidate_interval_secs_is_900(self):
+        config = OrchestratorConfig()
+        assert config.delivered_checks.record_revalidate_interval_secs == 900.0
+
+    def test_record_revalidate_interval_secs_rejects_negative(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(record_revalidate_interval_secs=-1)
+
+    def test_record_revalidate_interval_secs_accepts_zero(self):
+        """0 means re-validate every checks-carrying record on every tick."""
+        config = DeliveredChecksConfig(record_revalidate_interval_secs=0)
+        assert config.record_revalidate_interval_secs == 0
+
+    def test_record_revalidate_interval_secs_is_hot_reloadable(self):
+        assert 'delivered_checks.record_revalidate_interval_secs' in RELOADABLE_FIELDS
+
     # --- task 2583 (epsilon) knobs: enabled / grace_cycles / check_timeout_secs -
 
     @pytest.mark.usefixtures("code_default_config")
