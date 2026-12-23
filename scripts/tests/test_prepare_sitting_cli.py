@@ -918,6 +918,48 @@ class TestMemberChainReadsDuplicateOf:
         assert facts.members == (MemberOutcome('esc-810-0', 'dismissed', 'ruled'),)
 
 
+class TestPinReadsPinDeclaredByOnly:
+    """D11: the sitting reads a pin, and a DO-NOT-CLOSE companion, from pin_declared_by alone."""
+
+    def test_a_migrated_pin_stands_as_a_pin_owned_by_its_declaration(self, env, capsys):
+        _esc(env.queue, id='esc-3169-2', root_cause='veto-pin-do-not-close:3169',
+             pin_declared_by=['veto-pin-do-not-close:3169'])
+
+        row = _rows(_classify(capsys, env), 'standing')['esc-3169-2']
+
+        assert row['source'] == 'pin'
+        assert row['standing']['kind'] == 'pin'
+        assert row['standing']['owner'] == 'veto-pin-do-not-close:3169'
+
+    def test_a_prefixed_root_cause_without_a_declaration_is_not_a_pin(self, env, capsys):
+        _esc(env.queue, id='esc-3170-1', root_cause='veto-pin-do-not-close:3170')
+
+        data = _classify(capsys, env)
+
+        assert 'esc-3170-1' not in _rows(data, 'standing')
+        assert 'esc-3170-1' in _rows(data, 'live')
+
+    def test_a_companion_is_a_pending_sibling_carrying_pin_declared_by(self, env):
+        _esc(env.queue, id='esc-3171-1')
+        _esc(env.queue, id='esc-3171-2', level=1, pin_declared_by=['task-3171-deviation-notice'])
+
+        facts = _facts_for(env, 'esc-3171-1')
+
+        assert facts.do_not_close_companions == ('esc-3171-2',)
+
+    def test_a_sibling_with_only_the_prefixed_root_cause_is_no_companion(self, env):
+        _esc(env.queue, id='esc-3172-1')
+        _esc(env.queue, id='esc-3172-2', level=1, root_cause='veto-pin-do-not-close:3172')
+        prep_mod.record(env.preparation, [_prep_payload(env, 'esc-3172-1', gate_facts={'pins_recovery': []})])
+        sources = _sources(env, [env.df])
+        item = next(i for i in sources.inventory.items if i.escalation_id == 'esc-3172-1')
+
+        facts = mod.gather_facts(item, sources, sources.preparations.get(item.key))
+
+        assert facts.do_not_close_companions == ()
+        assert evaluate_carveout(facts, recommend_only=True).gate('record_is_not_a_pin').held
+
+
 class TestMachineOutputs:
     def test_json_top_level_keys_are_stable(self, env, capsys):
         data = _classify(capsys, env)
