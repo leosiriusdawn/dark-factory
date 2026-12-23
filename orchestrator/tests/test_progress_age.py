@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.account_reserve import ReserveRefusal
 from shared.task_claimant import is_stranded
 
 from orchestrator.config import OrchestratorConfig, ProgressAgeConfig
@@ -27,10 +28,12 @@ from orchestrator.progress_age import (
     measure,
     threshold_secs_for,
 )
+from orchestrator.reserve_wait_floor import ReserveExcuse
 from orchestrator.strict_event_reads import TaskEvent, latest_task_event
 from orchestrator.workflow_types import WorkflowState
 
 T0 = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
+RESERVED = ReserveRefusal('max-h', T0 + timedelta(days=3))
 CFG = ProgressAgeConfig(threshold_secs=1000.0, escalated_threshold_secs=100.0, queue_wait_threshold_secs=5000.0)
 
 
@@ -163,6 +166,56 @@ class TestMeasure:
 
         assert age.breached is breached
 
+    async def test_an_excuse_at_now_measures_no_silence(self, slot_task):
+        now = T0 + timedelta(seconds=5000)
+
+        age = measure(
+            '42', HeldSlot(T0, slot_task), SlotEvents(_event(T0 + timedelta(seconds=10)), None),
+            resumed_at=None, now=now, cfg=CFG,
+            reserve=ReserveExcuse(refused=RESERVED, excused_until=now),
+        )
+
+        assert age.age_secs == age.silent_secs == 0.0
+        assert age.measured_from == now
+        assert age.breached is False
+
+    async def test_an_excuse_after_the_newest_event_counts_silence_from_the_excuse(self, slot_task):
+        excused = T0 + timedelta(seconds=300)
+
+        age = measure(
+            '42', HeldSlot(T0, slot_task), SlotEvents(_event(T0 + timedelta(seconds=10)), None),
+            resumed_at=None, now=T0 + timedelta(seconds=500), cfg=CFG,
+            reserve=ReserveExcuse(refused=None, excused_until=excused),
+        )
+
+        assert age.measured_from == excused
+        assert age.silent_secs == age.age_secs == 200.0
+
+    async def test_an_excuse_before_the_newest_event_leaves_the_event_in_charge(self, slot_task):
+        last = _event(T0 + timedelta(seconds=300))
+
+        age = measure(
+            '42', HeldSlot(T0, slot_task), SlotEvents(last, None),
+            resumed_at=None, now=T0 + timedelta(seconds=500), cfg=CFG,
+            reserve=ReserveExcuse(refused=None, excused_until=T0 + timedelta(seconds=100)),
+        )
+
+        assert age.measured_from == last.timestamp
+        assert age.silent_secs == 200.0
+
+    async def test_a_resume_after_the_excuse_floors_the_age_but_not_the_silence(self, slot_task):
+        resumed = T0 + timedelta(seconds=400)
+
+        age = measure(
+            '42', HeldSlot(T0, slot_task), SlotEvents(None, None),
+            resumed_at=resumed, now=T0 + timedelta(seconds=500), cfg=CFG,
+            reserve=ReserveExcuse(refused=None, excused_until=T0 + timedelta(seconds=200)),
+        )
+
+        assert age.measured_from == resumed
+        assert age.age_secs == 100.0
+        assert age.silent_secs == 300.0
+
 
 RUN = 'run-a'
 TID = '42'
@@ -199,11 +252,13 @@ class _Rig:
         self.slots: dict[str, HeldSlot] = {TID: HeldSlot(self.started_at, slot)}
         self.paused = False
         self.settings = DEFAULTS
+        self.reserve_waits: dict[str, ReserveRefusal] = {}
         self.detector = ProgressAgeDetector(
             slots=lambda: self.slots,
             event_store=lambda: self.store,
             queue=lambda: self.queue,
             fleet_paused=lambda: self.paused,
+            reserve_waits=lambda: self.reserve_waits,
             settings=lambda: self.settings,
             clock=self.clock,
         )
@@ -483,6 +538,78 @@ class TestFleetPause:
         assert rig.queue.get(wrapper.id).status == 'resolved'
 
 
+def _waits_on_reserve(rig: _Rig, release_at: datetime) -> ReserveRefusal:
+    refused = ReserveRefusal('max-h', release_at)
+    rig.reserve_waits[TID] = refused
+    return refused
+
+
+@pytest.mark.asyncio
+class TestReserveWait:
+    async def test_a_task_waiting_on_the_reserve_before_its_release_is_not_filed(self, rig):
+        now = rig.clock.at(_past(DEFAULTS.threshold_secs))
+        _waits_on_reserve(rig, now + timedelta(seconds=10 * DEFAULTS.threshold_secs))
+
+        await rig.detector.run_pass()
+
+        assert rig.pending() == []
+        assert rig.stalled_events() == []
+
+    async def test_seeing_the_wait_resolves_an_open_alarm_naming_the_reserve(self, rig):
+        now = rig.clock.at(_past(DEFAULTS.threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+        wrapper = _wrap(rig.queue, 'esc-wrap-1', l1)
+
+        refused = _waits_on_reserve(rig, now + timedelta(seconds=10 * DEFAULTS.threshold_secs))
+        await rig.detector.run_pass()
+
+        resolved = rig.queue.get(l1.id)
+        assert resolved.status == 'resolved'
+        assert resolved.resolved_by == PROGRESS_AGE_ROLE
+        assert 'max-h' in resolved.resolution
+        assert refused.release_at.isoformat() in resolved.resolution
+        assert rig.queue.get(wrapper.id).status == 'resolved'
+
+    async def test_after_the_wait_ends_silence_counts_from_the_last_pass_that_saw_it(self, rig):
+        seen = rig.clock.at(_past(DEFAULTS.threshold_secs))
+        _waits_on_reserve(rig, seen + timedelta(seconds=10 * DEFAULTS.threshold_secs))
+        await rig.detector.run_pass()
+        rig.reserve_waits.clear()
+
+        rig.clock.now = seen + timedelta(seconds=DEFAULTS.threshold_secs - 60)
+        await rig.detector.run_pass()
+        assert rig.pending() == []
+
+        rig.clock.now = seen + timedelta(seconds=DEFAULTS.threshold_secs)
+        await rig.detector.run_pass()
+        assert len(rig.pending()) == 1
+
+    async def test_a_wait_open_a_threshold_past_its_release_is_filed_naming_the_wait(self, rig):
+        release_at = rig.started_at + timedelta(seconds=10)
+        rig.clock.now = release_at + timedelta(seconds=_past(DEFAULTS.threshold_secs))
+        _waits_on_reserve(rig, release_at)
+
+        await rig.detector.run_pass()
+
+        [l1] = rig.pending()
+        assert 'allowance reserve' in l1.summary
+        assert 'max-h' in l1.summary
+        assert release_at.isoformat() in l1.summary
+        [stalled] = rig.stalled_events()
+        assert stalled['data']['reserve_account'] == 'max-h'
+        assert stalled['data']['reserve_release_at'] == release_at.isoformat()
+
+    async def test_an_ordinary_stall_names_no_reserve(self, rig):
+        rig.clock.at(_past(DEFAULTS.threshold_secs))
+
+        await rig.detector.run_pass()
+
+        [stalled] = rig.stalled_events()
+        assert stalled['data']['reserve_account'] is None
+        assert stalled['data']['reserve_release_at'] is None
+
+
 @pytest.mark.asyncio
 class TestKillSwitch:
     async def test_a_disabled_detector_reads_and_files_nothing(self, rig):
@@ -495,6 +622,7 @@ class TestKillSwitch:
             event_store=lambda: reads.append('event_store') or rig.store,
             queue=lambda: reads.append('queue') or rig.queue,
             fleet_paused=lambda: False,
+            reserve_waits=lambda: reads.append('reserve_waits') or rig.reserve_waits,
             settings=lambda: rig.settings,
             clock=rig.clock,
         )

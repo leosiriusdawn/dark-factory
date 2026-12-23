@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
@@ -44,6 +45,7 @@ from shared.account_reserve import (
     ReserveEvent,
     ReserveRefusal,
     ReserveState,
+    ReserveWait,
     ReserveWaitEnd,
     WorkClass,
     WorkClassSource,
@@ -90,7 +92,7 @@ from shared.scope_caps import ScopeCaps
 from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
 
     from shared.cost_store import CostStore
 
@@ -729,9 +731,12 @@ class UsageGate:
     # The configured reset whose drift was last recorded: PRD §6.2 inv. 5's
     # "at most once per week", without storing a calendar.
     _reserve_drift_noted_for: datetime | None = None
-    # Callers in a reserve wait right now, and the Event that wakes them;
-    # created on first use, so a gate without a reserve never allocates it.
-    _reserve_wait_count: int = 0
+    # Callers in a reserve wait right now, keyed by a token per wait, and the
+    # Event that wakes them (created on first use, so a gate without a reserve
+    # never allocates it). The mapping is immutable and replaced on each
+    # change, so the class default is safe to share for the same `__new__`
+    # reason as the park clock above; reserve_waits and reserve_waiters read it.
+    _reserve_waits: Mapping[object, ReserveWait] = MappingProxyType({})
     _reserve_wake: asyncio.Event | None = None
     # The reserve this process uses in place of the accounts file's, set only by
     # invalidate_reserve_if; read through _reserve().
@@ -1729,7 +1734,8 @@ class UsageGate:
         last_logged: float | None = None
         ended_by = ReserveWaitEnd.CANCELLED
         unclassified = source is None
-        self._reserve_wait_count += 1
+        token = object()
+        self._note_reserve_wait(token, ReserveWait(caller=view.caller, refused=refused))
         try:
             self._fire_reserve_event(
                 refused.account,
@@ -1757,6 +1763,7 @@ class UsageGate:
                     ended_by = end
                     return None
                 refused = ReserveRefusal(view.rule.account, view.rule.release_at(view.now))
+                self._note_reserve_wait(token, ReserveWait(caller=view.caller, refused=refused))
                 time_left = _park_time_left(deadline)
                 if time_left is not None and time_left <= 0:
                     ended_by = ReserveWaitEnd.DEADLINE
@@ -1782,7 +1789,7 @@ class UsageGate:
                 with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=sleep_for)
         finally:
-            self._reserve_wait_count -= 1
+            self._note_reserve_wait(token, None)
             self._fire_reserve_event(
                 refused.account,
                 ReserveEvent.WAIT_ENDED,
@@ -1815,10 +1822,24 @@ class UsageGate:
             self._reserve_wake = asyncio.Event()
         return self._reserve_wake
 
+    def _note_reserve_wait(self, token: object, wait: ReserveWait | None) -> None:
+        """Record *token*'s wait as *wait*, or drop it when None, replacing the mapping."""
+        waits = {**self._reserve_waits}
+        if wait is None:
+            waits.pop(token, None)
+        else:
+            waits[token] = wait
+        self._reserve_waits = MappingProxyType(waits)
+
+    @property
+    def reserve_waits(self) -> tuple[ReserveWait, ...]:
+        """Each caller in a reserve wait right now, with the refusal it waits under (PRD §6.3)."""
+        return tuple(self._reserve_waits.values())
+
     @property
     def reserve_waiters(self) -> int:
         """The number of callers in a reserve wait right now (PRD §6.3)."""
-        return self._reserve_wait_count
+        return len(self._reserve_waits)
 
     def _release_park_clock(self) -> None:
         """Clear the shared heartbeat clock as a parked caller leaves, unless a
