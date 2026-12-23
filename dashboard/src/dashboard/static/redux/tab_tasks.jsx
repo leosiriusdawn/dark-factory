@@ -15,7 +15,8 @@ const { rtCell, rtAge, rtProbe, rtProbeSummary } = window.DF_RUNTIME_FMT;
 const { tasksBannerNoticesFor } = window.DF_TASKS_OFFLINE_BANNER;
 const { invariantChipFor, chainChipFor } = window.DF_INVARIANT_CHIP;
 const { deferralCellState, deferralNeedsHumanChip } = window.DF_DEFERRAL_CELL;
-// Const exports renamed, function exports not: test_tab_tasks_prose.py::_LOAD_SAFETY_MECHANISM.
+// Const exports renamed, function exports not: the SCOPE note in
+// dashboard/tests/js/classic_script_scope.test.mjs, whose text/babel collision test enforces it.
 const {
   projectCensus, projectRows, viewRows, snapshotRowsOver, unrequestedTerminalRows, terminalWindowProjects,
   terminalWindowEntrants,
