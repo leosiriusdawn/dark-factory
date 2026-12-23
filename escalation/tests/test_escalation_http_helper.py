@@ -219,11 +219,13 @@ class TestHeaderReachesServer:
     ) -> None:
         """``identity=None`` sends NO header — never an empty one.
 
-        The load-bearing assertion of this module. ``stamp_triage`` overrides
-        *triaged_by* ``if identity is not None``, so a helper that sent ``''``
-        instead of omitting the header would stamp ``triaged_by == ''`` here.
-        That makes "omitted entirely, never an empty string" directly OBSERVABLE
-        end-to-end instead of mock-asserted.
+        Since S2 ε an empty identity header also counts as none
+        (``escalation.models.parse_caller_identity``), so this test no longer
+        tells an omitted identity header from an empty one: the tool arg
+        survives either way. The omission stays observable end to end on the
+        levels header, where an empty value is malformed
+        (``bad_capability_header``). The assertions stay: an omitted identity
+        header must leave *triaged_by* to the tool arg.
         """
         base_url, queue, seed = seeded
         esc = seed('probe-4345-omitted')
