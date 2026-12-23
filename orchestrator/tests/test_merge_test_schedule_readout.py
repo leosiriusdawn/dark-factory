@@ -6,6 +6,7 @@ through its producer's public writer (see _merge_test_schedule_readout_scene.py)
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -191,6 +192,70 @@ class TestLiveCheck:
         assert_read_only(before, snapshot_tree(scene.root))
         assert not scene.runs_db.exists()
         assert not scene.store.path.exists()
+
+    @pytest.mark.parametrize('data', ['[not json', '["a list"]', '{"schedule": 3}'])
+    def test_a_row_the_readout_cannot_decode_fails_both(self, readout, capsys, scene, data):
+        """The live check and the readout agree on a malformed merge_verify row: both fail, neither skips it."""
+        scene.write_config()
+        _live_scene(scene)
+        scene.rewrite_event(scene.verify_row(planned_block('rk-bad')), data=data)
+
+        code, lines, verdict = _live(readout, capsys, scene)
+        readout_code, _text = _readout_text(readout, capsys, scene)
+
+        assert (code, readout_code) == (1, 1)
+        assert verdict['failed'] == ['unreadable_rows']
+        assert verdict['counts']['unreadable_rows'] == 1
+        assert any(line.strip().startswith('unreadable_rows: 1') for line in lines[:-1])
+
+    def test_a_store_that_does_not_read_carries_its_error(self, readout, capsys, scene):
+        scene.runs_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(scene.runs_db) as conn:
+            conn.execute('CREATE TABLE unrelated (x INTEGER)')
+        conn.close()
+
+        code, _lines, verdict = _live(readout, capsys, scene)
+
+        assert code == 1
+        assert verdict['verdict'] == 'fail'
+        assert verdict['failed'] == []
+        assert verdict['error'].startswith('sqlite: ') and 'events' in verdict['error']
+
+
+class TestCompactLine:
+    """The last-line contract the runners of tasks 12434 and 12450 keep: at most 400 characters, verdict kept."""
+
+    def test_an_oversized_list_loses_items_from_its_end(self, readout):
+        items = [f'condition_{n:03d}' for n in range(100)]
+
+        line = readout.compact_line({'verdict': 'fail', 'failed': items, 'counts': {}}, 'failed')
+
+        parsed = json.loads(line)
+        assert len(line) <= 400
+        assert parsed['verdict'] == 'fail'
+        assert parsed['failed'] and parsed['failed'] == items[:len(parsed['failed'])]
+        assert parsed['failed_truncated'] == len(items) - len(parsed['failed'])
+
+    def test_an_oversized_error_is_cut(self, readout):
+        line = readout.compact_line({'verdict': 'fail', 'marks': {}, 'failed': [], 'error': 'x' * 1000}, 'failed')
+
+        parsed = json.loads(line)
+        assert len(line) <= 400
+        assert parsed['verdict'] == 'fail'
+        assert parsed['error'].startswith('xxx') and parsed['error'].endswith('...')
+
+    def test_a_payload_too_long_otherwise_keeps_only_its_verdict(self, readout):
+        marks = {f'mark_{n:02d}': 'not_met' for n in range(50)}
+
+        line = readout.compact_line({'verdict': 'fail', 'marks': marks, 'failed': []}, 'failed')
+
+        assert len(line) <= 400
+        assert json.loads(line) == {'verdict': 'fail', 'truncated': True}
+
+    def test_a_short_payload_is_unchanged(self, readout):
+        payload = {'verdict': 'pass', 'failed': [], 'counts': {'schedule_blocks': 2}}
+
+        assert json.loads(readout.compact_line(payload, 'failed')) == payload
 
 
 class TestLiveCheckUnderBarePython:
@@ -382,11 +447,15 @@ class TestRemoteDigests:
 
 class TestNoProducer:
     @pytest.mark.parametrize('with_config_only', [False, True])
-    def test_every_block_section_says_no_producer_has_written(self, readout, capsys, scene, tmp_path, with_config_only):
+    def test_every_block_section_says_no_producer_has_written(
+        self, readout, capsys, scene, tmp_path, monkeypatch, with_config_only,
+    ):
         config = scene.write_config()
         empty = tmp_path / 'empty'
         empty.mkdir()
         root = scene.root if with_config_only else empty
+        # The config must resolve its project_root to the root read; ORCH_PROJECT_ROOT outranks the yaml's key.
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
 
         code = readout.main(['--project-root', str(root), '--config', str(config)], now=NOW)
         text = capsys.readouterr().out
@@ -399,6 +468,20 @@ class TestNoProducer:
         for key in BLOCK_SECTIONS:
             assert document[key] is None
         assert not (empty / 'data').exists()
+
+    def test_a_config_resolving_another_project_root_is_refused(self, readout, capsys, scene, tmp_path, monkeypatch):
+        config = scene.write_config()
+        scene.fit()
+        other = tmp_path / 'other'
+        other.mkdir()
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(other))
+
+        code = readout.main(['--project-root', str(scene.root), '--config', str(config)], now=NOW)
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert captured.out == ''
+        assert str(other) in captured.err and 'another project' in captured.err
 
     def test_a_config_that_does_not_load_exits_1(self, readout, capsys, scene, tmp_path):
         code = readout.main(['--project-root', str(scene.root), '--config', str(tmp_path / 'absent.yaml')], now=NOW)
@@ -418,6 +501,47 @@ class TestReadoutIsReadOnly:
 
         assert code == 0
         assert_read_only(before, snapshot_tree(scene.root))
+
+
+#: flake_occurrence as a ledger older than the failing_host and rerun_host columns created it.
+OLD_FLAKE_TABLE = (
+    'CREATE TABLE flake_occurrence (id INTEGER PRIMARY KEY, observed_at TEXT NOT NULL, test_id TEXT NOT NULL, '
+    'project_id TEXT NOT NULL, verdict TEXT NOT NULL, call_site TEXT NOT NULL, runner TEXT, merge_sha TEXT, '
+    'task_id TEXT, psi_cpu_some10 REAL, detail TEXT NOT NULL)'
+)
+
+
+class TestRunsDbReads:
+    """runs.db is read through shared.runs_read: an older ledger schema still reads, a naive timestamp does not."""
+
+    def test_a_flake_ledger_older_than_the_host_columns_still_reads(self, readout, capsys, scene):
+        scene.write_config()
+        scene.fit()
+        scene.landing('req-0')
+        with sqlite3.connect(scene.runs_db) as conn:
+            conn.execute('DROP TABLE IF EXISTS flake_occurrence')
+            conn.execute(OLD_FLAKE_TABLE)
+            conn.execute(
+                "INSERT INTO flake_occurrence VALUES (1, ?, ?, 'scene', 'fails_in_isolation', 'merge_gate', "
+                "'local', NULL, '1', NULL, '')",
+                (RECENT.isoformat(), f'{A1}::test_a1'),
+            )
+        conn.close()
+
+        document = _readout_json(readout, capsys, scene)
+
+        assert document['negative_value']['head'] == scene.head()
+
+    def test_an_event_timestamp_with_no_offset_is_a_read_error(self, readout, capsys, scene):
+        scene.write_config()
+        scene.rewrite_event(scene.landing('req-0'), timestamp=RECENT.replace(tzinfo=None).isoformat())
+
+        code = readout.main(['--project-root', str(scene.root), '--config', str(scene.config_path)], now=NOW)
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert captured.out == ''
+        assert 'carries no offset' in captured.err
 
 
 T0 = NOW - timedelta(hours=10)
@@ -994,7 +1118,8 @@ class TestTurnOnCheck:
         assert set(verdict['failed']) == keys
         for key in keys:
             assert verdict['marks'][key] == 'no_producer'
-            assert NO_PRODUCER in _mark_line(lines, key)
+            assert _mark_line(lines, key).endswith(f'verdict: not met ({NO_PRODUCER})')
+        assert len([line for line in lines if line.startswith('landing minimum:')]) == 1
 
     def test_a_failing_id_owned_by_open_flake_debt_is_owned(self, readout, capsys, scene):
         config = all_marks_met(scene, owned=False)
@@ -1004,6 +1129,34 @@ class TestTurnOnCheck:
 
         assert code == 0, lines
         assert verdict['marks']['subset_failures'] == 'met'
+
+    @pytest.mark.parametrize(('debt', 'outcome'), [
+        ('tests/test_a1.py::test_a1', 'met'),
+        ('alpha/tests/test_a1.py::test_a1', 'met'),
+        ('tests/test_a1.py::test_other', 'not_met'),
+        ('alpha::tests/test_a2.py::test_a1', 'not_met'),
+    ])
+    def test_open_flake_debt_owns_a_failing_id_at_its_file_and_node(self, readout, capsys, scene, debt, outcome):
+        """Debt the merge gate recorded module-relative owns the replay's module-qualified id, as D14 matches it;
+        a debt on another test of the file, or on another file, does not."""
+        config = all_marks_met(scene, owned=False)
+        assert scene.debt_owner(debt)
+
+        _code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert verdict['marks']['subset_failures'] == outcome, lines
+
+    def test_a_read_fault_outside_the_readout_errors_still_ends_with_the_json_line(self, readout, capsys, scene):
+        config = all_marks_met(scene)
+        episodes = scene.episodes_path()
+        episodes.unlink()
+        episodes.mkdir()
+
+        code, _lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1
+        assert verdict['verdict'] == 'fail'
+        assert verdict['error'].startswith('IsADirectoryError')
 
     @pytest.mark.parametrize('fault', ['replay_record', 'block', 'episodes'])
     def test_a_read_error_exits_1(self, readout, capsys, scene, fault):
@@ -1034,11 +1187,12 @@ class TestTurnOnCheck:
         _code, lines, _verdict = _turn_on(readout, capsys, scene, config)
         document = _readout_json(readout, capsys, scene)
 
-        for key, section in (
-            ('would_leaks', 'would_leaks'), ('bound', 'bound_breaches'), ('unavailable', 'unavailable'),
-            ('replay_time', 'subset_replays'),
+        for key, section, field in (
+            ('would_leaks', 'would_leaks', 'pass_mark'), ('bound', 'bound_breaches', 'pass_mark'),
+            ('unavailable', 'unavailable', 'pass_mark'), ('replay_time', 'subset_replays', 'pass_mark'),
+            ('subset_failures', 'subset_replays', 'subset_failures_pass_mark'),
         ):
-            assert f'threshold {document[section]["pass_mark"]};' in _mark_line(lines, key), key
+            assert f'threshold {document[section][field]};' in _mark_line(lines, key), key
 
     def test_the_turn_on_check_is_read_only(self, readout, capsys, scene):
         config = all_marks_met(scene)

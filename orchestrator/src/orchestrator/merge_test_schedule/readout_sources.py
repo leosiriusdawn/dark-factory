@@ -1,30 +1,34 @@
 """The schedule readout's read-only reads (task 12430; plans/rotating-merge-test-schedule-prd.md §6.5).
 
-Every read here leaves the stores as it found them. runs.db is queried through a ``mode=ro`` connection
-rather than through EventStore or the flake ledger's readers, whose opening provisions a schema; the schedule
-store is read through state.py's public readers, which never create it. A store that does not exist reads as
-no rows. Any fault of a read that ran raises ReadoutReadError, so the readout never prints a figure computed
-from a partial read.
+Every read here leaves the stores as it found them. runs.db is read through shared.runs_read (contract C5:
+read_runs_db opens it ``mode=ro``), never through EventStore or the flake ledger's readers, whose opening
+provisions a schema; verify_outcomes.db through a ``mode=ro`` connection; the schedule store through state.py's
+public readers, which never create it. A store that does not exist reads as no rows. Any fault of a read that
+ran raises ReadoutReadError, so the readout never prints a figure computed from a partial read.
+
+runs.db is read synchronously before any event loop starts: shared.runs_read refuses a thread running one
+(INV-8), and the schedule store's readers are coroutines run under asyncio.run afterwards.
 """
 from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from shared.project_layout import runs_db, verify_outcomes_db
 from shared.run_events import EventType
+from shared.runs_read.events import EventRow, MalformedEventRow, decode_event_row, events_of_types
+from shared.runs_read.query import Absent, RunsQuery, Unreadable, producer_timestamp, read_runs_db
 
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.flake_ledger import FlakeOccurrenceRow
-from orchestrator.merge_test_schedule.model import ModelFit, require_aware
+from orchestrator.merge_test_schedule.model import ModelFit, RunReason, require_aware
 from orchestrator.merge_test_schedule.negative_value import NegativeValueLists, negative_value_lists
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
 from orchestrator.merge_test_schedule.replay import (
@@ -53,6 +57,8 @@ from orchestrator.verify_outcome_store import LOCAL_RUNNER, Stage
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
+
+T = TypeVar('T')
 
 
 class ReadoutReadError(Exception):
@@ -103,7 +109,7 @@ class ScheduleBlock:
     fit_id: int | None
     cursor: int | None
     new_members: int | None
-    by_reason: Mapping[str, ReasonSeconds]
+    by_reason: Mapping[RunReason, ReasonSeconds]
     bound_deficit_seconds: float
     root_input_changed: bool
     helper_changed: tuple[str, ...]
@@ -130,14 +136,6 @@ class ScheduleBlock:
 _BLOCK_STATUSES = frozenset({'planned', 'unavailable'})
 
 
-def _event_time(text: object, row_id: int) -> datetime:
-    try:
-        moment = datetime.fromisoformat(str(text))
-    except ValueError as exc:
-        raise ReadoutReadError(f'events row {row_id}: timestamp {text!r} does not parse') from exc
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
-
-
 class _BlockFields:
     """Typed reads of one block's keys, each failure naming the row and the key."""
 
@@ -162,16 +160,21 @@ class _BlockFields:
             raise self.fail(key, f'is {value!r}')
         return value
 
-    def by_reason(self) -> dict[str, ReasonSeconds]:
+    def by_reason(self) -> dict[RunReason, ReasonSeconds]:
+        """The run files' fitted seconds by run reason, each key parsed into RunReason at this boundary."""
         raw = self.get('by_reason', dict)
-        entries: dict[str, ReasonSeconds] = {}
+        entries: dict[RunReason, ReasonSeconds] = {}
         for reason, entry in raw.items():
+            try:
+                parsed = RunReason(reason)
+            except ValueError:
+                raise self.fail(f'by_reason.{reason}', 'is not a run reason') from None
             if not isinstance(entry, dict):
                 raise self.fail(f'by_reason.{reason}', f'is {entry!r}')
             files, seconds = entry.get('files'), entry.get('seconds')
             if type(files) is not int or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
                 raise self.fail(f'by_reason.{reason}', f'is {entry!r}')
-            entries[str(reason)] = ReasonSeconds(files=files, seconds=float(seconds))
+            entries[parsed] = ReasonSeconds(files=files, seconds=float(seconds))
         return entries
 
 
@@ -187,14 +190,15 @@ def _schedule_block(row_id: int, timestamp: datetime, task_id: str | None, data:
     helper = fields.get('helper_changed', list) if planned else []
     if not all(isinstance(module, str) for module in helper):
         raise fields.fail('helper_changed', f'is {helper!r}')
+    runner, merge_sha, passed, attempt = data.get('runner'), data.get('merge_sha'), data.get('passed'), data.get('attempt')
     return ScheduleBlock(
         row_id=row_id,
         timestamp=timestamp,
         task_id=task_id,
-        runner=data.get('runner') if isinstance(data.get('runner'), str) else None,
-        merge_sha=data.get('merge_sha') if isinstance(data.get('merge_sha'), str) else None,
-        passed=data.get('passed') if isinstance(data.get('passed'), bool) else None,
-        attempt=data.get('attempt') if type(data.get('attempt')) is int else None,
+        runner=runner if isinstance(runner, str) else None,
+        merge_sha=merge_sha if isinstance(merge_sha, str) else None,
+        passed=passed if isinstance(passed, bool) else None,
+        attempt=attempt if type(attempt) is int else None,
         run_key=fields.get('run_key', str),
         status=status,
         mode=fields.get('mode', str),
@@ -210,49 +214,81 @@ def _schedule_block(row_id: int, timestamp: datetime, task_id: str | None, data:
     )
 
 
-@dataclass(frozen=True)
-class EventRow:
-    row_id: int
-    timestamp: datetime
-    task_id: str | None
-    data: Mapping[str, Any]
-
-
 def _connect_ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
 
 
-def read_events(project_root: Path, event_type: EventType | str, window: ReadWindow) -> tuple[EventRow, ...]:
-    """The window's events of *event_type*, oldest first; none when runs.db does not exist."""
+def _read_runs(project_root: Path, what: str, query: RunsQuery[T]) -> T | None:
+    """*query* over runs.db through shared.runs_read.read_runs_db; None when runs.db does not exist.
+
+    An unreadable store, a schema older than the query and a row runs_read cannot decode are read errors.
+    """
     path = runs_db(project_root)
-    if not path.exists():
-        return ()
-    name = event_type.value if isinstance(event_type, EventType) else event_type
     try:
-        with closing(_connect_ro(path)) as conn:
-            rows = conn.execute(
-                'SELECT id, timestamp, task_id, data FROM events '
-                'WHERE event_type = ? AND timestamp >= ? AND timestamp < ? ORDER BY id',
-                (name, window.start.astimezone(UTC).isoformat(), window.end.astimezone(UTC).isoformat()),
-            ).fetchall()
-    except sqlite3.Error as exc:
-        raise ReadoutReadError(f'{path}: events: {exc}') from exc
-    events = []
-    for row_id, timestamp, task_id, data in rows:
-        try:
-            parsed = json.loads(data) if data else {}
-        except ValueError as exc:
-            raise ReadoutReadError(f'events row {row_id}: data is not JSON: {exc}') from exc
-        if not isinstance(parsed, dict):
-            raise ReadoutReadError(f'events row {row_id}: data is {parsed!r}, not an object')
-        events.append(EventRow(row_id, _event_time(timestamp, row_id), task_id, parsed))
-    return tuple(events)
+        result = read_runs_db(path, query)
+    except MalformedEventRow as exc:
+        raise ReadoutReadError(f'{path}: {what}: {exc}') from exc
+    if isinstance(result, Absent):
+        return None
+    if isinstance(result, Unreadable):
+        raise ReadoutReadError(f'{result.path}: {what}: {result.reason} ({result.error_type})')
+    return result.value
+
+
+def _when_absent(table: str, empty: T) -> RunsQuery[T]:
+    """The last variant of a query whose table a lazily provisioned producer may not have created yet: *empty*
+    when *table* does not exist, a read error when it exists but lacks a column the earlier variants need."""
+
+    def decode(rows: Sequence[sqlite3.Row]) -> T:
+        if rows[0]['n']:
+            raise ReadoutReadError(f'runs.db {table}: the table is older than the columns the readout reads')
+        return empty
+
+    return RunsQuery(
+        sql="SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?", params=(table,),
+        decode=decode,
+    )
+
+
+def _aware(rows: Sequence[EventRow] | None) -> tuple[EventRow, ...]:
+    """*rows*, each refused unless its timestamp carries an offset: the producers always write one
+    (shared.runs_read.query.parse_producer_timestamp), so a naive one is never guessed to be UTC."""
+    for row in rows or ():
+        if row.timestamp.utcoffset() is None:
+            raise ReadoutReadError(f'events row {row.id}: timestamp {row.timestamp.isoformat()} carries no offset')
+    return tuple(rows or ())
+
+
+def read_events(project_root: Path, event_type: EventType, window: ReadWindow) -> tuple[EventRow, ...]:
+    """The window's events of *event_type*, oldest first, through runs_read.events_of_types; none when runs.db
+    does not exist."""
+    query = events_of_types([event_type], since=window.start, until=window.end)
+    return _aware(_read_runs(project_root, f'events ({event_type.value})', query))
+
+
+#: The columns shared.runs_read.events.decode_event_row reads.
+_EVENT_COLUMNS = 'id, timestamp, run_id, task_id, event_type, phase, data, duration_ms'
+
+
+def _decode_events(rows: Sequence[sqlite3.Row]) -> list[EventRow]:
+    return [decode_event_row(row) for row in rows]
+
+
+def read_untyped_events(project_root: Path, event_type: str, window: ReadWindow) -> tuple[EventRow, ...]:
+    """The window's events of *event_type*, a type not yet declared in EventType, which events_of_types
+    refuses; decoded by runs_read's own decode_event_row."""
+    query = RunsQuery(
+        sql=f'SELECT {_EVENT_COLUMNS} FROM events WHERE event_type = ? AND timestamp >= ? AND timestamp < ? ORDER BY id',
+        params=(event_type, producer_timestamp(window.start), producer_timestamp(window.end)),
+        decode=_decode_events,
+    )
+    return _aware(_read_runs(project_root, f'events ({event_type})', query))
 
 
 def schedule_blocks(rows: Sequence[EventRow]) -> tuple[ScheduleBlock, ...]:
     """The blocks of the merge_verify *rows* that carry one; a row from before the producer carries none."""
     return tuple(
-        _schedule_block(row.row_id, row.timestamp, row.task_id, row.data) for row in rows if 'schedule' in row.data
+        _schedule_block(row.id, row.timestamp, row.task_id, row.data) for row in rows if 'schedule' in row.data
     )
 
 
@@ -290,7 +326,7 @@ def _window_moves(moves: Sequence[MainMove], window: ReadWindow, cap: int) -> tu
     return tuple(move for move in reversed(moves) if window.holds(move.moved_at))
 
 
-def _checked(result: Any, what: str) -> Any:
+def _checked(result: T | ScheduleUnavailable, what: str) -> T:
     if isinstance(result, ScheduleUnavailable):
         raise ReadoutReadError(f'{what}: {result.reason.value}: {result.detail}')
     return result
@@ -328,9 +364,9 @@ def breach_events(rows: Sequence[EventRow]) -> tuple[BreachEvent, ...]:
     for row in rows:
         run_key, tip, listed = row.data.get('run_key'), row.data.get('tip_commit'), row.data.get('breaches')
         if not isinstance(run_key, str) or not isinstance(tip, str) or not isinstance(listed, list):
-            raise ReadoutReadError(f'merge_schedule_bound_breach row {row.row_id}: data is {dict(row.data)!r}')
-        entries = tuple(_breach_entry(row.row_id, index, raw) for index, raw in enumerate(listed))
-        events.append(BreachEvent(row.row_id, row.timestamp, run_key, tip, entries))
+            raise ReadoutReadError(f'merge_schedule_bound_breach row {row.id}: data is {dict(row.data)!r}')
+        entries = tuple(_breach_entry(row.id, index, raw) for index, raw in enumerate(listed))
+        events.append(BreachEvent(row.id, row.timestamp, run_key, tip, entries))
     return tuple(events)
 
 
@@ -421,43 +457,61 @@ def read_replays(project_root: Path, window: ReadWindow) -> tuple[ReplayRecord, 
     return tuple(record for record in records if window.holds(record.started_at))
 
 
-_FLAKE_ROWS = (
-    'SELECT id, observed_at, test_id, project_id, verdict, call_site, runner, merge_sha, task_id, psi_cpu_some10, '
-    'detail, failing_host, rerun_host FROM flake_occurrence WHERE observed_at >= ? ORDER BY observed_at, id'
+#: The flake_occurrence columns every ledger schema has; failing_host and rerun_host came later.
+_FLAKE_COLUMNS = (
+    'id', 'observed_at', 'test_id', 'project_id', 'verdict', 'call_site', 'runner', 'merge_sha', 'task_id',
+    'psi_cpu_some10', 'detail',
 )
-_OPEN_OWNERS = 'SELECT test_id, owner_task_id FROM flake_debt WHERE resolved_at IS NULL AND owner_task_id IS NOT NULL'
+_FLAKE_HOSTS = ('failing_host', 'rerun_host')
 
 
-def _runs_db_rows(project_root: Path, what: str, sql: str, args: tuple[Any, ...]) -> list[tuple[Any, ...]]:
-    """Rows of a mode=ro query of runs.db; none when it or the table does not exist (the ledger is provisioned
-    lazily, so a runs.db without its tables is a project whose ledger never wrote)."""
-    path = runs_db(project_root)
-    if not path.exists():
-        return []
-    try:
-        with closing(_connect_ro(path)) as conn:
-            present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (what,)).fetchone()
-            return [] if present is None else conn.execute(sql, args).fetchall()
-    except sqlite3.Error as exc:
-        raise ReadoutReadError(f'{path}: {what}: {exc}') from exc
-
-
-def read_flake_rows(project_root: Path, since: datetime) -> tuple[FlakeOccurrenceRow, ...]:
-    """The flake ledger's rows since *since*, oldest first, read without the ledger's provisioning reader."""
-    stamp = since.astimezone(UTC).isoformat()
+def _decode_flake_rows(rows: Sequence[sqlite3.Row]) -> tuple[FlakeOccurrenceRow, ...]:
     return tuple(
         FlakeOccurrenceRow(
-            id=row[0], observed_at=row[1], test_id=row[2], project_id=row[3], verdict=row[4], call_site=row[5],
-            runner=row[6], merge_sha=row[7], task_id=row[8], psi_cpu_some10=row[9], detail=row[10],
-            failing_host=row[11], rerun_host=row[12],
+            id=row['id'], observed_at=row['observed_at'], test_id=row['test_id'], project_id=row['project_id'],
+            verdict=row['verdict'], call_site=row['call_site'], runner=row['runner'], merge_sha=row['merge_sha'],
+            task_id=row['task_id'], psi_cpu_some10=row['psi_cpu_some10'], detail=row['detail'],
+            failing_host=row['failing_host'], rerun_host=row['rerun_host'],
         )
-        for row in _runs_db_rows(project_root, 'flake_occurrence', _FLAKE_ROWS, (stamp,))
+        for row in rows
     )
 
 
-def read_open_owners(project_root: Path) -> dict[str, str]:
-    """Each open flake debt's owner task, by test id."""
-    return {str(test_id): str(owner) for test_id, owner in _runs_db_rows(project_root, 'flake_debt', _OPEN_OWNERS, ())}
+def read_flake_rows(project_root: Path, since: datetime) -> tuple[FlakeOccurrenceRow, ...]:
+    """The flake ledger's rows since *since*, oldest first, read without the ledger's provisioning reader.
+
+    A ledger older than the host columns reads them as None; a runs.db the ledger never wrote reads as none.
+    """
+    rest = 'FROM flake_occurrence WHERE observed_at >= ? ORDER BY observed_at, id'
+    params = (producer_timestamp(since),)
+    base = ', '.join(_FLAKE_COLUMNS)
+    query = RunsQuery(
+        sql=f'SELECT {base}, {", ".join(_FLAKE_HOSTS)} {rest}', params=params, decode=_decode_flake_rows,
+        requires_columns={'flake_occurrence': frozenset((*_FLAKE_COLUMNS, *_FLAKE_HOSTS))},
+        fallback=RunsQuery(
+            sql=f'SELECT {base}, NULL AS failing_host, NULL AS rerun_host {rest}', params=params,
+            decode=_decode_flake_rows, requires_columns={'flake_occurrence': frozenset(_FLAKE_COLUMNS)},
+            fallback=_when_absent('flake_occurrence', ()),
+        ),
+    )
+    return _read_runs(project_root, 'flake_occurrence', query) or ()
+
+
+def _decode_owners(rows: Sequence[sqlite3.Row]) -> Mapping[str, str]:
+    return {str(row['test_id']): str(row['owner_task_id']) for row in rows}
+
+
+def read_open_owners(project_root: Path) -> Mapping[str, str]:
+    """Each open flake debt's owner task, by test id; none when the ledger never wrote."""
+    empty: Mapping[str, str] = {}
+    query = RunsQuery(
+        sql='SELECT test_id, owner_task_id FROM flake_debt WHERE resolved_at IS NULL AND owner_task_id IS NOT NULL',
+        params=(), decode=_decode_owners,
+        requires_columns={'flake_debt': frozenset(('test_id', 'owner_task_id', 'resolved_at'))},
+        fallback=_when_absent('flake_debt', empty),
+    )
+    found = _read_runs(project_root, 'flake_debt', query)
+    return empty if found is None else found
 
 
 def read_replay_owners(project_root: Path, now: datetime) -> dict[str, str]:
@@ -514,10 +568,30 @@ class ReadoutEvidence:
     negative_value: NegativeValueLists | ScheduleUnavailable | None = None
 
 
-async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
+@dataclass(frozen=True)
+class _RunsMarks:
+    """What the marks read from runs.db, read before any event loop runs (INV-8)."""
+
+    blocks: tuple[ScheduleBlock, ...]
+    landings: tuple[Landing, ...]
+    breaches: tuple[BreachEvent, ...]
+    open_owners: Mapping[str, str]
+
+
+def _read_runs_marks(project_root: Path, window: ReadWindow) -> _RunsMarks:
+    return _RunsMarks(
+        blocks=schedule_blocks(read_events(project_root, EventType.merge_verify, window)),
+        landings=landings(read_events(project_root, EventType.merge_finalized, window)),
+        breaches=breach_events(read_events(project_root, EventType.merge_schedule_bound_breach, window)),
+        open_owners=read_open_owners(project_root),
+    )
+
+
+async def _read_marks(
+    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow, runs: _RunsMarks,
+) -> MarkEvidence:
     store = ScheduleStore(schedule_db_path(project_root))
-    blocks = schedule_blocks(read_events(project_root, EventType.merge_verify, window))
-    fit_ids = {block.fit_id for block in blocks if block.fit_id is not None}
+    fit_ids = {block.fit_id for block in runs.blocks if block.fit_id is not None}
     fits = _checked(await read_model_fits(store, fit_ids), 'model fits')
     try:
         rows = await read_would_leaks(store)
@@ -527,22 +601,23 @@ async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, win
     return MarkEvidence(
         window=window,
         schedule=schedule,
-        blocks=blocks,
+        blocks=runs.blocks,
         fits=fits,
-        landings=landings(read_events(project_root, EventType.merge_finalized, window)),
+        landings=runs.landings,
         would_leaks=tuple(row for row in rows if row.observed_at is not None and window.holds(row.observed_at)),
         untimed_would_leaks=sum(1 for row in rows if row.observed_at is None),
         moves=_window_moves(moves, window, MOVE_CAP),
-        breaches=breach_events(read_events(project_root, EventType.merge_schedule_bound_breach, window)),
+        breaches=runs.breaches,
         replays=read_replays(project_root, window),
         replay_owners=read_replay_owners(project_root, window.end),
-        open_owners=read_open_owners(project_root),
+        open_owners=runs.open_owners,
     )
 
 
 def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
     """The marks' evidence; synchronous, so call it with no running event loop."""
-    return asyncio.run(_read_marks(project_root, schedule, window))
+    runs = _read_runs_marks(project_root, window)
+    return asyncio.run(_read_marks(project_root, schedule, window, runs))
 
 
 def _newest_fit(result: ModelFit | ScheduleUnavailable) -> ModelFit | None:
@@ -551,8 +626,11 @@ def _newest_fit(result: ModelFit | ScheduleUnavailable) -> ModelFit | None:
     return _checked(result, 'newest model fit')
 
 
-async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> ReadoutEvidence:
-    marks = await _read_marks(project_root, schedule, window)
+async def _read_readout(
+    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow, runs: _RunsMarks,
+    controls: ControlRuns,
+) -> ReadoutEvidence:
+    marks = await _read_marks(project_root, schedule, window, runs)
     store = ScheduleStore(schedule_db_path(project_root))
     return ReadoutEvidence(
         marks=marks,
@@ -560,17 +638,32 @@ async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, w
         mode_state=_checked(await read_mode_state(store), 'mode state'),
         newest_fit=_newest_fit(await read_model_fit(store)),
         outcome_runs=read_outcome_runs(project_root, window),
-        controls=control_runs(read_events(project_root, CONTROL_RUN_EVENT, window)),
+        controls=controls,
     )
+
+
+def _require_configured_root(project_root: Path, config: OrchestratorConfig) -> None:
+    """D14 reads git and the stores under *project_root* but the module set from the config, which resolves its
+    modules against config.project_root (ORCH_PROJECT_ROOT outranks the yaml); the two must be one root."""
+    configured, given = Path(config.project_root).resolve(), project_root.resolve()
+    if configured != given:
+        raise ReadoutReadError(
+            f'the config resolves project_root to {configured} (ORCH_PROJECT_ROOT or its project_root key), not '
+            f'the readout\'s {given}; D14 would plan against another project\'s modules',
+        )
 
 
 def read_readout_evidence(project_root: Path, config: OrchestratorConfig, window: ReadWindow) -> ReadoutEvidence:
     """Every section's evidence; synchronous, so call it with no running event loop.
 
-    D14's lists plan main's head in git, which the marks' evidence never does.
+    D14's lists plan main's head in git, which the marks' evidence never does. *config* must resolve its
+    project_root to *project_root*, or the read is refused.
     """
+    _require_configured_root(project_root, config)
     schedule = config.merge_test_schedule
-    evidence = asyncio.run(_read_readout(project_root, schedule, window))
+    runs = _read_runs_marks(project_root, window)
+    controls = control_runs(read_untyped_events(project_root, CONTROL_RUN_EVENT, window))
+    evidence = asyncio.run(_read_readout(project_root, schedule, window, runs, controls))
     if evidence.newest_fit is None:
         return evidence
     flake_rows = read_flake_rows(project_root, window.end - timedelta(days=schedule.older_red_days))

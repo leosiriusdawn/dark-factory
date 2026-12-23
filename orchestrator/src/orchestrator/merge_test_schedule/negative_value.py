@@ -9,7 +9,7 @@ catch value with seconds 0 and no flake rate, the flake cost as the drop the fla
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import FileClass, ModelFit, Prices, file_class, value
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
 from orchestrator.merge_test_schedule.state import ScheduleStore, read_snapshot, schedule_db_path
+from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_plan import effective_merge_module_configs
 
 if TYPE_CHECKING:
@@ -60,14 +61,52 @@ class NegativeValueLists:
     flake_costlier_than_value: tuple[NegativeValueEntry, ...]
 
 
+def _node(test_id: str) -> str:
+    """The node part of a ledger id: what follows its ``.py`` segment, in either of ledger_ids.py's shapes."""
+    parts = test_id.split('::')
+    at = next((n for n, part in enumerate(parts) if part.endswith('.py')), len(parts) - 1)
+    return '::'.join(parts[at + 1:])
+
+
+class OpenDebtOwners:
+    """Open flake debts' owners, each debt matched to the files its ledger id names (LedgerIdIndex, either id
+    shape) and to its node there: the one owner policy D14's lists and the readout's subset-failures mark share.
+    Where several debts match, the smallest owner id wins."""
+
+    def __init__(self, paths: Iterable[str], open_owners: Mapping[str, str]) -> None:
+        self._index = LedgerIdIndex(paths)
+        self._by_node: dict[tuple[str, str], str] = {}
+        for test_id, owner in sorted(open_owners.items()):
+            node = _node(test_id)
+            for path in self._index.files_of(test_id):
+                self._by_node[path, node] = min(self._by_node.get((path, node), owner), owner)
+
+    def of_file(self, path: str) -> str | None:
+        """The owner of any open debt on a test in *path*."""
+        return min((owner for (file, _node), owner in self._by_node.items() if file == path), default=None)
+
+    def of_test(self, test_id: str) -> str | None:
+        """The owner of an open debt on the test *test_id* names, matched at its file and node."""
+        node = _node(test_id)
+        return min(
+            (self._by_node[path, node] for path in self._index.files_of(test_id) if (path, node) in self._by_node),
+            default=None,
+        )
+
+
+def replay_test_files(test_id: str) -> tuple[str, ...]:
+    """The repo-relative files a replay's failing id (replay.py writes ``<module>::<node id>``, a PytestNode)
+    can name: its module-rooted and its tree-rooted reading (PytestNode.repo_nodeids); none for another id."""
+    node = parse_node(test_id)
+    if not isinstance(node, PytestNode):
+        return ()
+    return tuple(nodeid.partition('::')[0] for nodeid in node.repo_nodeids)
+
+
 def _owners(paths: Sequence[str], open_owners: Mapping[str, str]) -> dict[str, str]:
     """Each file's owner: the smallest owner id among the open debts whose test id names it."""
-    index = LedgerIdIndex(paths)
-    owners: dict[str, str] = {}
-    for test_id, owner in sorted(open_owners.items()):
-        for path in index.files_of(test_id):
-            owners[path] = min(owners.get(path, owner), owner)
-    return owners
+    owners = OpenDebtOwners(paths, open_owners)
+    return {path: owner for path in paths if (owner := owners.of_file(path)) is not None}
 
 
 def _tree_at(head: str) -> TestedTree:

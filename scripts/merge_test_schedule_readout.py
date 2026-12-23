@@ -12,11 +12,16 @@ checkout's own source. The readout and --turn-on-check import the orchestrator p
 ``uv run --project orchestrator`` or the main checkout's ``.venv/bin/python``.
 
 The window is [now - days, now), 14 days unless --days says otherwise. --project-root defaults to the main
-checkout of the repository holding this script; --config defaults to <root>/dark-factory-orchestrator.yaml.
+checkout of the repository holding this script (shared.project_layout.main_checkout_of); --config defaults to
+<root>/dark-factory-orchestrator.yaml. The readout refuses a config whose project_root (ORCH_PROJECT_ROOT
+outranks the yaml's key) resolves to another root than --project-root, since section 14 plans the config's
+modules against --project-root's git.
 
 --live-check asks whether the record-only producers are live: (schedule_blocks) a merge_verify row in the
 window carries a ``schedule`` block; (coverage_from_verdicts) a file_coverage row's run key is one of those
-blocks' run keys; (remote_digest_matched) a remote runner's block reports ``digest_matched`` true.
+blocks' run keys; (remote_digest_matched) a remote runner's block reports ``digest_matched`` true. A
+merge_verify row the readout could not decode (data not a JSON object, or a ``schedule`` that is not one) fails
+the live check as ``unreadable_rows``, as it fails the readout.
 --turn-on-check judges the PRD's turn-on marks. For both, the last line of stdout is compact JSON of at most
 400 characters. A section with no measurement prints ``no producer has written here``.
 
@@ -31,7 +36,6 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import closing
@@ -40,7 +44,12 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
-from shared.project_layout import orchestrator_data_dir, runs_db
+from shared.project_layout import (
+    CheckoutRootError,
+    main_checkout_of,
+    orchestrator_data_dir,
+    runs_db,
+)
 
 DEFAULT_DAYS = 14
 NOTE_CAP = 400
@@ -51,12 +60,13 @@ SCHEDULE_BLOCKS = 'schedule_blocks'
 COVERAGE_FROM_VERDICTS = 'coverage_from_verdicts'
 REMOTE_DIGEST_MATCHED = 'remote_digest_matched'
 LIVE_CONDITIONS = (SCHEDULE_BLOCKS, COVERAGE_FROM_VERDICTS, REMOTE_DIGEST_MATCHED)
+#: The count of window merge_verify rows the readout would refuse to read; any fails the live check.
+UNREADABLE_ROWS = 'unreadable_rows'
+#: The schedule store's file under the data dir; the package's own spelling is state.py::schedule_db_path,
+#: which a bare python3 cannot import (the live-check tests pin that the two agree).
+SCHEDULE_DB_NAME = 'merge_test_schedule.db'
 
 NO_PRODUCER = 'no producer has written here'
-
-
-class _RootUnresolved(Exception):
-    """The default project root could not be read from git."""
 
 
 def _days(text: str) -> int:
@@ -81,21 +91,6 @@ def build_parser() -> argparse.ArgumentParser:
     modes.add_argument('--live-check', action='store_true', help='Stdlib only: are the record-only producers live?')
     modes.add_argument('--turn-on-check', action='store_true', help='Judge the turn-on marks.')
     return parser
-
-
-def _main_checkout() -> Path:
-    """The parent of the repository's common git dir: the main checkout, even from a linked worktree."""
-    try:
-        proc = subprocess.run(
-            ['git', '-C', str(Path(__file__).resolve().parent), 'rev-parse', '--path-format=absolute',
-             '--git-common-dir'],
-            capture_output=True, text=True, check=False, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _RootUnresolved(f'git could not be run: {exc}') from exc
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise _RootUnresolved(f'git rev-parse --git-common-dir failed: {proc.stderr.strip() or proc.returncode}')
-    return Path(proc.stdout.strip()).parent
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
@@ -133,25 +128,34 @@ def compact_line(payload: dict[str, Any], list_key: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _live_blocks(runs: Path, start: datetime, end: datetime) -> list[dict[str, Any]]:
-    """The dict ``schedule`` blocks of the window's merge_verify rows, each with its row's runner."""
+def _live_blocks(runs: Path, start: datetime, end: datetime) -> tuple[list[dict[str, Any]], int]:
+    """The ``schedule`` blocks of the window's merge_verify rows, and the count of rows the readout would refuse:
+    data that is not a JSON object, or a ``schedule`` that is not one. A row with no ``schedule`` is neither."""
     if not runs.exists():
-        return []
+        return [], 0
     with closing(_connect_ro(runs)) as conn:
         rows = conn.execute(
             "SELECT data FROM events WHERE event_type = 'merge_verify' AND timestamp >= ? AND timestamp < ?",
             (start.isoformat(), end.isoformat()),
         ).fetchall()
     blocks = []
+    unreadable = 0
     for (data,) in rows:
         try:
-            parsed = json.loads(data) if data else None
+            parsed = json.loads(data) if data else {}
         except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            unreadable += 1
             continue
-        block = parsed.get('schedule') if isinstance(parsed, dict) else None
+        if 'schedule' not in parsed:
+            continue
+        block = parsed['schedule']
         if isinstance(block, dict):
             blocks.append(block)
-    return blocks
+        else:
+            unreadable += 1
+    return blocks, unreadable
 
 
 def _live_coverage(store: Path, run_keys: Sequence[str]) -> int:
@@ -172,21 +176,25 @@ def _digest_matched(block: dict[str, Any]) -> bool:
 
 def live_check(root: Path, start: datetime, end: datetime) -> int:
     try:
-        blocks = _live_blocks(runs_db(root), start, end)
+        blocks, unreadable = _live_blocks(runs_db(root), start, end)
         run_keys = [block['run_key'] for block in blocks if isinstance(block.get('run_key'), str)]
         counts = {
             SCHEDULE_BLOCKS: len(blocks),
-            COVERAGE_FROM_VERDICTS: _live_coverage(orchestrator_data_dir(root) / 'merge_test_schedule.db', run_keys),
+            COVERAGE_FROM_VERDICTS: _live_coverage(orchestrator_data_dir(root) / SCHEDULE_DB_NAME, run_keys),
             REMOTE_DIGEST_MATCHED: sum(1 for block in blocks if _digest_matched(block)),
+            UNREADABLE_ROWS: unreadable,
         }
     except sqlite3.Error as exc:
         print(f'live check: a store could not be read: {exc}')
-        print(compact_line({'verdict': 'fail', 'failed': [f'sqlite: {exc}'], 'counts': {}}, 'failed'))
+        print(compact_line({'verdict': 'fail', 'failed': [], 'counts': {}, 'error': f'sqlite: {exc}'}, 'failed'))
         return EXIT_FAILED
     print(f'merge test schedule live check, window [{start.isoformat()}, {end.isoformat()})')
     failed = [key for key in LIVE_CONDITIONS if counts[key] == 0]
     for key in LIVE_CONDITIONS:
         print(f'  {key}: {"missing" if key in failed else "held"} ({counts[key]})')
+    print(f'  {UNREADABLE_ROWS}: {unreadable} merge_verify rows the readout could not decode')
+    if unreadable:
+        failed.append(UNREADABLE_ROWS)
     print(compact_line({'verdict': 'fail' if failed else 'pass', 'failed': failed, 'counts': counts}, 'failed'))
     return EXIT_FAILED if failed else EXIT_OK
 
@@ -212,21 +220,35 @@ def render_json(sections: Sequence[Any]) -> str:
     return json.dumps({section.key: section.value for section in sections}, indent=2, sort_keys=True)
 
 
-def _readout(args: argparse.Namespace, now: datetime) -> int:
-    """The readout. It and _turn_on_check are the two places this script imports the orchestrator package,
-    which a bare python3 lacks."""
+def _load(args: argparse.Namespace, now: datetime) -> tuple[Any, Any, Any]:
+    """The orchestrator config, the readout_sources module and the window, for both modes that import the
+    orchestrator package, which a bare python3 lacks. A config that does not load raises _ConfigUnloadable."""
     from orchestrator.config import load_config
-    from orchestrator.merge_test_schedule import readout
+    from orchestrator.merge_test_schedule import readout_sources
 
     try:
         config = load_config(args.config)
     except Exception as exc:  # the config's own error types vary (missing file, yaml, validation)
-        print(f'merge_test_schedule_readout: the config {args.config} could not be loaded: {exc}', file=sys.stderr)
-        return EXIT_FAILED
-    window = readout.ReadWindow(now - timedelta(days=args.days), now)
+        raise _ConfigUnloadable(f'the config {args.config} could not be loaded: {exc}') from exc
+    return config, readout_sources, readout_sources.ReadWindow(now - timedelta(days=args.days), now)
+
+
+class _ConfigUnloadable(Exception):
+    """The orchestrator config could not be loaded."""
+
+
+def _readout(args: argparse.Namespace, now: datetime) -> int:
+    """The readout's sections, as text or --json."""
+    from orchestrator.merge_test_schedule import readout
+
     try:
-        evidence = readout.read_readout_evidence(args.project_root, config, window)
-    except readout.ReadoutReadError as exc:
+        config, sources, window = _load(args, now)
+    except _ConfigUnloadable as exc:
+        print(f'merge_test_schedule_readout: {exc}', file=sys.stderr)
+        return EXIT_FAILED
+    try:
+        evidence = sources.read_readout_evidence(args.project_root, config, window)
+    except sources.ReadoutReadError as exc:
         print(f'merge_test_schedule_readout: {exc}', file=sys.stderr)
         return EXIT_FAILED
     sections = readout.readout_sections(evidence)
@@ -240,30 +262,40 @@ def _turn_on_failure(why: str) -> int:
     return EXIT_FAILED
 
 
+def _mark_line(mark: Any, outcome: Any) -> str:
+    """One mark's line; a no-producer mark is not met, and says why."""
+    if mark.verdict is outcome.MET:
+        shown = 'met'
+    elif mark.verdict is outcome.NO_PRODUCER:
+        shown = f'not met ({NO_PRODUCER})'
+    else:
+        shown = 'not met'
+    return f'mark {mark.key}: measured {mark.measured or NO_PRODUCER}; threshold {mark.threshold}; verdict: {shown}'
+
+
 def _turn_on_check(args: argparse.Namespace, now: datetime) -> int:
-    """The turn-on marks, judged on the marks' evidence alone (no git work); exit 0 iff every mark is met."""
-    from orchestrator.config import load_config
+    """The turn-on marks, judged on the marks' evidence alone (no git work); exit 0 iff every mark is met.
+
+    Any failure, a config that does not load or a fault of any read, still ends with the JSON verdict line.
+    """
     from orchestrator.merge_test_schedule import readout
 
     try:
-        config = load_config(args.config)
-    except Exception as exc:  # the config's own error types vary (missing file, yaml, validation)
-        return _turn_on_failure(f'the config {args.config} could not be loaded: {exc}')
-    window = readout.ReadWindow(now - timedelta(days=args.days), now)
-    try:
-        evidence = readout.read_mark_evidence(args.project_root, config.merge_test_schedule, window)
-    except readout.ReadoutReadError as exc:
+        config, sources, window = _load(args, now)
+        evidence = sources.read_mark_evidence(args.project_root, config.merge_test_schedule, window)
+    except _ConfigUnloadable as exc:
         return _turn_on_failure(str(exc))
+    except Exception as exc:  # ReadoutReadError, or any fault of a read (an OSError on a store, say)
+        return _turn_on_failure(f'{type(exc).__name__}: {exc}')
     verdicts = readout.mark_verdicts(evidence)
     print(f'merge test schedule turn-on check, window {window.text()}')
     for mark in verdicts:
-        shown = 'met' if mark.met else NO_PRODUCER if mark.verdict == 'no_producer' else 'not met'
-        print(f'mark {mark.key}: measured {mark.measured or NO_PRODUCER}; threshold {mark.threshold}; verdict: {shown}')
-        if mark.reason is not None:
-            print(f'landing minimum: {mark.threshold.removeprefix("at least ")} (stop.window_landings): {mark.reason}')
+        print(_mark_line(mark, readout.MarkOutcome))
+        if mark.minimum is not None:
+            print(f'landing minimum: {mark.minimum} landings (stop.window_landings): {mark.reason}')
     failed = [mark.key for mark in verdicts if not mark.met]
     print(compact_line({
-        'verdict': 'fail' if failed else 'pass', 'marks': {mark.key: mark.verdict for mark in verdicts},
+        'verdict': 'fail' if failed else 'pass', 'marks': {mark.key: mark.verdict.value for mark in verdicts},
         'failed': failed,
     }, 'failed'))
     return EXIT_FAILED if failed else EXIT_OK
@@ -274,8 +306,8 @@ def main(argv: Sequence[str] | None = None, now: datetime | None = None) -> int:
     moment = datetime.now(UTC) if now is None else now
     if args.project_root is None:
         try:
-            args.project_root = _main_checkout()
-        except _RootUnresolved as exc:
+            args.project_root = main_checkout_of(Path(__file__))
+        except CheckoutRootError as exc:
             print(f'merge_test_schedule_readout: {exc}', file=sys.stderr)
             if args.live_check or args.turn_on_check:
                 print(compact_line({'verdict': 'fail', 'failed': [], 'error': str(exc)}, 'failed'))

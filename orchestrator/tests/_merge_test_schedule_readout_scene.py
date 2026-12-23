@@ -175,6 +175,15 @@ class ReadoutScene:
         conn.close()
         return row_id
 
+    def rewrite_event(self, row_id: int, *, timestamp: str | None = None, data: str | None = None) -> None:
+        """Overwrite one stored event's timestamp or data text as given, the way only a broken producer would."""
+        with sqlite3.connect(self.runs_db) as conn:
+            if timestamp is not None:
+                conn.execute('UPDATE events SET timestamp = ? WHERE id = ?', (timestamp, row_id))
+            if data is not None:
+                conn.execute('UPDATE events SET data = ? WHERE id = ?', (data, row_id))
+        conn.close()
+
     def verify_row(
         self,
         block: Mapping[str, Any] | None,
@@ -451,7 +460,8 @@ def snapshot_tree(root: Path) -> dict[str, bytes]:
 
 
 def assert_read_only(before: Mapping[str, bytes], after: Mapping[str, bytes]) -> None:
-    """Every file present before is unchanged; the only new ones are -wal/-shm sidecars of a db present before."""
+    """Every file present before is unchanged; the only new ones are -wal/-shm sidecars of a db present before,
+    and a new -wal is empty: a reader that wrote a frame would leave one in it."""
     changed = sorted(path for path, content in before.items() if after.get(path) != content)
     assert not changed, f'the readout changed or removed {changed}'
     new = sorted(set(after) - set(before))
@@ -460,6 +470,8 @@ def assert_read_only(before: Mapping[str, bytes], after: Mapping[str, bytes]) ->
         if not (path.endswith(('-wal', '-shm')) and path[:-4] in before)
     ]
     assert not stray, f'the readout created {stray}'
+    written = [path for path in new if path.endswith('-wal') and after[path]]
+    assert not written, f'the readout wrote frames into {written}'
 
 
 def selection(tip: str, excluded: Iterable[str], fit_id: int = 1) -> MergeTestSelection:
