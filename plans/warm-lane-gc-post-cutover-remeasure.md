@@ -656,14 +656,19 @@ classed as:
 - **UNATTRIBUTED**: none of the above.
 - **UNKNOWN**: no such ledger row exists.
 
-| class | PRE | POST |
+| class | PRE events, distinct seeds | POST events, distinct seeds |
 |---|---:|---:|
-| OWN_TARGET | 1 | 3 |
-| OWN_ACQUIRE_SEED | 5 | 21 |
-| ACQUIRE_SEED | 3 | 7 |
-| **GC_CLONE** | **36 (5.1/day)** | **5 (0.71/day)** |
-| UNATTRIBUTED | 0 | 6 |
-| UNKNOWN (no ledger row) | 128 | 165 |
+| OWN_TARGET | 1, 1 | 3, 2 |
+| OWN_ACQUIRE_SEED | 5, 5 | 21, 14 |
+| ACQUIRE_SEED | 3, 2 | 7, 4 |
+| **GC_CLONE** | **36, 26 (3.7 seeds/day)** | **5, 3 (0.43 seeds/day)** |
+| UNATTRIBUTED | 0, – | 6, 1 |
+| UNKNOWN (no ledger row) | 128, – | 165, – |
+
+Events and seeds differ because a task that reuses a lane several times
+before its next verify maps every one of those reuses to the same first
+verify, and so to the same seed. In every class the distinct seeds equal the
+distinct first-verify rows, keyed on (lane path, `started_at`).
 
 - The PRE GC_CLONE attribution is loose. Resetting passes of the two arms
   together covered 307.7 pass-hours in the 168-hour window, so almost any
@@ -679,14 +684,17 @@ classed as:
 Every row with a first build has `basis` `verify-step-end`, and there are no
 `fingerprint-mtime` rows. The agent cargo shim is off while agent CPU
 governance is off (reify `docs/notes/verify-instrumentation-ledger.md`), so
-nothing is pooled across bases.
+nothing is pooled across bases. Each class's figures are taken once per
+distinct first-verify row, so a row reached by several reuses counts once;
+the reference block follows the same rule.
 
 | class | PRE n, seed→first-build p50 / p90 (s), units written p50 | POST n, s→fb p50 / p90 (s), units p50 |
 |---|---|---|
-| OWN_TARGET | 1, 7,207, 1,703 | 3, 401,693, 5,215 |
-| OWN_ACQUIRE_SEED | 5, 12,349 / 27,362, 888 | 21, 82,067 / 150,123, 905 |
-| ACQUIRE_SEED | 3, 18,545, 2,491 | 6, 248,210 / 302,269, 1,557 |
-| GC_CLONE | 36, 14,906 / 26,349, **890** | 5, 36,960 / 65,232, 1,977 |
+| OWN_TARGET | 1, 7,207, 1,703 | 2, 222,210 / 365,797, 3,442 |
+| OWN_ACQUIRE_SEED | 5, 12,349 / 27,362, 888 | 14, 59,421 / 145,417, **891** |
+| ACQUIRE_SEED | 2, 14,630 / 17,762, 1,662 | 3, 194,151 / 280,646, 1,161 (plus 1 row with no first build) |
+| GC_CLONE | 26, 14,906 / 26,349, **886** | 3, 36,960 / 74,657, 1,069 |
+| UNATTRIBUTED | – | 1, 18,135, 1,381 |
 | reference: first verify after a seeding acquire | 58, 12,761 / 24,590, **844** | 37, 29,027 / 118,625, 904 |
 
 - **seed_to_first_build_secs** under `verify-step-end` runs from the seed's
@@ -696,9 +704,10 @@ nothing is pooled across bases.
   lanes keep their seeds across phases.
 - **units_written_since_seed** is the closer warmth proxy. It counts every
   build since the seed, so it grows with work done, not only with coldness.
-  In PRE a GC clone (890, n=36) is no different from a task's own acquire
-  seed (888, n=5) or a fresh acquire seed (844, n=58). In POST, n=5 GC clones
-  read 1,977 against 905 for own acquire seeds. That n is too small to tell
+  In PRE a GC clone (886, 26 rows) is no different from a task's own acquire
+  seed (888, 5 rows) or a fresh acquire seed (844, 58 rows). In POST, the 3
+  GC-clone rows read 1,069, against 891 for own acquire seeds (14 rows) and
+  904 for a fresh acquire seed (37 rows). Three rows are too few to tell
   apart.
 - **What a GC clone is worth over no target at all** cannot be measured from
   these rows. No reuse in either window found an empty `target/`, so there
@@ -706,22 +715,31 @@ nothing is pooled across bases.
 
 ### Step 4: A+ inputs
 
-- **GC-clone reuses** [m]: 0.71/day in POST (5 in the week), against 5.1/day
-  in PRE. These are what would become seed-if-absent acquires under A+.
-  Scaled to the 165 unclassified POST reuses at the classified share (5 of
-  42), the figure is about 2.8/day [i]. So 0.7–2.8/day.
+- **GC-clone seeds** [m]: 3 distinct seeds from 5 reuse events in POST
+  (0.43/day), against 26 from 36 in PRE (3.7/day). These are what would
+  become seed-if-absent acquires under A+: a GC reset becomes a delete, and
+  only the first reuse after it would seed, because later reuses of the lane
+  find the target.
+- **Upper bound** [i]: distinct GC-clone seeds per classified reuse event,
+  times every non-seeding reuse event, over 7 days: 3 × 207 / 42 / 7 =
+  2.1/day. The 207 include the 42 classified reuses. It assumes the 165
+  reuses with no ledger row carry GC clones, and share seeds, at the
+  classified rate. So the range is 0.43–2.1 GC-clone seeds/day.
 - **Acquire-path whole-seed p50 for task lanes** [m]: 854 s (p99 2,502 s,
-  n=43, `_lane-N`, POST; see Seed cost). PRE was 289 s.
+  n=43, `_lane-N`, POST; see Seed cost). PRE was 289 s. At the range above,
+  that is 3/7 × 854 = 366 s to 3 × 207 / 42 / 7 × 854 = 1,804 s of seed time
+  a day, about 6 to 30 minutes [i].
 - **Gate 7867's assumption** [r], from task 7867's text: A+ "moves about 15
   seeds/day onto task acquire at about 167 s each". It is wrong on both counts:
-  - GC-clone reuses are 0.7–2.8/day, not about 15;
+  - GC-clone seeds are 0.43–2.1/day, not about 15;
   - the task-lane seed p50 is 854 s in POST, not 167.
   - The seeding acquires already on task critical paths run 34.4/day in POST,
     all recycle.
-- **Warmth difference, own target vs GC clone** [m]: none detectable. PRE
-  has 890 vs 888 units written. POST's n is 5. Under A+, a GC-clone reuse
-  would get a fresh acquire seed instead, and a fresh acquire seed wrote the
-  same units (844 PRE, 904 POST). The cost of A+ is the seed time it adds to
+- **Warmth difference, own target vs GC clone** [m]: none detectable. In PRE
+  a GC clone wrote 886 units (26 rows) against 888 for a task's own acquire
+  seed (5 rows). POST has only 3 GC-clone rows (1,069 against 891, 14 rows).
+  Under A+, a GC-clone reuse would get a fresh acquire seed instead, and a
+  fresh acquire seed wrote the same units (844 PRE, 904 POST). The cost of A+ is the seed time it adds to
   the critical path. On this proxy, warmth is no reason against it.
 
 ## What the numbers say about A+
