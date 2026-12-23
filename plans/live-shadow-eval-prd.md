@@ -1142,6 +1142,31 @@ are asked the same question, so a family's bias toward its own kind shows as a g
       `mcp_unregistered` error can arise, since registration succeeded in both runs.
     The route is proved at both loads. `architect-glm-5.4-zcode` stays registered and enabled
     in no project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (gate 14742): the codex gpt-6.3-astra architect route leaves a
+    confirmed plan.** A scratch worktree at main 7c33ac8af6, which carries task 7003's merge
+    d440bb48d4 (codex's home rows in the cell's landlock write set), ran `orchestrator eval
+    --task orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-codex-gpt6.3-astra` once, at load 169 at the start and 245 at the end. It ran on
+    the ChatGPT login: `~/.codex/auth.json` read `auth_mode` chatgpt, and no API key was set.
+    Evidence: `~/.cache/df-gate-14742-2026-12-23/`.
+    - codex 0.177.4 started under the cell's landlock. plan-tools ran as its MCP child, and
+      its writes of plan.json went through. GPT-6.3-astra called the tools from codex's code
+      mode: `create_plan`, 2 `add_design_decision`, 3 `add_reuse_item`, `add_plan_step`
+      twice and `confirm_plan`, which answered finalized with 2 steps and 2 files.
+    - The result `df_task_12__architect-codex-gpt6.3-astra__668a73ee.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.98 (the
+      Claude judge ran on the first uncapped account), with 1 turn and 556 s.
+    - The model had no working shell. For a role that cannot write,
+      `orchestrator/src/orchestrator/agents/invoke.py::_codex_sandbox_mode` asks for codex's
+      `-s read-only` sandbox, which needs bwrap. Under landlock, bwrap cannot write
+      `/proc/self/uid_map` ("setting up uid map: Permission denied", reproduced with
+      `shared/src/shared/sandbox/landlock_exec.py` alone). codex exec has no approver, so every
+      escalation was refused except `curl`, which a prefix rule in the user's `~/.codex/rules`
+      allows. The model read the source through `curl file://`. Task 15129 fixes the nested
+      sandbox, so the arm is not measured with that handicap.
+    The route is proved. `architect-codex-gpt6.3-astra` stays registered and enabled in no
+    project: enabling it is Leo's separate decision.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
