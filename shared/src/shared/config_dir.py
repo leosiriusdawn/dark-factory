@@ -73,6 +73,14 @@ _PID_SUFFIX_RE = re.compile(r'-(\d+)$')
 _atexit_registered_dirs: set[Path] = set()
 
 
+def default_scratch_root() -> Path:
+    """Where per-process scratch config dirs and their dead-PID sweeps live unless an owner passes a root.
+
+    Read on every call, so a re-pointed ``tempfile.tempdir`` is honoured.
+    """
+    return Path(tempfile.gettempdir())
+
+
 def sweep_stale_pid_dirs(
     prefix: str,
     *,
@@ -153,7 +161,7 @@ def sweep_stale_pid_dirs(
     — there is no cheap runtime way to detect the mismatch, so the invariant
     is documented here rather than defended in code.
     """
-    base = base_dir or Path(tempfile.gettempdir())
+    base = base_dir or default_scratch_root()
     deadline = clock() + deadline_secs
     now = time.time()
     removed = 0
@@ -375,7 +383,7 @@ class TaskConfigDir:
         for transcript archival and ``--resume``. Only ephemeral scratch dirs
         under /tmp — the ``UsageGate`` probe dirs — opt in.
         """
-        base = base_dir or Path(tempfile.gettempdir())
+        base = base_dir or default_scratch_root()
         self._dir = base / f'{CONFIG_DIR_PREFIX}{task_id}'
         self._dir.mkdir(parents=True, exist_ok=True)
         if cleanup_at_exit and self._dir not in _atexit_registered_dirs:
