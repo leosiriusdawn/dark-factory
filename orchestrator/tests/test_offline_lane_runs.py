@@ -18,7 +18,12 @@ from _canon_stub import canon_calls, canon_niceness, write_canon_stub
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
 from _nextest_detect_output import DETECT_TEXT, STARVED_CLEARED_IDS
 from _reify_confirm_contract import REIFY_REFUSED_LINE
-from shared.lane_probe import LANE_ROLE_VARIABLE, NO_VERDICT_VARIABLE, OFFLINE_LANE_ROLE
+from shared.lane_probe import (
+    LANE_ROLE_VARIABLE,
+    NO_VERDICT_READ,
+    NO_VERDICT_VARIABLE,
+    OFFLINE_LANE_ROLE,
+)
 from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import PRIMITIVE, UNPREFIXED, LegLauncher
@@ -357,29 +362,32 @@ async def test_a_generic_commands_detect_records_its_window(tmp_path: Path):
 
 
 
-# Task 15015: only a generic detect is told that the lane reads the no-verdict exit status.
+# Task 15015: only a generic detect is told that the lane reads the no-verdict exit status, whatever the
+# lane itself inherited: each test runs under a lane whose own environment carries a stale handshake, as
+# one run inside a lane detect does.
 _WRITES_NO_VERDICT_VARIABLE = f'echo "${{{NO_VERDICT_VARIABLE}-unset}}" > told'
+_INHERITED_HANDSHAKE = 'inherited'
 
 
 @pytest.mark.asyncio
 async def test_a_generic_detect_is_told_the_lane_reads_the_no_verdict_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.delenv(NO_VERDICT_VARIABLE, raising=False)
+    monkeypatch.setenv(NO_VERDICT_VARIABLE, _INHERITED_HANDSHAKE)
     store, worktree = _store_with_pass(tmp_path)
     run_command = command_runner(store, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
 
     returncode, _tail = await run_command(LaneCommand(name='q', command=_WRITES_NO_VERDICT_VARIABLE), worktree, _HEAD)
 
     assert returncode == 0
-    assert (worktree / 'told').read_text().strip() == '1'
+    assert (worktree / 'told').read_text().strip() == NO_VERDICT_READ
 
 
 @pytest.mark.asyncio
 async def test_a_confirm_is_never_told_the_lane_reads_the_no_verdict_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.delenv(NO_VERDICT_VARIABLE, raising=False)
+    monkeypatch.setenv(NO_VERDICT_VARIABLE, _INHERITED_HANDSHAKE)
     store, worktree = _store_with_pass(tmp_path)
     lane_pass = store.current_pass('q')
     assert lane_pass is not None
@@ -397,7 +405,7 @@ async def test_a_confirm_is_never_told_the_lane_reads_the_no_verdict_status(
 async def test_an_outage_probe_is_never_told_the_lane_reads_the_no_verdict_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.delenv(NO_VERDICT_VARIABLE, raising=False)
+    monkeypatch.setenv(NO_VERDICT_VARIABLE, _INHERITED_HANDSHAKE)
     worktree = tmp_path / 'wt'
     worktree.mkdir()
 

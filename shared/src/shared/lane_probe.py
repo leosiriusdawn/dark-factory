@@ -34,11 +34,13 @@ it only when :func:`lane_reads_no_verdict` holds.
 """
 
 NO_VERDICT_VARIABLE: Final = 'DF_LANE_READS_NO_VERDICT'
-"""Set to ``'1'`` in the environment of every generic detect run by a lane that reads ``NO_VERDICT_EXIT_STATUS``.
+NO_VERDICT_READ: Final = '1'
+"""The value of ``NO_VERDICT_VARIABLE`` in the environment of every generic detect run by a lane that reads
+``NO_VERDICT_EXIT_STATUS``; every other run the lane launches has the variable removed.
 
 A command therefore never exits that status to a lane, older or a confirm, that would read it as a red.
 """
 
 
 def lane_reads_no_verdict(environ: Mapping[str, str]) -> bool:
-    return environ.get(NO_VERDICT_VARIABLE) == '1'
+    return environ.get(NO_VERDICT_VARIABLE) == NO_VERDICT_READ
