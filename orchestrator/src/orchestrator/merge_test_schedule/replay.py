@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import (
     CheckoutRootError,
     main_checkout_of,
@@ -356,15 +357,21 @@ def _utc_now() -> datetime:
 
 @dataclass(frozen=True)
 class _Stop:
-    """Why the replay ends before it runs a leg, and its exit status: 0 did not run, EXIT_FAILED could not run."""
+    """Why the replay ends before it runs a leg: it did not run, or, with *could_not_run*, it could not run."""
 
     why: str
-    exit_code: int = EXIT_OK
+    could_not_run: bool = False
 
-    def report(self) -> int:
-        outcome = 'did not run' if self.exit_code == EXIT_OK else 'could not run'
+    def report(self, did_not_run_exit: int) -> int:
+        """Say why it stopped; its exit status is EXIT_FAILED when it could not run, else *did_not_run_exit*."""
+        outcome = 'could not run' if self.could_not_run else 'did not run'
         say(f'{REPLAY_COMMAND}: {outcome}: {self.why}')
-        return self.exit_code
+        return EXIT_FAILED if self.could_not_run else did_not_run_exit
+
+
+def _could_not_run(why: str) -> int:
+    """Report a stop that only ever means the replay could not run; EXIT_FAILED."""
+    return _Stop(why, could_not_run=True).report(EXIT_FAILED)
 
 
 @dataclass(frozen=True)
@@ -402,45 +409,55 @@ class _Row:
 
 
 async def run_replay(
-    config: OrchestratorConfig, nodes: Sequence[str] = (), *, clock: Callable[[], datetime] = _utc_now,
+    config: OrchestratorConfig,
+    nodes: Sequence[str] = (),
+    *,
+    clock: Callable[[], datetime] = _utc_now,
+    lane_reads_no_verdict: bool = False,
 ) -> int:
     """Replay the newest replayable log-mode move's selection on that move's own commit, its left-out files
     really out, and record its timings beside the nearest plain pass's; returns the exit status.
 
-    Plans nothing, writes no coverage and advances no cursor. Exits 0 when a gate stops it (the mode is
-    not log, the day's replay_runs_per_day are spent, no move qualifies, the move's bits do not decode) or
-    when every replayed leg passed or collected nothing; 1 when a leg failed or it could not run. Given
-    *nodes* (the lane's confirm appends the ids it prints), it runs only those tests on the commit the newest
-    replay record replayed, the detect's own, so a landing since then does not move it; it writes no record
-    and is not counted against the daily cap.
+    Plans nothing, writes no coverage and advances no cursor. Exits 1 when a leg failed or it could not
+    run, and 0 when every replayed leg passed or collected nothing and at least one ran a test. When it did
+    not run (the mode is not log, the day's replay_runs_per_day are spent, no move qualifies, the move's bits
+    do not decode, the config is not replayable) or no leg ran a test, it exits the offline lane's
+    no-verdict status (``shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS``) when
+    *lane_reads_no_verdict*, so a capped or gated lane detect never clears a held red, and 0 otherwise.
+    Given *nodes* (the lane's confirm appends the ids it prints), it runs only those tests on the commit
+    the newest replay record replayed, the detect's own, so a landing since then does not move it; it
+    writes no record, is not counted against the daily cap, and exits 0 when it did not run, because the
+    lane's confirm reads an exit 0 that printed no summary as inconclusive
+    (``orchestrator/src/orchestrator/offline_lane_confirm.py::inconclusive_reason``).
     """
+    did_not_run = NO_VERDICT_EXIT_STATUS if lane_reads_no_verdict and not nodes else EXIT_OK
     started_at = clock()
     main = _main_checkout(config)
     if isinstance(main, _Stop):
-        return main.report()
+        return main.report(did_not_run)
     store = ScheduleStore(schedule_db_path(main))
     stop = await _mode_gate(config, store)
     if stop is not None:
-        return stop.report()
+        return stop.report(did_not_run)
     if nodes:
         return await _confirm_on_replayed(config, main, nodes, started_at, clock)
     row = await _counted_row(config, main, store, started_at)
     if isinstance(row, _Stop):
-        return row.report()
-    return await _replay_row(config, main, row, started_at, clock)
+        return row.report(did_not_run)
+    return await _replay_row(config, main, row, started_at, clock, did_not_run)
 
 
 def _main_checkout(config: OrchestratorConfig) -> Path | _Stop:
     try:
         return main_checkout_of(Path(config.project_root))
     except CheckoutRootError as exc:
-        return _Stop(f'no main checkout for {config.project_root}: {exc}', EXIT_FAILED)
+        return _Stop(f'no main checkout for {config.project_root}: {exc}', could_not_run=True)
 
 
 async def _mode_gate(config: OrchestratorConfig, store: ScheduleStore) -> _Stop | None:
     state = await read_mode_state(store)
     if isinstance(state, ScheduleUnavailable):
-        return _Stop(f'the schedule mode state does not read: {state.detail}', EXIT_FAILED)
+        return _Stop(f'the schedule mode state does not read: {state.detail}', could_not_run=True)
     configured = config.merge_test_schedule.mode
     mode = effective_mode(configured, state)
     if mode is not Mode.LOG:
@@ -461,7 +478,7 @@ def _cap_gate(config: OrchestratorConfig, main: Path, now: datetime) -> _Stop | 
     try:
         records = replay_records(main)
     except MalformedReplayRecord as exc:
-        return _Stop(f'a replay record does not read: {exc}', EXIT_FAILED)
+        return _Stop(f'a replay record does not read: {exc}', could_not_run=True)
     day = now.astimezone(UTC).date()
     ran = sum(1 for record in records if record.started_at.astimezone(UTC).date() == day)
     if ran >= cap:
@@ -474,9 +491,9 @@ def _replayed_tip(main: Path) -> str | _Stop:
     try:
         records = replay_records(main)
     except MalformedReplayRecord as exc:
-        return _Stop(f'a replay record does not read: {exc}', EXIT_FAILED)
+        return _Stop(f'a replay record does not read: {exc}', could_not_run=True)
     if not records:
-        return _Stop('no replay record names the commit to confirm on', EXIT_FAILED)
+        return _Stop('no replay record names the commit to confirm on', could_not_run=True)
     return records[-1].tip_commit
 
 
@@ -485,7 +502,7 @@ async def _chosen_row(config: OrchestratorConfig, main: Path, store: ScheduleSto
     is the passed verdict of its own commit, decoded against that commit's enumeration."""
     moves = await read_newest_moves(store, MOVE_SCAN)
     if isinstance(moves, ScheduleUnavailable):
-        return _Stop(f'the schedule store does not read: {moves.detail}', EXIT_FAILED)
+        return _Stop(f'the schedule store does not read: {moves.detail}', could_not_run=True)
     landings = [landing for move in moves if (landing := _landing_of(move)) is not None]
     verdicts = _passed_verdicts(main, landings)
     if isinstance(verdicts, _Stop):
@@ -513,7 +530,7 @@ def _passed_verdicts(main: Path, landings: Sequence[_Landing]) -> dict[tuple[str
     try:
         rows = EventStore(path, run_id=REPLAY_COMMAND).fetch_events_since(EventType.merge_verify, since, fire_safe=False)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        return _Stop(f'runs.db does not read: {exc!r}', EXIT_FAILED)
+        return _Stop(f'runs.db does not read: {exc!r}', could_not_run=True)
     walls: dict[tuple[str, str], float | None] = {}
     for row in rows:
         data = row['data']
@@ -548,7 +565,7 @@ async def _decoded(
     tip = landing.move.tip_commit
     entries = GitCli(main, config.git.main_branch).tree_entries(tip)
     if entries is None:
-        return _Stop(f'git could not list the tree of {tip}', EXIT_FAILED)
+        return _Stop(f'git could not list the tree of {tip}', could_not_run=True)
     enumeration = enumerate_test_files(entries)
     left_out = excluded_from_bits(landing.excluded_bits, landing.enumeration_digest, enumeration)
     if isinstance(left_out, ScheduleUnavailable):
@@ -577,7 +594,7 @@ async def _confirm_on_replayed(
     """Run only *nodes* on the commit the newest replay record replayed."""
     tip = _replayed_tip(main)
     if isinstance(tip, _Stop):
-        return tip.report()
+        return tip.report(EXIT_OK)
 
     async def confirm(tree: Path, log_dir: Path) -> int:
         return await _confirm(tree, config, nodes, log_dir, clock)
@@ -587,9 +604,10 @@ async def _confirm_on_replayed(
 
 async def _replay_row(
     config: OrchestratorConfig, main: Path, row: _Row, started_at: datetime, clock: Callable[[], datetime],
+    did_not_run: int,
 ) -> int:
     async def replay(tree: Path, log_dir: Path) -> int:
-        return await _replay(tree, config, main, row, started_at, clock, log_dir)
+        return await _replay(tree, config, main, row, started_at, clock, log_dir, did_not_run)
 
     return await _in_tree(config, main, row.tip, started_at, replay)
 
@@ -606,7 +624,7 @@ async def _in_tree(
                 return EXIT_FAILED
             return await body(tree, log_dir)
     except EphemeralWorktreeError as exc:
-        return _Stop(f'no worktree at {tip}: {exc}', EXIT_FAILED).report()
+        return _could_not_run(f'no worktree at {tip}: {exc}')
 
 
 def _log_directory(main: Path, started_at: datetime) -> Path:
@@ -632,12 +650,15 @@ async def _confirm(
 
 async def _replay(
     tree: Path, config: OrchestratorConfig, main: Path, row: _Row, started_at: datetime,
-    clock: Callable[[], datetime], log_dir: Path,
+    clock: Callable[[], datetime], log_dir: Path, did_not_run: int,
 ) -> int:
-    """Run *row*'s scheduled test legs on *tree*, report them, and write the replay's record."""
+    """Run *row*'s scheduled test legs on *tree*, report them, and write the replay's record.
+
+    A replay in which no leg ran a test exits *did_not_run*, as a stop that did not run does.
+    """
     legs = replay_run.scheduled_test_runs(tree, config, row.enumeration, row.left_out)
     if isinstance(legs, NotReplayable):
-        return _Stop(legs.reason).report()
+        return _Stop(legs.reason).report(did_not_run)
     replayed = await replay_run.run_legs(tree, config, legs, clock=clock, log_dir=log_dir)
     ran = [leg for leg in replayed if not leg.collected_nothing]
     _print(audit_run.render_report([leg.module_run for leg in ran], sum(leg.wall_seconds for leg in ran)))
@@ -648,6 +669,9 @@ async def _replay(
     record = _record_of(row, legs, replayed, baseline, started_at)
     _say_timings(record)
     write_replay_record(main, record)
+    if not ran:
+        say(f'{REPLAY_COMMAND}: the replay ran no test')
+        return did_not_run
     green = all(leg.collected_nothing or leg.module_run.returncode == 0 for leg in replayed)
     return EXIT_OK if green else EXIT_FAILED
 
