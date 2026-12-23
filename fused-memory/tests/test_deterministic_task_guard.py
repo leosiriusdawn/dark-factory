@@ -15,7 +15,9 @@ import pytest
 from _census_helpers import census_lines
 
 from fused_memory.middleware.deterministic_task_guard import (
+    WriteVerdict,
     deterministic_task_error,
+    judge_update_write,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -1170,3 +1172,28 @@ class TestStatScript:
         result = deterministic_task_error('deterministic', metadata, str(tmp_path), stat_script=False)
         assert result is not None
         assert 'always_escalates' in result['error']
+
+
+class TestJudgeUpdateWrite:
+    """The update-time scoping rule: which violation of the merged result a write answers for."""
+
+    def test_a_write_stating_the_whole_result_answers_for_the_first_refusal(self, tmp_path):
+        merged = {'task_kind': 'deterministic'}
+        verdict = judge_update_write(merged, None, str(tmp_path), stat_script=False)
+        assert isinstance(verdict, WriteVerdict)
+        assert verdict.refusal == deterministic_task_error('deterministic', merged, str(tmp_path))
+        assert verdict.refusal is not None
+        assert verdict.legacy == ()
+
+    def test_a_violation_reading_a_touched_key_is_refused_behind_a_legacy_one(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1, 'recurrence': {'key': 'daily', 'interval_secs': 86400}}
+        verdict = judge_update_write(merged, frozenset({'recurrence'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is not None
+        assert "requires task_kind='deterministic'" in verdict.refusal['error']
+        assert [v.clause for v in verdict.legacy] == ['milestone']
+
+    def test_violations_reading_only_untouched_keys_let_the_write_through(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1}
+        verdict = judge_update_write(merged, frozenset({'always_escalates'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is None
+        assert [v.clause for v in verdict.legacy] == ['milestone']
