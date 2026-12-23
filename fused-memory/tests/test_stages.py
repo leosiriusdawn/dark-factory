@@ -1112,12 +1112,16 @@ class TestMcpConfig:
 
     @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, IntegrityCheck])
     def test_stage1_and_stage3_get_no_escalation_server_with_a_url_configured(self, stage_cls):
-        stage = build_stage(stage_cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+        stage = build_stage(
+            stage_cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp', escalation_queue=MagicMock(),
+        )
 
         assert 'escalation' not in stage._build_mcp_config()['mcpServers']
 
     def test_stage2_keeps_its_escalation_server(self):
-        stage = build_stage(TaskKnowledgeSync, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+        stage = build_stage(
+            TaskKnowledgeSync, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp', escalation_queue=MagicMock(),
+        )
 
         entry = stage._build_mcp_config()['mcpServers']['escalation']
 

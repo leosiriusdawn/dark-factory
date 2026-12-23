@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from shared.streak import KeyedStreaks
 
 from fused_memory.models.reconciliation import (
     AssembledPayload,
@@ -36,7 +35,6 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     sweep_resolved_curator_gates,
 )
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
-    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
     escalate_lock_busy_streak,
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
@@ -324,19 +322,6 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    def __init__(
-        self,
-        *args,
-        degenerate_lock_busy_streaks: KeyedStreaks[str] | None = None,
-        **kwargs,
-    ):
-        """*degenerate_lock_busy_streaks* outlives the cycle: the harness owns it and injects it."""
-        super().__init__(*args, **kwargs)
-        self.degenerate_lock_busy_streaks: KeyedStreaks[str] = (
-            KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD)
-            if degenerate_lock_busy_streaks is None else degenerate_lock_busy_streaks
-        )
-
     async def after_report(
         self,
         report: StageReport,
@@ -478,16 +463,16 @@ class MemoryConsolidator(BaseStage):
         too, as the guard does (tasks 4223, 5464): why is
         ``preservation_specimen_guard``'s module docstring.
         """
-        if self._escalation_queue is None or preservation_result is None:
+        if self.escalation_queue is None or preservation_result is None:
             return
         await maybe_escalate_preservation_suppression_storm(
-            escalation_queue=self._escalation_queue,
+            escalation_queue=self.escalation_queue,
             project_id=self.project_id,
             run_id=run_id,
             result=preservation_result,
         )
         await maybe_escalate_unresolved_corroboration(
-            escalation_queue=self._escalation_queue,
+            escalation_queue=self.escalation_queue,
             project_id=self.project_id,
             run_id=run_id,
             result=preservation_result,
@@ -537,7 +522,7 @@ class MemoryConsolidator(BaseStage):
             lambda: run_auto_consolidation(
                 self.memory,
                 self.taskmaster,
-                self._escalation_queue,
+                self.escalation_queue,
                 project_id=self.project_id,
                 project_root=self.project_root,
                 run_id=run_id,
@@ -559,11 +544,11 @@ class MemoryConsolidator(BaseStage):
         name this project's orphans while the counts cover the whole shared
         queue; sweep_orphaned_recon_escalations states the trade-off.
         """
-        if self._escalation_queue is None or self.taskmaster is None:
+        if self.escalation_queue is None or self.taskmaster is None:
             return
         orphan_sweep = await _await_best_effort(
             lambda: sweep_orphaned_recon_escalations(
-                self._escalation_queue,
+                self.escalation_queue,
                 self.taskmaster,
                 self.known_projects,
                 running_project_id=self.project_id,
@@ -632,10 +617,10 @@ class MemoryConsolidator(BaseStage):
         self, result: EntityStandingSuppressionResult, run_id: str,
     ) -> None:
         """Hook A's per-cycle storm escape, handed to the flag chain."""
-        if self._escalation_queue is None:
+        if self.escalation_queue is None:
             return
         await maybe_escalate_suppression_storm(
-            escalation_queue=self._escalation_queue,
+            escalation_queue=self.escalation_queue,
             project_id=self.project_id,
             run_id=run_id,
             result=result,
@@ -732,7 +717,7 @@ class MemoryConsolidator(BaseStage):
         Skipped without an escalation queue: stall markers nothing would
         consume only waste Qdrant capacity.
         """
-        if self._escalation_queue is None:
+        if self.escalation_queue is None:
             return
         hor_task_ids = extract_human_operator_task_ids(report.items_flagged or [])
         if not hor_task_ids:
@@ -749,7 +734,7 @@ class MemoryConsolidator(BaseStage):
             report.stats['stage1_human_operator_escalated'] = 0
             return
         escalated = await maybe_escalate_stalled_tasks(
-            escalation_queue=self._escalation_queue,
+            escalation_queue=self.escalation_queue,
             project_id=self.project_id,
             run_id=run_id,
             stalled_task_ids=stalled,
@@ -765,7 +750,7 @@ class MemoryConsolidator(BaseStage):
         needs no Mem0 marker and no LLM finding.
         """
         tree = available_tree(self.filtered_task_tree)
-        if self._escalation_queue is None or tree is None:
+        if self.escalation_queue is None or tree is None:
             return
         active_tasks = tree.active_tasks
         now = datetime.now(UTC)
@@ -776,7 +761,7 @@ class MemoryConsolidator(BaseStage):
             return
         task_by_id = {str(t.get('id')): t for t in active_tasks if t.get('id') is not None}
         gate_escalated = await maybe_escalate_stalled_gate_backlog(
-            escalation_queue=self._escalation_queue,
+            escalation_queue=self.escalation_queue,
             project_id=self.project_id,
             run_id=run_id,
             stalled_task_ids=gate_stalled,
@@ -816,12 +801,12 @@ class MemoryConsolidator(BaseStage):
     def _account_lock_busy_streak(self, lock_busy_skipped: int, run_id: str) -> None:
         """Advance this project's lock-busy streak on a skipping cycle, reset it on a clean one; file when it fires."""
         if not lock_busy_skipped:
-            self.degenerate_lock_busy_streaks.success(self.project_id)
+            self.collaborators.degenerate_lock_busy_streaks.success(self.project_id)
             return
-        step = self.degenerate_lock_busy_streaks.failure(self.project_id)
+        step = self.collaborators.degenerate_lock_busy_streaks.failure(self.project_id)
         if step.fired:
             escalate_lock_busy_streak(
-                self._escalation_queue, self.project_id, run_id,
+                self.escalation_queue, self.project_id, run_id,
                 streak=step.count, skipped=lock_busy_skipped,
             )
 
@@ -865,9 +850,9 @@ class MemoryConsolidator(BaseStage):
         report.stats['entity_standing_decision_max_suppression_streak'] = max(
             (update.streak for update in updates), default=0
         )
-        if self._escalation_queue is not None:
+        if self.escalation_queue is not None:
             await maybe_escalate_suppression_streak(
-                escalation_queue=self._escalation_queue,
+                escalation_queue=self.escalation_queue,
                 project_id=self.project_id,
                 run_id=run_id,
                 updates=updates,

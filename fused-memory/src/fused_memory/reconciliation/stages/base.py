@@ -37,12 +37,11 @@ from fused_memory.reconciliation.cli_stage_runner import (
     recon_transcript_archive_key,
     run_stage_via_cli,
 )
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, StageCollaborators
 from fused_memory.utils.validation import require_project_id, require_run_id
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
-    from shared.cost_store import CostStore
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.models.scope import ProjectScope
@@ -75,41 +74,46 @@ class BaseStage:
     # stage is handed the reconciliation escalation server (task 14138).
     CONNECTS_ESCALATION_SERVER: bool = False
 
-    def __init__(
-        self,
-        stage_id: StageId,
-        memory_service: MemoryService,
-        taskmaster: TaskBackendProtocol | None,
-        journal: ReconciliationJournal,
-        config: ReconciliationConfig,
-        usage_gate=None,
-        *,
-        scope: ProjectScope,
-        known_projects: dict[str, str] | None = None,
-        recon_report_port: int = 8003,
-        recon_report_state=None,
-        cost_store: CostStore | None = None,
-    ):
+    def __init__(self, stage_id: StageId, collaborators: StageCollaborators, *, scope: ProjectScope):
         self.stage_id = stage_id
-        self.memory = memory_service
-        self.taskmaster = taskmaster
-        self.journal = journal
-        self.config = config
         self.scope = scope
-        # Cross-project routing: dict[project_id, project_root] of every
-        # project the harness knows about (including this one).  Stages 2 and
-        # 3 surface this to the LLM through
-        # reconciliation/known_projects_section.py::render_known_projects_section
-        # so it can re-route a finding to the correct project_root when the
-        # scope demands.  Empty until the harness sets it per cycle.
-        self.known_projects: dict[str, str] = known_projects or {}
-        self._usage_gate = usage_gate
-        self._cost_store = cost_store
-        self._escalation_url: str | None = None
-        self._escalation_queue: EscalationQueue | None = None
-        # PRD γ: recon_report channel threading
-        self._recon_report_port: int = recon_report_port
-        self._recon_report_state = recon_report_state
+        self._collaborators = collaborators
+
+    @property
+    def collaborators(self) -> StageCollaborators:
+        """Everything this stage talks to, handed over at construction (C2)."""
+        return self._collaborators
+
+    @property
+    def memory(self) -> MemoryService:
+        return self._collaborators.memory
+
+    @property
+    def taskmaster(self) -> TaskBackendProtocol | None:
+        return self._collaborators.tasks
+
+    @property
+    def journal(self) -> ReconciliationJournal:
+        return self._collaborators.journal
+
+    @property
+    def config(self) -> ReconciliationConfig:
+        return self._collaborators.config
+
+    @property
+    def known_projects(self) -> Mapping[str, str]:
+        """Every project the harness knows about, this one included: project_id -> project_root.
+
+        Stages 2 and 3 surface it to the agent through
+        reconciliation/known_projects_section.py::render_known_projects_section
+        so a finding can be re-routed to the right project_root.
+        """
+        return self._collaborators.known_projects
+
+    @property
+    def escalation_queue(self) -> EscalationQueue | None:
+        endpoint = self._collaborators.escalation
+        return None if endpoint is None else endpoint.queue
 
     @property
     def project_id(self) -> str:
@@ -227,10 +231,10 @@ class BaseStage:
         # The CLI agent will call recon_report.add_finding / cite_* / complete via MCP;
         # the harness then reads back the assembled report after the CLI returns.
         #
-        # _active_rrs is a run-local alias for self._recon_report_state so that a
+        # _active_rrs is a run-local alias for the recon-report state so that a
         # start_report failure can degrade to None for this run only, without
         # mutating the shared state object (which must survive across runs).
-        _active_rrs = self._recon_report_state
+        _active_rrs: Any = self._collaborators.recon_report.state
         start_report_failed = False
         if _active_rrs is not None:
             try:
@@ -315,14 +319,14 @@ class BaseStage:
                 disallowed_tools=disallowed,
                 config=self.config,
                 mcp_config=mcp_config,
-                usage_gate=self._usage_gate,
+                usage_gate=self._collaborators.usage_gate,
                 model=model,
                 cwd=Path(self.config.explore_codebase_root),
                 output_schema=effective_output_schema,
                 session_id=session_id,
                 config_dir=config_dir,
                 ledger=InvocationLedger.or_none(
-                    self._cost_store, LedgerRole.for_stage(self.stage_id), run_id, self.project_id,
+                    self._collaborators.cost_store, LedgerRole.for_stage(self.stage_id), run_id, self.project_id,
                 ),
             )
         finally:
@@ -574,8 +578,8 @@ class BaseStage:
 
         Always includes recon's core servers (:func:`recon_core_mcp_servers`)
         and the in-process recon-report HTTP server on
-        ``self._recon_report_port``.  The escalation HTTP server is added
-        only if an escalation URL is configured and the stage's class sets
+        the collaborators' recon-report port.  The escalation HTTP server is added
+        only if the escalation endpoint has a url and the stage's class sets
         ``CONNECTS_ESCALATION_SERVER``; its entry carries the stage's
         project as the ``X-Escalation-Project`` header, which scopes the
         reconciliation escalation server's uuid-prefix guard.
@@ -588,14 +592,15 @@ class BaseStage:
             # See STAGE3_DISALLOWED comment in cli_stage_runner.py for rationale.
             'recon-report': {
                 'type': 'http',
-                'url': f'http://127.0.0.1:{self._recon_report_port}/mcp/',  # mcp-url-sweep: allow MCP config entry for the Claude CLI's own client, which follows redirects natively
+                'url': f'http://127.0.0.1:{self._collaborators.recon_report.port}/mcp/',  # mcp-url-sweep: allow MCP config entry for the Claude CLI's own client, which follows redirects natively
             },
         }
 
-        if self._escalation_url and self.CONNECTS_ESCALATION_SERVER:
+        escalation = self._collaborators.escalation
+        if escalation is not None and escalation.url and self.CONNECTS_ESCALATION_SERVER:
             servers['escalation'] = {
                 'type': 'http',
-                'url': self._escalation_url,
+                'url': escalation.url,
                 'headers': escalation_project_headers(self.project_id),
             }
 

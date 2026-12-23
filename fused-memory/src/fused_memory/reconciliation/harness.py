@@ -9,7 +9,7 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -855,22 +855,10 @@ def build_pipeline_stages(
     collaborators: StageCollaborators, scope: ProjectScope, inputs: PipelineInputs,
 ) -> Sequence[BaseStage]:
     """The production stage factory: Stage 1, Stage 2 and Stage 3, fresh for one run."""
-    common: dict[str, Any] = {
-        'usage_gate': collaborators.usage_gate,
-        'scope': scope,
-        'known_projects': dict(collaborators.known_projects),
-        'recon_report_port': collaborators.recon_report.port,
-        'recon_report_state': collaborators.recon_report.state,
-        'cost_store': collaborators.cost_store,
-    }
-    shared = (collaborators.memory, collaborators.tasks, collaborators.journal, collaborators.config)
     return (
-        MemoryConsolidator(
-            StageId.memory_consolidator, *shared,
-            degenerate_lock_busy_streaks=collaborators.degenerate_lock_busy_streaks, **common,
-        ),
-        TaskKnowledgeSync(StageId.task_knowledge_sync, *shared, **common),
-        IntegrityCheck(StageId.integrity_check, *shared, **common),
+        MemoryConsolidator(StageId.memory_consolidator, collaborators, scope=scope),
+        TaskKnowledgeSync(StageId.task_knowledge_sync, collaborators, scope=scope),
+        IntegrityCheck(StageId.integrity_check, collaborators, scope=scope),
     )
 
 
@@ -1357,9 +1345,7 @@ class ReconciliationHarness:
 
     def _make_stages(self, scope: ProjectScope, inputs: PipelineInputs) -> Sequence[BaseStage]:
         """Build one run's stages through the stage factory."""
-        stages = self._stage_factory(self._stage_collaborators(), scope, inputs)
-        self._propagate_escalation_queue(stages)
-        return stages
+        return self._stage_factory(self._stage_collaborators(), scope, inputs)
 
     def _stage_collaborators(self) -> StageCollaborators:
         """A snapshot of what this harness hands each stage of one run."""
@@ -1424,29 +1410,6 @@ class ReconciliationHarness:
             # A remediation pass's Stage 3 does not do the task-dump spot-check (task 1661).
             stage3=Stage3Inputs(filtered_task_tree=None if remediation_mode else tree),
         )
-
-    def _propagate_escalation_queue(self, stages: Iterable[Any]) -> None:
-        """Apply harness's escalation URL and queue to each stage in *stages*.
-
-        Called from ``_make_stages`` once per cycle (task 2146 β — there is no
-        long-lived ``self.stages`` list to push into from
-        ``_start_escalation_server`` anymore; escalation startup only stores
-        ``self._escalation_url`` for the next ``_make_stages`` call to pick up,
-        and ``self._escalation_queue`` is either injected at construction or
-        built by escalation startup). Defensive: assigns each value only when
-        the harness has one, so a call before escalation startup leaves the
-        URL untouched, and the queue too unless one was injected at
-        construction.
-
-        Single-pass over *stages* so single-pass iterables (generators, ``iter(...)``)
-        work correctly — the prior two-pass form would silently skip the queue
-        assignment once the URL pass exhausted the iterator.
-        """
-        for s in stages:
-            if self._escalation_url:
-                s._escalation_url = self._escalation_url
-            if self._escalation_queue is not None:
-                s._escalation_queue = self._escalation_queue
 
     @staticmethod
     def _configure_consolidator(
@@ -2724,9 +2687,7 @@ class ReconciliationHarness:
         logger.info(f'Reconciliation escalation server starting on {host}:{port}')
         await _sleep(0.5)
 
-        # Store the escalation URL; _make_stages propagates it (and the queue) to
-        # each cycle's fresh stages via _propagate_escalation_queue (task 2146 β —
-        # there is no long-lived self.stages list to push into here anymore).
+        # Every later run's stages are built with this url in their escalation endpoint.
         escalation_url = f'http://{host}:{port}/mcp'
         self._escalation_url = escalation_url
 

@@ -12,13 +12,18 @@ from types import CoroutineType, MappingProxyType
 from typing import Any, Protocol, TypeVar, overload
 from unittest.mock import AsyncMock
 
-from fused_memory.config.schema import ReconciliationConfig
+from shared.streak import KeyedStreaks
+
+from fused_memory.config.schema import ReconciliationConfig, ServerConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.degenerate_task_node_sweep import DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD
 from fused_memory.reconciliation.harness import build_pipeline_stages
 from fused_memory.reconciliation.run_context import (
+    EscalationEndpoint,
     PayloadResult,
     PipelineInputs,
+    ReconReportEndpoint,
     RunContext,
     RunKind,
     StageCollaborators,
@@ -79,9 +84,8 @@ PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
     IntegrityCheck: PipelineStage(StageId.integrity_check, frozenset({'filtered_task_tree'})),
 })
 
-_ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escalation_queue': '_escalation_queue'})
-_ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
-_ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
+_ANY_STAGE_INPUT = frozenset().union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
+_RECON_REPORT_PORT_DEFAULT: int = ServerConfig.model_fields['recon_report_port'].default
 _CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -95,10 +99,39 @@ def _harness_set_inputs(stage_cls: type[BaseStage]) -> frozenset[str]:
 
 
 def _check_inputs(stage_cls: type[BaseStage], keys: Iterable[str]) -> None:
-    accepted = _harness_set_inputs(stage_cls) | _ALWAYS_ACCEPTED
+    accepted = _harness_set_inputs(stage_cls)
     for key in keys:
         if key not in accepted:
             raise TypeError(f'{stage_cls.__name__} takes no stage input {key!r}; it takes {sorted(accepted)}')
+
+
+def _collaborators(stage_cls: type[BaseStage], keywords: dict[str, Any]) -> StageCollaborators:
+    """Pop the collaborator keywords out of *keywords* into one StageCollaborators."""
+    missing = sorted({'memory_service', 'taskmaster', 'journal', 'config'} - keywords.keys())
+    if missing:
+        raise TypeError(f'{stage_cls.__name__} needs collaborator keywords {missing}')
+    escalation_url = keywords.pop('escalation_url', None)
+    escalation_queue = keywords.pop('escalation_queue', None)
+    if escalation_url is not None and escalation_queue is None:
+        raise TypeError('escalation_url= needs escalation_queue=: an endpoint is a queue first')
+    streaks = keywords.pop('degenerate_lock_busy_streaks', None)
+    return StageCollaborators(
+        memory=keywords.pop('memory_service'),
+        tasks=keywords.pop('taskmaster'),
+        journal=keywords.pop('journal'),
+        config=keywords.pop('config'),
+        usage_gate=keywords.pop('usage_gate', None),
+        cost_store=keywords.pop('cost_store', None),
+        known_projects=MappingProxyType(dict(keywords.pop('known_projects', None) or {})),
+        recon_report=ReconReportEndpoint(
+            port=keywords.pop('recon_report_port', _RECON_REPORT_PORT_DEFAULT),
+            state=keywords.pop('recon_report_state', None),
+        ),
+        escalation=None if escalation_queue is None else EscalationEndpoint(escalation_queue, escalation_url),
+        degenerate_lock_busy_streaks=(
+            KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD) if streaks is None else streaks
+        ),
+    )
 
 
 def mock_stage_deps() -> dict:
@@ -122,8 +155,12 @@ def mock_stage_deps() -> dict:
 def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({}), /, **inputs: Any) -> S:
     """Construct *stage_cls* from *deps* overlaid with *inputs*, then apply its harness-set inputs.
 
-    ``stage_id`` defaults to the class's PIPELINE_STAGES entry. Nothing else is
-    defaulted, so the constructor's own errors (a missing ``scope``) still surface.
+    The collaborator keywords (memory_service, taskmaster, journal, config,
+    usage_gate, cost_store, known_projects, recon_report_port/state,
+    escalation_url/queue, degenerate_lock_busy_streaks) become the stage's one
+    StageCollaborators. ``stage_id`` defaults to the class's PIPELINE_STAGES
+    entry. Nothing else is defaulted, so the constructor's own errors (a missing
+    ``scope``) still surface.
     """
     merged = {**deps, **inputs}
     _check_inputs(stage_cls, merged.keys() & _ANY_STAGE_INPUT)
@@ -134,10 +171,8 @@ def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({
         stage_id = entry.stage_id
     else:
         raise TypeError(f'{stage_cls.__name__} has no PIPELINE_STAGES entry; pass stage_id=')
-    after_construction = {
-        key: merged.pop(key) for key in [*_harness_set_inputs(stage_cls), *_ENDPOINT_INPUTS] if key in merged
-    }
-    stage = stage_cls(stage_id, **merged)
+    after_construction = {key: merged.pop(key) for key in _harness_set_inputs(stage_cls) if key in merged}
+    stage = stage_cls(stage_id, _collaborators(stage_cls, merged), **merged)
     set_stage_inputs(stage, **after_construction)
     return stage
 
@@ -146,7 +181,7 @@ def set_stage_inputs(stage: BaseStage, **inputs: Any) -> None:
     """Set inputs the harness writes onto a built stage, refusing one its class does not take."""
     _check_inputs(type(stage), inputs)
     for key, value in inputs.items():
-        setattr(stage, _ENDPOINT_INPUTS.get(key, key), value)
+        setattr(stage, key, value)
 
 
 def run_context(

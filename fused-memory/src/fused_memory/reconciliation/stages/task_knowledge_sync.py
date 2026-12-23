@@ -2860,9 +2860,9 @@ class TaskKnowledgeSync(BaseStage):
         )
         report.stats[ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY] = result['expired']
 
-        if not self.remediation_mode and self._escalation_queue is not None:
+        if not self.remediation_mode and self.escalation_queue is not None:
             await maybe_escalate_growth_sweep_failures(
-                self._escalation_queue,
+                self.escalation_queue,
                 self.journal,
                 self.project_id,
                 run_id,
@@ -3275,7 +3275,7 @@ class TaskKnowledgeSync(BaseStage):
             if (fp := _flag_content_fingerprint(flag)) is not None
         }
         polled_systemic_findings = _query_recon_report_findings(
-            self._recon_report_state, run.run_id
+            self.collaborators.recon_report.state, run.run_id
         )
         appended = 0
         for finding in polled_systemic_findings:
