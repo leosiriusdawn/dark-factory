@@ -11,6 +11,7 @@ lands. A restart neither pages again nor strands the page it inherits.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import time
@@ -109,6 +110,19 @@ async def _add_episode(svc: MemoryService, content: str):
     return await svc.add_episode(content=content, project_id='main')
 
 
+def _add_episode_double(first: BaseException, then: BaseException | None) -> AsyncMock:
+    """A graphiti add_episode whose first call raises *first*, and every later call *then*."""
+    calls = itertools.count()
+
+    async def _add_episode_effect(*_args, **_kwargs):
+        if next(calls) == 0:
+            raise first
+        if then is not None:
+            raise then
+
+    return AsyncMock(side_effect=_add_episode_effect)
+
+
 class TestExhaustedCreditsOnTheDurablePath:
     @pytest.mark.asyncio
     async def test_writes_park_behind_one_critical_page(self, billing_service, tmp_path):
@@ -161,6 +175,40 @@ class TestExhaustedCreditsOnTheDurablePath:
             )
 
             injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+            clock.advance(svc.config.queue.retry_max_delay_seconds)
+
+            async def _drained():
+                counts = await _counts(svc)
+                return counts if counts.get('completed', 0) >= 2 and not counts.get('parked') else None
+
+            await poll_until(_drained, timeout=None, message='the parked writes never drained')
+            root = _primary_root(svc)
+            await poll_until(
+                lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
+                timeout=None, message='the billing page was not resolved',
+            )
+
+    @pytest.mark.asyncio
+    async def test_writes_retried_around_the_outage_still_park_and_drain(
+        self, mock_config, build_memory_service, tmp_path,
+    ):
+        clock = FakeClock(_QUEUE_CLOCK_START)
+        async with _running_service(
+            mock_config, build_memory_service, tmp_path, queue_clock=clock,
+        ) as svc:
+            injected_backends(svc).graphiti.add_episode = _add_episode_double(
+                first=wrap_like_graphiti(make_transient_rate_limit_error()),
+                then=wrap_like_graphiti(make_insufficient_quota_error()),
+            )
+            await _add_episode(svc, 'first')
+            await _add_episode(svc, 'second')
+            await poll_until(
+                lambda: _parked_counts(svc, at_least=2), timeout=None, message='nothing parked',
+            )
+
+            injected_backends(svc).graphiti.add_episode = _add_episode_double(
+                first=wrap_like_graphiti(make_transient_rate_limit_error()), then=None,
+            )
             clock.advance(svc.config.queue.retry_max_delay_seconds)
 
             async def _drained():
