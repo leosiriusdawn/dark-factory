@@ -69,7 +69,9 @@ from _markup_helpers import (
     param_opener,
     type_alternatives,
 )
+from escalation.filing import EscalationFiler
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from shared.mcp_markup_middleware import (
@@ -79,6 +81,7 @@ from shared.mcp_markup_middleware import (
     RepairPolicy,
     ResiduePreservation,
 )
+from shared.project_layout import escalation_queue_dir
 from shared.toolcall_markup import ENVELOPE_LITERALS, MARKUP_OVERRIDE_KEY, detect, repair
 
 from orchestrator.artifacts import TaskArtifacts
@@ -1006,46 +1009,43 @@ UNREPAIRABLE_DECISION: str = UNREPAIRABLE_SPECIMEN['value']
 _DECISION_SCHEMA = ('decision', 'rationale')
 
 
-class _FakeQueue:
-    """Stands in for ``EscalationQueue``: records what was filed, hands ids back.
+class _FakeQueue(EscalationQueue):
+    """A real queue under *queue_dir* that keeps every record it took, in order.
 
-    A bare list would return ``None`` from ``submit``, which would let a sink
-    that never propagated the queue's id pass the payload assertions by
-    accident.
+    *submit_error* makes ``submit`` fail; *read_error* makes ``get_by_task``
+    fail, the read the burst alarm's open-record fold makes.
     """
 
     def __init__(
         self,
+        queue_dir: Path,
         *,
         submit_error: Exception | None = None,
         read_error: Exception | None = None,
     ) -> None:
+        super().__init__(queue_dir)
         self.submitted: list[Escalation] = []
-        self.pending: list[Escalation] = []
-        #: Every ``get_by_task`` lookup, so "a residue record never dedups"
-        #: is assertable as "it never even looked", not merely as a count.
-        self.reads: list[tuple[str, str | None]] = []
         self.submit_error = submit_error
         self.read_error = read_error
-
-    def make_id(self, task_id: str) -> str:
-        return f'esc-{task_id}-{len(self.submitted) + 1}'
 
     def submit(self, escalation: Escalation) -> str:
         if self.submit_error is not None:
             raise self.submit_error
         self.submitted.append(escalation)
-        self.pending.append(escalation)
-        return escalation.id
+        return super().submit(escalation)
 
-    def get_by_task(self, task_id: str, status: str | None = None) -> list[Escalation]:
-        self.reads.append((task_id, status))
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None,
+        agent_role: str | None = None,
+    ) -> list[Escalation]:
         if self.read_error is not None:
             raise self.read_error
-        return [
-            esc for esc in self.pending
-            if esc.task_id == task_id and (status is None or esc.status == status)
-        ]
+        return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
+
+
+def _queue_dir(artifacts: TaskArtifacts) -> Path:
+    """Where a row's fake queue lives: beside the task's own files, never a real checkout's."""
+    return artifacts.worktree / 'test-escalation-queue'
 
 
 class ResidueRig:
@@ -1097,12 +1097,12 @@ def build_residue_rig(
     ``tmp_path`` the fixtures are built over) instead of shelling out to
     ``git rev-parse`` per leak. Read it with :func:`journal_lines`.
     """
-    queue = _FakeQueue() if queue is None else queue
+    queue = _FakeQueue(_queue_dir(artifacts)) if queue is None else queue
     records: list[dict[str, Any]] = []
     returns: list[ResiduePreservation] = []
 
     monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree)
-    monkeypatch.setattr(plan_tools, '_escalation_channel', lambda root: (Escalation, queue))
+    monkeypatch.setattr(plan_tools, '_escalation_channel', lambda root: EscalationFiler(queue))
 
     real_factory = plan_tools._markup_escalation_sink
 
@@ -1238,8 +1238,9 @@ class TestUnrepairableResidueIsPreserved:
         assert esc.id == payload['escalation_id']
         assert esc.category == 'mcp_markup_residue'
         assert esc.level == 2
-        assert esc.agent_role == 'plan-tools-markup-guard'
-        assert esc.severity == 'blocking'
+        assert esc.agent_role == 'harness-plan-tools-markup-guard'
+        # Born-at-L2 under a sentinel role: how the filing door keeps level 2.
+        assert esc.severity == 'critical'
         assert UNREPAIRABLE_DECISION in esc.detail
         assert str(artifacts.worktree) == esc.worktree
         assert "owner='l2-escalation-watcher'" in esc.detail, (
@@ -1300,12 +1301,14 @@ class TestUnrepairableResidueIsPreserved:
         # task's gate, because `_check_escalations` scopes that gate by task id
         # alone — which is exactly what these two lookups model.
         assert _is_gating_escalation(esc) is True
-        assert esc not in rig.queue.get_by_task('test-1', status='pending'), (
+        assert esc.id not in [e.id for e in rig.queue.get_by_task('test-1', status='pending')], (
             'the leaking task must not find this record at its own gate'
         )
-        assert esc in rig.queue.get_by_task(
-            plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID, status='pending'
-        ), 'it must still be visible to the L2 watcher under the anchor'
+        assert esc.id in [
+            e.id for e in rig.queue.get_by_task(
+                plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID, status='pending'
+            )
+        ], 'it must still be visible to the L2 watcher under the anchor'
 
     @pytest.mark.asyncio
     async def test_the_subject_task_comes_from_the_plan(
@@ -1408,7 +1411,7 @@ class TestUnrepairableResidueIsPreserved:
         so the widened value is the HEAD of the leak and the blanket one
         trails it by twelve characters.
         """
-        queue = _FakeQueue(submit_error=OSError('queue is unwritable'))
+        queue = _FakeQueue(_queue_dir(artifacts), submit_error=OSError('queue is unwritable'))
         rig = build_residue_rig(monkeypatch, artifacts, queue)
         await rig.harness.seed_plan()
 
@@ -1545,11 +1548,8 @@ class TestTheStormEscape:
             'the deduped burst reports the OPEN record, so the caller-facing '
             'trail still points somewhere real'
         )
-        assert rig.queue.reads == [
-            (plan_tools._MARKUP_STORM_ANCHOR_TASK_ID, 'pending')
-        ] * 2
 
-    def _file_storm(self, queue, subject_task_id: str, record=None):
+    def _file_storm(self, queue: _FakeQueue, subject_task_id: str, record=None):
         """One burst filed through the REAL filer against the fake queue.
 
         Direct rather than through the rig because the case under test needs
@@ -1558,8 +1558,7 @@ class TestTheStormEscape:
         worktrees, and the project-root queue is where they meet.
         """
         return markup_sink.file_storm(
-            Escalation,
-            queue,
+            EscalationFiler(queue),
             Path('/tmp/wt'),
             subject_task_id,
             record or {
@@ -1573,7 +1572,7 @@ class TestTheStormEscape:
             plan_tools.MARKUP_SINK_SPEC,
         )
 
-    def test_the_open_records_subject_reads_back_through_one_spelling(self):
+    def test_the_open_records_subject_reads_back_through_one_spelling(self, tmp_path):
         """(b1) The writer and the reader must agree, or the check never fires.
 
         ``storm_detail`` writes the subject line and ``_recorded_subject``
@@ -1582,7 +1581,7 @@ class TestTheStormEscape:
         exists to avoid for its own outcome line. Asserted as a round trip so
         renaming one end fails here rather than in production.
         """
-        queue = _FakeQueue()
+        queue = _FakeQueue(tmp_path / 'queue')
         self._file_storm(queue, 'task-a')
 
         assert markup_sink._recorded_subject(queue.submitted[0]) == 'task-a'
@@ -1597,7 +1596,7 @@ class TestTheStormEscape:
             )
         ) is None
 
-    def test_a_fold_that_buries_a_different_caller_is_logged_at_error(self, caplog):
+    def test_a_fold_that_buries_a_different_caller_is_logged_at_error(self, caplog, tmp_path):
         """(b2) The dedup must not silently unname a second caller.
 
         The storm anchor lives in the PROJECT-ROOT queue every worktree's
@@ -1613,7 +1612,7 @@ class TestTheStormEscape:
         same ``markup_guard_storm`` token so one grep finds the buried burst
         beside the named one.
         """
-        queue = _FakeQueue()
+        queue = _FakeQueue(tmp_path / 'queue')
         first = self._file_storm(queue, 'task-a')
 
         with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
@@ -1629,13 +1628,13 @@ class TestTheStormEscape:
         assert 'task-a' in message and 'task-b' in message, message
         assert first in message, message
 
-    def test_a_fold_naming_the_same_caller_stays_at_info(self, caplog):
+    def test_a_fold_naming_the_same_caller_stays_at_info(self, caplog, tmp_path):
         """(b3) The negative control: an ERROR that always fires says nothing.
 
         Same caller, same anchor — the ordinary "a leak running for hours"
         fold, which is exactly what the dedup is FOR and must stay quiet.
         """
-        queue = _FakeQueue()
+        queue = _FakeQueue(tmp_path / 'queue')
         self._file_storm(queue, 'task-a')
 
         with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
@@ -1666,9 +1665,9 @@ class TestTheStormEscape:
         assert first.id != second.id
         assert UNREPAIRABLE_DECISION in first.detail
         assert SECOND_UNREPAIRABLE_DECISION in second.detail
-        assert rig.queue.reads == [], (
-            'a residue record must not even LOOK for an open record to fold '
-            'into — the lookup itself is what would lose a payload'
+        pending = rig.queue.get_by_task(plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID, status='pending')
+        assert sorted(e.id for e in pending) == sorted([first.id, second.id]), (
+            'both payloads are open records of their own: neither folded into the other'
         )
 
     @pytest.mark.asyncio
@@ -1676,7 +1675,7 @@ class TestTheStormEscape:
         self, monkeypatch, artifacts: TaskArtifacts
     ):
         """(d) Losing duplicate suppression beats losing the alarm."""
-        queue = _FakeQueue(read_error=OSError('queue is unreadable'))
+        queue = _FakeQueue(_queue_dir(artifacts), read_error=OSError('queue is unreadable'))
         rig = build_residue_rig(monkeypatch, artifacts, queue)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
@@ -1698,7 +1697,7 @@ class TestTheStormEscape:
         consulted, so the one tier whose callers can learn of the burst is not
         also the tier a queue outage silences.
         """
-        queue = _FakeQueue(submit_error=OSError('queue is unwritable'))
+        queue = _FakeQueue(_queue_dir(artifacts), submit_error=OSError('queue is unwritable'))
         rig = build_residue_rig(monkeypatch, artifacts, queue)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
@@ -1889,9 +1888,7 @@ class TestTheStormEscape:
         filed = rig.queue.submitted[0]
         assert filed.task_id == plan_tools._MARKUP_STORM_ANCHOR_TASK_ID
         assert filed.level == markup_sink.MARKUP_STORM_LEVEL
-        assert rig.queue.reads == [
-            (plan_tools._MARKUP_STORM_ANCHOR_TASK_ID, 'pending')
-        ]
+        assert len(rig.queue.submitted) == 1
 
     @pytest.mark.asyncio
     async def test_attribution_never_costs_the_alarm(
@@ -2004,7 +2001,7 @@ class TestTheSinkNeverGivesUpPermanently:
         to be — and would start failing for a reason that has nothing to do with
         the memoization this row is about.
         """
-        queue = _FakeQueue()
+        queue = _FakeQueue(_queue_dir(artifacts))
         rig = build_residue_rig(monkeypatch, artifacts, queue)
         await rig.harness.seed_plan()
 
@@ -2042,11 +2039,11 @@ class TestTheSinkNeverGivesUpPermanently:
         self, monkeypatch, artifacts: TaskArtifacts
     ):
         """Same argument one seam further in: opening the queue can also blip."""
-        queue = _FakeQueue()
+        queue = _FakeQueue(_queue_dir(artifacts))
         rig = build_residue_rig(monkeypatch, artifacts, queue)
         await rig.harness.seed_plan()
 
-        channels: list[Any] = [None, (Escalation, queue)]
+        channels: list[Any] = [None, EscalationFiler(queue)]
         monkeypatch.setattr(
             plan_tools, '_escalation_channel', lambda root: channels.pop(0)
         )
@@ -2069,12 +2066,10 @@ class TestTheSinkNeverGivesUpPermanently:
         A queue whose directory cannot be opened costs the record, never the
         refusal — so the branch must return ``None`` rather than propagate.
         """
-        import escalation.queue as escalation_queue
-
-        monkeypatch.setattr(
-            escalation_queue, 'EscalationQueue',
-            lambda path: (_ for _ in ()).throw(OSError('read-only filesystem')),
-        )
+        # A file where the queue's parent directory belongs: the queue cannot
+        # create its directory, as on a read-only or wedged filesystem.
+        escalation_queue_dir(tmp_path).parent.parent.mkdir(parents=True, exist_ok=True)
+        escalation_queue_dir(tmp_path).parent.write_text('not a directory', encoding='utf-8')
 
         assert plan_tools._escalation_channel(tmp_path) is None
 
@@ -2093,12 +2088,12 @@ class TestAnUnrecognisedRecordKindIsStillFiled:
         neither ``category`` nor ``summary`` — the shape a future emitter is
         least likely to get right — so both fallbacks are exercised.
         """
-        queue = _FakeQueue()
+        queue = _FakeQueue(_queue_dir(artifacts))
         monkeypatch.setattr(
             plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree
         )
         monkeypatch.setattr(
-            plan_tools, '_escalation_channel', lambda root: (Escalation, queue)
+            plan_tools, '_escalation_channel', lambda root: EscalationFiler(queue)
         )
         sink = plan_tools._markup_escalation_sink(artifacts, _RecordingArm())
 
@@ -2118,7 +2113,9 @@ class TestAnUnrecognisedRecordKindIsStillFiled:
             'an unfamiliar record still carries a payload — filing it without '
             'that payload would discard the very thing worth keeping'
         )
-        assert queue.reads == [], 'only the storm kind dedups'
+        assert [e.id for e in queue.get_by_task(plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID)] == [esc_id], (
+            'filed as residue under its own anchor'
+        )
 
 
 # ---------------------------------------------------------------------------

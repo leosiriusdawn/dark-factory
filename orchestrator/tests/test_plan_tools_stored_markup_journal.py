@@ -23,7 +23,7 @@ import pytest
 from _markup_helpers import INVOKE_CLOSER, closer, invoke_opener, param_opener
 from _markup_journal_reader import lines_of
 from _markup_sink_rig import RecordingQueue, seed_plan
-from escalation.models import Escalation
+from escalation.filing import EscalationFiler
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -85,7 +85,8 @@ class Lane:
         self.root = tmp_path
         monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: tmp_path)
         monkeypatch.setattr(
-            plan_tools, '_escalation_channel', lambda root: (Escalation, RecordingQueue())
+            plan_tools, '_escalation_channel',
+            lambda root: EscalationFiler(RecordingQueue(tmp_path / 'queue')),
         )
         self.server = plan_tools.create_server(self.artifacts, caller_role=READER_ROLE)
         self._steps = 0

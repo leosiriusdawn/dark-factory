@@ -1111,6 +1111,8 @@ class Sentinel(StrEnum):
     TRANSCRIPT_SECRET_SWEEP_SHORTFALL = 'transcript-secret-sweep-shortfall'
     UUID_PREFIX_STORM = 'uuid-prefix-storm'
     VERIFY_CACHE_KILL_SWITCH = 'verify-cache-kill-switch'
+    VERDICT_TOOLS_MARKUP_RESIDUE = 'verdict-tools-markup-residue'
+    VERDICT_TOOLS_MARKUP_STORM = 'verdict-tools-markup-storm'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write-classifier-fallback-storm'
     WRITE_JOURNAL_INSERT_RATE_CEILING = 'write-journal-insert-rate-ceiling'
     WRITE_JOURNAL_SIZE_CEILING = 'write-journal-size-ceiling'

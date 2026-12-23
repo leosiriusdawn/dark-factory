@@ -21,6 +21,7 @@ from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
+from escalation.filing import EscalationFiler
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.mcp_markup_middleware import SpooledResidue
@@ -38,12 +39,13 @@ RAW = 'the caller payload ' + closer('parameter') + ' and its tail'
 class RememberingRefusal(RefusingQueue):
     """A queue whose ``submit`` fails, keeping the exception it raised."""
 
-    def __init__(self) -> None:
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
         self.raised: list[BaseException] = []
 
-    def submit(self, esc: Any) -> str:
+    def submit(self, escalation: Escalation) -> str:
         try:
-            return super().submit(esc)
+            return super().submit(escalation)
         except OSError as exc:
             self.raised.append(exc)
             raise
@@ -106,9 +108,9 @@ class TestQueueDeliveryAnswersALossAsAValue:
         )
 
     def test_a_refused_submit_carries_the_queues_exception(self, tmp_path):
-        queue = RememberingRefusal()
+        queue = RememberingRefusal(tmp_path / 'queue')
         deliver = markup_sink.queue_delivery(
-            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: (Escalation, queue),
+            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: EscalationFiler(queue),
         )
 
         lost = deliver(tmp_path, SUBJECT, residue_record(RAW))

@@ -8,10 +8,13 @@ here.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
+from escalation.filing import EscalationFiler
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp.markup_sink import LossCause
@@ -27,31 +30,23 @@ class LossRecorder:
         self.records.append(record)
 
 
-class RefusingQueue:
-    """A queue that opens, but whose ``submit`` fails as a full disk would."""
+class RefusingQueue(EscalationQueue):
+    """A real queue under *queue_dir* whose ``submit`` fails as a full disk would."""
 
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def submit(self, esc: Any) -> str:
+    def submit(self, escalation: Escalation) -> str:
         raise OSError('No space left on device')
 
 
-class RecordingQueue:
-    """A queue that takes every record and keeps it for the row to read."""
+class RecordingQueue(EscalationQueue):
+    """A real queue under *queue_dir* that keeps every record it takes for the row to read."""
 
-    def __init__(self) -> None:
-        self.submitted: list[Any] = []
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submitted: list[Escalation] = []
 
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def get_by_task(self, anchor: str, status: str = '') -> list[Any]:
-        return []
-
-    def submit(self, esc: Any) -> str:
-        self.submitted.append(esc)
-        return esc.id
+    def submit(self, escalation: Escalation) -> str:
+        self.submitted.append(escalation)
+        return super().submit(escalation)
 
 
 #: Every way the queue can fail to take a record, as
@@ -67,7 +62,7 @@ QUEUE_LOSS_SHAPES = [
         LossCause.QUEUE_UNOPENED, id='queue-unopened',
     ),
     pytest.param(
-        lambda worktree: worktree, lambda root: (Escalation, RefusingQueue()),
+        lambda worktree: worktree, lambda root: EscalationFiler(RefusingQueue(Path(root) / 'queue')),
         LossCause.SUBMIT_FAILED, id='submit-raised',
     ),
 ]

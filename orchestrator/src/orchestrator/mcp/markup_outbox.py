@@ -35,12 +35,15 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from shared import safe_io
 from shared.mcp_markup_middleware import ResiduePreservation, SpooledResidue
 
 from orchestrator.mcp import markup_journal, markup_sink
+
+if TYPE_CHECKING:
+    from escalation.filing import EscalationFiler
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +204,7 @@ def deliver_outbox(
     *,
     worktree: Path,
     resolve_root: Callable[[Path], Path | None] = markup_sink.resolve_project_root,
-    open_channel: Callable[[Path], tuple[Any, Any] | None] = markup_sink.open_escalation_channel,
+    open_channel: Callable[[Path], EscalationFiler | None] = markup_sink.open_escalation_channel,
 ) -> OutboxDelivery:
     """File every entry in *outbox* into the main checkout's queue. NEVER raises.
 
@@ -291,7 +294,7 @@ def _deliver_entries(
     spec: markup_sink.MarkupSinkSpec,
     worktree: Path,
     resolve_root: Callable[[Path], Path | None],
-    open_channel: Callable[[Path], tuple[Any, Any] | None],
+    open_channel: Callable[[Path], EscalationFiler | None],
 ) -> Iterator[_Settled]:
     """File the entries *names* in *dir_fd* in order, yielding each one that was settled.
 

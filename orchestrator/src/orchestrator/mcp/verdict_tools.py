@@ -261,7 +261,9 @@ _MARKUP_OUTCOMES_AS_JQ = ', '.join(f'"{outcome}"' for outcome in MARKUP_OUTCOMES
 #: an inheritance of plan-tools' answers.
 MARKUP_SINK_SPEC = markup_sink.MarkupSinkSpec(
     server_label='verdict-tools',
-    agent_role='verdict-tools-markup-guard',
+    # A harness sentinel role (``escalation/models.py::is_harness_sentinel_role``),
+    # because the filing door keeps the residue's born-at-L2 level only under one.
+    agent_role='harness-verdict-tools-markup-guard',
     residue_anchor_task_id='verdict-tools-markup-residue',
     storm_anchor_task_id='verdict-tools-markup-storm',
     refusal_consequence=(
