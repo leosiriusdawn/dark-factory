@@ -51,7 +51,7 @@ has no inversion.
 |---|---|---|
 | `deferral-kind-vocabulary` | capability→producer — `DeferralKind` in `shared/src/shared/task_deferral.py` (PRD §5.1) | PASS |
 | `caller-kinds-subset` | capability→producer — `CALLER_KINDS` beside it (PRD §5.1) | PASS |
-| `deferral-submodel-registered` | capability→producer — `register_metadata_submodel('deferral', …, cardinality='dict')`; pattern accepts the wrapped-call form | PASS |
+| `deferral-submodel-registered` | capability→producer — `SliceSpec('deferral', DeferralRecord, 'dict')` in `task_metadata.py`'s SLICES table | PASS |
 | `process-identity-type` | capability→producer — frozen `ProcessIdentity` in `shared/src/shared/process_identity.py` (PRD §5.2) | PASS |
 | `liveness-predicate` | capability→producer — `liveness(identity)` in `process_identity.py`, the one liveness test | PASS |
 | `lapse-cause-predicate` | capability→producer — pure `lapse_cause(record, now, dead_since)`; γ's `decide` calls it | PASS |
