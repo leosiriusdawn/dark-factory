@@ -12,6 +12,7 @@ with, from FastMCP's worker thread (``escalation/src/escalation/task_status.py``
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Unpack
@@ -99,43 +100,82 @@ def _assert_dismissed_close_only(queue: EscalationQueue, escalation_id: str) -> 
     assert record.resolution_action == 'close_only', record
 
 
-@pytest.mark.parametrize(
-    ('store', 'closes'), [('pending', False), ('done', True), ('raises', False)], indirect=['store'],
-)
-async def test_the_watchers_stale_close_is_decided_by_the_task_store(served, store, closes):
+@pytest.mark.parametrize('store', ['done'], indirect=True)
+async def test_the_watchers_stale_close_closes_when_the_store_reads_the_task_done(served, store):
     base_url, queue = served
     record = _seed_l2(queue)
 
     result = await resolve(base_url, record.id, resolution=_DONE_TEXT, **WATCHER_CAPABILITY)
 
+    assert 'error' not in result, result
+    _assert_dismissed_close_only(queue, record.id)
     assert store.asked == [_SUBJECT]
-    if closes:
-        assert 'error' not in result, result
-        _assert_dismissed_close_only(queue, record.id)
-    else:
-        assert result.get('code') == 'level_forbidden', result
-        assert level_and_status(queue, record.id) == (2, 'pending')
 
 
+@pytest.mark.parametrize('store', ['pending', 'raises'], indirect=True)
+async def test_the_watchers_stale_close_is_refused_unless_the_store_reads_the_task_done(
+    served, store,
+):
+    base_url, queue = served
+    record = _seed_l2(queue)
+
+    result = await resolve(base_url, record.id, resolution=_DONE_TEXT, **WATCHER_CAPABILITY)
+
+    assert result.get('code') == 'level_forbidden', result
+    assert level_and_status(queue, record.id) == (2, 'pending')
+    assert store.asked == [_SUBJECT]
+
+
+@pytest.mark.parametrize('store', ['done'], indirect=True)
 @pytest.mark.parametrize(
-    ('store', 'policy_refusal'),
-    [('pending', 'not_corroborated'), ('done', None), ('raises', 'corroboration_unavailable')],
-    indirect=['store'],
+    ('category', 'agent_role'),
+    [('design_concern', 'implementer'), ('task_failure', 'orchestrator-deterministic')],
 )
-async def test_the_executors_stale_close_is_decided_by_the_task_store(served, policy_refusal):
+async def test_the_denylist_refuses_the_watchers_stale_close_before_the_store_is_read(
+    served, store, category, agent_role,
+):
+    """A born-at-L2 human gate stays level_forbidden though the store reads its task done."""
+    base_url, queue = served
+    record = seed_escalation(
+        queue, level=2, task_id=_SUBJECT, category=category, agent_role=agent_role,
+    )
+
+    result = await resolve(base_url, record.id, resolution=_DONE_TEXT, **WATCHER_CAPABILITY)
+
+    assert result.get('code') == 'level_forbidden', result
+    assert level_and_status(queue, record.id) == (2, 'pending')
+    assert store.asked == []
+
+
+@pytest.mark.parametrize('store', ['done'], indirect=True)
+async def test_the_executors_stale_close_closes_when_the_store_reads_the_task_done(served):
     base_url, queue = served
     record = _seed_l2(queue)
     _claim_for_the_executor(queue, record.id)
 
     result = await resolve(base_url, record.id, resolution=_DONE_TEXT, identity=EXECUTOR_IDENTITY)
 
-    if policy_refusal is None:
-        assert 'error' not in result, result
-        _assert_dismissed_close_only(queue, record.id)
-    else:
-        assert result.get('code') == 'level_forbidden', result
-        assert result.get('policy_refusal') == policy_refusal, result
-        assert level_and_status(queue, record.id) == (2, 'pending')
+    assert 'error' not in result, result
+    _assert_dismissed_close_only(queue, record.id)
+
+
+@pytest.mark.parametrize(
+    ('store', 'policy_refusal'),
+    [('pending', 'not_corroborated'), ('raises', 'corroboration_unavailable')],
+    indirect=['store'],
+)
+async def test_the_executors_stale_close_is_refused_unless_the_store_reads_the_task_done(
+    served, policy_refusal,
+):
+    base_url, queue = served
+    record = _seed_l2(queue)
+    _claim_for_the_executor(queue, record.id)
+
+    result = await resolve(base_url, record.id, resolution=_DONE_TEXT, identity=EXECUTOR_IDENTITY)
+
+    assert result.get('code') == 'level_forbidden', result
+    assert result.get('policy_refusal') == policy_refusal, result
+    assert level_and_status(queue, record.id) == (2, 'pending')
 
 
 @pytest.mark.parametrize('store', ['unwired'], indirect=True)
@@ -235,3 +275,23 @@ async def test_cited_task_id_is_accepted_beside_a_close_the_store_authorises(ser
 
     assert 'error' not in result, result
     _assert_dismissed_close_only(queue, record.id)
+
+
+@pytest.mark.parametrize('store', ['cited_done_subject_pending'], indirect=True)
+async def test_cited_task_id_is_logged_naming_the_record_its_task_and_the_cited_task(
+    served, caplog: pytest.LogCaptureFixture,
+):
+    """The annotation's whole effect is one INFO line, logged whether or not the close succeeds."""
+    base_url, queue = served
+    record = _seed_l2(queue)
+
+    with caplog.at_level(logging.INFO, logger='escalation.server'):
+        await _resolve_citing(base_url, record.id, **WATCHER_CAPABILITY)
+
+    cites = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'escalation.server' and 'cites task' in r.getMessage()
+    ]
+    assert len(cites) == 1, cites
+    for fragment in (record.id, f'(task {_SUBJECT})', f'cites task {_CITED}'):
+        assert fragment in cites[0], (fragment, cites[0])

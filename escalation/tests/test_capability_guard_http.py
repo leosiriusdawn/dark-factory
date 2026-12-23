@@ -1086,9 +1086,10 @@ class TestL2AutoCloseCarveout:
 
         # (a) design_concern — a born-at-L2 human-judgment category — is never
         # auto-closable even though the resolution cites a terminal task status.
-        # Class (c) is authorised by the task store, not by that text, and the
-        # denylist refuses before the store is read (tests/test_authority.py
-        # pins the order).
+        # Class (c) is authorised by the task store, not by that text, and this
+        # module's server has no lookup, so here (a) only re-proves that refusal.
+        # The denylist is driven against a store that reads the task done in
+        # tests/test_corroborated_auto_close.py::test_the_denylist_refuses_the_watchers_stale_close_before_the_store_is_read.
         esc_design = _seed(
             queue, level=2, task_id='task-denylist-design-concern',
             agent_role='implementer', category='design_concern',
