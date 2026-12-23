@@ -120,16 +120,24 @@ async def worker_rig(
 
 
 class HangingTransport:
-    """A candidate transport whose every call waits forever; ``entered`` is set by the first call."""
+    """A candidate transport whose every call waits until cut; ``entered`` is set by the first call.
+
+    ``released`` is set once a call is cut, by its caller's deadline (the
+    candidate's own budget ends one after 15 s) or by a cancel.
+    """
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
+        self.released = asyncio.Event()
         self.calls = 0
 
     async def __call__(self, **_request: Any) -> ResponsesReply:
         self.calls += 1
         self.entered.set()
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.released.set()
         raise AssertionError('a hung call never answers')
 
 

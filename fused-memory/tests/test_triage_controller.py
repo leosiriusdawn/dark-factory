@@ -35,6 +35,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _triage_controller_fixtures import HangingTransport
 from _triage_gate_fixtures import (
     DAY,
     START,
@@ -66,9 +67,17 @@ from shared.project_layout import escalation_queue_dir
 from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
+from fused_memory.llm.openai_responses import ResponsesCall, ResponsesReply
 from fused_memory.maintenance.triage_audit_ledger import AuditLedgerUnavailable, ledger_path
 from fused_memory.maintenance.triage_cohort import Arm, RolloutInputs
-from fused_memory.maintenance.triage_rollout_status import RENDERER_CURRENT, RENDERER_UNITS
+from fused_memory.maintenance.triage_rollout_status import (
+    PRODUCER_RUNNING,
+    RENDERER_CURRENT,
+    RENDERER_UNITS,
+    RolloutStatus,
+    WatchFinding,
+    watch_findings,
+)
 from fused_memory.middleware import _folded_escalation
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
@@ -225,7 +234,7 @@ class Rig:
     service: Any
     journal: WriteJournal
     clock: SettableClock
-    transport: CandidateTransport = field(default_factory=CandidateTransport)
+    transport: ResponsesCall = field(default_factory=CandidateTransport)
     controllers: list[TriageController] = field(default_factory=list)
     #: Where controllers open their stores; a wiring test points it at the server's resolved data dir.
     data_dir: Path = field(init=False)
@@ -1164,3 +1173,83 @@ class TestFailedOpen:
         assert controller is None
         _assert_one_startup_fault(rig, RuntimeError.__name__)
         assert _wal_sidecars(rig.data_dir) == []
+
+
+# ---------------------------------------------------------------------------
+# The PRODUCER beat witnesses the observer now, however long a tick runs.
+# ---------------------------------------------------------------------------
+
+
+class _LongCallTransport:
+    """``CandidateTransport``'s answers, each call first moving *clock* on by *step*: a tick that runs long."""
+
+    def __init__(self, clock: SettableClock, step: timedelta) -> None:
+        self.answers = CandidateTransport()
+        self.clock = clock
+        self.step = step
+        self.calls = 0
+
+    async def __call__(self, **request: Any) -> ResponsesReply:
+        self.calls += 1
+        self.clock.advance(self.step)
+        return await self.answers(**request)
+
+
+async def _enrol_scorable(rig: Rig, controller: TriageController, name: str = 'long') -> str:
+    """One attach offered to *controller*'s observer and journaled as completed, so the next tick settles and scores it."""
+    parent = f'mem-parent-{name}'
+    rig.mem0.put(parent, PARENT_TEXT, category='procedural_knowledge')
+    op = controller.observer.offer(capture(f'wk-{name}', decision=attach_decision(parent)))
+    await controller.observer.drained()
+    await journal_write_op(rig.journal, op)
+    await journal_intent(
+        rig.journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-child-{name}',), parent_id=parent,
+    )
+    return op
+
+
+def _finding_kinds(status: RolloutStatus) -> set[WatchFinding]:
+    return {found.finding for found in watch_findings(status)}
+
+
+class TestProducerBeatFreshness:
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14601:f835c67c1be9')
+    async def test_a_tick_longer_than_the_expiry_leaves_a_fresh_producer_beat(self, rig):
+        await rig.arm(Phase.SHADOW)
+        transport = _LongCallTransport(
+            rig.clock, timedelta(seconds=TriageRolloutConfig().heartbeat_expiry_seconds + 1),
+        )
+        rig.transport = transport
+        controller = await rig.open()
+        await _enrol_scorable(rig, controller)
+
+        await controller.run_tick()
+
+        assert transport.calls > 0
+        status = await controller.status()
+        assert status.beat_fresh(Pulse.PRODUCER)
+        assert status.beats[Pulse.PRODUCER].at == rig.clock.now
+        assert WatchFinding.PRODUCER_ABSENT not in _finding_kinds(status)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14601:f835c67c1be9')
+    async def test_a_tick_hung_in_scoring_keeps_the_producer_beat_fresh(self, rig):
+        await rig.arm(Phase.SHADOW)
+        transport = HangingTransport()
+        rig.transport = transport
+        controller = await rig.open(heartbeat_seconds=0.01)
+        await _enrol_scorable(rig, controller)
+
+        controller.start()
+        await transport.entered.wait()
+        rig.clock.advance(timedelta(seconds=rig.rollout.heartbeat_expiry_seconds + 1))
+        advanced = rig.clock.now
+
+        async def producer_refreshed() -> bool:
+            beat = (await controller.control.beats()).get(Pulse.PRODUCER)
+            return beat is not None and beat.at >= advanced and beat.detail.get(PRODUCER_RUNNING) is True
+
+        await wait_until(producer_refreshed)
+        assert not transport.released.is_set()
+        assert WatchFinding.PRODUCER_ABSENT not in _finding_kinds(await controller.status())
