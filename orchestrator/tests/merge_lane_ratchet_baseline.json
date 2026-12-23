@@ -3198,6 +3198,7 @@
     "orchestrator/tests/test_root_control.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_routing_integration_gate.py": {"patch_targets": [], "private_reads": 20},
     "orchestrator/tests/test_run_thin_warm_lane_live_ref.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_runs_read_contract.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_screen_lanes.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_script_warnings.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_seed_lane_lock_reentrancy.py": {"patch_targets": [], "private_reads": 1},
