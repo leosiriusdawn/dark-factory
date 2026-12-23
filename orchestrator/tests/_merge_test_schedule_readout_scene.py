@@ -29,10 +29,16 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    is_rotation_turn,
     plan_selection,
 )
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
-from orchestrator.merge_test_schedule.state import ScheduleStore, record_verdict, schedule_db_path
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    record_verdict,
+    schedule_db_path,
+    write_model_fit,
+)
 from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
@@ -68,6 +74,19 @@ FILES: Mapping[str, str] = {
 
 #: Each test file's fitted seconds in the scene's default fit.
 SECONDS: Mapping[str, float] = {A1: 10.0, A2: 20.0, B1: 30.0, B2: 40.0}
+#: U of the scene's default fit.
+FULL_RUN = 200.0
+
+
+def quiet_cursor(start: int = 1, period: int = CONFIG.bound_main_moves) -> int:
+    """The first cursor from *start* at which no scene test file has its rotation turn."""
+    cursor = start
+    while any(is_rotation_turn(path, cursor, period) for path in TEST_FILES):
+        cursor += 1
+    return cursor
+
+
+QUIET = quiet_cursor()
 
 
 @dataclass(frozen=True)
@@ -89,6 +108,27 @@ class ReadoutScene:
 
     def head(self) -> str:
         return git(self.root, 'rev-parse', 'HEAD')
+
+    @property
+    def config_path(self) -> Path:
+        return self.root / 'dark-factory-orchestrator.yaml'
+
+    def write_config(self, **schedule: object) -> Path:
+        """The project's config yaml, its merge_test_schedule section log mode plus *schedule*."""
+        self.config_path.write_text(yaml.safe_dump({
+            'project_root': str(self.root),
+            'merge_verify_breadth': 'full',
+            'verify_cold_preprovision_command': '',
+            'git': {'worktree_dir': str(self.root.parent / 'readout-trees')},
+            'merge_test_schedule': {'mode': 'log', **schedule},
+        }))
+        return self.config_path
+
+    def fit(self, full_run_seconds: float = FULL_RUN, **fields: Any) -> ModelFit:
+        """A fit stored through state.write_model_fit, returned with its assigned id."""
+        fields.setdefault('seconds', SECONDS)
+        chosen = model_fit(full_run_seconds=full_run_seconds, fit_id=0, **fields)
+        return asyncio.run(write_model_fit(self.store, chosen, {'file_runs': len(chosen.seconds)}))
 
     def emit(self, event_type: EventType, data: dict[str, Any], *, at: datetime, task_id: str = '1') -> int:
         """Write one event through EventStore, then restamp it to *at*; returns its row id."""
@@ -127,18 +167,37 @@ class ReadoutScene:
         )
 
 
-def _snapshot(*, cursor: int, new_members: int, taken_at: datetime) -> ScheduleSnapshot:
-    files = tuple(
-        FileState(
-            path=path, uncovered_members=0, uncovered_moves=0, last_red_at=None, guard=False, gate_only=False,
-            changed=False,
-        )
-        for path in sorted(TEST_FILES)
+@dataclass(frozen=True)
+class Files:
+    """Which scene test files a snapshot makes run, and why; every other file is covered and not due."""
+
+    changed: tuple[str, ...] = ()
+    no_coverage: tuple[str, ...] = ()
+    bound: tuple[str, ...] = ()
+
+
+#: No file runs for a reason of its own: each is covered and not bound due.
+NOTHING_DUE = Files()
+
+
+def _state(path: str, files: Files, bound: int) -> FileState:
+    return FileState(
+        path=path,
+        uncovered_members=None if path in files.no_coverage else 0,
+        uncovered_moves=bound - 1 if path in files.bound else 0,
+        last_red_at=None, guard=False, gate_only=False, changed=path in files.changed,
     )
+
+
+def _snapshot(
+    *, cursor: int, new_members: int, taken_at: datetime, files: Files, bound: int,
+    helper_changed: frozenset[str], root_input_changed: bool,
+) -> ScheduleSnapshot:
     return ScheduleSnapshot(
-        tip_commit='c' * 40, new_members=new_members, cursor=cursor, files=files,
-        helper_changed_modules=frozenset(), root_input_changed=False, must_run=frozenset(), full_breadth=False,
-        taken_at=taken_at,
+        tip_commit='c' * 40, new_members=new_members, cursor=cursor,
+        files=tuple(_state(path, files, bound) for path in sorted(TEST_FILES)),
+        helper_changed_modules=helper_changed, root_input_changed=root_input_changed, must_run=frozenset(),
+        full_breadth=False, taken_at=taken_at,
     )
 
 
@@ -152,17 +211,23 @@ def planned_block(
     run_key: str,
     *,
     fit: ModelFit | None = None,
-    cursor: int = 1,
+    cursor: int = QUIET,
     new_members: int = 1,
+    files: Files = NOTHING_DUE,
     report: ScheduleReport | None = None,
     runner_is_local: bool = True,
     config: MergeTestScheduleConfig = CONFIG,
     taken_at: datetime = RECENT,
+    helper_changed: frozenset[str] = frozenset(),
+    root_input_changed: bool = False,
 ) -> dict[str, Any]:
     """A planned log-mode block from the real producer, over a pure snapshot of the scene's test files."""
-    chosen = model_fit(seconds=SECONDS) if fit is None else fit
+    chosen = model_fit(seconds=SECONDS, full_run_seconds=FULL_RUN) if fit is None else fit
     params = config.schedule_params()
-    snapshot = _snapshot(cursor=cursor, new_members=new_members, taken_at=taken_at)
+    snapshot = _snapshot(
+        cursor=cursor, new_members=new_members, taken_at=taken_at, files=files, bound=params.bound_main_moves,
+        helper_changed=helper_changed, root_input_changed=root_input_changed,
+    )
     dispatch = ScheduledDispatch(
         run_key=run_key, configured=Mode.LOG, mode=Mode.LOG, params=params, snapshot=snapshot,
         planned=plan_selection(snapshot, chosen, params), tree=None,
