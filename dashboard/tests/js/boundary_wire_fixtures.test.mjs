@@ -104,6 +104,31 @@ test('a burndown block is built only with keys /burndown serves, in the aggregat
   }
 });
 
+test('a burndown block built with a series function or a completed_per_day still carries only served keys', () => {
+  const vocab = loadClient().window.DF_TASK_VOCAB;
+  const served = payload('burndown_ragged');
+  const verdict = { alarm: true, cap: 4, peak: 6, breachCount: 1 };
+  const series = (member, sample) => 10 * member + sample;
+  const completedPerDay = { labels: ['2026-10-13', '2026-10-14'], values: [1, 2] };
+  const columnsOf = block => Object.values(vocab.SERIES_KEYS).map(key => block[key]);
+  const named = sampleCount => Object.values(vocab.SERIES_KEYS).map((_, member) =>
+    Array.from({ length: sampleCount }, (__, sample) => series(member, sample)));
+
+  const aggregate = burndownBlock(vocab, 3, { ...verdict, projects: ['A'] }, { series });
+  assert.deepEqual(columnsOf(aggregate), named(3), 'every aggregate series column holds the values `series` names');
+  assertBuiltKeysServed(aggregate, served.BURNDOWN, 'BURNDOWN (series)');
+
+  const perProject = burndownProjectBlock(vocab, 2, 3, verdict, { series, completedPerDay });
+  assert.deepEqual(columnsOf(perProject), named(2), 'every per-project series column holds the values `series` names');
+  assert.deepEqual(perProject.completed_per_day, completedPerDay);
+  assert.ok(!('completed_per_day' in burndownProjectBlock(vocab, 2, 3, verdict)), 'without the option, no completed_per_day is built');
+  const servedBlocks = Object.entries(served.BURNDOWN_BY_PROJECT);
+  assert.ok(servedBlocks.length > 0, 'burndown_ragged serves no per-project block to check against');
+  for (const [project, block] of servedBlocks) {
+    assertBuiltKeysServed(perProject, block, `BURNDOWN_BY_PROJECT.${project} (series, completed_per_day)`);
+  }
+});
+
 test('a MEMORY_OPS block is built only with keys /memory-graphs serves, measured and unmeasured', () => {
   const served = payload('memory_ops').MEMORY_OPS;
   const servedMissing = payload('memory_ops_missing').MEMORY_OPS;
