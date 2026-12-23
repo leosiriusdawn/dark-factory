@@ -900,14 +900,18 @@ class TestVerifyDebugfixLoop:
 
 
 class _RefusedDebuggerStub(AgentStub):
-    """The debugger is refused by its provider with an HTTP 429."""
+    """The debugger is refused by its provider with an HTTP 400 rejection.
+
+    The refusal is not a cap, so invoke_with_cap_retry returns it rather
+    than waiting it out.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.refusal = AgentResult(
             success=False,
-            output='API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour]',
-            api_error_status=429,
+            output='API Error: Request rejected (400) · [1214][Invalid request]',
+            api_error_status=400,
         )
 
     async def _debugger(self, cwd: Path) -> AgentResult:
