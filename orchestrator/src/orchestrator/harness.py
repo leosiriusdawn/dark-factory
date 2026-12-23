@@ -3672,6 +3672,9 @@ class Harness:
             )
 
             slot_wait: SlotWait | None = None
+            # The startup pass has just swept stranded tasks; a launched slot
+            # makes the next drained poll sweep again.
+            drained_sweep_due = False
             while True:
                 # A slot is taken before a task is picked, so no picked task
                 # holds its module locks while waiting for one (task 8480).
@@ -3732,16 +3735,25 @@ class Harness:
                         # in-progress.  Tasks stranded by transient backend
                         # failures may unblock pending dependents; a clean
                         # exit here would leave them for the next restart.
-                        # See Fix 4 — stuck-blocked recovery.
-                        changed = await self._reconcile_stranded_in_progress(
-                            mid_run=True,
-                        )
-                        if changed > 0:
-                            logger.info(
-                                'Mid-run reconcile freed %d task(s) '
-                                '— continuing main loop', changed,
+                        # See Fix 4 — stuck-blocked recovery.  Work ending
+                        # leaves the strands, so the sweep runs on the first
+                        # drained poll after a dispatch only; dead-idle polls
+                        # leave the periodic pass to the stranded-reconcile
+                        # service (stranded_reconcile_interval_secs).
+                        # Re-sweeping every idle_poll_secs cost 2 get_task
+                        # per held blocked/in-progress task per poll (task
+                        # 6656).
+                        if drained_sweep_due:
+                            drained_sweep_due = False
+                            changed = await self._reconcile_stranded_in_progress(
+                                mid_run=True,
                             )
-                            continue
+                            if changed > 0:
+                                logger.info(
+                                    'Mid-run reconcile freed %d task(s) '
+                                    '— continuing main loop', changed,
+                                )
+                                continue
 
                         # Genuine empty queue (not paused, nothing freed).
                         if self._until_idle:
@@ -3809,6 +3821,7 @@ class Harness:
                         assignment.task_id,
                     )
                 self._launch_slot(assignment, lease, task_reports)
+                drained_sweep_due = True
 
             self._compute_tallies(task_reports)
 

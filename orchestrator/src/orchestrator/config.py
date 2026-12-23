@@ -5995,8 +5995,10 @@ class OrchestratorConfig(BaseSettings):
     # Catches tasks stranded by transient backend failures (taskmaster
     # restart, fused-memory crash) that the workflow's own retry layer
     # exhausted; they sit in-progress with no live claimant otherwise.
-    # Also fires opportunistically when the main loop is stuck-blocked
-    # (no acquirable assignment, no active workflows) — see Fix 4.
+    # The main loop also sweeps once per work cycle, on the first drained
+    # poll (no acquirable assignment, no active workflows) after a dispatch
+    # — see Fix 4; dead-idle polls leave the periodic pass to this service
+    # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
