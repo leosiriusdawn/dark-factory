@@ -54,10 +54,15 @@ p50/p99, and the 4 lock timeouts forcing cold verifies.
   concurrency stratum (1, 2, ≥3; stratum 0 is inconclusive at n = 8 and 5).
   POST has no clone split, because no seed record survives (task 7858).
 - **A+ would buy little now** [i]. At most 17.7 resets/day and about
-  1 CPU-h/day remain to remove. The cost is 0.43–2.1 GC-clone seeds/day ×
-  854 s, about 6 to 30 minutes a day of seed time on task starts, plus a
-  two-repo lock design. Task 7867's
-  text assumes about 15 seeds/day at about 167 s [r]; both figures are off.
+  1 CPU-h/day remain to remove. Its cost is the GC-clone seeds it moves onto
+  task starts, each at the 854 s task-lane seed p50:
+  - 0.43/day classified [m], about 6 minutes a day;
+  - about 2.1/day as a scaled estimate, not a bound [i], about 30 minutes;
+  - at most 17.7/day, one per GC delete [i], about 4.2 hours.
+
+  It also needs a two-repo lock design. Task 7867's text assumes about
+  15 seeds/day at about 167 s [r]. The seed time is off by a factor of 5. The
+  seed count is above the scaled estimate, though under the ceiling.
 - **The 14-day bound is untested** [m]. No lane reached it in the week. Its
   first effect is due about 12-29, 14 days after the flip [i].
 
@@ -721,18 +726,31 @@ the reference block follows the same rule.
   become seed-if-absent acquires under A+: a GC reset becomes a delete, and
   only the first reuse after it would seed, because later reuses of the lane
   find the target.
-- **Upper bound** [i]: distinct GC-clone seeds per classified reuse event,
-  times every non-seeding reuse event, over 7 days: 3 × 207 / 42 / 7 =
-  2.1/day. The 207 include the 42 classified reuses. It assumes the 165
-  reuses with no ledger row carry GC clones, and share seeds, at the
-  classified rate. So the range is 0.43–2.1 GC-clone seeds/day.
-- **Acquire-path whole-seed p50 for task lanes** [m]: 854 s (p99 2,502 s,
-  n=43, `_lane-N`, POST; see Seed cost). PRE was 289 s. At the range above,
-  that is 3/7 × 854 = 366 s to 3 × 207 / 42 / 7 × 854 = 1,804 s of seed time
-  a day, about 6 to 30 minutes [i].
+- **Scaled estimate** [i], not a bound: distinct GC-clone seeds per
+  classified reuse event, times every non-seeding reuse event, over 7 days:
+  3 × 207 / 42 / 7 = 2.1/day. The 207 include the 42 classified reuses. It
+  applies two rates taken from the 42 classified reuses to the 165 reuses
+  with no ledger row: the GC-clone share (5 of 42) and the seed sharing
+  (3 seeds per 5 events). Either rate can be higher among those 165, so
+  2.1/day can be exceeded.
+- **Ceiling** [i], from a measured count: under A+, only a GC delete leaves
+  a lane without a target, since no `--disk-pressure` pass ran in POST. Each
+  delete is followed by at most one seed-if-absent. So A+ seeds cannot
+  exceed POST's resets: 124 in the week, 17.7/day [m]. This assumes A+
+  deletes the lanes POST reset.
+- So A+'s cost base is 0.43 GC-clone seeds/day classified, about 2.1/day
+  scaled, and at most 17.7/day.
+- **Task-lane whole-seed p50** [m]: 854 s (p99 2,502 s, n=43, POST; see Seed
+  cost). It covers every `_lane-N` seed, from acquires and orchestrator
+  passes alike, so it is not an acquire-path-only figure. PRE was 289 s. At
+  the three figures above, the seed time a day is [i]:
+  - classified: 3/7 × 854 = 366 s, about 6 minutes;
+  - scaled: 3 × 207 / 42 / 7 × 854 = 1,804 s, about 30 minutes;
+  - ceiling: 124 / 7 × 854 = 15,128 s, about 4.2 hours.
 - **Gate 7867's assumption** [r], from task 7867's text: A+ "moves about 15
-  seeds/day onto task acquire at about 167 s each". It is wrong on both counts:
-  - GC-clone seeds are 0.43–2.1/day, not about 15;
+  seeds/day onto task acquire at about 167 s each". Measured against it:
+  - the GC-clone seeds are 0.43/day classified and about 2.1/day scaled, not
+    about 15. Only the 17.7/day ceiling admits 15;
   - the task-lane seed p50 is 854 s in POST, not 167.
   - The seeding acquires already on task critical paths run 34.4/day in POST,
     all recycle.
@@ -772,13 +790,17 @@ delivered by the record gate and B.
 
 **Cost: what A+ moves onto the task's critical path.**
 
-- GC-clone seeds, 0.43–2.1/day in POST, × the task-lane acquire seed p50
-  of 854 s. The low end is the 3 distinct GC-clone seeds classified in the
-  week, 3/7 = 0.43/day [m]. The high end, 3 × 207 / 42 / 7 = 2.1/day, holds
-  if the 165 unclassified reuses carry GC clones, and share seeds, at the
-  classified rate [i] (Reuse warmth, step 4). That is about 6 to 30 minutes
-  a day of seed time added to task starts: 3/7 × 854 = 366 s and
-  3 × 207 / 42 / 7 × 854 = 1,804 s [i].
+- GC-clone seeds added to task starts, each at the task-lane whole-seed p50
+  of 854 s (all `_lane-N` seeds; Reuse warmth, step 4):
+  - classified: the 3 distinct GC-clone seeds found in the week,
+    3/7 = 0.43/day [m]. That is 3/7 × 854 = 366 s, about 6 minutes a day.
+  - scaled estimate, not a bound: the classified rates applied to the 165
+    unclassified reuses, 3 × 207 / 42 / 7 = 2.1/day [i]. That is
+    3 × 207 / 42 / 7 × 854 = 1,804 s, about 30 minutes a day, and it can be
+    exceeded.
+  - ceiling: each GC delete leaves at most one lane to seed if absent, so at
+    most POST's 124 resets, 17.7/day [i]. That is 124 / 7 × 854 = 15,128 s,
+    about 4.2 hours a day.
 - Warmth is not a cost. A fresh acquire seed wrote as many units after it as
   a GC clone did (Reuse warmth, step 3) [m].
 - The lock design 7867's text names: seed-if-absent in `_reuse_warm_lane`
@@ -809,13 +831,19 @@ support:
   PRE, 17.7/day in POST. It removed nearly all GC CPU: about 15 CPU-h/day in
   PRE (8.67 measured plus the 5.9–7.5 inferred), at most about 1.1 in POST.
   No live task's lane was reseeded in POST. A+'s remaining benefit is at most
-  17.7 resets/day and about 1 CPU-h/day. Its cost is about 6 to 30 minutes a
-  day of seed time on task starts (0.43–2.1 GC-clone seeds/day × 854 s [i]),
-  plus a lock design in two repos. Nothing here makes that trade favourable,
-  but at the low end of that range the margin is narrow, and the direction
-  rests on how little is left to remove, not on A+ costing more than it
-  saves. The status quo already puts lock waits on task acquires: the 56
-  POST lane-lock refusals, each a 30 s wait inside a GC pass, cost at least
+  17.7 resets/day and about 1 CPU-h/day. Its cost is the seed time it adds
+  to task starts, at 854 s a seed [i]:
+  - about 6 minutes a day at the 0.43 GC-clone seeds/day classified;
+  - about 30 minutes at the scaled estimate of 2.1/day;
+  - at most about 4.2 hours at the ceiling of 17.7/day.
+
+  A+ also needs a lock design in two repos. Nothing here makes that trade
+  favourable. The direction rests on how little is left to remove, not on a
+  measured A+ cost. At the classified figure the margin is narrow, and a
+  higher true cost would only strengthen keep.
+
+  The status quo already puts lock waits on task acquires: the 56 POST
+  lane-lock refusals, each a 30 s wait inside a GC pass, cost at least
   8.0 × 30 = 240 s, about 4 minutes, a day [i] (Seed cost, (4)). A+ would
   shorten those lock holds by an amount no figure here sizes.
 - **The 14-day bound cannot be judged yet.** No lane reached it in the
