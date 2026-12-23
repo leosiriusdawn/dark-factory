@@ -547,8 +547,9 @@ def _finding_is_live_actionable(finding: dict) -> bool:
     upstream projection two modules away.
 
     Applied at the actionable/non-actionable partition in
-    ``_findings_to_remediate`` and ``_escalate_persistent_findings``, so the complement
-    feeds the existing ``_log_non_actionable_finding`` branch unchanged.
+    ``_gate_findings_for_remediation`` and ``_escalate_persistent_findings``,
+    so the complement feeds the existing ``_log_non_actionable_finding``
+    branch unchanged.
     Deliberately UPSTREAM of ``_maybe_remediate``'s task-4781 three-way
     split: a superseded finding is neither a phantom-cited drop nor a
     never-cited placeholder, so counting it as either would corrupt the
@@ -5166,7 +5167,7 @@ class ReconciliationHarness:
         known" — is achieved by *not* filing.  This helper keeps the finding observable
         in the recon log/journal without touching the queue.
 
-        Called from both _findings_to_remediate (parent pass) and
+        Called from both _gate_findings_for_remediation (parent pass) and
         _escalate_persistent_findings (after the second-pass actionable partition) so
         both sites stay in sync as fields evolve.
 
@@ -5202,7 +5203,7 @@ class ReconciliationHarness:
 
         pending_fps: pre-fetched set of dedupe_fingerprints for
         RECON_INTEGRITY_ISSUE_CATEGORY pending escalations.  When supplied (built once
-        by _findings_to_remediate), the check is an O(1) set membership test — no
+        by _gate_findings_for_remediation), the check is an O(1) set membership test — no
         extra disk scan.  Pass None to fall back to a full get_pending() scan
         per-finding (direct / unit-test use).
 
@@ -5295,8 +5296,9 @@ class ReconciliationHarness:
         """``(in_backlog, buffer_size)`` from ONE buffer read.
 
         Task 3049: the pair is returned together so a caller that both gates on
-        the answer and reports the depth (``_findings_to_remediate``'s deferral log)
-        uses the SAME number for both.  Two separate reads could straddle an
+        the answer and reports the depth
+        (``_gate_findings_for_remediation``'s deferral log) uses the SAME
+        number for both.  Two separate reads could straddle an
         arrival or a drain and log a depth at or below the threshold next to a
         'deferred because backlogged' message.
 
@@ -5330,7 +5332,7 @@ class ReconciliationHarness:
         tail of their policy rows), so in backlog mode every BacklogIterator chunk drags its
         own zero-event remediation pass along behind it (measured at ~44% of
         backlog-mode drain wall-clock on reify, 2026-07-25).  The backlog gate
-        in _findings_to_remediate defers that tail while
+        in _gate_findings_for_remediation defers that tail while
         the project is still in backlog mode, bounded by
         config.max_backlog_remediation_deferrals.  See the comment at the gate
         for why deferring is lossless and self-terminating.
@@ -5344,7 +5346,7 @@ class ReconciliationHarness:
         logs it (invariant 11 of the S12 PRD).
         """
         try:
-            to_remediate = await self._findings_to_remediate(
+            to_remediate = await self._gate_findings_for_remediation(
                 project_id, parent_run_id, parent_run,
             )
         except Exception as e:
@@ -5360,15 +5362,17 @@ class ReconciliationHarness:
                 parent_run_id, to_remediate, tier, scope=scope, tree=tree,
             )
 
-    async def _findings_to_remediate(
+    async def _gate_findings_for_remediation(
         self, project_id: str, parent_run_id: str, parent_run: ReconciliationRun,
     ) -> list[dict]:
-        """The findings of *parent_run*'s Stage 3 that a remediation pass should
-        take now; an empty list when there are none or the pass is deferred.
+        """Select the findings of *parent_run*'s Stage 3 that a remediation pass
+        should take now, and gate the pass; an empty list when there are none
+        or the pass is deferred.
 
-        On the way it logs the non-actionable findings, drops the placeholder
-        and phantom-cited ones (with their storm alarms), suppresses those
-        with an open escalation, and applies the backlog deferral gate.
+        Not a pure query: it logs the non-actionable findings, drops the
+        placeholder and phantom-cited ones (filing their storm alarms),
+        suppresses those with an open escalation, and advances or resets the
+        backlog deferral streak. Call it once per completed parent run.
         """
         s3_report = parent_run.stage_reports.get(StageId.integrity_check)
         if s3_report is None:
@@ -5737,7 +5741,7 @@ class ReconciliationHarness:
         # ends the run and files it, the genuine "needs human" signal.
         #
         # Partition remaining findings by actionability — identical to
-        # _findings_to_remediate's partition (task 1512).  Non-actionable
+        # _gate_findings_for_remediation's partition (task 1512).  Non-actionable
         # findings are logged exactly as in the parent pass and must NEVER reach
         # the persistence-gated escalation branch regardless of recurrence count.
         s3_report = run.stage_reports.get(StageId.integrity_check)
@@ -5748,17 +5752,17 @@ class ReconciliationHarness:
                 f for f in all_remaining if not _finding_is_live_actionable(f)
             ]
             # Non-actionable findings are logged but never escalated — same
-            # contract as the parent pass in _findings_to_remediate.
+            # contract as the parent pass in _gate_findings_for_remediation.
             for finding in non_actionable_remaining:
                 self._log_non_actionable_finding(project_id, run_id, finding)
 
             # Task 1669: pre-build the in-window resolved fingerprints set ONCE
             # (single archive scan per remediation pass) so the per-finding
             # _escalate call is an O(1) membership test rather than an O(archive)
-            # full scan.  Mirrors the pending_fps pattern in _findings_to_remediate.
+            # full scan.  Mirrors the pending_fps pattern in _gate_findings_for_remediation.
             # Fail-open: on any scan error, leave resolved_fps empty (no
             # suppressions) and proceed with full escalation — same philosophy
-            # as the pending_fps build in _findings_to_remediate.
+            # as the pending_fps build in _gate_findings_for_remediation.
             #
             # Task 5550: the walk is unbounded, so it runs in a worker thread;
             # to_thread can itself raise, hence the try/except.
@@ -6196,7 +6200,7 @@ class BacklogIterator:
 
         Task 3049: the threshold has exactly ONE definition — the pure
         module-level :func:`is_backlog_size`, which the harness's
-        ``_backlog_state`` (and through it ``_findings_to_remediate``'s deferral
+        ``_backlog_state`` (and through it ``_gate_findings_for_remediation``'s deferral
         gate) and ``_select_tier`` call too.  Evaluated here against THIS
         iterator's own injected ``config`` and ``buffer`` rather than reaching
         through to the harness's, so a caller that constructs an iterator with
