@@ -11,7 +11,6 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -99,6 +98,7 @@ from fused_memory.reconciliation.overreach_flags import (
 from fused_memory.reconciliation.predecessor_drain_recovery import recover_predecessor_drains
 from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_health
 from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, StepAsideSite
+from fused_memory.reconciliation.run_context import TierConfig
 from fused_memory.reconciliation.scope_freshness import (
     ScopeFreshnessResult,
     compute_scope_signature,
@@ -588,15 +588,6 @@ class UnknownProjectError(ValueError):
         - ``stages/memory_consolidator.py:96`` unset episode_limit/memory_limit —
           programming bug; should surface and retry, not abort the project loop.
     """
-
-
-@dataclass
-class TierConfig:
-    """Model tier configuration for a reconciliation cycle."""
-
-    model: str = 'sonnet'
-    episode_limit: int = 125
-    memory_limit: int = 250
 
 
 def is_backlog_size(buffer_size: int, config) -> bool:

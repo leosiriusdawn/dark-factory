@@ -1804,7 +1804,7 @@ class TestStage1CycleSummaryHarnessBackstop:
         2's re-attempt — that would fabricate a spurious Stage 1 summary
         every remediation pass."""
         from fused_memory.models.reconciliation import StageId
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         mock_memory_service.recon_ledger = ledger_store
         mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -1979,7 +1979,7 @@ class TestStage1CycleSummaryRemediationBackstop:
         """Call _run_remediation_pass with the standard args shared by every
         test in this class, so the five-argument invocation can't drift out of
         sync across cases."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         await harness._run_remediation_pass(
             'test-project',
@@ -2860,7 +2860,7 @@ class TestStage2CycleSummaryRemediationBackstop:
 
     @staticmethod
     async def _invoke_remediation(harness):
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         await harness._run_remediation_pass(
             'test-project',
@@ -5203,7 +5203,7 @@ async def test_remediation_pass_finally_persists_stage_reports_despite_a_second_
     "placed strictly before ... so the persisted copy captures whatever
     markers either arm stamped."
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -5311,7 +5311,7 @@ async def test_remediation_pass_finally_gcs_config_dir_despite_a_second_cancella
     """Task 5128: the remediation mirror of
     test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation —
     the GC must be reached and the cancellation must still propagate."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -5402,7 +5402,7 @@ def _raising_stage_run(make_error):
 
 def _remediation_pass_under_test(harness):
     """The coroutine for one remediation pass over a single actionable finding."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     return harness._run_remediation_pass(
         'test-project',
@@ -6481,7 +6481,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_sonnet(self, journal, event_buffer, mock_memory_service):
         """Buffer below opus threshold returns sonnet TierConfig."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6512,7 +6512,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_opus(self, journal, event_buffer, mock_memory_service):
         """Buffer above opus threshold returns opus TierConfig."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6543,7 +6543,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_boundary(self, journal, event_buffer, mock_memory_service):
         """Buffer size exactly at threshold returns sonnet — condition is strictly greater-than."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config()
         # Compute threshold from config so the test survives default changes
@@ -6577,7 +6577,7 @@ class TestSelectTier:
     @pytest.mark.asyncio
     async def test_select_tier_custom_config(self, journal, event_buffer, mock_memory_service):
         """Non-default config with buffer_size_threshold=20 and opus_threshold_ratio=2.0 (threshold=40)."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         config = make_harness_config(
             buffer_size_threshold=20,
@@ -6633,7 +6633,7 @@ class TestSelectTier:
         mock_memory_service,
     ):
         """run_full_cycle applies TierConfig limits onto MemoryConsolidator before stage runs."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6686,7 +6686,7 @@ class TestSelectTier:
         mock_memory_service,
     ):
         """isinstance guard ensures episode_limit/memory_limit are NOT set on Stage 2 and 3."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6851,7 +6851,7 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     mock_memory_service,
 ):
     """_run_remediation_pass applies TierConfig limits onto MemoryConsolidator."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6902,7 +6902,7 @@ async def test_remediation_sets_project_id_and_root_on_all_stages(
     mock_memory_service,
 ):
     """_run_remediation_pass sets project_id and project_root on every stage."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -6950,7 +6950,7 @@ async def test_remediation_sets_remediation_mode_on_task_knowledge_sync(
     mock_memory_service,
 ):
     """_run_remediation_pass sets remediation_mode=True on TaskKnowledgeSync."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -6990,7 +6990,7 @@ async def test_remediation_forwards_tier_model_to_stage_run(
     mock_memory_service,
 ):
     """_run_remediation_pass forwards tier.model as the model kwarg to each stage.run()."""
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -7949,7 +7949,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass wires filtered_task_tree to MemoryConsolidator."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -7998,7 +7998,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass wires filtered_task_tree to TaskKnowledgeSync."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -8108,7 +8108,8 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass calls _configure_task_sync with remediation_mode=True for Stage 2."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import ReconciliationHarness, TierConfig
+        from fused_memory.reconciliation.harness import ReconciliationHarness
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -8177,7 +8178,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass uses a supplied filtered_task_tree and skips _fetch_filtered_task_tree."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8253,7 +8254,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """_run_remediation_pass calls _fetch_filtered_task_tree exactly once when no tree supplied."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8427,7 +8428,7 @@ class TestHarnessFilteredTaskTreeWiring:
         mock_memory_service,
     ):
         """_run_remediation_pass hands Stage 2 the read instant of the tree it was given."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -8506,7 +8507,7 @@ class TestHarnessFilteredTaskTreeWiring:
         mock_memory_service,
     ):
         """_run_remediation_pass hands Stage 1 the read instant of the tree it was given."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
@@ -12212,7 +12213,7 @@ async def test_remediation_pass_uses_threaded_project_root_over_registry(
     All three stage.project_root captures must equal '/path/A', proving the threaded
     value wins and the registry is not consulted by _run_remediation_pass itself.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_harness_with_known_projects(
         journal, event_buffer, mock_memory_service,
@@ -14557,7 +14558,7 @@ async def test_run_remediation_pass_never_gates_a_superseded_finding(
     simply stopped being reached in this fixture, proving nothing about the
     filter.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     superseded = _make_superseded_finding()
@@ -16481,8 +16482,8 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-            TierConfig,
         )
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness, esc_queue = _make_queued_test_harness(
             journal, event_buffer, mock_memory_service, tmp_path,
@@ -19030,7 +19031,8 @@ class TestConfigureConsolidatorTreeReadInstant:
         mock_memory_service,
     ):
         """The read instant travels with its tree; a configure call without one clears it."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness, TierConfig
+        from fused_memory.reconciliation.harness import ReconciliationHarness
+        from fused_memory.reconciliation.run_context import TierConfig
         from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
         from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
@@ -19726,7 +19728,7 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
     — no findings list of its own) remediation re-derivation, so gating it
     there covers both stages with one edit.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
@@ -19838,7 +19840,7 @@ async def test_remediation_pass_short_circuits_when_all_fresh(
     the incident described — an all-fresh remediation batch must never reach
     a stage.run() call (no LLM subprocess launches).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -19914,7 +19916,7 @@ async def test_remediation_pass_runs_stages_when_findings_remain_after_precheck(
     """Guard against an over-eager short-circuit: when the pre-check keeps at
     least one finding in to_reinvestigate, every stage MUST still run.
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -19974,7 +19976,7 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
     pre-check itself misbehaved (task 2417 amendment: reviewer test_coverage
     finding).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
     harness = _make_harness_with_known_projects(
@@ -20034,7 +20036,7 @@ async def test_remediation_pass_logs_skipped_task_refs(
     freshness-confirmed skip stays observable (task 2417 amendment: reviewer
     test_coverage finding).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -20116,7 +20118,7 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
     re-flag would have (task 2417 amendment — reviewer finding
     behavior_change).
     """
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness = _make_harness_with_known_projects(
@@ -20243,8 +20245,8 @@ async def test_perpetually_fresh_thread_escalates_within_bounded_cycles(
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import (
         _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
-        TierConfig,
     )
+    from fused_memory.reconciliation.run_context import TierConfig
     from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
 
     harness, esc_queue = _make_queued_test_harness(
@@ -20494,7 +20496,7 @@ class TestPerRunConfigDirGC:
     ):
         """The third driver reaches the destroyer through the shared tail; moving
         the GC out of that tail must not silently drop remediation archival."""
-        from fused_memory.reconciliation.harness import TierConfig
+        from fused_memory.reconciliation.run_context import TierConfig
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         _mock_stage_run(harness.stages[0])
@@ -20812,7 +20814,7 @@ def _remediation_harness(journal, event_buffer, mock_memory_service, *, buffer_s
 
 
 async def _call_maybe_remediate(harness, parent_run, project_id: str = 'test-project'):
-    from fused_memory.reconciliation.harness import TierConfig
+    from fused_memory.reconciliation.run_context import TierConfig
 
     await harness._maybe_remediate(
         project_id,
