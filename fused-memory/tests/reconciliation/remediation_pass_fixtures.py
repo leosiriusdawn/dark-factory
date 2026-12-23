@@ -13,19 +13,15 @@ docstring.
 
 from __future__ import annotations
 
-import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
-from _stored_run_rows import write_stored_stage_reports
+from _integrity_history import seed_integrity_history
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import SchedulerStateSnapshot
 
 import fused_memory.services.live_workflow_detector as live_workflow_detector
 from fused_memory.models.reconciliation import (
-    ReconciliationRun,
-    RunStatus,
-    RunType,
     StageReport,
 )
 from fused_memory.reconciliation.harness import (
@@ -107,30 +103,11 @@ async def seed_persistence(journal, findings: list[dict]) -> None:
 
     Together with this pass's own persisted S3 report that reaches
     ``_INTEGRITY_FINDING_RECURRENCE_THRESHOLD`` so the live-workflow gate fires.
-    Each seed holds the pre-task-9729 stored shape of a short-circuited pass,
-    ``{'integrity_check': {'items_flagged': [...]}}``, written raw
-    (``_stored_run_rows.write_stored_stage_reports``), so the gate also covers the
-    journal's decode of that legacy shape.
     """
-    n_seed = _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 1
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(uuid.uuid4())
-        await journal.start_run(
-            ReconciliationRun(
-                id=rid,
-                project_id=PROJECT_ID,
-                run_type=RunType.full,
-                trigger_reason='buffer_size:1',
-                started_at=base_time + timedelta(minutes=i),
-                events_processed=1,
-                status=RunStatus.running,
-            )
-        )
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': findings}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, findings, runs=_INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 1,
+        project_id=PROJECT_ID,
+    )
 
 
 async def prepare_remediation_pass(

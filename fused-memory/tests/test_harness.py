@@ -18,8 +18,8 @@ from _code_writer_links import assert_writes_c5, structural_task_links, subject_
 from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
 from _injected_backends import injected_backends
+from _integrity_history import seed_integrity_history, seed_integrity_run
 from _qdrant_responses import missing_collection_404
-from _stored_run_rows import write_stored_stage_reports
 from qdrant_client.http.exceptions import UnexpectedResponse
 from reconciliation.harness_fixtures import (
     make_harness,
@@ -51,6 +51,7 @@ from fused_memory.models.reconciliation import (
     RunError,
     RunStatus,
     RunType,
+    StageAgentOutcome,
     StageId,
     StageReport,
 )
@@ -13137,9 +13138,6 @@ async def test_finding_persistence_count_matches_recent_runs_by_fingerprint(
     Expected with lookback=5: F1→2, F2→1
     Expected with lookback=1: F1→1 (run C is most recent), F2→0
     """
-    import uuid as _uuid
-    from datetime import timedelta
-
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
     s3_findings = _make_s3_findings()
@@ -13149,25 +13147,12 @@ async def test_finding_persistence_count_matches_recent_runs_by_fingerprint(
     base_time = datetime.now(UTC)
 
     async def _seed_run(findings, offset_seconds):
-        """Insert a completed run with an integrity_check report containing findings."""
-        run_id = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=run_id,
+        await seed_integrity_run(
+            journal,
             project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
             started_at=base_time + timedelta(seconds=offset_seconds),
-            events_processed=1,
-            status=RunStatus.running,
+            findings=findings,
         )
-        await journal.start_run(run)
-        # Use plain dict form for stage reports so the test doesn't depend on
-        # StageReport model serialisation details
-        write_stored_stage_reports(
-            journal, run_id, {'integrity_check': {'items_flagged': findings}},
-        )
-        await journal.complete_run(run_id, 'completed')
-        return run_id
 
     # Insert in ascending time order; SQL ORDER BY started_at DESC → C comes first
     await _seed_run([f1], offset_seconds=0)    # Run A — oldest
@@ -13333,8 +13318,6 @@ async def test_unresolved_after_remediation_escalates_when_persistence_meets_thr
 
     Task 1512 / plans/afk-A7-recon-closure.md.
     """
-    import uuid as _uuid
-    from datetime import timedelta
 
     from escalation.dedupe import compute_content_fingerprint  # type: ignore[import-untyped]
 
@@ -13355,24 +13338,9 @@ async def test_unresolved_after_remediation_escalates_when_persistence_meets_thr
     # Total = (N-2 seeded) + 1 parent + 1 remediation = N = threshold.
     # So seed N-2 = 2 runs for the default threshold of 4.
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)  # 2 by default
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-
-    for i in range(n_seed):
-        run_id = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=run_id,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(journal, run_id, {
-            'integrity_check': {'items_flagged': [actionable_finding]},
-        })
-        await journal.complete_run(run_id, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     # Push an event for the current cycle
     await event_buffer.push(_make_event())
@@ -13460,8 +13428,6 @@ async def test_non_actionable_finding_from_remediation_pass_is_never_escalated_e
 
     Task 1512 / plans/afk-A7-recon-closure.md / design_inconsistency review finding.
     """
-    import uuid as _uuid
-    from datetime import timedelta
 
     from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
 
@@ -13480,23 +13446,9 @@ async def test_non_actionable_finding_from_remediation_pass_is_never_escalated_e
     # Pre-seed THRESHOLD+1 completed runs containing F so that — if the filter were
     # missing — persistence would reach/exceed the threshold and _escalate would fire.
     n_seed = _INTEGRITY_FINDING_RECURRENCE_THRESHOLD + 1
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 2)
-    for i in range(n_seed):
-        run_id = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=run_id,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(journal, run_id, {
-            'integrity_check': {'items_flagged': [non_actionable_f]},
-        })
-        await journal.complete_run(run_id, 'completed')
+    await seed_integrity_history(
+        journal, [non_actionable_f], runs=n_seed, project_id='test-project',
+    )
 
     # Push one event for the current cycle
     await event_buffer.push(_make_event())
@@ -15435,7 +15387,6 @@ async def test_live_workflow_gate_suppresses_escalation_when_task_is_live(
     the persistence-gated branch fires.  With the live-workflow gate active it must
     suppress rather than escalate.
     """
-    import uuid as _uuid
 
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
@@ -15458,23 +15409,9 @@ async def test_live_workflow_gate_suppresses_escalation_when_task_is_live(
 
     # Seed N-2 prior completed runs containing the finding so persistence reaches threshold.
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=rid,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
@@ -15538,7 +15475,6 @@ async def test_live_workflow_gate_allows_escalation_when_task_is_not_live(
     This is the genuine stranded case (orchestrator down, no worktree, no recent
     commits).  The live-workflow gate must not suppress it.
     """
-    import uuid as _uuid
 
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
@@ -15559,23 +15495,9 @@ async def test_live_workflow_gate_allows_escalation_when_task_is_not_live(
 
     # Seed N-2 prior runs to reach threshold
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=rid,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
@@ -15632,7 +15554,6 @@ async def test_live_workflow_gate_threads_task_status_for_deferred_cited_task(
     harness actually forwards the cited task's status (sourced from
     remediation_tree) rather than calling the detector with no status.
     """
-    import uuid as _uuid
 
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
@@ -15667,23 +15588,9 @@ async def test_live_workflow_gate_threads_task_status_for_deferred_cited_task(
 
     # Seed N-2 prior completed runs so persistence reaches threshold.
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=rid,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
@@ -15763,7 +15670,6 @@ async def test_live_workflow_gate_threads_task_kind_for_blocked_deterministic_ci
     remediation_tree's metadata) rather than calling the detector with no
     task_kind.
     """
-    import uuid as _uuid
 
     import fused_memory.reconciliation.harness as harness_module
     from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
@@ -15803,23 +15709,9 @@ async def test_live_workflow_gate_threads_task_kind_for_blocked_deterministic_ci
 
     # Seed N-2 prior completed runs so persistence reaches threshold.
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=rid,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
@@ -15953,7 +15845,6 @@ class TestIntegrityGateInputParityWithRenderer:
 
         Returns ``(stranded_escalations, suppression_records)``.
         """
-        import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
         import fused_memory.services.live_workflow_detector as live_workflow_detector
@@ -15993,23 +15884,9 @@ class TestIntegrityGateInputParityWithRenderer:
         monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-        base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-        for i in range(n_seed):
-            rid = str(_uuid.uuid4())
-            run = ReconciliationRun(
-                id=rid,
-                project_id='test-project',
-                run_type=RunType.full,
-                trigger_reason='buffer_size:1',
-                started_at=base_time + timedelta(minutes=i),
-                events_processed=1,
-                status=RunStatus.running,
-            )
-            await journal.start_run(run)
-            write_stored_stage_reports(
-                journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-            )
-            await journal.complete_run(rid, 'completed')
+        await seed_integrity_history(
+            journal, [actionable_finding], runs=n_seed, project_id='test-project',
+        )
 
         await event_buffer.push(_make_event())
 
@@ -16599,7 +16476,6 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         the verdict is driven purely by corroboration, mirroring
         TestIntegrityGateInputParityWithRenderer's corroboration tests.
         """
-        import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
         import fused_memory.services.live_workflow_detector as live_workflow_detector
@@ -16643,23 +16519,9 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         # count reaches _INTEGRITY_FINDING_RECURRENCE_THRESHOLD and the gate at
         # harness.py:4791 fires.
         n_seed = _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 1
-        base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-        for i in range(n_seed):
-            rid = str(_uuid.uuid4())
-            run = ReconciliationRun(
-                id=rid,
-                project_id='test-project',
-                run_type=RunType.full,
-                trigger_reason='buffer_size:1',
-                started_at=base_time + timedelta(minutes=i),
-                events_processed=1,
-                status=RunStatus.running,
-            )
-            await journal.start_run(run)
-            write_stored_stage_reports(
-                journal, rid, {'integrity_check': {'items_flagged': [finding]}}
-            )
-            await journal.complete_run(rid, 'completed')
+        await seed_integrity_history(
+            journal, [finding], runs=n_seed, project_id='test-project',
+        )
 
         _mock_stage_run(harness.stages[0])
         _mock_stage_run(harness.stages[1])
@@ -16994,7 +16856,6 @@ async def test_live_workflow_gate_drops_bare_orchestrator_signal_for_blocked_nor
     commit for task/2335's branch.
     """
     import subprocess
-    import uuid as _uuid
 
     from _fm_helpers import as_async_run_git
 
@@ -17039,23 +16900,9 @@ async def test_live_workflow_gate_drops_bare_orchestrator_signal_for_blocked_nor
 
     # Seed N-2 prior completed runs so persistence reaches threshold.
     n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        rid = str(_uuid.uuid4())
-        run = ReconciliationRun(
-            id=rid,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        )
-        await journal.start_run(run)
-        write_stored_stage_reports(
-            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
-        )
-        await journal.complete_run(rid, 'completed')
+    await seed_integrity_history(
+        journal, [actionable_finding], runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
@@ -20345,8 +20192,6 @@ async def test_remediation_short_circuit_persists_a_not_launched_integrity_repor
     The report ends at the run's own in-memory completion time, which the
     owner's write carries; the row's completed_at is stamped by complete_run
     afterwards, so the report cannot end after it."""
-    from fused_memory.models.reconciliation import StageAgentOutcome
-
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     owner_writes: list[ReconciliationRun] = []
     real_update = journal.update_run_stage_reports
@@ -20378,40 +20223,6 @@ async def test_remediation_short_circuit_persists_a_not_launched_integrity_repor
     assert report.completed_at == owner_run.completed_at
     assert row.completed_at is not None
     assert report.completed_at <= row.completed_at
-
-
-@pytest.mark.asyncio
-async def test_finding_persistence_count_counts_a_short_circuited_run(
-    journal, event_buffer, mock_memory_service,
-):
-    """A completed run whose integrity_check report is the short-circuit's
-    typed not_launched report counts once toward the finding's persistence."""
-    from fused_memory.models.reconciliation import StageAgentOutcome
-
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    finding = _make_s3_findings()[0]
-    started = datetime.now(UTC)
-    run = ReconciliationRun(
-        id=str(uuid.uuid4()),
-        project_id='test-project',
-        run_type=RunType.remediation,
-        trigger_reason='remediation',
-        started_at=started,
-        completed_at=started,
-        status=RunStatus.running,
-    )
-    await journal.start_run(run)
-    run.stage_reports[StageId.integrity_check] = StageReport(
-        stage=StageId.integrity_check,
-        started_at=started,
-        completed_at=started,
-        items_flagged=[finding],
-        agent_outcome=StageAgentOutcome.not_launched,
-    )
-    await journal.update_run_stage_reports(run)
-    await journal.complete_run(run.id, 'completed')
-
-    assert await harness._finding_persistence_count('test-project', finding, lookback=5) == 1
 
 
 @pytest.mark.asyncio
@@ -22361,24 +22172,10 @@ def test_queue_submit_failure_is_swallowed_and_warned(
 
 async def _drive_cycle(harness, journal, event_buffer, *findings, n_seed):
     """Seed *n_seed* prior completed runs flagging *findings*, then run a cycle."""
-    import uuid as _uuid
 
-    base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
-    for i in range(n_seed):
-        run_id = str(_uuid.uuid4())
-        await journal.start_run(ReconciliationRun(
-            id=run_id,
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='buffer_size:1',
-            started_at=base_time + timedelta(minutes=i),
-            events_processed=1,
-            status=RunStatus.running,
-        ))
-        write_stored_stage_reports(journal, run_id, {
-            'integrity_check': {'items_flagged': list(findings)},
-        })
-        await journal.complete_run(run_id, 'completed')
+    await seed_integrity_history(
+        journal, list(findings), runs=n_seed, project_id='test-project',
+    )
 
     await event_buffer.push(_make_event())
 
