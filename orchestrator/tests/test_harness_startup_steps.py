@@ -480,3 +480,5 @@ class TestTranscriptArchiveRootAtStartup:
         await _run(h)
 
         assert transcript.read_bytes() == b'{"type": "user"}\n'
+        assert _failed_events(h) == []
+        assert _startup_l1s(_queue(h)) == []
