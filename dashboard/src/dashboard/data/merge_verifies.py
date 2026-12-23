@@ -30,7 +30,7 @@ from shared.runs_read.merge_lane import (
 )
 
 MEMBERS_RECORDED_FROM = datetime(2026, 11, 15, 11, 19, tzinfo=UTC)
-"""When task 9908 began recording ``chain_task_ids`` on ``merge_verify`` rows."""
+"""When task 9908 began recording ``chain_task_ids`` on the merge lane's verify rows."""
 
 
 class MembersReading(StrEnum):
