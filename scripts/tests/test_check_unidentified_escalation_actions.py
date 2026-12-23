@@ -23,10 +23,17 @@ from escalation.models import CallerChannel, Escalation
 from escalation.queue import EscalationQueue
 from escalation.scan import iter_all_escalation_paths
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, escalation_queue_dir
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.medium
+# The read-only snapshot walks the queues with rglob, which enrols the module in
+# the whole-tree guard family with the registered sweep ceiling, as its twin
+# test_check_l0_settle_outcomes.py is.
+pytestmark = [
+    pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'check_unidentified_escalation_actions.py'
+SCRIPT = Path(check.__file__).resolve()
 
 _WINDOW = '3600'
 _TWO_DAYS = 2 * 86400
