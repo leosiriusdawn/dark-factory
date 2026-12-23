@@ -6,15 +6,16 @@
 // render_app_shell.test.mjs, render_asset_skew.test.mjs,
 // render_overview_orchestrators.test.mjs, render_escalation_tabs.test.mjs,
 // render_escalation_analytics.test.mjs,
-// render_persisted_state_consumers.test.mjs, render_memory_tabs.test.mjs):
+// render_persisted_state_consumers.test.mjs, render_memory_tabs.test.mjs,
+// render_tasks_tab.test.mjs):
 // opening a dashboard window that must stay console.error-free, or one whose
 // contained throws the test checks itself; clicking, switching the page's tab
 // from its rail, and finding a task's graph node, its Orchestrators-table row
 // and its Tasks-tab detail pane; finding the one element carrying a
 // data-testid, the one StatTile with a label and its spark line, the one
 // panel with a title, the one button reading a text, the spans carrying a
-// badge descriptor, a ProjectGroup by its label and a toolbar filter by its
-// label; mounting the whole page on a seeded window; reading a colour back as
+// badge descriptor, a ProjectGroup by its label and its census pips, and a
+// toolbar filter by its label; mounting the whole page on a seeded window; reading a colour back as
 // the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; answering on-demand fetches by url; checking that a script
@@ -241,6 +242,13 @@ export function group(container, label) {
   const head = groupHeads(container).find(candidate => candidate.querySelector('.name').textContent === label);
   assert.ok(head, `no group labelled ${label}`);
   return head.closest('.panel');
+}
+
+// The census pips of a ProjectGroup panel: the last pip per census view in
+// its head's summary (the Orchestrators and Tasks tabs both draw one per view).
+export function censusPips(window, group) {
+  const pips = [...group.querySelectorAll('.proj-head .summary > .pip')];
+  return pips.slice(pips.length - window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.length);
 }
 
 // The page toolbar's filter control whose label reads `label`, if any.

@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import {
   allowAsyncAct,
   assertRefusesToLoad,
+  censusPips,
   click,
   metaOf,
   openContainingWindow,
@@ -432,12 +433,6 @@ function orchGroup(container, project) {
   const heads = [...container.querySelectorAll('.proj-head')].filter(head => head.querySelector('.name')?.textContent === project);
   assert.equal(heads.length, 1, `expected exactly one orchestrator group for ${project}`);
   return heads[0].closest('.panel');
-}
-
-// The census pips: the last pip per view in the group's summary.
-function censusPips(window, group) {
-  const pips = [...group.querySelectorAll('.proj-head .summary > .pip')];
-  return pips.slice(pips.length - window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.length);
 }
 
 function filterButtons(group) {

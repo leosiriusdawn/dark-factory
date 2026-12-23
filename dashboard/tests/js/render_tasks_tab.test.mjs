@@ -6,13 +6,24 @@
 // never from script text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
+import { REDUX_DIR } from './_served_bundle.mjs';
 import {
+  allowAsyncAct,
   assertRefusesToLoad,
+  censusPips,
+  click,
   graphNode,
+  group,
   oneByTestId,
   openWindow,
+  settle,
+  stubFetch,
+  styledColor,
   taskDetailOf,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -22,6 +33,8 @@ import {
   taskCensus,
   taskRow,
   tasksSnapshotEntry,
+  terminalWindowBody,
+  wireDatum,
 } from './wire_fixtures.mjs';
 
 const P = 'p';
@@ -36,6 +49,13 @@ function countByStatus(rows) {
   return counts;
 }
 
+// A TASKS_SNAPSHOT entry over `rows`: a list of task rows, or a rows Datum
+// already built (a hole, a partial listing).
+function snapshotEntry(rows, census) {
+  if (Array.isArray(rows)) return tasksSnapshotEntry(rows, census);
+  return { ...tasksSnapshotEntry([], census), rows };
+}
+
 // One running orchestrator per project, each holding its rows, as the
 // /orchestrators and /tasks polls would land them. censusCounts[project], when
 // given, replaces that project's census, so a census can differ from its rows.
@@ -47,8 +67,8 @@ function seedTasks(window, rowsByProject, { censusCounts = {} } = {}) {
     PROJECTS: projects.map(projectRow),
     TASKS_SNAPSHOT: Object.fromEntries(projects.map(project => {
       const rows = rowsByProject[project];
-      const counts = censusCounts[project] ?? countByStatus(rows);
-      return [project, tasksSnapshotEntry(rows, taskCensus(counts, vocab))];
+      const counts = censusCounts[project] ?? countByStatus(Array.isArray(rows) ? rows : rows.value ?? []);
+      return [project, snapshotEntry(rows, taskCensus(counts, vocab))];
     })),
     __receipt: receiptsFor(window.DF_DATA_LOADER, ['ORCHESTRATORS', 'TASKS_SNAPSHOT']),
   });
@@ -271,4 +291,231 @@ for (const started of [null, 14]) {
 
 test('tab_tasks.jsx refuses to load without window.DF_RUNTIME_FMT', () => {
   assertRefusesToLoad('tab_tasks.jsx', 'DF_RUNTIME_FMT');
+});
+
+// ── Status counts: the per-project census header and the view filter (task 3516, PRD decision 3) ──
+
+// The tab's views before anyone flips one.
+const DEFAULT_VIEWS = { in_flight: true, backlog: true, terminal: false };
+
+// Answers each project's terminal window (data.js's on-demand terminal row)
+// with `answers[project]`: a list of rows, or a fetch Response. Every other
+// fetch stays pending. Returns every url asked for, in order.
+function answerTerminal(window, answers) {
+  allowAsyncAct(window);
+  const { terminal } = window.DF_DATA_LOADER.ON_DEMAND_KEYS;
+  return stubFetch(window, Object.fromEntries(Object.entries(answers).map(([project, answer]) => [
+    terminal.url(project),
+    Array.isArray(answer)
+      ? { ok: true, status: 200, json: async () => terminalWindowBody(terminal.key(project), answer) }
+      : answer,
+  ])));
+}
+
+// The terminal Datum the tab reads for a project it has not requested.
+function unrequestedTerminal(window, project) {
+  const { DF_DATA, DF_DATA_LOADER, DF_TASK_SNAPSHOT } = window;
+  return DF_TASK_SNAPSHOT.unrequestedTerminalRows(DF_DATA[DF_DATA_LOADER.ON_DEMAND_KEYS.terminal.key(project)]);
+}
+
+// The filter bar's view buttons: the one .seg outside every panel (each
+// project's list/by-PRD switch sits inside its group's panel).
+function viewButtons(container) {
+  const segs = [...container.querySelectorAll('.seg')].filter(seg => !seg.closest('.panel'));
+  assert.equal(segs.length, 1, 'expected exactly one filter-bar .seg');
+  return [...segs[0].querySelectorAll('button')];
+}
+
+function viewButton(window, container, key) {
+  const index = window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.findIndex(v => v.key === key);
+  assert.ok(index >= 0, `no census view ${key}`);
+  return viewButtons(container)[index];
+}
+
+const headText = groupPanel => groupPanel.querySelector('.proj-head').textContent;
+const nodeCount = groupPanel => groupPanel.querySelectorAll('.node').length;
+const emptyTexts = groupPanel => [...groupPanel.querySelectorAll('.empty')].map(empty => empty.textContent);
+
+// TaskGraph's own empty state, read off a render whose filter matches
+// nothing (backlog off over a pending-only project), so no test restates it.
+function filterEmptySentence(t) {
+  const harness = openWindow(t);
+  seedTasks(harness.window, { [P]: [taskRow({ project: P, status: 'pending' })] });
+  const { container } = mountTasks(harness);
+  click(harness.window, viewButton(harness.window, container, 'backlog'));
+  const texts = emptyTexts(group(container, P));
+  assert.equal(texts.length, 1, 'the filter-empty group draws one .empty');
+  return texts[0];
+}
+
+test("tab_tasks.jsx::TasksTab draws each project's census pips as the census reads, not as its rows count", t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const rows = {
+    [P]: [taskRow({ id: '1', project: P, status: 'in-progress' })],
+    [Q]: [taskRow({ id: '2', project: Q, status: 'in-progress' })],
+  };
+  seedTasks(window, rows, {
+    censusCounts: { [P]: { 'in-progress': 5, pending: 2 }, [Q]: { 'in-progress': 3, blocked: 1, done: 4 } },
+  });
+  const { container } = mountTasks(harness);
+  const { projectCensus, CENSUS_VIEWS } = window.DF_TASK_SNAPSHOT;
+  const palette = window.DF_CHARTS.PALETTE;
+
+  const readings = [P, Q].map(project => {
+    const census = projectCensus(window.DF_DATA, project);
+    const pips = censusPips(window, group(container, project));
+    assert.equal(pips.length, CENSUS_VIEWS.length);
+    CENSUS_VIEWS.forEach((v, i) => {
+      const expected = view(window, census, v.reading).text;
+      assert.ok(pips[i].textContent.startsWith(expected), `${project} ${v.key}: "${pips[i].textContent}"`);
+      assert.equal(pips[i].querySelector('.pip-dot').style.background, styledColor(window, palette[v.tone]), `${project} ${v.key}`);
+    });
+    const inFlight = CENSUS_VIEWS.find(v => v.key === 'in_flight');
+    const fromRows = { ...census, value: taskCensus(countByStatus(rows[project]), window.DF_TASK_VOCAB) };
+    assert.notEqual(view(window, fromRows, inFlight.reading).text, view(window, census, inFlight.reading).text,
+      `${project}: the census must read differently from a count of its rows`);
+    return pips.map(pip => pip.textContent);
+  });
+  assert.notDeepEqual(readings[0], readings[1], "each project's pips read its own census");
+});
+
+test('tab_tasks.jsx::TasksTab filters its rows by the census views, and lists a requested terminal window', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const running = taskRow({ id: '1', project: P, title: 'running', status: 'in-progress' });
+  const queued = taskRow({ id: '2', project: P, title: 'queued', status: 'pending' });
+  const elsewhere = taskRow({ id: '3', project: Q, title: 'elsewhere', status: 'in-progress' });
+  const finished = taskRow({ id: '4', project: P, title: 'finished', status: 'done' });
+  seedTasks(window, { [P]: [running, queued], [Q]: [elsewhere] });
+  answerTerminal(window, { [P]: [finished], [Q]: [] });
+  const { container } = mountTasks(harness);
+
+  assert.deepEqual(viewButtons(container).map(b => b.textContent), [...window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.map(v => v.label)]);
+
+  click(window, viewButton(window, container, 'backlog'));
+  assert.equal(graphNode(group(container, P), queued), undefined, 'backlog off hides the pending row');
+  assert.ok(graphNode(group(container, P), running), 'the in-flight row stays');
+  click(window, viewButton(window, container, 'backlog'));
+  assert.ok(graphNode(group(container, P), queued), 'backlog on shows the pending row again');
+
+  assert.equal(graphNode(container, finished), undefined, 'the terminal row is not listed before its window is asked for');
+  click(window, viewButton(window, container, 'terminal'));
+  await settle(window);
+  assert.ok(graphNode(group(container, P), finished), "the answered window's done row is listed");
+  assert.equal(graphNode(group(container, Q), finished), undefined, "p's row is not listed in q's group");
+  assert.equal(graphNode(group(container, P), elsewhere), undefined, "q's row is not listed in p's group");
+});
+
+test('tab_tasks.jsx::TasksTab heads each group with "n/m shown": n the drawn nodes, m every row it holds', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const rows = [
+    taskRow({ id: '1', project: P, title: 'alpha', status: 'in-progress' }),
+    taskRow({ id: '2', project: P, title: 'beta', status: 'pending' }),
+    taskRow({ id: '3', project: P, title: 'gamma', status: 'pending' }),
+  ];
+  seedTasks(window, { [P]: rows });
+  const { viewRows, projectRows, EVERY_VIEW } = window.DF_TASK_SNAPSHOT;
+  const held = viewRows(projectRows(window.DF_DATA, P), unrequestedTerminal(window, P), EVERY_VIEW).rows.length;
+  assert.equal(held, rows.length);
+
+  const handle = mountTasks(harness);
+  const shown = () => {
+    const panel = group(handle.container, P);
+    return { n: nodeCount(panel), text: headText(panel) };
+  };
+  assert.equal(shown().n, held, 'every row is drawn under the default views');
+  assert.ok(shown().text.includes(`${held}/${held} shown`), shown().text);
+
+  click(window, viewButton(window, handle.container, 'backlog'));
+  const backlogOff = shown();
+  assert.ok(backlogOff.n < held, 'precondition: backlog off draws fewer nodes than the group holds');
+  assert.ok(backlogOff.text.includes(`${backlogOff.n}/${held} shown`), backlogOff.text);
+  click(window, viewButton(window, handle.container, 'backlog'));
+
+  handle.rerender({ ...TAB_PROPS, search: 'alpha' });
+  const searched = shown();
+  assert.equal(searched.n, 1, 'precondition: the search narrows the drawn nodes');
+  assert.ok(searched.text.includes(`1/${held} shown`), searched.text);
+});
+
+test("tab_tasks.jsx::TasksTab draws a hole's placeholder with its reason, and not the filter-empty sentence", t => {
+  const filterEmpty = filterEmptySentence(t);
+  const harness = openWindow(t);
+  const { window } = harness;
+  seedTasks(window, { [P]: wireDatum(null, { state: 'unknown', reason: 'probe reason' }) });
+  const { container } = mountTasks(harness);
+  const { viewRows, projectRows } = window.DF_TASK_SNAPSHOT;
+
+  const { placeholder } = viewRows(projectRows(window.DF_DATA, P), unrequestedTerminal(window, P), DEFAULT_VIEWS);
+  assert.ok(placeholder, 'precondition: a hole lists a placeholder');
+  const panel = group(container, P);
+  const drawn = [...panel.querySelectorAll('.empty')].filter(empty => empty.textContent === placeholder.text);
+  assert.equal(drawn.length, 1, 'the placeholder is drawn once');
+  assert.equal(drawn[0].title, placeholder.title);
+  assert.ok(!emptyTexts(panel).includes(filterEmpty), 'a hole must not also say no task matches the filter');
+});
+
+test("tab_tasks.jsx::TasksTab draws a partial listing's notes beside the rows it did list", t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const listed = taskRow({ id: '1', project: P, status: 'in-progress' });
+  seedTasks(window, { [P]: wireDatum([listed], { state: 'lower_bound', reason: 'newest 50 rows only' }) },
+    { censusCounts: { [P]: { 'in-progress': 1 } } });
+  const { container } = mountTasks(harness);
+  const { viewRows, projectRows } = window.DF_TASK_SNAPSHOT;
+
+  const { notes } = viewRows(projectRows(window.DF_DATA, P), unrequestedTerminal(window, P), DEFAULT_VIEWS);
+  assert.ok(notes.length > 0, 'precondition: a lower_bound listing carries a note');
+  const panel = group(container, P);
+  const lines = [...panel.querySelectorAll('div')].map(div => div.textContent);
+  for (const note of notes) assert.ok(lines.includes(note), `the note "${note}" is drawn as a line`);
+  assert.ok(graphNode(panel, listed), 'the listed row is still drawn');
+});
+
+test("tab_tasks.jsx::TaskGraph colours every status member's node pip from styles.css", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const style = window.document.createElement('style');
+  style.textContent = fs.readFileSync(path.join(REDUX_DIR, 'styles.css'), 'utf8');
+  window.document.head.appendChild(style);
+
+  const { MEMBERS, VIEWS } = window.DF_TASK_VOCAB;
+  const rows = MEMBERS.map((status, i) => taskRow({ id: String(i + 1), project: P, title: `status ${status}`, status }));
+  const terminal = rows.filter(row => VIEWS.terminal.includes(row.status));
+  seedTasks(window, { [P]: rows.filter(row => !terminal.includes(row)) });
+  answerTerminal(window, { [P]: terminal });
+  window.localStorage.setItem('df.tasks.views', JSON.stringify({ in_flight: true, backlog: true, terminal: true }));
+  const { container } = mountTasks(harness);
+  await settle(window);
+
+  for (const row of rows) {
+    const node = graphNode(container, row);
+    assert.ok(node, `the ${row.status} row is not drawn`);
+    const pip = node.querySelector('.status-pip');
+    assert.notEqual(window.getComputedStyle(pip).background, '', `styles.css colours no ${row.status} node pip`);
+  }
+  const control = graphNode(container, rows[0]);
+  control.className = 'node s-zzz';
+  assert.equal(window.getComputedStyle(control.querySelector('.status-pip')).background, '',
+    'negative control: an unknown status computes no pip background');
+});
+
+test("tab_tasks.jsx::TasksTab ignores the retired 'df.tasksFilters' key and starts on the default views", t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  window.localStorage.setItem('df.tasksFilters', JSON.stringify({ active: true, pending: false, done: true }));
+  seedTasks(window, { [P]: [taskRow({ project: P })] });
+  const { container } = mountTasks(harness);
+
+  const { CENSUS_VIEWS } = window.DF_TASK_SNAPSHOT;
+  viewButtons(container).forEach((button, i) => {
+    const { key } = CENSUS_VIEWS[i];
+    assert.equal(button.classList.contains('on'), DEFAULT_VIEWS[key], `the ${key} view`);
+  });
+});
+
+test('tab_tasks.jsx refuses to load without window.DF_TASK_SNAPSHOT', () => {
+  assertRefusesToLoad('tab_tasks.jsx', 'DF_TASK_SNAPSHOT');
 });
