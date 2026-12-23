@@ -37,7 +37,12 @@ from orchestrator.merge_test_schedule.plan import (
     plan_selection,
 )
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
-from orchestrator.merge_test_schedule.replay import Baseline, ModuleTiming, ReplayRecord, write_replay_record
+from orchestrator.merge_test_schedule.replay import (
+    Baseline,
+    ModuleTiming,
+    ReplayRecord,
+    write_replay_record,
+)
 from orchestrator.merge_test_schedule.state import (
     BoundCheck,
     ScheduleStore,

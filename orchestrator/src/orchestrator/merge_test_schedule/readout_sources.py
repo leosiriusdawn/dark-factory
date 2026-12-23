@@ -18,12 +18,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.project_layout import runs_db
+from shared.project_layout import runs_db, verify_outcomes_db
 from shared.run_events import EventType
 
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.merge_test_schedule.model import ModelFit, require_aware
-from orchestrator.merge_test_schedule.plan import ScheduleUnavailable
+from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
+from orchestrator.merge_test_schedule.replay import (
+    MalformedReplayRecord,
+    ReplayRecord,
+    replay_records,
+)
 from orchestrator.merge_test_schedule.state import (
     LeakRow,
     MainMove,
@@ -32,12 +37,14 @@ from orchestrator.merge_test_schedule.state import (
     WouldLeakRow,
     read_leaks,
     read_mode_state,
+    read_model_fit,
     read_model_fits,
     read_newest_moves,
     read_would_leaks,
     schedule_db_path,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.verify_outcome_store import LOCAL_RUNNER, Stage
 
 
 class ReadoutReadError(Exception):
@@ -282,6 +289,131 @@ def _checked(result: Any, what: str) -> Any:
 
 
 @dataclass(frozen=True)
+class BreachEntry:
+    """One left-out file a merge_schedule_bound_breach event lists (record.py::_announce_breach)."""
+
+    path: str
+    uncovered: int | None
+    bound: int
+
+
+@dataclass(frozen=True)
+class BreachEvent:
+    row_id: int
+    timestamp: datetime
+    run_key: str
+    tip_commit: str
+    entries: tuple[BreachEntry, ...]
+
+
+def _breach_entry(row_id: int, index: int, raw: object) -> BreachEntry:
+    if isinstance(raw, dict):
+        path, uncovered, bound = raw.get('path'), raw.get('uncovered'), raw.get('bound')
+        if isinstance(path, str) and (uncovered is None or type(uncovered) is int) and type(bound) is int:
+            return BreachEntry(path=path, uncovered=uncovered, bound=bound)
+    raise ReadoutReadError(f'merge_schedule_bound_breach row {row_id}: breaches[{index}] is {raw!r}')
+
+
+def breach_events(rows: Sequence[EventRow]) -> tuple[BreachEvent, ...]:
+    """The merge_schedule_bound_breach *rows*, each entry typed; a row that does not parse is a read error."""
+    events = []
+    for row in rows:
+        run_key, tip, listed = row.data.get('run_key'), row.data.get('tip_commit'), row.data.get('breaches')
+        if not isinstance(run_key, str) or not isinstance(tip, str) or not isinstance(listed, list):
+            raise ReadoutReadError(f'merge_schedule_bound_breach row {row.row_id}: data is {dict(row.data)!r}')
+        entries = tuple(_breach_entry(row.row_id, index, raw) for index, raw in enumerate(listed))
+        events.append(BreachEvent(row.row_id, row.timestamp, run_key, tip, entries))
+    return tuple(events)
+
+
+#: The event type leaf B1 (task 12435) writes for each control run (PRD §6.6, §6.11); not yet an EventType.
+CONTROL_RUN_EVENT = 'control_run'
+
+
+@dataclass(frozen=True)
+class ControlRun:
+    seconds: float
+    over_budget: bool
+
+
+@dataclass(frozen=True)
+class ControlRuns:
+    """The window's control_run rows with PRD §6.6's ``seconds`` and ``over_budget``; any other row is unreadable."""
+
+    runs: tuple[ControlRun, ...]
+    unreadable: int
+
+
+def control_runs(rows: Sequence[EventRow]) -> ControlRuns:
+    runs = []
+    unreadable = 0
+    for row in rows:
+        seconds, over = row.data.get('seconds'), row.data.get('over_budget')
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not isinstance(over, bool):
+            unreadable += 1
+            continue
+        runs.append(ControlRun(seconds=float(seconds), over_budget=over))
+    return ControlRuns(runs=tuple(runs), unreadable=unreadable)
+
+
+@dataclass(frozen=True)
+class OutcomeRun:
+    """One local merge-stage verify run of task 12332's outcome store: each file it executed, with its seconds."""
+
+    run_key: str
+    sha: str | None
+    recorded_at: datetime
+    files: Mapping[str, float]
+
+
+_OUTCOME_RUNS = (
+    'SELECT r.id, r.run_key, r.sha, r.recorded_at, f.path, SUM(fr.seconds) '
+    'FROM verify_run r JOIN test_file_run fr ON fr.run = r.id JOIN test_file f ON f.id = fr.file '
+    'WHERE r.stage = ? AND r.runner = ? AND r.recorded_at >= ? AND r.recorded_at < ? '
+    'GROUP BY r.id, f.id ORDER BY r.id, f.path'
+)
+
+
+def _stamp(moment: datetime) -> str:
+    """verify_outcome_store.py's own stamp format, so the window compares as text."""
+    return moment.astimezone(UTC).isoformat(timespec='microseconds')
+
+
+def read_outcome_runs(project_root: Path, window: ReadWindow) -> tuple[OutcomeRun, ...]:
+    """The window's local merge-stage runs, oldest first; none when the store does not exist."""
+    path = verify_outcomes_db(project_root)
+    if not path.exists():
+        return ()
+    try:
+        with closing(_connect_ro(path)) as conn:
+            rows = conn.execute(
+                _OUTCOME_RUNS, (Stage.MERGE.value, LOCAL_RUNNER, _stamp(window.start), _stamp(window.end)),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ReadoutReadError(f'{path}: verify_run: {exc}') from exc
+    runs: dict[int, tuple[str, str | None, str, dict[str, float]]] = {}
+    for run_id, run_key, sha, recorded_at, file, seconds in rows:
+        runs.setdefault(run_id, (run_key, sha, recorded_at, {}))[3][file] = float(seconds)
+    out = []
+    for run_id, (run_key, sha, recorded_at, files) in runs.items():
+        try:
+            moment = datetime.fromisoformat(recorded_at)
+        except ValueError as exc:
+            raise ReadoutReadError(f'{path}: verify_run {run_id}: recorded_at {recorded_at!r}') from exc
+        out.append(OutcomeRun(run_key=run_key, sha=sha, recorded_at=moment, files=files))
+    return tuple(out)
+
+
+def read_replays(project_root: Path, window: ReadWindow) -> tuple[ReplayRecord, ...]:
+    """The replay records started in the window, oldest first, through replay.replay_records."""
+    try:
+        records = replay_records(project_root)
+    except MalformedReplayRecord as exc:
+        raise ReadoutReadError(str(exc)) from exc
+    return tuple(record for record in records if window.holds(record.started_at))
+
+
+@dataclass(frozen=True)
 class MarkEvidence:
     """What the turn-on marks are judged on; a subset of ReadoutEvidence, read with no git work."""
 
@@ -296,6 +428,9 @@ class MarkEvidence:
     untimed_would_leaks: int
     #: The window's main_move rows, oldest first.
     moves: tuple[MainMove, ...]
+    breaches: tuple[BreachEvent, ...]
+    #: The replay records started in the window, oldest first.
+    replays: tuple[ReplayRecord, ...]
 
 
 @dataclass(frozen=True)
@@ -303,6 +438,10 @@ class ReadoutEvidence:
     marks: MarkEvidence
     leaks: tuple[LeakRow, ...]
     mode_state: ModeState
+    #: The newest stored fit; None when no fit is stored.
+    newest_fit: ModelFit | None
+    outcome_runs: tuple[OutcomeRun, ...]
+    controls: ControlRuns
 
 
 async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
@@ -324,12 +463,20 @@ async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, win
         would_leaks=tuple(row for row in rows if row.observed_at is not None and window.holds(row.observed_at)),
         untimed_would_leaks=sum(1 for row in rows if row.observed_at is None),
         moves=_window_moves(moves, window, MOVE_CAP),
+        breaches=breach_events(read_events(project_root, EventType.merge_schedule_bound_breach, window)),
+        replays=read_replays(project_root, window),
     )
 
 
 def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
     """The marks' evidence; synchronous, so call it with no running event loop."""
     return asyncio.run(_read_marks(project_root, schedule, window))
+
+
+def _newest_fit(result: ModelFit | ScheduleUnavailable) -> ModelFit | None:
+    if isinstance(result, ScheduleUnavailable) and result.reason is ScheduleUnavailableReason.NO_MODEL_FIT:
+        return None
+    return _checked(result, 'newest model fit')
 
 
 async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> ReadoutEvidence:
@@ -339,6 +486,9 @@ async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, w
         marks=marks,
         leaks=_checked(await read_leaks(store), 'leaks'),
         mode_state=_checked(await read_mode_state(store), 'mode state'),
+        newest_fit=_newest_fit(await read_model_fit(store)),
+        outcome_runs=read_outcome_runs(project_root, window),
+        controls=control_runs(read_events(project_root, CONTROL_RUN_EVENT, window)),
     )
 
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.model import PRICED_CLASSES, Mode, ModelFit
 from orchestrator.merge_test_schedule.plan import is_bound_due, uncovered_moves
 from orchestrator.merge_test_schedule.readout_sources import (
     MarkEvidence,
@@ -25,6 +25,7 @@ from orchestrator.merge_test_schedule.readout_sources import (
     read_mark_evidence,
     read_readout_evidence,
 )
+from orchestrator.merge_test_schedule.replay import ReplayRecord
 from orchestrator.merge_test_schedule.state import LeakRow, MainMove, WouldLeakRow
 
 __all__ = [
@@ -568,6 +569,284 @@ def stop_rule(evidence: ReadoutEvidence) -> Section:
     return Section('stop_rule', title, rule, lines, value)
 
 
+def fit_hazards(evidence: ReadoutEvidence) -> Section:
+    """Section 5: the newest fit's class hazards beside the configured start hazards, with the catches behind."""
+    rule = 'the newest stored model fit; each priced class\'s fitted hazard beside the configured start hazard'
+    title = '5. Fitted against start hazards'
+    fit = evidence.newest_fit
+    if fit is None:
+        return Section('fit_hazards', title, rule, None, None)
+    start = evidence.marks.schedule.start_hazards()
+    classes = {
+        cls.value: {'fitted': fit.hazard.get(cls), 'start': start.for_class(cls), 'catches': fit.catches.get(cls, 0)}
+        for cls in PRICED_CLASSES
+    }
+    rates = fit.flake_rate
+    flake = None if rates is None else {
+        'files': len(rates), 'mean': statistics.fmean(rates.values()) if rates else None,
+    }
+    value = {
+        'fit_id': fit.fit_id,
+        'fitted_at': fit.fitted_at.isoformat(),
+        'timed_files': len(fit.seconds),
+        'full_run_seconds': fit.full_run_seconds,
+        'flake_rate': flake,
+        'classes': classes,
+    }
+    flake_text = 'absent' if flake is None else f'{flake["files"]} files with a rate, mean {_fmt(flake["mean"])}'
+    lines = (
+        f'fit {fit.fit_id}, fitted at {value["fitted_at"]}; timed files: {len(fit.seconds)}; '
+        f'U {fit.full_run_seconds:.1f} test-seconds',
+        f'flake rate: {flake_text}',
+        *(
+            f'  {cls}: fitted {_hazard(entry["fitted"])} against start {_hazard(entry["start"])}, '
+            f'{entry["catches"]} catches'
+            for cls, entry in classes.items()
+        ),
+    )
+    return Section('fit_hazards', title, rule, lines, value)
+
+
+def _hazard(value: float | None) -> str:
+    return 'n/a' if value is None else f'{value:.3g}'
+
+
+def predicted_against_measured(evidence: ReadoutEvidence) -> Section:
+    """Section 7: the fit's seconds for the files each local merge run executed, against what the run took."""
+    marks = evidence.marks
+    rule = (
+        f'local merge-stage runs of the outcome store recorded in {marks.window.text()}, each matched by its sha '
+        'to a planned dispatch\'s merge_sha; predicted sums that dispatch\'s fit seconds over the files the run '
+        'executed (an untimed file counts 0, as the planner does), measured sums the run\'s own seconds'
+    )
+    title = '7. Predicted against measured seconds'
+    runs = evidence.outcome_runs
+    if not runs:
+        return Section('predicted_vs_measured', title, rule, None, None)
+    by_sha: dict[str, ModelFit] = {}
+    for block in _planned(marks):
+        fit = None if block.fit_id is None else marks.fits.get(block.fit_id)
+        if block.merge_sha is not None and fit is not None:
+            by_sha.setdefault(block.merge_sha, fit)
+    predicted = measured = 0.0
+    compared = 0
+    for run in runs:
+        fit = None if run.sha is None else by_sha.get(run.sha)
+        if fit is None:
+            continue
+        compared += 1
+        predicted += sum(fit.seconds.get(file, 0.0) for file in run.files)
+        measured += sum(run.files.values())
+    value = {
+        'runs_compared': compared,
+        'predicted_seconds': predicted,
+        'measured_seconds': measured,
+        'ratio': _share(measured, predicted),
+        'no_block': len(runs) - compared,
+    }
+    lines = (
+        f'runs compared: {compared}; with no planned block or stored fit, counted apart: {value["no_block"]}',
+        f'predicted {predicted:.1f}, measured {measured:.1f} test-seconds; measured/predicted {_fmt(value["ratio"])}',
+    )
+    return Section('predicted_vs_measured', title, rule, lines, value)
+
+
+def bound_breaches(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> Section:
+    """Section 10: the bound-breach events of the window, each entry judged by the planner's own predicate."""
+    rule = (
+        f'merge_schedule_bound_breach events in {evidence.window.text()}, the record made at the move; each entry '
+        'judged by plan.is_bound_due, an entry it does not call due shown as inconsistent; lane moves are the '
+        'window\'s main_move rows with a run key and a selection'
+    )
+    title = '10. Bound breaches'
+    lane_moves = sum(1 for move in evidence.moves if move.run_key is not None and move.excluded_bits is not None)
+    events = evidence.breaches
+    if not lane_moves and not events:
+        return Section('bound_breaches', title, rule, None, None)
+    entries = [
+        {
+            'run_key': event.run_key, 'tip_commit': event.tip_commit, 'path': entry.path,
+            'uncovered': entry.uncovered, 'bound': entry.bound,
+            'inconsistent': not is_bound_due(entry.uncovered, entry.bound),
+        }
+        for event in events for entry in event.entries
+    ]
+    met = len(entries) <= marks.bound_breaches
+    mark_text = 'none' if marks.bound_breaches == 0 else f'at most {marks.bound_breaches}'
+    value = {
+        'lane_moves': lane_moves,
+        'breach_moves': len(events),
+        'breach_files': len(entries),
+        'inconsistent': sum(1 for entry in entries if entry['inconsistent']),
+        'entries': entries,
+        'pass_mark': mark_text,
+        'met': met,
+    }
+    lines = (
+        f'lane moves with a selection: {lane_moves}; moves with a breach: {len(events)}; files: {len(entries)}',
+        *(
+            f'  {entry["run_key"]} {entry["path"]}: '
+            + ('no usable coverage' if entry['uncovered'] is None else f'{entry["uncovered"]} moves uncovered')
+            + f', bound {entry["bound"]}' + (' (inconsistent: the predicate does not call it due)' if entry['inconsistent'] else '')
+            for entry in entries
+        ),
+        f'pass mark: {mark_text}: {_met(met)}',
+    )
+    return Section('bound_breaches', title, rule, lines, value)
+
+
+@dataclass(frozen=True)
+class ReplayJudgement:
+    """The window's replays: which can be judged against their plain-pass baseline, and the aggregate mark."""
+
+    replays: tuple[ReplayRecord, ...]
+    judged: tuple[tuple[ReplayRecord, DispatchShare], ...]
+    unjudged: int
+
+    @property
+    def with_baseline(self) -> tuple[ReplayRecord, ...]:
+        return tuple(record for record in self.replays if record.baseline is not None)
+
+    def allowed_wall(self, marks: PassMarks) -> float:
+        """Σ (1 − factor × share left out) × plain-pass wall over the judged replays."""
+        return sum(
+            (1 - marks.replay_saving_factor * share.left_out_share) * record.baseline.wall_seconds
+            for record, share in self.judged
+            if record.baseline is not None
+        )
+
+    @property
+    def replay_wall(self) -> float:
+        return sum(record.wall_seconds for record, _share in self.judged)
+
+
+def judge_replays(evidence: MarkEvidence) -> ReplayJudgement:
+    """A replay with a baseline is judged when every module completed and its move's block and fit are found."""
+    blocks = {block.run_key: block for block in _planned(evidence)}
+    judged = []
+    unjudged = 0
+    for record in evidence.replays:
+        if record.baseline is None:
+            continue
+        block = blocks.get(record.run_key)
+        shares, _missing = dispatch_shares(() if block is None else (block,), evidence.fits)
+        if not shares or not all(module.completed for module in record.modules):
+            unjudged += 1
+            continue
+        judged.append((record, shares[0]))
+    return ReplayJudgement(replays=evidence.replays, judged=tuple(judged), unjudged=unjudged)
+
+
+def subset_replays(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> Section:
+    """Section 11: the subset replays' wall time beside their plain-pass baseline's, judged in aggregate."""
+    mark_text = (
+        f'sum of replay wall at most sum of (1 - {marks.replay_saving_factor:g} x share left out) x plain-pass wall'
+    )
+    rule = (
+        f'replay records started in {evidence.window.text()}; a replay with a baseline is judged when every '
+        'module completed and its move\'s planned block and fit are found, its share left out from that block '
+        f'(section 1\'s arithmetic); pass mark: {mark_text}'
+    )
+    title = '11. Subset replays'
+    if not evidence.replays:
+        return Section('subset_replays', title, rule, None, None)
+    judgement = judge_replays(evidence)
+    with_baseline = judgement.with_baseline
+    judged = bool(judgement.judged)
+    wall = judgement.replay_wall if judged else None
+    allowed = judgement.allowed_wall(marks) if judged else None
+    met = wall is not None and allowed is not None and wall <= allowed
+    value = {
+        'replays': len(judgement.replays),
+        'with_baseline': len(with_baseline),
+        'without_baseline': len(judgement.replays) - len(with_baseline),
+        'judged': len(judgement.judged),
+        'unjudged': judgement.unjudged,
+        'max_apart_seconds': max(
+            (record.baseline.apart_seconds for record in with_baseline if record.baseline is not None), default=None,
+        ),
+        'replay_wall_seconds': wall,
+        'allowed_wall_seconds': allowed,
+        'pass_mark': mark_text,
+        'met': met,
+    }
+    figure = NO_PRODUCER if wall is None or allowed is None else f'{wall:.1f} replay wall against {allowed:.1f} allowed'
+    apart = value['max_apart_seconds']
+    lines = (
+        f'replays: {value["replays"]}; with a plain-pass baseline: {value["with_baseline"]}; without: '
+        f'{value["without_baseline"]}; with a baseline but not judged: {judgement.unjudged}',
+        f'largest apart_seconds: {"n/a" if apart is None else f"{apart:.0f}"}',
+        f'replay time over {len(judgement.judged)} judged replays: {figure}: {_met(met)}',
+    )
+    return Section('subset_replays', title, rule, lines, value)
+
+
+def controls(evidence: ReadoutEvidence) -> Section:
+    """Section 12: the control runs, their median seconds and the share that ended over budget."""
+    rule = (
+        f'control_run rows in {evidence.marks.window.text()} with seconds and over_budget (PRD 6.6); a row '
+        'lacking either is counted unreadable'
+    )
+    title = '12. Controls'
+    found = evidence.controls
+    if not found.runs and not found.unreadable:
+        return Section('controls', title, rule, None, None)
+    runs = found.runs
+    value = {
+        'runs': len(runs),
+        'median_seconds': statistics.median(run.seconds for run in runs) if runs else None,
+        'over_budget_share': _share(sum(1 for run in runs if run.over_budget), len(runs)),
+        'unreadable': found.unreadable,
+    }
+    median = value['median_seconds']
+    lines = (
+        f'controls run: {len(runs)}; unreadable rows: {found.unreadable}',
+        f'median seconds: {"n/a" if median is None else f"{median:.1f}"}; share over budget: '
+        f'{_fmt(value["over_budget_share"])}',
+    )
+    return Section('controls', title, rule, lines, value)
+
+
+def causing_landings(evidence: ReadoutEvidence) -> Section:
+    """Section 13: the landed requests later named as a causing landing, by leak class."""
+    marks = evidence.marks
+    rule = (
+        f'leak rows whose move (move_seq) is a main_move in {marks.window.text()}; a leak with a cause_task_id '
+        'names its causing landing; a leak whose move is not in the window is counted apart'
+    )
+    title = '13. Landed requests later named as a causing landing'
+    if not evidence.leaks:
+        return Section('causing_landings', title, rule, None, None)
+    times = _move_times(marks.moves)
+    placed = [leak for leak in evidence.leaks if leak.move_seq in times]
+    by_class: dict[str, dict[str, Any]] = {}
+    for leak in placed:
+        if leak.cause_task_id is None:
+            continue
+        entry = by_class.setdefault(leak.leak_class or 'unknown', {'leaks': 0, 'causing_tasks': set()})
+        entry['leaks'] += 1
+        entry['causing_tasks'].add(leak.cause_task_id)
+    classes = {
+        cls: {'leaks': entry['leaks'], 'causing_tasks': sorted(entry['causing_tasks'])}
+        for cls, entry in sorted(by_class.items())
+    }
+    value = {
+        'leaks': len(placed),
+        'with_cause': sum(entry['leaks'] for entry in classes.values()),
+        'by_class': classes,
+        'not_in_window': len(evidence.leaks) - len(placed),
+    }
+    lines = (
+        f'leaks: {len(placed)}; naming a causing landing: {value["with_cause"]}; move not in the window: '
+        f'{value["not_in_window"]}',
+        *(
+            f'  {cls}: {entry["leaks"]} leaks, causing tasks {", ".join(entry["causing_tasks"])}'
+            for cls, entry in classes.items()
+        ),
+    )
+    return Section('causing_landings', title, rule, lines, value)
+
+
 def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:
     """Every section, in the readout's order."""
     marks = evidence.marks
@@ -577,8 +856,14 @@ def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:
         schedule_leaks(evidence),
         helper_and_root_leaks(marks),
         net_value(marks),
+        fit_hazards(evidence),
         price_of_the_bound(marks),
+        predicted_against_measured(evidence),
         unavailable_plans(marks),
         remote_digests(marks),
+        bound_breaches(marks),
+        subset_replays(marks),
+        controls(evidence),
+        causing_landings(evidence),
         stop_rule(evidence),
     )
