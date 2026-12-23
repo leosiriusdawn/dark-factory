@@ -23,6 +23,9 @@ import { seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
+  escalationAnalytics,
+  memoryOps,
+  mergeQueueBlock,
   orchestratorRow,
   projectRow,
   receiptsFor,
@@ -592,3 +595,208 @@ test('charts.jsx::HBarChart draws no segment for a key the row lacks, titling th
 test('charts.jsx refuses to load without window.DF_SPARK_PATH', () => {
   assertRefusesToLoad('charts.jsx', 'DF_SPARK_PATH');
 });
+
+// ── Axis labels and count axes ──
+// formatY only presents the raw tick it is handed. A COUNT axis snaps its
+// maximum up to a whole multiple of the tick count (spark_path.js::axisMax);
+// a fraction axis keeps its exact data maximum, or a 0..1 axis would read
+// 0..400%. Each site below is found in its rendered tab and its geometry read
+// back, so what is pinned is what the countAxis flag DOES there, whatever
+// formatter the site passes.
+
+function peakY(svg) {
+  const ys = [...svg.querySelectorAll('path')].flatMap(path =>
+    [...path.getAttribute('d').matchAll(/[ML]\s*[-\d.e]+,([-\d.e]+)/g)].map(match => Number(match[1])),
+  );
+  assert.ok(ys.length > 0, 'the chart drew no data to find a peak in');
+  return Math.min(...ys);
+}
+
+function chartAfter(container, prefix) {
+  return svgAfter(container, prefix, { withTicks: true });
+}
+
+function tickValues(max, ticks) {
+  return Array.from({ length: ticks + 1 }, (_, i) => (max * i) / ticks);
+}
+
+for (const [peak, labels] of [[7, ['0', '2', '4', '5', '7']], [10, ['0', '3', '5', '8', '10']]]) {
+  test(`charts.jsx::StackedAreaChart's default formatY rounds the raw ticks of an axis peaking at ${peak}`, t => {
+    const harness = openWindow(t);
+    const container = mountChart(harness, 'StackedAreaChart', { stacks: [{ key: 'a', color: 'red', values: [3, peak] }], labels: ['x', 'y'] });
+    assert.deepEqual(yTickLabels(container), labels);
+  });
+}
+
+test('charts.jsx::LineChart hands a caller formatY the raw tick', t => {
+  const harness = openWindow(t);
+  const handed = [];
+  const formatY = tick => {
+    handed.push(tick);
+    return String(tick);
+  };
+  mountChart(harness, 'LineChart', { series: [{ values: [0, 7] }], labels: ['x', 'y'], formatY });
+  assert.deepEqual(handed, [0, 1.75, 3.5, 5.25, 7]);
+});
+
+const D28 = '2026-09-20';
+const D7 = '2026-10-10';
+const ESC_PER_DONE_PEAK = 1.4;
+
+// One project's Origin, Lifespan and Workflow panels, at the 'all' window:
+// a two-day Origin stack totalling 2 then 7, two tiers' resolution samples,
+// tier absorption over two weeks, churn peaking at 7 and an esc-per-done
+// ratio peaking at 1.4, above LineChart's minAxisMax seed of 1.
+function mountEscalationAnalytics(harness) {
+  const { window } = harness;
+  window.localStorage.setItem('df.escanalytics.window', JSON.stringify('all'));
+  const workflow = {
+    tier_weekly: { '2026-W40': { steward: 2 }, '2026-W41': { steward: 3, cascade: 1 } },
+    churn_daily: { [D28]: 2, [D7]: 7 },
+    esc_per_done_daily: [
+      { date: D28, filings: 7, done: 5, ratio: ESC_PER_DONE_PEAK },
+      { date: D7, filings: 7, done: 10, ratio: 0.7 },
+    ],
+    done_counts_read: true,
+    flow_daily: [],
+  };
+  seedDashboardData(window, {
+    ESCALATION_ANALYTICS: escalationAnalytics([{
+      project: P,
+      origin: { daily_by_source: { [D28]: { a: 2 }, [D7]: { a: 3, b: 4 } }, sources: [] },
+      samples: [[D7, 'steward', 1, 600], [D7, 'cascade', 1, 3600]],
+      lifespan: { percentiles_by_level: { 1: { p50: 600, p90: 3600 } } },
+      workflow,
+    }]),
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATION_ANALYTICS']),
+  });
+  return harness.mount(window.DF_TABS.EscalationAnalyticsTab, { projectFilter: [] }).container;
+}
+
+test("tab_escalation_analytics.jsx::WorkflowPanel's 100% stack reads 0% to 100% in quarters", t => {
+  const harness = openWindow(t);
+  const container = mountEscalationAnalytics(harness);
+  assert.deepEqual(yTickLabels(chartAfter(container, 'Workflow — resolver mix')), ['0%', '25%', '50%', '75%', '100%']);
+});
+
+test("tab_escalation_analytics.jsx::WorkflowPanel's esc-per-done ratio keeps its exact fractional ticks", t => {
+  const harness = openWindow(t);
+  const container = mountEscalationAnalytics(harness);
+  const { axisMax } = harness.window.DF_SPARK_PATH;
+  assert.deepEqual(
+    yTickLabels(chartAfter(container, 'Escalations filed per task done')),
+    tickValues(axisMax(ESC_PER_DONE_PEAK, 4, false), 4).map(String),
+  );
+});
+
+const MEMORY_OPS_PEAKING_AT_7 = () => memoryOps({ labels: ['07:00', '08:00', '09:00'], reads: [3, 7, 2], writes: [1, 2, 1], other: [0, 0, 0] });
+
+function mountWithMemoryOps(harness, component, props) {
+  const { window } = harness;
+  seedDashboardData(window, {
+    MEMORY_OPS: MEMORY_OPS_PEAKING_AT_7(),
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_OPS']),
+  });
+  return harness.mount(component(window), props).container;
+}
+
+// The largest column total of a burndown block's bands.
+function burnPeak(window, block) {
+  const stacks = window.DF_BURNDOWN_BANDS.burndownStacks(block, window.DF_CHARTS.PALETTE);
+  return Math.max(...block.labels.map((_, i) => stacks.reduce((sum, stack) => sum + stack.values[i], 0)));
+}
+
+// Each count site: the chart it draws, and the data maximum M it plots.
+const COUNT_SITES = [
+  {
+    site: "tabs.jsx::MemoryTab 'Reads vs writes'",
+    locate(harness) {
+      const container = mountWithMemoryOps(harness, window => window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+      return { svg: panelTitled(container, 'Reads vs writes').querySelector('svg'), max: 7 };
+    },
+  },
+  {
+    site: "tab_overview.jsx::OverviewTab 'Activity timeline'",
+    locate(harness) {
+      const container = mountWithMemoryOps(harness, window => window.DF_OVERVIEW.OverviewTab, { paused: false });
+      return { svg: panelTitled(container, 'Activity timeline').querySelector('svg'), max: 7 };
+    },
+  },
+  {
+    site: 'tab_escalation_analytics.jsx::WorkflowPanel churn',
+    locate: harness => ({ svg: chartAfter(mountEscalationAnalytics(harness), 'Churn — same-task re-filings within 24h'), max: 7 }),
+  },
+  {
+    site: 'tab_escalation_analytics.jsx::OriginPanel',
+    locate: harness => ({ svg: chartAfter(mountEscalationAnalytics(harness), 'Origin — filings by source'), max: 7 }),
+  },
+  {
+    site: 'tabs.jsx::BurnTab aggregate Status mix',
+    locate(harness) {
+      const svg = statusMixSvg(mountBurnTab(harness));
+      return { svg, max: burnPeak(harness.window, harness.window.DF_DATA.BURNDOWN) };
+    },
+  },
+  {
+    site: 'tabs.jsx::BurnTab per-project Status mix',
+    locate(harness) {
+      const container = mountBurnTab(harness);
+      showPerProject(harness.window, container);
+      const own = { ...harness.window.DF_DATA.BURNDOWN_BY_PROJECT[P], labels: ownLabels(harness.window) };
+      return { svg: statusMixSvg(container), max: burnPeak(harness.window, own) };
+    },
+  },
+];
+
+for (const { site, locate } of COUNT_SITES) {
+  test(`${site} is a count axis: its data peak sits on axisMax's snapped scale`, t => {
+    const harness = openWindow(t);
+    const { svg, max } = locate(harness);
+    const snapped = harness.window.DF_SPARK_PATH.axisMax(max, 4, true);
+    assert.notEqual(snapped, max, `the fixture's maximum ${max} does not make the snap visible`);
+
+    const { floor, top } = chartFrame(svg);
+    const height = (floor - peakY(svg)) / (floor - top);
+    assert.ok(Math.abs(height - max / snapped) < 1e-9, `the peak stands ${height} of the axis high; a count axis puts it at ${max}/${snapped}`);
+  });
+}
+
+// Each fraction site: the chart it draws, and its data maximum.
+const FRACTION_SITES = [
+  {
+    site: 'tab_escalation_analytics.jsx::WorkflowPanel esc-per-done ratio',
+    locate: harness => ({ svg: chartAfter(mountEscalationAnalytics(harness), 'Escalations filed per task done'), max: ESC_PER_DONE_PEAK }),
+  },
+  {
+    site: 'tab_escalation_analytics.jsx::WorkflowPanel 100% stack',
+    locate: harness => ({ svg: chartAfter(mountEscalationAnalytics(harness), 'Workflow — resolver mix'), max: 1 }),
+  },
+  {
+    site: 'tab_escalation_analytics.jsx::LifespanPanel ECDF',
+    locate: harness => ({ svg: chartAfter(mountEscalationAnalytics(harness), 'Resolution-time ECDF by resolver tier'), max: 1 }),
+  },
+  {
+    site: 'tabs.jsx::MergeTab Throughput landings/day',
+    locate(harness) {
+      const { window } = harness;
+      seedDashboardData(window, {
+        MERGE_QUEUE: { [P]: mergeQueueBlock({ bucketMinutes: 60, rates: [1, 5, 2] }) },
+        __receipt: receiptsFor(window.DF_DATA_LOADER, ['MERGE_QUEUE']),
+      });
+      const { container } = harness.mount(window.DF_TABS.MergeTab, { projectFilter: [] });
+      return { svg: panelTitled(container, 'Throughput').querySelector('svg'), max: 5 };
+    },
+  },
+];
+
+for (const { site, locate } of FRACTION_SITES) {
+  test(`${site} keeps its exact data maximum: its peak reaches the top gridline`, t => {
+    const harness = openWindow(t);
+    const { svg, max } = locate(harness);
+    assert.notEqual(harness.window.DF_SPARK_PATH.axisMax(max, 4, true), max, `a snap of ${max} would be invisible`);
+
+    const { top } = chartFrame(svg);
+    const peak = peakY(svg);
+    assert.ok(Math.abs(peak - top) < 1e-9, `the peak sits at y=${peak}, below the top gridline at y=${top}`);
+  });
+}
