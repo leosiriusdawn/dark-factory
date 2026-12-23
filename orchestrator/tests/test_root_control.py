@@ -77,6 +77,7 @@ class TestFileChecksOf:
         mapped = file_checks_of([_test('pkg/sub/tests/test_x.py::t')], frozenset({'pkg', 'pkg/sub', 'lib'}))
 
         assert mapped == (FileCheck(_test('tests/test_x.py::t'), 'pkg/sub/tests/test_x.py'),)
+        assert mapped is not None
         assert mapped[0].module == 'pkg/sub'
 
     def test_a_module_relative_id_with_two_red_modules_is_unmappable(self):

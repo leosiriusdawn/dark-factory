@@ -66,12 +66,12 @@ class TestRanges:
     @pytest.mark.parametrize('value', [0, -1])
     def test_positive_fields_refuse_zero_and_below(self, field, value):
         with pytest.raises(ValidationError, match=field):
-            MergeKnownRedConfig(**{field: value})
+            MergeKnownRedConfig.model_validate({field: value})
 
     @pytest.mark.parametrize('field', ['release_cap', 'arm_storm_files'])
     def test_counts_refuse_below_one(self, field):
         with pytest.raises(ValidationError, match=field):
-            MergeKnownRedConfig(**{field: 0})
+            MergeKnownRedConfig.model_validate({field: 0})
 
     def test_fix_filing_wait_refuses_negative_and_accepts_zero(self):
         assert MergeKnownRedConfig(fix_filing_wait_secs=0).fix_filing_wait_secs == 0
