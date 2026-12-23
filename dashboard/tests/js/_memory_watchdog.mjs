@@ -17,7 +17,8 @@ export function memoryCeilingMib(env = process.env) {
   return Number(value);
 }
 
-export function watchProcessMemory({ hint, ceilingMib = memoryCeilingMib() }) {
+export function watchProcessMemory({ hint }) {
+  const ceilingMib = memoryCeilingMib();
   const worker = new Worker(new URL('./_memory_watchdog_worker.mjs', import.meta.url), {
     workerData: { ceilingKib: ceilingMib * 1024, pollMs: POLL_MS, envName: MEMORY_CEILING_ENV, hint },
   });

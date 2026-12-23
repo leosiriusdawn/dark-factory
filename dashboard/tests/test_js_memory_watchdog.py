@@ -22,7 +22,10 @@ from _dashboard_helpers import node_path
 
 pytestmark = [
     pytest.mark.large,
-    pytest.mark.timing(reason='a sentinel only the memory watchdog can stop is bounded by a hang guard'),
+    pytest.mark.timing(
+        reason='the behaviour under test is a memory bound; the literal wait deadline only turns a sentinel '
+        'nothing bounded into a named failure instead of a hang'
+    ),
 ]
 
 SENTINEL = Path(__file__).parent / 'js' / '_memory_sentinel.mjs'
@@ -46,8 +49,17 @@ def _launch_sentinel(
     except subprocess.TimeoutExpired as expired:
         pytest.fail(
             f'the {bound!r} sentinel outlived its {HANG_GUARD_S} s hang guard, so nothing bounded its memory\n'
-            f'stdout: {expired.stdout!r}\nstderr: {expired.stderr!r}'
+            f'stdout: {_partial_capture(expired.stdout)!r}\nstderr: {_partial_capture(expired.stderr)!r}'
         )
+
+
+def _partial_capture(captured: str | bytes | None) -> str:
+    """A pipe's partial capture off ``TimeoutExpired``: bytes even in text mode, None for a passed fd."""
+    if captured is None:
+        return ''
+    if isinstance(captured, bytes):
+        return captured.decode(errors='replace')
+    return captured
 
 
 @contextlib.contextmanager

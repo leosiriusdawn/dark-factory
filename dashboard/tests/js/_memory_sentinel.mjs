@@ -10,28 +10,33 @@
 // fs.writeSync because the main thread never yields once it grows.
 import fs from 'node:fs';
 
-import { memoryCeilingMib } from './_memory_watchdog.mjs';
+import { memoryCeilingMib, watchProcessMemory } from './_memory_watchdog.mjs';
 
 const CHUNK_BYTES = 32 * 2 ** 20;
 const OVERSHOOT_MIB = 256;
 
 const BOUNDS = {
-  watchdog: async () => (await import('./_memory_watchdog.mjs')).watchProcessMemory({ hint: 'sentinel hint: probe' }),
+  watchdog: async () => watchProcessMemory({ hint: 'sentinel hint: probe' }),
   harness: async () => {
     await import('./dom_harness.mjs');
   },
 };
 
+// Module scope keeps the grown chunks reachable while the process spins, so no
+// collection can release them before a bound stops it.
+const retainedChunks = [];
+
+function spinForever() {
+  for (;;);
+}
+
 function growUntilKilled() {
   fs.writeSync(1, `SENTINEL GROWING pid=${process.pid}\n`);
   const selfLimitBytes = (memoryCeilingMib() + OVERSHOOT_MIB) * 2 ** 20;
-  const kept = [];
   for (let total = 0; total < selfLimitBytes; total += CHUNK_BYTES) {
-    kept.push(new Uint8Array(CHUNK_BYTES).fill(1));
+    retainedChunks.push(new Uint8Array(CHUNK_BYTES).fill(1));
   }
-  for (;;) {
-    if (kept.length === 0) break;
-  }
+  spinForever();
 }
 
 const MODES = {
