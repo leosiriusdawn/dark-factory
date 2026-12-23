@@ -151,6 +151,35 @@ test('the escalation-analytics payload is built only with keys /escalation-analy
   const item = openEscalationItem({ id: 'esc-1-1', taskId: '1' });
 
   assertBuiltKeysServed(escalationAnalytics([{ project: 'p', openItems: [item] }]), served, 'ESCALATION_ANALYTICS');
+
+  const views = { queue_pending: wireDatum(2), open_in_history: wireDatum(3) };
+  const projectViews = { queue_pending: wireDatum(1), open_in_history: wireDatum(2) };
+  const built = escalationAnalytics([{ project: 'p', openItems: [item], views: projectViews, terminal: 4 }], {
+    views, parseFailures: 2, generatedAt: '2026-10-01T00:00:00+00:00',
+  });
+  assert.deepEqual(built.views, views, 'the top-level views override is carried');
+  assert.deepEqual(built.per_project[0].views, projectViews, 'the per-project views override is carried');
+  assert.equal(built.per_project[0].terminal, 4, 'the terminal override is carried');
+  assert.equal(built.parse_failures, 2, 'the parseFailures option is carried');
+  assert.equal(built.generated_at, '2026-10-01T00:00:00+00:00', 'the generatedAt option is carried');
+  assertBuiltKeysServed(built, served, 'ESCALATION_ANALYTICS with views and terminal');
+
+  // The served body files only pending records, so it serves no level's
+  // percentiles and no triage_segments (render-when-present): the entries
+  // inside those two are checked as carried, not against a served instance.
+  const lifespan = {
+    percentiles_by_level: { 1: { p50: 600, p90: 1200 } },
+    triage_segments: { count: 1, filed_to_triaged: { p50: 60, p90: 60 }, triaged_to_resolved: { p50: 540, p90: 540 } },
+  };
+  const withLifespan = escalationAnalytics([{ project: 'p', openItems: [item], lifespan }]);
+  assert.deepEqual(withLifespan.per_project[0].lifespan.percentiles_by_level, lifespan.percentiles_by_level,
+    'the percentiles_by_level override is carried');
+  assert.deepEqual(withLifespan.per_project[0].lifespan.triage_segments, lifespan.triage_segments,
+    'the triage_segments override is carried');
+  assert.deepEqual(withLifespan.per_project[0].lifespan.open_items, [item], 'a lifespan override keeps the open items');
+  const { triage_segments: _segments, ...servedShape } = withLifespan.per_project[0].lifespan;
+  assertBuiltKeysServed({ ...servedShape, percentiles_by_level: {} }, served.per_project[0].lifespan,
+    'ESCALATION_ANALYTICS.per_project[0].lifespan beside a lifespan override');
   const servedItem = served.per_project[0].lifespan.open_items[0];
   assert.ok(!('pins_recovery' in servedItem), 'this check expects the served item to carry no pins annotation');
   assertSameKeys(item, servedItem, 'an open item with no pins annotation');
@@ -223,6 +252,38 @@ test('an /escalations payload, a check-owner row included, is built only with ke
   });
 
   assertBuiltKeysServed(escalationsPayload([{ project: 'dark-factory', rows: [row] }]), served, 'ESCALATIONS');
+
+  const detailed = escalationRow({
+    id: 'esc-5-1',
+    taskId: '5',
+    summary: 's',
+    project: 'dark-factory',
+    timestamp: '2026-10-14T09:00:00+00:00',
+    agentRole: 'implementer',
+    worktree: '/w/5',
+    workflowState: 'blocked',
+    suggestedAction: 'act',
+    resolution: 'done',
+  });
+  const skipped = [{ path: 'esc-bad.json', error: 'Expecting value' }];
+  const built = escalationsPayload([{ project: 'dark-factory', rows: [detailed], skipped }]);
+  const builtRow = built.subsections[0].escalations[0];
+  assert.deepEqual(
+    [builtRow.timestamp, builtRow.agent_role, builtRow.worktree, builtRow.workflow_state, builtRow.suggested_action, builtRow.resolution],
+    ['2026-10-14T09:00:00+00:00', 'implementer', '/w/5', 'blocked', 'act', 'done'],
+    'the row carries every record field it was given',
+  );
+  assert.deepEqual(built.subsections[0].skipped, skipped, 'the subsection carries its skipped files');
+  assert.equal(built.subsections[0].summary.skipped_count, 1, "the subsection's summary counts its skipped files");
+  assert.equal(built.summary.skipped_count, 1, "the top-level summary counts every subsection's skipped files");
+  assertBuiltKeysServed(built, served, 'ESCALATIONS with a detailed row and a skipped file');
+
+  const views = { queue_pending: wireDatum(7), open_in_history: wireDatum(9) };
+  const subsectionViews = { queue_pending: wireDatum(3), open_in_history: wireDatum(4) };
+  const overridden = escalationsPayload([{ project: 'dark-factory', rows: [row], views: subsectionViews }], { views });
+  assert.deepEqual(overridden.views, views, 'the top-level views override is carried');
+  assert.deepEqual(overridden.subsections[0].views, subsectionViews, 'the subsection views override is carried');
+  assertBuiltKeysServed(overridden, served, 'ESCALATIONS with views overrides');
 });
 
 test("an /escalations payload's counts and views agree with the served ones for its one pending row", () => {
