@@ -226,3 +226,91 @@ concurrent builds [m].
   brackets are short too (p50 5 min, p90 10 min, against PRE's p50 40 min and
   p90 5.7 h) and the fit is tighter. Those 621 reset=0 POST passes
   show −1.57 GiB per bracket, which is accretion and sampling noise alone.
+
+## Between-phase resets of live tasks
+
+Script: `between_phase.py.txt`. OCT's figure is "about 20/day between
+phases" (Round 4) [r]. Round 4 counted timer resets with build-agent activity
+on the lane within 6 h before and after. The agent-invocation lines it used
+are not in this task's extracts, so that exact count is not repeated here.
+Two independent counts are made instead, plus two cross-checks.
+
+### (1) Mechanism count [m]
+
+Dark-factory's copy resets an assigned lane in only two ways.
+
+- **Past the 14-day bound, counted `downgraded_assigned`.** It is 0 in all
+  689 POST passes.
+- **A `--disk-pressure` pass.** POST had none:
+  - The timer's emergency mode never engaged. All 671 POST runs printed
+    `not invoked`. Syslog shows no `running:` and no `disk-pressure` line,
+    and the timer journal has no `reset lane (disk-pressure)` line.
+  - The orchestrator never passes `--disk-pressure`.
+    `orchestrator/src/orchestrator/git_ops.py::GitOps._run_warm_lane_gc_reclaim`
+    builds `reclaim --mount <pool>`, plus `--seed-script` when the project has
+    one, and nothing else. The soft guard
+    (`GitOps._run_warm_lane_soft_guard`, under
+    `GitOps._warm_lane_soft_pressure_defer`) only defers new allocations; it
+    runs no reclaim. The hard-floor path (`GitOps._warm_lane_disk_admission_blocked`)
+    runs a plain reclaim. Neither could fire anyway: the POST minimum of the
+    pool-health series is 1,172 GiB (PRE 2,100 GiB), far above the 500 GiB
+    soft floor.
+
+So the POST mechanism count is **0/day**. There is no disk-pressure
+invocation to list.
+
+The 124 POST resets are lanes the record gate did not class as assigned
+[m, by the gate's contract in `orchestrator/scripts/warm-lane/warm-lane-gc.sh::_do_reclaim`].
+
+### (2) Outcome count from the frozen ledger [m]
+
+Method: ledger rows on `task/<id>` branches in `_lane-N` lanes, grouped by
+(task, lane) and ordered by run start. Each consecutive pair is assigned to
+the window holding the second row's start. A pair whose
+`lane_seed.seed.seed_id` changed is excluded when the orchestrator journal
+shows, between the two rows, a seeding acquire for that task and lane: route
+`recycle`, `create_once_fresh` or `create_once_reattach`, or a steal. These
+are the seeding members of
+`orchestrator/src/orchestrator/lane_lifecycle.py::AcquireRoute`. The other
+routes never seed. Whatever is left is a reseed between phases.
+
+| window | pairs | same seed | no stamp | seed changed | by design | remainder |
+|---|---:|---:|---:|---:|---:|---:|
+| PRE | 93 | 90 | 0 | 3 | 0 | 3 (0.43/day) |
+| POST | 70 | 70 | 0 | 0 | 0 | **0** |
+
+The three PRE cases, read individually (runs.db events read-only):
+
+| task | lane | first row ends | second row starts | gap | new seed started | live between? |
+|---|---|---|---|---:|---|---|
+| 8015 | `_lane-25` | 12-13 04:26:13Z | 12-13 05:07:02Z | 0.68 h | 04:40:34Z, inside a GC pass; one timer `[ok] reset lane` of `_lane-25` in between | yes: no task_completed or task_started in between |
+| 11868 | `_lane-24` | 12-13 22:17:39Z | 12-14 04:56:13Z | 6.64 h | 23:48:31Z, inside a GC pass; one timer reset in between | yes, same test |
+| 9751 | `_lane-43` | 12-11 09:10:50Z | 12-14 18:17:02Z | 81.1 h | 12-14 09:53:35Z, inside a GC pass; 66 timer resets in between | **no**: task_completed 12-11 10:09Z, task_started again 12-14 13:27Z, which then took the lane by `route=reuse` |
+
+So PRE has **2 live-task reseeds in the week (0.29/day)** by this method, and
+POST has none. No POST case exists to list.
+
+### Cross-checks, and where the counts disagree
+
+- **(3b) Round 4's shape, with verifies as the activity proxy** [m]. These are
+  PRE timer resets of a lane that had a verify of the same task in that lane
+  within 6 h before and within 6 h after. There are 2 (0.29/day), and they are
+  the same two tasks, 8015 and 11868. This agrees with (2).
+- **(3) Resets while the lane held an assignment** [m]. These are PRE timer
+  resets that fell between an `acquire_warm_lane: route=` line for the lane
+  and its next `release_warm_lane` or `release_lane_for_terminal_task` line.
+  There are **4,795 of 5,558 (685/day)**. This does **not** agree with (2),
+  and it is not reconciled here. The two count different things. reify keeps
+  a lane assigned to its task across long idle stretches (Round 4: "All 56
+  records say `assigned`"). So (3) counts every reset of a held lane, whether
+  or not the task worked on both sides of it. (2) and (3b) count only resets
+  with work visible on both sides, and they see only phases that ended in a
+  verify. (3) is the upper bound on harm, and (2) and (3b) are the lower
+  bound. OCT's ~20/day, which used agent activity rather than verifies, would
+  fall between them.
+- **For POST, the bound collapses** [m]. Mechanism (1) allows no reset of a
+  record-assigned lane in POST, and none occurred. The lower bound (2) is 0
+  of 70 pairs. So under the record gate the upper bound is 0 too, short of a
+  stale record. That would be a lane that is live but whose record does not
+  say assigned (task 7863 freshened the record on reuse), and nothing here
+  shows one: every POST reset is accounted for by the gate.
