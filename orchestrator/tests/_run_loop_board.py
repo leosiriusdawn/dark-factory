@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -320,7 +320,7 @@ async def run_driven(h: Harness, board: Board, drive: Callable[[], Awaitable[Non
 async def run_forever_until(
     h: Harness,
     board: Board,
-    drive: Callable[[], Awaitable[None]],
+    drive: Callable[[], Coroutine[object, object, None]],
     stop_when: Callable[[], bool],
 ) -> None:
     """Run ``h.run()`` forever, as a service does, in this task while ``drive`` steers it.
