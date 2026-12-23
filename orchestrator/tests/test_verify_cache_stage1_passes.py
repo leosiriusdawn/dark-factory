@@ -277,7 +277,6 @@ class TestStreaming:
         build = ModuleObservations.of
 
         def watched_of(module: str, files: tuple) -> ModuleObservations:
-            gc.collect()
             released_when_read.append(all(ref() is None for ref in earlier))
             return build(module, files)
 
