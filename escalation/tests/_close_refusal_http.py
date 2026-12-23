@@ -23,9 +23,22 @@ from escalation.queue import EscalationQueue
 STALE = 'stale_task_scoped'
 
 
+async def _every_task_done(_task_id: str) -> str | None:
+    return 'done'
+
+
 def served_queue(tmp_path: Path, serve_escalation_mcp: Any) -> tuple[str, EscalationQueue]:
-    """The base URL of a served escalation MCP and the queue it serves."""
-    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
+    """The base URL of a served escalation MCP and the queue it serves.
+
+    The server's task-status lookup reads every task done. Since task 9765 a
+    ``stale_task_scoped`` close is authorised only by the task store's read
+    (``escalation/src/escalation/authority.py::corroboration_refusal``), so without it
+    every stale close here would be refused ``level_forbidden`` before the seat-close
+    policy these suites pin is ever asked.
+    """
+    base_url, _port, queue = serve_escalation_mcp(
+        tmp_path / 'escalations', task_status_lookup=_every_task_done,
+    )
     return base_url, queue
 
 

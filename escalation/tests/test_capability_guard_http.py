@@ -877,6 +877,13 @@ class TestL2AutoCloseCarveout:
     server -- the same header pair the deployed watcher sends (mirrors
     TestWatcherConnectionHeaders, boundary row 16).
 
+    Classes (a) superseded_main_sweep and (b) self_cleared_infra are authorised
+    by the evidence quoted in ``resolution``. Class (c) stale_task_scoped is
+    authorised by no text at all: only the task store reading the subject task
+    done or cancelled (task 9765). This module's server is served with no
+    task-status lookup, so every class (c) close here is refused; its closes
+    are driven in ``tests/test_corroborated_auto_close.py``.
+
     RED at this step: ``resolve_issue`` does not yet consult
     ``l2_auto_close_class``, so both positive scenarios below (which must
     succeed once step-4 wires the carve-out in) currently return
@@ -958,51 +965,12 @@ class TestL2AutoCloseCarveout:
         )
 
     @pytest.mark.asyncio
-    async def test_stale_task_scoped_non_infra_category_closes_over_http(
-        self, http_server: tuple[str, EscalationQueue],
-    ) -> None:
-        """(1b) Class (c) stale_task_scoped is the broadest, category-agnostic
-        class — unlike (a)/(b) it can auto-close non-infra categories too
-        (e.g. task_failure). Verify the full end-to-end mutation (dismissed,
-        resolution_action stamped, resolved_by from the identity header,
-        archived out of the queue root) over HTTP, not just the pure
-        ``l2_auto_close_class`` unit return value."""
-        base_url, queue = http_server
-
-        esc = _seed(
-            queue, level=2, task_id='task-stale-task-scoped',
-            agent_role='implementer', category='task_failure',
-        )
-        result = await _resolve_over_http(
-            base_url, headers=watcher_connection_headers(),
-            escalation_id=esc.id, action='close_only',
-            resolution='Subject task status=done per get_task; escalation moot.',
-            resolved_by='spoofed-by-agent',
-            resolution_class='benign',
-        )
-        assert 'code' not in result and 'error' not in result, (
-            f'Expected a clean success (stale_task_scoped class + evidence), got: {result}'
-        )
-        reread = queue.get(esc.id)
-        assert reread is not None
-        assert reread.status == 'dismissed', f'Expected dismissed, got: {reread.status}'
-        assert reread.resolution_action == 'close_only', (
-            f"Expected resolution_action='close_only', got: {reread.resolution_action!r}"
-        )
-        assert reread.resolved_by == WATCHER_AUTO_IDENTITY, (
-            f'Expected the identity header to stamp resolved_by (not the spoofed '
-            f'tool arg), got: {reread.resolved_by!r}'
-        )
-        assert not (queue.queue_dir / f'{esc.id}.json').exists(), (
-            'Expected the auto-closed record archived out of the queue root'
-        )
-
-    @pytest.mark.asyncio
     async def test_non_allowlisted_category_still_forbidden(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
-        """(2) A category outside the allowlist (scope_violation, no class-c
-        status citation either) stays level_forbidden — no mutation."""
+        """(2) A category outside classes (a) and (b) (scope_violation), on a
+        server with no task-status lookup to corroborate class (c), stays
+        level_forbidden — no mutation."""
         base_url, queue = http_server
         esc = _seed(
             queue, level=2, task_id='task-non-allowlisted-category',
@@ -1111,14 +1079,16 @@ class TestL2AutoCloseCarveout:
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         """(5) The denylist wins even when a class predicate would otherwise
-        match: a design_concern record carrying valid class-c evidence, and an
-        orchestrator-deterministic-filed infra_issue carrying valid class-b
-        evidence, both stay level_forbidden."""
+        match: a design_concern record whose resolution cites a terminal task
+        status, and an orchestrator-deterministic-filed infra_issue carrying
+        valid class-b evidence, both stay level_forbidden."""
         base_url, queue = http_server
 
         # (a) design_concern — a born-at-L2 human-judgment category — is never
-        # auto-closable even though the resolution cites a terminal task status
-        # (class (c)'s evidence).
+        # auto-closable even though the resolution cites a terminal task status.
+        # Class (c) is authorised by the task store, not by that text, and the
+        # denylist refuses before the store is read (tests/test_authority.py
+        # pins the order).
         esc_design = _seed(
             queue, level=2, task_id='task-denylist-design-concern',
             agent_role='implementer', category='design_concern',
