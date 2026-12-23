@@ -46,7 +46,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -73,6 +73,7 @@ from fused_memory.maintenance.triage_rollout_status import (
     RendererVerdict,
     RolloutStatus,
     Severity,
+    StoreFault,
     WatchFinding,
     audit_due,
     read_status,
@@ -153,14 +154,14 @@ class _ConfigView:
 
 @dataclass(frozen=True)
 class CommandDeps:
-    """What a command reads and writes; see :func:`open_deps`. A store in *unopened* answers unavailable."""
+    """What a command reads and writes; see :func:`open_deps`. A store in *unopened* answers unavailable, for its reason."""
 
     config: FusedMemoryConfig
     data_dir: Path
     store: TriageStore
     control: TriageControlStore
     audit_ledger: AuditLedger | None
-    unopened: tuple[str, ...]
+    unopened: Mapping[str, StoreFault]
     emit: Emit
     #: Files the loss of the control store, off the outbox that store holds; the escalation id or None.
     emit_control_store_lost: Callable[[], str | None]
@@ -171,8 +172,10 @@ class CommandDeps:
             self.store, self.control, self.audit_ledger, self.config.triage_rollout,
             self.config.triage_audit, now,
         )
-        missing = tuple(name for name in self.unopened if name not in status.unavailable)
-        return dataclasses.replace(status, unavailable=(*status.unavailable, *missing)) if missing else status
+        if not self.unopened:
+            return status
+        # A store that never opened makes every read raise CLOSED; the open's own reason is the real cause.
+        return dataclasses.replace(status, unavailable={**status.unavailable, **self.unopened})
 
 
 def _now() -> datetime:
@@ -188,7 +191,7 @@ async def open_deps(
 ) -> AsyncIterator[CommandDeps]:
     """Load the config and open the evidence store, the control store and the audit ledger.
 
-    A store that will not open stays closed and is named in ``unopened``, so
+    A store that will not open stays closed and is named in ``unopened`` with its reason, so
     ``status`` and ``watch`` still report it and ``stop`` still latches what it can.
     """
     config = load_config(config_path)
@@ -199,21 +202,21 @@ async def open_deps(
         op_deadline_s=rollout.store_deadline_seconds,
     )
     control = TriageControlStore.in_data_dir(data_dir, op_deadline_s=rollout.store_deadline_seconds)
-    unopened: list[str] = []
+    unopened: dict[str, StoreFault] = {}
     ledger: AuditLedger | None = None
     try:
         for name, opened in ((STORE_EVIDENCE, store), (STORE_CONTROL, control)):
             try:
                 await opened.open()
-            except (TriageStoreUnavailable, TriageControlUnavailable):
-                unopened.append(name)
+            except (TriageStoreUnavailable, TriageControlUnavailable) as exc:
+                unopened[name] = exc.reason
         try:
             ledger = await asyncio.to_thread(AuditLedger, ledger_path(data_dir), config=config.triage_audit)
-        except AuditLedgerUnavailable:
-            unopened.append(STORE_AUDIT)
+        except AuditLedgerUnavailable as exc:
+            unopened[STORE_AUDIT] = exc.reason
         yield CommandDeps(
             config=config, data_dir=data_dir, store=store, control=control, audit_ledger=ledger,
-            unopened=tuple(unopened), emit=emit or escalation_emitter(rollout.operator_project_root),
+            unopened=unopened, emit=emit or escalation_emitter(rollout.operator_project_root),
             emit_control_store_lost=functools.partial(
                 emit_triage_control_store_escalation, rollout.operator_project_root, data_dir=data_dir,
             ),

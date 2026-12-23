@@ -28,6 +28,7 @@ from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit import AUDITED_PHASES
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditLedger,
+    AuditLedgerFault,
     AuditLedgerUnavailable,
     RunOutcome,
     RunRecord,
@@ -42,7 +43,11 @@ from fused_memory.services.triage_evidence import (
     PhaseChange,
     TriageLimits,
 )
-from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 
 STATUS_VERSION: Final = 1
 
@@ -163,6 +168,10 @@ class Finding:
         return {'finding': self.finding.value, 'severity': self.severity.value, 'subject': self.subject}
 
 
+#: Why one durable store could not answer.
+StoreFault = UnavailableReason | AuditLedgerFault
+
+
 @dataclass(frozen=True, slots=True)
 class RolloutStatus:
     """One durable reading of the rollout; text-free, versioned by :data:`STATUS_VERSION`."""
@@ -182,7 +191,11 @@ class RolloutStatus:
     release_first_seen: datetime | None = None
     audit_runs: tuple[RunRecord, ...] = ()
     undelivered_alerts: int = 0
-    unavailable: tuple[str, ...] = ()
+    #: Each store that could not answer, by name, with its reason, in the order found.
+    unavailable: Mapping[str, StoreFault] = field(default_factory=dict)
+
+    def unavailable_reasons(self) -> dict[str, str]:
+        return {name: reason.value for name, reason in self.unavailable.items()}
 
     @property
     def live(self) -> bool:
@@ -256,6 +269,7 @@ class RolloutStatus:
             'audit_deadline_seconds': self.audit_deadline_seconds,
             'undelivered_alerts': self.undelivered_alerts,
             'unavailable': list(self.unavailable),
+            'unavailable_reasons': self.unavailable_reasons(),
             'findings': [finding.as_record() for finding in watch_findings(self)],
         }
 
@@ -308,26 +322,26 @@ async def read_status(
 ) -> RolloutStatus:
     """The rollout as its durable stores record it at *now*; an unavailable store is named, never raised."""
     read: dict[str, Any] = {}
-    unavailable: list[str] = []
+    unavailable: dict[str, StoreFault] = {}
     try:
         read.update(await _evidence(store))
-    except TriageStoreUnavailable:
-        unavailable.append(STORE_EVIDENCE)
+    except TriageStoreUnavailable as exc:
+        unavailable[STORE_EVIDENCE] = exc.reason
     try:
         read.update(await _controls(control, read.get('epoch'), rollout_config.release_id))
-    except TriageControlUnavailable:
-        unavailable.append(STORE_CONTROL)
+    except TriageControlUnavailable as exc:
+        unavailable[STORE_CONTROL] = exc.reason
     if audit_ledger is not None:
         try:
             read['audit_runs'] = await asyncio.to_thread(audit_ledger.last_runs, limit=_RUNS_READ)
-        except AuditLedgerUnavailable:
-            unavailable.append(STORE_AUDIT)
+        except AuditLedgerUnavailable as exc:
+            unavailable[STORE_AUDIT] = exc.reason
     return RolloutStatus(
         now=now,
         config=rollout_config,
         audit_config=audit_config,
         pending_capacity=(TriageLimits() if limits is None else limits).pending_capacity,
-        unavailable=tuple(unavailable),
+        unavailable=unavailable,
         **read,
     )
 
