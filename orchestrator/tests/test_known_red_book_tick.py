@@ -13,7 +13,7 @@ from _known_red_fakes import OTHER, ROOT, GatedLoadTables, evidence, file_check,
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import package_defaults_config
 from orchestrator.merge_lane.known_red import STORM_SENTINEL, ArmSource, ClearReason
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -42,7 +42,7 @@ class TestScenario40StormGuard:
     async def test_scenario_40_storm_guard_eleven_files_start_it_once(self, tmp_path):
         scene = await make_book(tmp_path)
         assert MergeTestScheduleConfig().mode is Mode.OFF
-        assert OrchestratorConfig(project_root=tmp_path).merge_test_schedule.mode is Mode.OFF
+        assert package_defaults_config().merge_test_schedule.mode is Mode.OFF
 
         await _storm(scene)
         for n in range(11, 14):
