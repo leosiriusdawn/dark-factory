@@ -279,7 +279,7 @@ def find_matching_transcript(
     """Find the transcript file under *projects_root* that belongs to *record*, or None.
 
     The expected dir is ``projects_root/<encoded-cwd>`` (via
-    ``inventory.encode_cwd`` — the same lossy ``/``/``.``/``_`` -> ``-``
+    ``shared.session.records.encode_cwd`` — the same lossy ``/``/``.``/``_`` -> ``-``
     encoding Claude Code itself uses). Missing dir -> ``None``.
 
     THIS IS THE ONE CONSUMER THAT USES ``encode_cwd`` AS A DIRECT LOOKUP KEY.
@@ -311,7 +311,7 @@ def find_matching_transcript(
       - WEAK (unbound, prompt too short/empty): :func:`_match_mtime_window`,
         never reached for a usable prompt.
     """
-    session_dir = Path(projects_root) / inventory.encode_cwd(record.cwd)
+    session_dir = Path(projects_root) / session_records.encode_cwd(record.cwd)
     bound_ids = _bound_session_ids(record)
     if bound_ids:
         return _bound_transcript(session_dir, bound_ids)
@@ -473,7 +473,7 @@ def find_missing_transcripts(
                 prompt_prefix=record.prompt.strip()[:PREFIX_LEN],
                 start_ts=record.start_ts,
                 exit_code=record.exit_code,
-                expected_dir=projects_root / inventory.encode_cwd(record.cwd),
+                expected_dir=projects_root / session_records.encode_cwd(record.cwd),
                 claude_session_id=record.claude_session_id,
                 claude_launch_session_id=record.claude_launch_session_id,
             )
