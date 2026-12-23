@@ -233,7 +233,20 @@ ruff and pyright read `# noqa`.
     `verify_runner.py::RemoteRunner.run_merge_verify` raise
     `RunnerUnavailable(kind='no_verdict')` before any cache settlement. The
     caller benches the host, then re-dispatches the verify or re-runs it on
-    local. An unevidenced verdict is never landed.
+    local. An unevidenced verdict is never landed. Known residual: not every
+    miss is a host fault (a pytest leg that wrote no junit, a red produced
+    before the narrow gate attached its plan), yet every miss benches the host
+    under the same `no_verdict` kind as a host that answered nothing. A
+    systematic miss therefore benches each healthy remote in turn, and the
+    reprobe re-admits it only for the next miss to bench it again.
+  - **The size limit.** The spec travels as one shell-quoted argument of the
+    remote command, capped at `MAX_ARG_STRLEN`. Only the shipped cache view is
+    trimmed to fit. A narrow decision whose spec does not leave room for the
+    command wrapper and a minimal view
+    (`verify_runner.py::merge_spec_fits_one_remote_argument`) verifies on the
+    local host instead, with a warning; its `merge_gate_resolution` row names
+    `runner: local`. A dark_factory docs-only spec measured about 86 KB of the
+    128 KiB argument on 2026-12-23.
   - **No remote cross-check.** The task-2822 cross-check re-runs a remote green
     full gate on local. A narrow pass is not whole-tree evidence (see
     [below](#a-narrow-pass-is-not-whole-tree-evidence)), so there is no full
@@ -385,8 +398,9 @@ lanes in pick order, high, docs, normal.
       host it holds, a remote included (task 14033). While it waits,
       `get_merge_queue` shows the request as `awaiting_host`. A remote that
       gives no usable verdict (`RunnerUnavailable`) is quarantine-released and
-      benched, and the landing waits for local and re-runs the checks there
-      once, as a train does
+      benched, and the landing re-runs the checks on local once, as a train
+      falls back, though the landing waits for the local slot rather than
+      running unleased
       (`orchestrator/src/orchestrator/merge_lane/docs_landing.py::_LandingHost`);
     - it merges onto the main tip;
     - it decides the gate on that real merge with
