@@ -175,7 +175,7 @@ def _log_scene(tmp_path: Path):
 class TestScenario48Lane:
     async def test_scenario_48_lane_a_red_in_flight_verify_starts_one_control_on_its_root(self, tmp_path):
         scene = _log_scene(tmp_path / 'known')
-        book = (await make_book(tmp_path / 'book')).book
+        book = (await make_book(tmp_path / 'book', mode='log')).book
         runner = GatedRunner()
         request = await task_request(scene, 'R')
         root = await scene.git_ops.get_main_sha()

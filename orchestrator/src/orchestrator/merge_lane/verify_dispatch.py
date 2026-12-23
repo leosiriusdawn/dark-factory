@@ -297,7 +297,10 @@ class VerifyDispatcher:
             event_store=lane_context.event_store,
             escalation_queue=lane_context.escalation_queue,
             retry_budgets=lane_context.retry_budgets,
-            post_merge_verify=lambda *args, **kwargs: self.post_merge_verify(*args, **kwargs),
+            # The in-flight verify alone carries the known-red book; gate_inline_verify does not (task 12435).
+            post_merge_verify=lambda *args, **kwargs: self.post_merge_verify(
+                *args, known_red=lane_context.known_red(), **kwargs,
+            ),
             live_trees=lambda: self._frontier.live_trees(),
         )
 

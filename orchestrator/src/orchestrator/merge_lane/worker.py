@@ -172,6 +172,8 @@ from orchestrator.merge_lane.intake_buffers import (
     answers_to,
     ignore_pick,
 )
+from orchestrator.merge_lane.known_red import KnownRedBook
+from orchestrator.merge_lane.known_red_arm import ControlRunner, KnownRedHandles, LogControls
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
@@ -251,6 +253,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     GateClearance,
     ReverifyDispatch,
 )
+from orchestrator.merge_lane.root_control import run_control
 from orchestrator.merge_lane.rule_rates import RateWindow
 from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
@@ -5163,6 +5166,8 @@ class SpeculativeMergeWorker:
         unawaited_landing_sink: UnawaitedLandingSink = NULL_UNAWAITED_LANDING_SINK,
         merge_evidence: MergeEvidenceConfig | None = None,
         scan_runner: ScanRunner | None = None,
+        known_red_book: KnownRedBook | None = None,
+        root_control_run: ControlRunner = run_control,
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
@@ -5190,6 +5195,11 @@ class SpeculativeMergeWorker:
         self._usage_gate = usage_gate
         self._cost_store = cost_store
         self._background_tasks: set[asyncio.Task] = set()
+        # The known-red book (task 12435): its detached controls run in the worker's background set.
+        self._known_red: KnownRedHandles | None = (
+            None if known_red_book is None
+            else KnownRedHandles(known_red_book, LogControls(self._background_tasks, run=root_control_run))
+        )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
             scheduler=scheduler, mcp=mcp, usage_gate=usage_gate,
@@ -6660,6 +6670,7 @@ class SpeculativeMergeWorker:
                     auto_heal=self._auto_heal_main_health_deferred,
                     probe_turns=self._main_probe_turns,
                 ),
+                known_red=lambda: self._known_red,
             ),
             custody=DispatchCustody(
                 request_abandoned=lambda req: self._request_abandoned(req),
@@ -9729,6 +9740,7 @@ class SpeculativeMergeWorker:
                 None if (record := self.operator_halt_record) is None else record.to_wire()
             ),
             'occupancy': occupancy,
+            'known_red': None if self._known_red is None else self._known_red.book.status(datetime.now(UTC)),
             'evidence': {
                 'rebuilt_ok': self._batch_state.rebuilt_ok,
                 'scanning': self._scan_queue.scanning,
