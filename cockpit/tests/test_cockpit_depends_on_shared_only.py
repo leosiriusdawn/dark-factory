@@ -2,10 +2,11 @@
 
 The cockpit depends on ``shared`` only (cockpit/pyproject.toml; PRD
 plans/review-all-s19-package-layering-and-private-seams-prd.md B8). The
-workspace venv still installs orchestrator for other members, so this root's
-conftest blocks it; this file proves that binding is live, that every cockpit
-module imports under it, and that the locked install closure names no
-orchestrator.
+workspace venv still installs orchestrator for other members, so a
+cockpit-rooted session blocks it (policy: _cockpit_orchestrator_block.py). This
+file proves that binding is live there, that every cockpit module imports under
+it, that a root-bound session leaves orchestrator alone, and that the locked
+install closure names no orchestrator.
 """
 
 from __future__ import annotations

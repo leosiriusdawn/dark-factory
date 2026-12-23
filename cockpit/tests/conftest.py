@@ -10,16 +10,15 @@ of having to remember it.
 conftests hierarchically, so the smoke suite inherits everything below.
 
 The cockpit depends on ``shared`` only, yet the workspace venv installs
-orchestrator for other members, so a meta-path finder makes ``import
-orchestrator`` raise for the whole suite (B8); every cockpit test is then
-evidence of the contract, and ``test_cockpit_depends_on_shared_only.py``
-proves the blocker is live.
+orchestrator for other members, so a cockpit-rooted session's pytest_configure
+makes ``import orchestrator`` raise for the whole suite (B8). A root-bound
+session leaves it alone, because the repo-root conftest imports orchestrator for
+the other subprojects. The policy lives in ``_cockpit_orchestrator_block.py``,
+and ``test_cockpit_depends_on_shared_only.py`` proves it.
 """
-import importlib.abc
 import sys
 from pathlib import Path
 
-import pytest
 from hypothesis import settings
 
 # Sibling helpers (`_cockpit_*.py`) import by bare name; enforced by
@@ -36,6 +35,7 @@ if str(_TESTS_DIR := Path(__file__).parent) not in sys.path:
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from _cockpit_orchestrator_block import ORCHESTRATOR_BLOCKER, must_block_orchestrator
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
@@ -50,30 +50,10 @@ from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 from shared.pytest_timeout_delivery import arm_timeout_delivery
 
 
-class _OrchestratorBlocker(importlib.abc.MetaPathFinder):
-    """Refuse ``orchestrator`` and its submodules: the cockpit depends on ``shared`` only."""
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'orchestrator' or fullname.startswith('orchestrator.'):
-            raise ImportError(
-                f'{fullname}: cockpit depends on shared only (cockpit/pyproject.toml; '
-                'plans/review-all-s19-package-layering-and-private-seams-prd.md B8)',
-                name=fullname,
-            )
-        return None
-
-
-if 'orchestrator' in sys.modules:
-    raise pytest.UsageError(
-        'orchestrator was imported before cockpit/tests/conftest.py could block it '
-        '(a plugin or one of the imports above pulled it in); '
-        'the cockpit depends on shared only (B8), so this suite cannot prove it'
-    )
-sys.meta_path.insert(0, _OrchestratorBlocker())
-
-
 def pytest_configure(config):
-    """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences."""
+    """Block orchestrator in a cockpit-rooted session (B8); refuse an unsafe --basetemp (esc-3072-3); arm the defences."""
+    if must_block_orchestrator(config.rootpath, sys.modules):
+        sys.meta_path.insert(0, ORCHESTRATOR_BLOCKER)
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
@@ -82,6 +62,12 @@ def pytest_configure(config):
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     arm_timeout_delivery(config)
+
+
+def pytest_unconfigure(config):
+    """Remove the B8 blocker, so it lives exactly as long as the session that installed it."""
+    if ORCHESTRATOR_BLOCKER in sys.meta_path:
+        sys.meta_path.remove(ORCHESTRATOR_BLOCKER)
 
 
 # The stock 200ms deadline measures host load, not these pure-arithmetic properties (esc-5449-2).
