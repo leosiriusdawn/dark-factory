@@ -1263,11 +1263,14 @@ class EscalationQueue:
 
         ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11): the
         escalation server passes its caller's channel and, for a human
-        identity, the caller's own ``resolved_by`` argument. Each is stamped
-        beside ``resolved_by`` when not ``None``, on the applied path only and
-        never on the already-terminal path. ``resolved_via`` is inherited by
-        cascade members, as ``resolved_by`` is (OQ-8); ``resolver_detail`` is
-        not, so it stays on the head.
+        identity, the caller's own ``resolved_by`` argument. On the applied
+        path both are written unconditionally, as ``cascade_parent_id`` is,
+        because they describe this close's call: a close that names no
+        channel (every in-process resolver) therefore clears a park's or a
+        promote's earlier stamp. The already-terminal path writes neither.
+        The member cascade passes this call's own ``resolved_via``, never the
+        head's stored one, so members inherit exactly what the call claimed
+        (OQ-8); ``resolver_detail`` stays on the head.
 
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
@@ -1407,10 +1410,8 @@ class EscalationQueue:
             esc.resolved_at = datetime.now(UTC).isoformat()
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
-            if resolved_via is not None:
-                esc.resolved_via = resolved_via
-            if resolver_detail is not None:
-                esc.resolver_detail = resolver_detail
+            esc.resolved_via = resolved_via
+            esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
@@ -1475,7 +1476,7 @@ class EscalationQueue:
                         resolution,
                         dismiss=dismiss,
                         resolved_by=esc.resolved_by,
-                        resolved_via=esc.resolved_via,
+                        resolved_via=resolved_via,
                         resolution_class=esc.resolution_class,
                         ruled_by_human=esc.ruled_by_human,
                         cascade_parent=esc,
