@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 import yaml
 from _fm_helpers import load_script_module
+from _triage_controller_fixtures import held_write_lock
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -606,6 +607,9 @@ class TestWatch:
         assert filed['level'] == 1
         assert CONTROL_FILENAME in filed['detail']
         assert record['alerts']['control_store_escalation'] == filed['id']
+        assert record['unavailable_reasons'] == {'write_triage_control': 'schema_mismatch'}
+        assert 'reason=schema_mismatch' in filed['detail']
+        assert 'move that store aside' in filed['detail']
 
         ws.now += timedelta(minutes=5)
         code, again = ws.main('watch', capsys=capsys)
@@ -613,3 +617,20 @@ class TestWatch:
         assert code == EXIT_UNREADABLE, again
         assert [record['id'] for record in ws.filed()] == [filed['id']], 'a later watch folds into the open record'
         assert again['alerts']['control_store_escalation'] == filed['id']
+
+    @_needs_escalation
+    def test_a_busy_control_store_is_escalated_with_its_reason_and_no_move_aside_advice(self, ws, capsys):
+        """Moving the control store aside discards the stop flag, faults and freeze: wrong advice for a transient."""
+        ws.write_config(enabled=True, release_id=FIRST_RELEASE)
+        ws.arm(to=Phase.SHADOW)
+
+        with held_write_lock(ws.data_dir / CONTROL_FILENAME):
+            code, record = ws.main('watch', capsys=capsys)
+            scode, status = ws.main('status', capsys=capsys)
+
+        assert code == scode == EXIT_UNREADABLE, (record, status)
+        assert record['unavailable_reasons'] == status['unavailable_reasons'] == {'write_triage_control': 'busy'}
+        [filed] = ws.filed()
+        assert filed['task_id'] == CONTROL_STORE_ANCHOR
+        assert 'reason=busy' in filed['detail']
+        assert 'move that store aside' not in filed['detail']
