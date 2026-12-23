@@ -24,8 +24,8 @@
 #   the After= below is NARROWER than most sibling orchestrator units' — it
 #   omits reify-jobserver.service. That is correct here, not drift to be
 #   widened. reify-jobserver.service is reify's cargo jobserver: it seeds the
-#   /tmp/reify-jobserver FIFO token bucket that cargo builds draw on through
-#   CARGO_MAKEFLAGS. pump-web-ui's verify lane shells out to its own
+#   /tmp/reify-jobserver-{merge,task} FIFO pools that reify's cargo builds
+#   draw on through CARGO_MAKEFLAGS. pump-web-ui's verify lane shells out to its own
 #   backend/.venv/bin/pytest, an isolated venv that never draws on that
 #   jobserver, so it inherits no boot-race from starting before it.
 
