@@ -36,7 +36,7 @@ import pytest
 import shared.mcp_envelope
 from _orch_helpers import pydantic_spec
 from escalation.authority import HUMAN_IDENTITIES, watcher_connection_headers
-from escalation.models import IDENTITY_HEADER
+from escalation.models import IDENTITY_HEADER, parse_caller_identity
 
 import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
@@ -144,6 +144,41 @@ class TestMcpConfigEscalationIdentity:
             'X-Escalation-Levels': '0,1',
             IDENTITY_HEADER: 'claude-task-9-steward',
         }
+
+    def test_identity_key_in_any_case_is_re_emitted_under_the_header_name(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER.lower(): 'claude-task-9-steward'},
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: 'claude-task-9-steward'}
+
+    def test_blank_identity_header_yields_to_the_identity_kwarg(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER: '  ', 'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    @pytest.mark.parametrize('identity', ['', ' ', '\t\n', 'a', ' claude-task-9-steward '])
+    def test_refusal_agrees_with_the_server_identity_rule(self, mock_orch_config, identity):
+        server_reads = parse_caller_identity(
+            {IDENTITY_HEADER.lower(): identity}, in_request=True,
+        ).identity
+
+        try:
+            out = _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
+            )
+        except ValueError:
+            assert server_reads is None
+        else:
+            assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: server_reads}
 
     def test_no_url_builds_no_escalation_server(self, mock_orch_config):
         lifecycle = _lifecycle(mock_orch_config)

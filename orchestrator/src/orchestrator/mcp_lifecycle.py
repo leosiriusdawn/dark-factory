@@ -15,7 +15,7 @@ from typing import Any
 
 import anyio
 import httpx
-from escalation.models import IDENTITY_HEADER
+from escalation.models import IDENTITY_HEADER, parse_caller_identity
 from shared.mcp_envelope import (  # noqa: F401 — re-exported for agents/memory_recall.py  # debt: task 7688
     tool_error_text,
     tool_text_blocks,
@@ -585,15 +585,21 @@ def managed_runtime_data_dirs(project_id: str) -> tuple[Path, Path]:
 ESCALATION_IDENTITY_ENV = 'ESCALATION_IDENTITY'
 
 
+def _server_read_identity(value: str | None) -> str | None:
+    """*value* as the escalation server reads an identity header; None when it asserts none."""
+    if value is None:
+        return None
+    return parse_caller_identity({IDENTITY_HEADER.lower(): value}, in_request=True).identity
+
+
 def _identified_escalation_headers(
     url: str, headers: Mapping[str, str], identity: str | None,
 ) -> dict[str, str]:
     """headers plus exactly one IDENTITY_HEADER entry, or ValueError if none or two differ."""
     # HTTP header names are case-insensitive; the server lower-cases them.
     identity_keys = [k for k in headers if k.lower() == IDENTITY_HEADER.lower()]
-    from_headers = {headers[k] for k in identity_keys if headers[k].strip()}
-    from_kwarg = identity if identity and identity.strip() else None
-    candidates = from_headers | ({from_kwarg} if from_kwarg else set())
+    claimed = [*(headers[k] for k in identity_keys), identity]
+    candidates = {read for read in map(_server_read_identity, claimed) if read is not None}
     if not candidates:
         raise ValueError(
             f'mcp_config_json: escalation_url {url!r} given without escalation_identity '
