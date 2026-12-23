@@ -148,12 +148,13 @@ tasks:
   capabilities:
   - name: deferral-gate-plan-entrypoint
     binding: capability→producer, α upstream (wired edge) — β introduces the pure
-      `plan()` decision function in fused-memory/src/fused_memory/middleware/deferral_gate.py.
-      Module path and function name are fixed by PRD decision 3 and §13.
+      decision functions in fused-memory/src/fused_memory/middleware/deferral_gate.py,
+      landed as plan_same_status() and plan_status_change() (PRD decision 3 and §13
+      named one `plan()`; β's own amend b62434b274 split it before landing).
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: ^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+plan[[:space:]]*\(
+      pattern: ^(async[[:space:]]+)?def[[:space:]]+plan_(same_status|status_change)[[:space:]]*\(
       paths:
       - fused-memory/src/fused_memory/middleware/deferral_gate.py
       expect: present

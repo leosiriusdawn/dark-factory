@@ -65,7 +65,7 @@ has no inversion.
 
 | Capability | Binding (evidence) | Verdict |
 |---|---|---|
-| `deferral-gate-plan-entrypoint` | capability→producer, α upstream — `plan()` in `fused-memory/src/fused_memory/middleware/deferral_gate.py` | PASS |
+| `deferral-gate-plan-entrypoint` | capability→producer, α upstream — `plan_same_status()` / `plan_status_change()` in `fused-memory/src/fused_memory/middleware/deferral_gate.py` | PASS |
 | `deferral-gate-wired-into-choke-point` | capability→producer (wired) — `task_interceptor.py::TaskInterceptor._apply_status_transition` references the gate module | PASS |
 | `deferral-required-refusal-code` | capability→producer — `deferral_required` (PRD §5.3 table) | PASS |
 | `deferral-invalid-refusal-code` | capability→producer — `deferral_invalid` with `reason_code`, `field`, `value` | PASS |
