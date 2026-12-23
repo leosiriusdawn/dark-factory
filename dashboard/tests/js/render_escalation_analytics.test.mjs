@@ -22,6 +22,7 @@ import assert from 'node:assert/strict';
 import {
   assertRefusesToLoad,
   buttonReading,
+  chartRecorder,
   click,
   group,
   groupHeads,
@@ -50,8 +51,8 @@ const PB = 'pb';
 // Assertions compare text, counts and booleans, never a DOM element: a failing
 // assert.equal on a jsdom element inspects the whole window to print its diff.
 // Chart-level facts are read from the props each DF_CHARTS component is
-// handed, recorded by wrapping it before mount: the tab reads C.X at render
-// time, so the wrapper sees every chart it draws. The payload's generated_at is
+// handed, recorded by wrapping it at load (chartRecorder), so the wrapper sees
+// every chart the tab draws. The payload's generated_at is
 // 2026-10-14T10:00Z, so its 7d window starts 2026-10-07 and its 28d window
 // 2026-09-16.
 
@@ -61,17 +62,11 @@ const D28 = '2026-09-20';
 const D_OLD = '2026-08-01';
 const RECORDED = ['LineChart', 'StackedAreaChart', 'MarkedChart', 'Sparkline', 'Donut'];
 
-function recordCharts(window) {
-  const C = window.DF_CHARTS;
-  const seen = Object.fromEntries(RECORDED.map(name => [name, []]));
-  for (const name of RECORDED) {
-    const real = C[name];
-    C[name] = props => {
-      seen[name].push(props);
-      return window.React.createElement(real, props);
-    };
-  }
-  return seen;
+// A window whose RECORDED charts are recorded from load, with `seen` holding
+// each one's rendered props (_render_helpers.mjs::chartRecorder).
+function openRecordingWindow(t) {
+  const { seen, beforeScripts } = chartRecorder(RECORDED);
+  return { harness: openWindow(t, { beforeScripts }), seen };
 }
 
 function seedAnalytics(window, projects, options = {}) {
@@ -165,9 +160,8 @@ test("the rail's Analytics entry carries its glyph and no count, and its toolbar
 });
 
 test('the window toggle defaults to 28d, slices the Origin chart on generated_at, and is stored only away from 28d', t => {
-  const harness = openWindow(t);
+  const { harness, seen } = openRecordingWindow(t);
   const { window } = harness;
-  const seen = recordCharts(window);
   const handle = mountAnalytics(harness, [{ project: PA, origin: originOf([D_OLD, D28, D7]) }]);
   const toggle = [...handle.container.querySelectorAll('.seg button')];
   assert.deepEqual(toggle.map(button => button.textContent), ['7d', '28d', 'All']);
@@ -188,9 +182,8 @@ test('the window toggle defaults to 28d, slices the Origin chart on generated_at
 });
 
 test("the Origin panel folds the long tail into 'other', orders its table by benign count, and draws each row's classes", t => {
-  const harness = openWindow(t);
+  const { harness, seen } = openRecordingWindow(t);
   const { window } = harness;
-  const seen = recordCharts(window);
   const names = Array.from({ length: 12 }, (_, i) => `src${String(i).padStart(2, '0')}`);
   const daily = { [D7]: Object.fromEntries(names.map((name, i) => [name, i + 1])) };
   const sources = [
@@ -223,10 +216,9 @@ test("the Origin panel folds the long tail into 'other', orders its table by ben
 });
 
 test('the Lifespan panel draws a tile per level, an ECDF per tier with the 6h mark, open items by age and triage only when served', t => {
-  const harness = openWindow(t);
+  const { harness, seen } = openRecordingWindow(t);
   const { window } = harness;
   const { fmtUptime } = window.DF_SHELL;
-  const seen = recordCharts(window);
   const percentiles = { 1: { p50: 600, p90: 1200 }, 2: { p50: 7200, p90: 86400 } };
   const triage = { count: 2, filed_to_triaged: { p50: 60, p90: 120 }, triaged_to_resolved: { p50: 540, p90: 900 } };
   const samples = [[D7, 'steward', 1, 600], [D7, 'cascade', 1, 3600], [D7, 'a-tier-nobody-knows', 2, 7200]];
@@ -259,10 +251,9 @@ test('the Lifespan panel draws a tile per level, an ECDF per tier with the 6h ma
 });
 
 test('the Workflow panel normalises tier absorption per week, draws the volume spark, the action donut and the churn and ratio lines', t => {
-  const harness = openWindow(t);
+  const { harness, seen } = openRecordingWindow(t);
   const { window } = harness;
   window.localStorage.setItem('df.escanalytics.window', JSON.stringify('all'));
-  const seen = recordCharts(window);
   const tierWeekly = { '2026-W40': { steward: 2 }, '2026-W41': { steward: 3, cascade: 1, 'a-tier-nobody-knows': 1 } };
   const workflow = {
     tier_weekly: tierWeekly,
@@ -294,9 +285,8 @@ test('the Workflow panel normalises tier absorption per week, draws the volume s
 });
 
 test("the esc-per-done chart keeps a day with no ratio as a hole, never compacting the series", t => {
-  const harness = openWindow(t);
+  const { harness, seen } = openRecordingWindow(t);
   const { window } = harness;
-  const seen = recordCharts(window);
   const rows = [
     { date: '2026-10-08', filings: 2, done: 1, ratio: 2 },
     { date: '2026-10-09', filings: 1, done: 0, ratio: null },
@@ -327,6 +317,149 @@ test('the analytics caption states the age of the open-in-history walk at the br
 
   const caption = container.querySelector('span[title="When the escalation queues were last walked"]');
   assert.equal(caption?.textContent, expected);
+});
+
+// ── Memoised panels ──────────────────────────────────────────────────────
+// Each panel body is memoised on the content it reads (value_memo.js). An
+// equal-content poll (a freshly parsed payload, as data.js::applyKey lands
+// every poll) must redraw no chart; a poll changing any one input must leave
+// the tab exactly as a fresh mount over the same DF_DATA draws it.
+
+// In the 28d window of WIRE_AS_OF, and the first day out of it once
+// generated_at moves forward one day.
+const EDGE = '2026-09-16';
+
+function fullAnalyticsPayload(options = {}) {
+  return escalationAnalytics([{
+    project: PA,
+    origin: {
+      daily_by_source: {
+        [D_OLD]: { implementer: 4 },
+        [EDGE]: { implementer: 1, reviewer: 2 },
+        [D28]: { implementer: 2 },
+        [D7]: { implementer: 3, steward: 1 },
+      },
+      sources: [
+        { source: 'implementer', filings: 10, classes: { benign: 6, actionable: 4 }, classified: 10, benign_rate: 0.6,
+          stamped_share: 0.5, predictably_benign: false, daily_spark: [1, 2, 3] },
+        { source: 'reviewer', filings: 2, classes: { benign: 2 }, classified: 2, benign_rate: 1,
+          stamped_share: 1, predictably_benign: true, daily_spark: [2, 0, 0] },
+      ],
+    },
+    samples: [[D7, 'steward', 1, 600], [D28, 'cascade', 2, 7200], [D_OLD, 'steward', 1, 30]],
+    openItems: [
+      openEscalationItem({ id: 'esc-a', taskId: '1', ageSecs: 4000 }),
+      openEscalationItem({ id: 'esc-b', taskId: '2', ageSecs: 30000, breach6h: true }),
+    ],
+    lifespan: {
+      percentiles_by_level: { 1: { p50: 600, p90: 1200 } },
+      triage_segments: { count: 1, filed_to_triaged: { p50: 60, p90: 120 }, triaged_to_resolved: { p50: 500, p90: 900 } },
+    },
+    workflow: {
+      tier_weekly: { '2026-W30': { steward: 5 }, '2026-W40': { steward: 2, cascade: 1 }, '2026-W41': { steward: 3 } },
+      action_mix: { rebase: 3, retry: 2 },
+      churn_daily: { [D28]: 1, [D7]: 2 },
+      esc_per_done_daily: [{ date: D28, filings: 2, done: 1, ratio: 2 }, { date: D7, filings: 3, done: 3, ratio: 1 }],
+      done_counts_read: true,
+      flow_daily: JSON.parse(JSON.stringify(FLOW_ROWS)),
+    },
+    terminal: 7,
+  }], { regimeMarkers: [{ date: D28, label: 'R1', tasks: ['1'] }], ...options });
+}
+
+function seedPayload(window, payload) {
+  seedDashboardData(window, {
+    ESCALATION_ANALYTICS: payload,
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATION_ANALYTICS']),
+  });
+}
+
+// wire_fixtures.mjs's WIRE_AS_OF, every fixture payload's default generated_at.
+const WIRE_AS_OF_ISO = '2026-10-14T10:00:00+00:00';
+
+// A recording window with the clock pinned, so the clock-reading parts of the
+// tab draw the same text on every render and in every mount.
+function openPinnedAnalytics(t) {
+  const { harness, seen } = openRecordingWindow(t);
+  const instant = Date.parse(WIRE_AS_OF_ISO) + 5 * 60000;
+  harness.window.Date.now = () => instant;
+  return { harness, seen };
+}
+
+const ANALYTICS_PROPS = { projectFilter: [] };
+const renderCounts = seen => Object.fromEntries(RECORDED.map(name => [name, seen[name].length]));
+
+test('the fixture draws every memoised panel part', t => {
+  const { harness, seen } = openPinnedAnalytics(t);
+  seedPayload(harness.window, fullAnalyticsPayload());
+  const { container } = harness.mount(harness.window.DF_TABS.EscalationAnalyticsTab, ANALYTICS_PROPS);
+  for (const name of RECORDED) assert.ok(seen[name].length > 0, `the fixture draws no ${name}`);
+  assert.ok(container.querySelector('.esc-flow-slot svg'), 'the fixture draws no flow diagram');
+  assert.ok(container.textContent.includes('of 7 terminal'), container.textContent);
+});
+
+for (const [name, options] of [
+  ['an equal-content poll', {}],
+  ['a poll whose generated_at moves within the same day', { generatedAt: '2026-10-14T11:00:00+00:00' }],
+]) {
+  test(`${name} redraws no analytics chart and leaves the markup unchanged`, t => {
+    const { harness, seen } = openPinnedAnalytics(t);
+    const { window } = harness;
+    const counter = countAggregateFlow(window);
+    seedPayload(window, fullAnalyticsPayload());
+    const handle = harness.mount(window.DF_TABS.EscalationAnalyticsTab, ANALYTICS_PROPS);
+    const before = handle.container.innerHTML;
+    const counts = renderCounts(seen);
+    const calls = counter.calls;
+
+    seedPayload(window, fullAnalyticsPayload(options));
+    handle.rerender(ANALYTICS_PROPS);
+    assert.deepEqual(renderCounts(seen), counts, 'a chart was redrawn');
+    assert.equal(counter.calls, calls, 'aggregateFlow ran again');
+    assert.equal(handle.container.innerHTML, before);
+  });
+}
+
+const STALENESS_CASES = [
+  ['origin.daily_by_source', (payload, p) => { p.origin.daily_by_source[D7].implementer = 9; }],
+  ['origin.sources', (payload, p) => { p.origin.sources[0].classes = { benign: 2, actionable: 8 }; p.origin.sources[0].filings = 11; }],
+  ['regime_markers', payload => { payload.regime_markers = [{ date: D7, label: 'R2', tasks: ['2'] }]; }],
+  ['lifespan.samples', (payload, p) => { p.lifespan.samples.push([D7, 'human-ruled', 2, 90000]); }],
+  ['lifespan.open_items', (payload, p) => { p.lifespan.open_items[0].age_secs = 9000; }],
+  ['workflow.tier_weekly', (payload, p) => { p.workflow.tier_weekly['2026-W41'] = { steward: 1, cascade: 4 }; }],
+  ['workflow.action_mix', (payload, p) => { p.workflow.action_mix = { rebase: 1, retry: 2, escalate: 4 }; }],
+  ['workflow.churn_daily', (payload, p) => { p.workflow.churn_daily[D7] = 5; }],
+  ['workflow.esc_per_done_daily', (payload, p) => { p.workflow.esc_per_done_daily[1].ratio = 0.5; }],
+  ['workflow.flow_daily', (payload, p) => { p.workflow.flow_daily[0].n = 8; }],
+  ['terminal', (payload, p) => { p.terminal = 9; }],
+  ['generated_at past a window edge', payload => { payload.generated_at = '2026-10-15T10:00:00+00:00'; }],
+];
+
+for (const [input, change] of STALENESS_CASES) {
+  test(`a poll changing ${input} redraws the tab exactly as a fresh mount draws it`, t => {
+    const { harness, seen } = openPinnedAnalytics(t);
+    const { window } = harness;
+    seedPayload(window, fullAnalyticsPayload());
+    const handle = harness.mount(window.DF_TABS.EscalationAnalyticsTab, ANALYTICS_PROPS);
+    const before = handle.container.innerHTML;
+    const originLabels = own(originChart(seen).labels);
+
+    const payload = fullAnalyticsPayload();
+    change(payload, payload.per_project[0]);
+    seedPayload(window, payload);
+    handle.rerender(ANALYTICS_PROPS);
+    const after = handle.container.innerHTML;
+    assert.notEqual(after, before, `changing ${input} changed nothing drawn`);
+    if (input.startsWith('generated_at')) {
+      assert.deepEqual(own(originChart(seen).labels), originLabels.filter(label => label !== EDGE));
+    }
+    const fresh = harness.mount(window.DF_TABS.EscalationAnalyticsTab, ANALYTICS_PROPS);
+    assert.equal(after, fresh.container.innerHTML, `the re-rendered tab is stale after a change to ${input}`);
+  });
+}
+
+test('tab_escalation_analytics.jsx refuses to load without window.DF_VALUE_MEMO', () => {
+  assertRefusesToLoad('tab_escalation_analytics.jsx', 'DF_VALUE_MEMO');
 });
 
 // ── The lifecycle flow diagram ───────────────────────────────────────────

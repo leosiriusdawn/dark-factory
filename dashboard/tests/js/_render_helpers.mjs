@@ -17,7 +17,8 @@
 // as the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; answering on-demand fetches by url; checking that a
-// script loaded at build time refuses to load without a global it reads; and
+// script loaded at build time refuses to load without a global it reads;
+// recording every render of named DF_CHARTS components from load; and
 // listing the keys in a window's storage, reading one stored value back, or
 // filling storage to its quota.
 import assert from 'node:assert/strict';
@@ -128,6 +129,38 @@ export function assertRefusesToLoad(script, global) {
     thrown instanceof Error && thrown.message.startsWith(`${script}:`) && thrown.message.includes('TypeError'),
     `the build must fail in ${script} with a TypeError: ${thrown}`,
   );
+}
+
+// Records the props of every render of each DF_CHARTS component in `names`,
+// in seen[name]. Pass `beforeScripts` to openWindow: it traps the assignment of
+// window.DF_CHARTS (render_app_shell.test.mjs::readRecorder's idiom) and
+// replaces each named component with a wrapper that records, then renders the
+// real one. Because it wraps at load, a .jsx that destructures DF_CHARTS at
+// load (tabs.jsx) renders the wrapper too, as does one reading C.X at render
+// time. A component's own internal use of another (StatTile's Sparkline) goes
+// through its local binding and is not recorded.
+export function chartRecorder(names) {
+  const seen = Object.fromEntries(names.map(name => [name, []]));
+  function beforeScripts(window) {
+    let charts;
+    Object.defineProperty(window, 'DF_CHARTS', {
+      configurable: true,
+      enumerable: true,
+      get: () => charts,
+      set(assigned) {
+        for (const name of names) {
+          const real = assigned[name];
+          assert.equal(typeof real, 'function', `DF_CHARTS has no component ${name} to record`);
+          assigned[name] = props => {
+            seen[name].push(props);
+            return window.React.createElement(real, props);
+          };
+        }
+        charts = assigned;
+      },
+    });
+  }
+  return { seen, beforeScripts };
 }
 
 export function oneByTestId(root, testId) {
