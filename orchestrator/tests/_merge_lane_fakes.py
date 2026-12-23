@@ -115,6 +115,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
@@ -223,9 +224,11 @@ def lane_scene_config(
     ``main_health_probe_spawned`` says why. Culprit scans are off
     (``merge_evidence`` at its defaults) unless *overrides* name
     ``merge_evidence``: the suite reads the operational
-    ``dark-factory-orchestrator.yaml``, which scans. *overrides* are any further
-    ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
-    probe builds ``OrchestratorConfig`` itself with
+    ``dark-factory-orchestrator.yaml``, which scans. The rotating merge test
+    schedule is off (``merge_test_schedule`` at its defaults) unless
+    *overrides* name ``merge_test_schedule``: that yaml runs it in mode log.
+    *overrides* are any further ``OrchestratorConfig`` fields the scene needs.
+    A scene that exercises the probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
     ``test_lane_scene_config_guard.py`` holds every worker-constructing module
     to that.
@@ -233,7 +236,11 @@ def lane_scene_config(
     return OrchestratorConfig(
         project_root=project_root, git=git,
         escalate_preexisting_main_break=False,
-        **{'merge_evidence': MergeEvidenceConfig(), **overrides},
+        **{
+            'merge_evidence': MergeEvidenceConfig(),
+            'merge_test_schedule': MergeTestScheduleConfig(),
+            **overrides,
+        },
     )
 
 
