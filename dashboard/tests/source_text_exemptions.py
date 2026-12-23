@@ -28,7 +28,6 @@ _LISTED: tuple[str, ...] = (
     # task 9881 (π2 Overview, Orchestrators, app chrome)
     'test_app_chrome_census.py',
     'test_tab_orchestrators.py',
-    'test_tab_overview.py',
     # task 9884 (π3 burndown and charts)
     'test_census_tone_bindings.py',
     'test_charts_axis_labels.py',
@@ -80,7 +79,6 @@ SOURCE_TEXT_EXEMPTIONS = governed_exceptions(
         'test_tab_tasks_terminal_window.py': Debt(TaskRef(9879)),
         'test_app_chrome_census.py': Debt(TaskRef(9881)),
         'test_tab_orchestrators.py': Debt(TaskRef(9881)),
-        'test_tab_overview.py': Debt(TaskRef(9881)),
         'test_census_tone_bindings.py': Debt(TaskRef(9884)),
         'test_charts_axis_labels.py': Debt(TaskRef(9884)),
         'test_charts_consumer_bindings.py': Debt(TaskRef(9884)),
