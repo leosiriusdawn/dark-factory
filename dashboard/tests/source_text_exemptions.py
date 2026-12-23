@@ -18,7 +18,6 @@ from shared.governed_exceptions import Debt, GovernedList, TaskRef, governed_exc
 _LISTED: tuple[str, ...] = (
     # task 9879 (π1 Tasks tab)
     'test_tab_staleness_indicator.py',
-    'test_tab_tasks_focus_header.py',
     'test_tab_tasks_layout_memo.py',
     'test_tab_tasks_module_locks.py',
     'test_tab_tasks_prose.py',
@@ -51,7 +50,6 @@ SOURCE_TEXT_EXEMPTIONS = governed_exceptions(
     _LISTED,
     dispositions={
         'test_tab_staleness_indicator.py': Debt(TaskRef(9879)),
-        'test_tab_tasks_focus_header.py': Debt(TaskRef(9879)),
         'test_tab_tasks_layout_memo.py': Debt(TaskRef(9879)),
         'test_tab_tasks_module_locks.py': Debt(TaskRef(9879)),
         'test_tab_tasks_prose.py': Debt(TaskRef(9879)),
