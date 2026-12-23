@@ -122,3 +122,107 @@ would mix the arms.
   Hypothesis: journald did not attribute these short-lived processes' lines
   to the unit. Timer-arm POST counts therefore come from syslog where the two
   disagree.
+
+## GC arms: resets, freed share, CPU, pass length
+
+Script: `gc_arms.py.txt`. The orchestrator arm is attributed by
+`-u orchestrator-reify` only. Fields are read by name with the grammar of
+`orchestrator/src/orchestrator/warm_lane_gc_summary.py::parse_reclaim_summary`,
+because PRE's reify copy and POST's dark-factory copy emit different field
+sets. Every PRE pass has `reset removed preserved preserved_live_ref
+reset_cold`. Every POST pass adds `preserved_assigned downgraded_assigned
+skipped_unchanged`.
+
+| row | timer OCT [r] | timer PRE [m] | timer POST [m] | orch OCT | orch PRE [m] | orch POST [m] |
+|---|---:|---:|---:|---|---:|---:|
+| runs or passes/day | – | 15.0 | 95.9 (671) | not logged | 10.3 (72) | 98.4 (689) |
+| resets/day | 390 | 834 (5,838) | **0** | not logged | 568 (3,976) | **17.7** (124) |
+| mean `skipped_unchanged`/pass (B) | – | field absent | – | – | field absent | 4.90 (max 12) |
+| mean `preserved_assigned`/pass | – | field absent | – | – | field absent | 51.4 (max 57) |
+| `downgraded_assigned` | – | field absent | – | – | field absent | 0 in all 689 passes |
+| `reset_cold` | – | 0 | – | – | 0 | 0 |
+| mean `preserved`/pass | – | 117.6 | – | – | 117.9 | 176.3 |
+| `removed` (Pass 2) | 0 | 0 | – | – | 0 | 0 |
+| pass length p50 / p90 / max, s | – | 1,878 / 13,154 / 29,416 | 0 / 1 / 1,174 | – | 1,856 / 20,288 / 36,473 | 9 / 111 / 5,207 |
+| busy % (union of pass intervals) | 97 | 99.0 | 0.4 | – | 83.4 | 11.9 |
+| deferred ticks/day | – | – | – | – | 0 | 26.6 (186) |
+| killed passes (rc −15) | – | – | – | – | 5 | 2 |
+| CPU-h/day | 5.5 (task text; Round 3: 4–7) | **8.67** `Consumed` | **0.003** | – | [i] 5.9–7.5 | [i] 0.18–1.07 |
+
+Notes on the rows:
+
+- **Timer POST** [m]. In all 671 POST runs, syslog shows
+  `mode trash-and-emergency: free space … above the 200 GiB floor … not invoked`.
+  It shows no `running: …warm-lane-gc.sh` line and no `disk-pressure` line.
+  The only work done was 5 reaps of stale `.reseed-trash` entries. The 1,174 s
+  run (12-19 20:54Z) used 10.1 s of CPU. The unit journal attributes the mode
+  line to 622 of the runs (see Windows and data).
+- **The orchestrator arm's resets fell 97%** [m], from 568 to 17.7/day. Of the
+  689 POST passes, 68 reset anything, at most 9 lanes each. Across both arms,
+  resets went from 1,402/day in PRE to 17.7/day in POST, −98.7%.
+- **The record gate is doing the work** [m]. A POST pass preserves 51.4
+  assigned lanes on average and judges 4.9 lanes unchanged (B). No lane
+  reached the 14-day bound in the week: `downgraded_assigned` is 0 in every
+  pass.
+- **Deferred ticks** [m]. All 186 POST deferrals give the same cause, the
+  preceding line `_run_warm_lane_gc_reclaim: merge-verify in flight (lease
+  held) — deferring reclaim`. None says the script was not found or the pool
+  storage was absent, so the GC never stopped. PRE has no deferrals. Its passes
+  averaged 7,049 s, so few ticks came due.
+- **Killed passes** [m]. All 7 are rc=−15, each at an orchestrator restart:
+  PRE 12-09 02:22, 12-09 17:32, 12-12 19:30, 12-14 06:24 and 12-15 16:56
+  (the cutover restart); POST 12-18 14:06:52 and 12-19 20:47:21Z.
+- **Timer CPU** [m]. `Consumed` gives 60.68 CPU-h over PRE (105 runs),
+  8.67 CPU-h/day. The kernel-accounted consumer
+  `shared@reify-warm-lane-gc.service` (`consumer_cpu_usec`, task 10456) gives
+  60.91 CPU-h, 8.70 CPU-h/day. In POST: `Consumed` 0.02 CPU-h for the week,
+  kernel 0.01 CPU-h.
+- **Orchestrator-arm CPU is inferred** [i]. The arm's processes run in
+  orchestrator-reify's cgroup, so the only kernel-accounted record is
+  `service@df-reify.slice`, which pools the whole daemon: 127.1 CPU-h/day in
+  PRE, 92.2 in POST [m]. Two models, both calibrated on the timer arm's PRE
+  runs, which ran the same script family:
+  - model 1, CPU per reset: 37.4 CPU-s per reset (60.68 h / 5,838 resets).
+    That gives PRE 3,976 resets → 5.90 CPU-h/day and POST 124 → 0.18 CPU-h/day.
+  - model 2, CPU per busy wall-second: 0.370. That gives PRE 141.0 pass-hours
+    → 7.45 CPU-h/day and POST 20.2 → 1.07 CPU-h/day. POST passes spend most of
+    their time enumerating and checking stamps rather than resetting, so
+    model 1 is the floor and model 2 the likelier ceiling.
+  A fixed-plus-per-reset fit is not usable. Every PRE timer run reset about
+  55–60 lanes, so the reset count has no leverage, and the fit gives a
+  negative slope.
+- **Both arms PRE vs OCT.** PRE's timer arm alone (834/day, 99.0% busy) ran
+  more than OCT's 390/day at 97% busy. Round 4 already found a concurrent
+  orchestrator arm that it could not count. PRE shows that arm at 568/day.
+
+### Share of resets that freed bytes
+
+Per-lane bytes are not logged. So each pass is bracketed by the last
+pool-health `free=` sample at or before its start and the first at or after
+its end, with brackets longer than the pass plus 15 min dropped. Then Δfree
+(GiB, positive = freed) is regressed on the pass's reset count, by OLS. A
+second fit adds the bracket length in hours, which absorbs accretion from
+concurrent builds [m].
+
+| arm, window | passes | resets | GiB freed per reset ± SE | with hours covariate | reset=0 passes, mean Δfree |
+|---|---:|---:|---|---|---|
+| orchestrator PRE | 72 | 3,976 | +2.05 ± 1.27 | +1.56 ± 1.41 | none had 0 resets |
+| timer PRE | 105 | 5,833 | +0.59 ± 1.23 | −1.29 ± 1.43 | none had 0 resets |
+| orchestrator POST | 689 | 124 | **+8.36 ± 1.12** | +10.26 ± 1.64 | n=621, −1.57 GiB |
+
+- **OCT** [r]: 175 of 2,144 timer resets (8%) followed lane activity and
+  freed about 19.6 GiB each, and 92% freed nothing (mean −0.34 GiB, SE 0.87).
+  The implied mean is 0.08 × 19.6 + 0.92 × (−0.34) ≈ 1.26 GiB per reset [i],
+  and both PRE arms are consistent with it.
+- **POST** [i]: a reset now frees about 8–10 GiB on average, against 0.6–2
+  in PRE. If a freeing reset still frees about 19.6 GiB, as in OCT, about
+  43–52% of POST resets freed bytes, against roughly 3–10% in PRE. That fits
+  the mechanism: B skips a lane unchanged since its seed (4.9 per pass), and
+  the record gate shields the assigned lanes, so what is left to reset is
+  mostly lanes that were built in.
+- **Noise** [m]. A PRE pass is long (p50 31 min, p90 5.6 h), so its bracket
+  takes in hours of accretion from concurrent builds. That is why both PRE
+  slopes have CIs that span 0. POST passes are short (p50 9 s), so their
+  brackets are short too (p50 5 min, p90 10 min, against PRE's p50 40 min and
+  p90 5.7 h) and the fit is tighter. Those 621 reset=0 POST passes
+  show −1.57 GiB per bracket, which is accretion and sampling noise alone.

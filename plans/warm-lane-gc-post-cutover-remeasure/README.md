@@ -87,3 +87,10 @@ The kernel-accounted consumer CPU series is read the same way from
 Seed records (`REIFY_SEED_TIMING`) are read only through
 `python3 /home/leo/src/reify/scripts/seed_timing_record.py extract <file>`,
 whose exit status is checked: it exits 1 when it meets a malformed record.
+
+(g) Syslog sweep lines, which recover the timer runs whose output the unit
+journal did not attribute (49 of 671 in POST):
+
+```bash
+cat /var/log/syslog.1 /var/log/syslog | grep -a -F 'warm-lane-gc-sweep' > /tmp/7866-syslog-sweep.log
+```
