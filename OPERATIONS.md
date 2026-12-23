@@ -8756,9 +8756,12 @@ everything already on disk.
   `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
   The wrapper still exits 0, as every §12 job does, so the escalation is the
   signal. A failing night re-files: one escalation per night until it is
-  fixed. The archive directory is created when a project archives its first
-  transcript, so a newly onboarded project reports its archive missing until
-  then; that shortfall clears itself. A root a host config names
+  fixed. Each orchestrator creates its archive directory when it starts
+  (startup step `1c1h-archive-root`,
+  `orchestrator/src/orchestrator/harness.py::Harness._ensure_transcript_archive_root`),
+  so a missing archive means the project's orchestrator has not started since
+  it was onboarded, or the project archives somewhere else
+  (`transcript_archive.root`). A root a host config names
   (`--host-configs-dir`, the laptop) has no archive requirement: a verify host
   archives no agent transcripts, and none of the laptop's four roots had an
   archive when measured on 2026-11-19. Under `--dry-run` or `--no-escalation`
