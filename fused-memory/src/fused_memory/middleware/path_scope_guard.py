@@ -554,7 +554,7 @@ def check_candidate_for_scope(
         candidate.description or '',
         candidate.details or '',
     ]
-    parts.extend(candidate.files_to_modify or [])
+    parts.extend(candidate.files or [])
     combined = '\n'.join(parts)
 
     matched = find_paths(combined, registry.all_prefixes())

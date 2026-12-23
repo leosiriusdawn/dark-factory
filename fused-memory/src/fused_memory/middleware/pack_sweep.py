@@ -386,7 +386,7 @@ def _rewrite(
         title=title,
         description=description,
         details=details,
-        files_to_modify=sorted({path for task in tasks for path in task.files}),
+        files=sorted({path for task in tasks for path in task.files}),
         priority=tasks[0].priority,
     )
 

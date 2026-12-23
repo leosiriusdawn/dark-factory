@@ -162,7 +162,7 @@ class CandidateTask:
     title: str
     description: str = ''
     details: str = ''
-    files_to_modify: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
     priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
@@ -205,7 +205,7 @@ class CandidateTask:
         h.update(b'\x00')
         h.update(self.details.encode())
         h.update(b'\x00')
-        h.update('\n'.join(sorted(self.files_to_modify)).encode())
+        h.update('\n'.join(sorted(self.files)).encode())
         h.update(b'\x00')
         h.update((self.spawned_from or '').encode())
         h.update(b'\x00')
@@ -244,7 +244,7 @@ class CandidateTask:
             title=rt.title,
             description=rt.description,
             details=rt.details,
-            files_to_modify=rt.files_to_modify,
+            files=rt.files,
             priority=rt.priority,
         )
 
@@ -256,7 +256,7 @@ class RewrittenTask:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     priority: str
 
 
@@ -593,7 +593,7 @@ class PoolEntry:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     module_keys: list[str]
     status: str
     priority: str
@@ -610,7 +610,7 @@ class PoolEntry:
         """
         desc = clip_for_prompt(self.description, desc_cap)
         det = clip_for_prompt(self.details, details_cap)
-        files = ', '.join(self.files_to_modify) if self.files_to_modify else '(none)'
+        files = ', '.join(self.files) if self.files else '(none)'
         return (
             f'[Task {self.task_id}] status={self.status} priority={self.priority} '
             f'source={self.source} combine_eligible={self.combine_eligible} '
@@ -746,7 +746,7 @@ def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
 
 
 def embedding_text(
-    title: str, description: str, files_to_modify: list[str], *, subject: str | None = None,
+    title: str, description: str, files: list[str], *, subject: str | None = None,
 ) -> str:
     """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
@@ -757,8 +757,8 @@ def embedding_text(
     parts = [title]
     if description:
         parts.append(description)
-    if files_to_modify:
-        parts.append('\n'.join(files_to_modify))
+    if files:
+        parts.append('\n'.join(files))
     return clip_for_embedding('\n\n'.join(parts), subject=subject)
 
 
