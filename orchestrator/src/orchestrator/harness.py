@@ -219,7 +219,7 @@ from orchestrator.lane_record_divergence import (
     advance_lane_record_divergence,
     file_persistent_divergence_alarm,
 )
-from orchestrator.main_health_fix_owner import ensure_fix_owner_for_escalation
+from orchestrator.main_health_fix_owner import MainFixTaskFiler, ensure_fix_owner_for_escalation
 from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
@@ -229,6 +229,8 @@ from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
 from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
+from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status, unknown_ancestry
+from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
@@ -784,6 +786,8 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 # worker's SpeculativeMergeWorker.stop() already self-bounds at 5s
 # internally, so 15s leaves headroom above that.
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
+#: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
+_KNOWN_RED_TICK_SECS: float = 60.0
 _LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS: float = 15.0
 
 _T3_STARTUP_SWEEP_BUDGET_SECS: float = 10.0
@@ -2450,6 +2454,8 @@ class Harness:
         )
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
+        # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
+        self._known_red_book: KnownRedBook | None = None
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
         # merge_request and the stranded reaper take merge holds through the intake.
         self._recovered_merge_holds: RecoveredMergeHolds | None = None
@@ -2971,6 +2977,14 @@ class Harness:
         registry.register(model_fit_background_service(
             lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(BackgroundService(
+            name='known-red-tick',
+            pass_fn=self._run_known_red_tick_pass,
+            interval_secs=_KNOWN_RED_TICK_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
         registry.register(BackgroundService(
             name='shadow-settle',
@@ -13092,6 +13106,33 @@ class Harness:
             await self._shadow_coordinator.settle_observed()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
+    async def _build_known_red_book(self) -> KnownRedBook:
+        """The project's known-red book over runs.db (plans/rotating-merge-test-schedule-prd.md §6.7).
+
+        A book whose tables cannot be read starts empty and files its own L1 (K9).
+        """
+        db = runs_db(self.config.project_root) if self.event_store is None else self.event_store.db_path
+        scheduler = self.scheduler
+        return await KnownRedBook.load(
+            tables=KnownRedStore(db),
+            event_store=self.event_store,
+            settings=lambda: self.config.merge_known_red,
+            escalation_queue=self._escalation_queue,
+            filer=None if scheduler is None else MainFixTaskFiler(scheduler),
+            owner_status=(
+                None if scheduler is None
+                else task_owner_status(SchedulerChronicFlakeTaskClient(scheduler, self.config.project_root))
+            ),
+            project_root=str(self.config.project_root),
+            is_ancestor=unknown_ancestry,
+        )
+
+    async def _run_known_red_tick_pass(self) -> None:
+        """One 'known-red-tick' pass: the book's expiry, owners, filings and operator clears; no-op before it is built."""
+        book = self._known_red_book
+        if book is not None:
+            await book.tick(datetime.now(UTC))
+
     async def _start_merge_worker(self) -> None:
         """Construct the merge worker: the 'merge-worker' ManagedService start phase.
 
@@ -13189,6 +13230,7 @@ class Harness:
             recovery_emission=self.config.recovery_emission,
         )
 
+        self._known_red_book = await self._build_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
             self._merge_queue,
@@ -13223,6 +13265,7 @@ class Harness:
             ),
             merge_evidence=self.config.merge_evidence,
             scan_runner=CulpritScanRunner(self.git_ops, self.config),
+            known_red_book=self._known_red_book,
             merge_pool=self.config.merge_pool,
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
@@ -20219,7 +20262,7 @@ class Harness:
     def get_merge_halt_status(self) -> dict[str, Any]:
         """Inspect the merge queue's halt state for operator tooling.
 
-        Unwired: ``{'wired': False}``. Wired, eight keys (tasks 6451, 4838, 12427):
+        Unwired: ``{'wired': False}``. Wired, nine keys (tasks 6451, 4838, 12427, 12435):
         ``halted`` is true while either halt holds new merges, the lane halt
         or the restart drain's admission halt; ``lane_halted`` is the lane
         halt alone, the one :meth:`force_unhalt_merge_queue` lifts;
@@ -20231,7 +20274,10 @@ class Harness:
         ``operator_halt`` is the operator halt's ``{reason, holder,
         since_ts}``, or None;
         ``schedule`` is the rotating merge test schedule's status, from
-        ``merge_test_schedule/record.py::schedule_status`` (task 12427).
+        ``merge_test_schedule/record.py::schedule_status`` (task 12427);
+        ``known_red`` is the known-red block, from
+        ``merge_lane/known_red_arm.py::known_red_status`` (task 12435): the
+        book's status plus its detached controls, or None without a book.
         """
         worker = self._merge_worker
         if worker is None:
@@ -20247,6 +20293,7 @@ class Harness:
             'schedule': schedule_record.schedule_status(
                 self.config, schedule_record.newest_schedule_row(self.event_store),
             ),
+            'known_red': worker.known_red_status(datetime.now(UTC)),
         }
 
     def task_runtime_snapshot(self) -> list[TaskRuntimeState]:

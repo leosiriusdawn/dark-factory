@@ -506,6 +506,57 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "known-red": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "known-red clear": {
+    "options": [
+      [
+        "--test-id TEXT",
+        "Clear only this module-relative test id of FILE."
+      ],
+      [
+        "--reason TEXT",
+        "Why the entries are cleared; recorded on the rows.  [required]"
+      ],
+      [
+        "--by TEXT",
+        "The operator clearing them (default: the OS user)."
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] FILE"
+  },
+  "known-red list": {
+    "options": [
+      [
+        "--json",
+        "Print the open entries as a JSON list."
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "merge-test-schedule": {
     "options": [
       [

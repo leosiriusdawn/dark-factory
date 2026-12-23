@@ -35,6 +35,7 @@ from _startup_harness import harness_with_real_merge_worker, merge_lane_harness_
 from escalation.models import Escalation
 from shared.run_events import EventType
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.merge_test_schedule.model import Mode, RunReason
@@ -67,15 +68,36 @@ async def _heartbeat(h: Harness) -> None:
 
 async def test_an_unhalted_queue_reports_neither_halt(harness: Harness) -> None:
     status = harness.get_merge_halt_status()
-    assert {key: value for key, value in status.items() if key != 'schedule'} == {
+    assert {key: value for key, value in status.items() if key not in {'schedule', 'known_red'}} == {
         'wired': True, 'halted': False, 'lane_halted': False,
         'owner_esc_id': None, 'admission_halt': None,
         'lane_halt_kind': None, 'operator_halt': None,
     }
     assert set(status) == {
         'wired', 'halted', 'lane_halted', 'owner_esc_id', 'admission_halt',
-        'lane_halt_kind', 'operator_halt', 'schedule',
+        'lane_halt_kind', 'operator_halt', 'schedule', 'known_red',
     }
+
+
+# ── the known-red book's entry (task 12435) ───────────────────────────────
+
+
+async def test_the_known_red_block_is_the_worker_books_and_empty_and_off(harness: Harness) -> None:
+    known_red = harness.get_merge_halt_status()['known_red']
+
+    assert (known_red['mode'], known_red['ok'], known_red['storm'], known_red['entries']) == ('off', True, False, [])
+    # The cap is MAX_RUNNING_CONTROLS, pinned in test_known_red_arm.py: this file imports no merge_lane module.
+    controls = known_red['controls']
+    assert (sorted(controls), controls['running'], controls['skipped_at_cap']) == (
+        ['cap', 'running', 'skipped_at_cap'], 0, 0,
+    )
+    assert controls['cap'] > 0
+    assert harness._merge_worker is not None
+    assert harness._merge_worker.snapshot()['known_red'] == known_red
+
+
+async def test_a_harness_without_a_merge_worker_is_unwired(tmp_path: Path) -> None:
+    assert Harness(OrchestratorConfig(project_root=tmp_path)).get_merge_halt_status() == {'wired': False}
 
 
 # ── the rotating merge test schedule's entry (task 12427) ─────────────────

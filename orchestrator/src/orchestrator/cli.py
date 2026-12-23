@@ -28,6 +28,7 @@ from orchestrator.cli_config import (
     pass_config,
     pass_config_loader,
 )
+from orchestrator.cli_known_red import known_red_group
 from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
 from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
@@ -2005,6 +2006,9 @@ def reap_verify_worktrees(config: OrchestratorConfig):
 
 for command in eval_cli.commands.values():
     main.add_command(command)
+
+# The known-red book's operator commands (task 12435).
+main.add_command(known_red_group)
 
 
 def _parse_duration(s: str) -> int:

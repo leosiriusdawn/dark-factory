@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.merge_evidence import VerdictFacts
 from shared.project_layout import verify_logs_dir
 
 from orchestrator import chronic_flake
@@ -33,6 +34,7 @@ from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import VerdictSink, verdict_facts
 from orchestrator.merge_lane.ports import VerifyPort
@@ -218,6 +220,7 @@ async def run_post_merge_verify(
     narrow_gate_base: str | None = None,
     decided_gate: DecidedGate | None = None,
     schedule_tree: ScheduleTree | None = None,
+    known_red: KnownRedHandles | None = None,
 ) -> MergeOutcome | None:
     """Run post-merge verification for a single task.
 
@@ -359,7 +362,10 @@ async def run_post_merge_verify(
             schedule (plans/rotating-merge-test-schedule-prd.md §6.3), which plans once per
             call through ``merge_test_schedule/record.py::plan_dispatch``.  ``None`` plans
             no tree: the schedule records the plan unavailable, and everything runs.
-            Mode off plans nothing at all.
+            Mode off plans nothing at all.  Its root commit is also the known-red control's root.
+        known_red: The known-red book and the lane's control spawner (task 12435); only the
+            lane's own in-flight verify passes them, and a red verify the arm would take then
+            starts a detached root control.  ``None`` starts nothing.
     """
     # THE merge-request boundary resolution (flake-ledger PRD §8.2, task 3787
     # γ), resolved ONCE here so the local runner, the wire spec (and hence the
@@ -386,7 +392,7 @@ async def run_post_merge_verify(
         chain_build_ms=chain_build_ms, merge_base_sha=merge_base_sha,
         main_sha=main_sha, history_leg_command=history_leg_command,
         dispatch_facts=dispatch_facts, narrow_gate_base=narrow_gate_base,
-        decided_gate=decided_gate, schedule_tree=schedule_tree,
+        decided_gate=decided_gate, schedule_tree=schedule_tree, known_red=known_red,
     ).run()
 
 
@@ -428,6 +434,7 @@ class _PostMergeVerify:
     narrow_gate_base: str | None
     decided_gate: DecidedGate | None
     schedule_tree: ScheduleTree | None = None
+    known_red: KnownRedHandles | None = None
     gate_decision: NarrowGateDecision | None = None
     schedule: ScheduledDispatch | None = None
 
@@ -544,10 +551,11 @@ class _PostMergeVerify:
                 infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms)
-        self._deliver_verdict(verify, dispatched=attempts[-1], started=started)
+        facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
+        self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
-            return await red_verify_outcome(verify, self._red_verify_context())
+            return await red_verify_outcome(verify, self._red_verify_context(facts))
         return await self._pass_outcome(verify)
 
     async def _task_files(self) -> tuple[str, ...] | None:
@@ -897,20 +905,27 @@ class _PostMergeVerify:
             'duration_ms': duration_ms,
         })
 
-    def _deliver_verdict(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> None:
-        """Hand the verdict sink *verify*'s facts and *verify*, once; a failed delivery never fails the verify."""
-        if self.verdict_sink is None:
-            return
+    def _verdict_facts(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> VerdictFacts | None:
+        """*verify*'s facts, computed once for the verdict sink and the red path; None when they cannot be."""
         try:
             host = self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
-            facts = verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
+            return verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
+        except Exception:
+            logger.exception('Task %s: the facts of merge %s could not be read', self.task_id, self.merge_sha)
+            return None
+
+    def _deliver_verdict(self, verify: VerifyResult, facts: VerdictFacts | None) -> None:
+        """Hand the verdict sink *verify*'s facts and *verify*, once; a failed delivery never fails the verify."""
+        if self.verdict_sink is None or facts is None:
+            return
+        try:
             self.verdict_sink(facts, verify)
         except Exception:
             logger.exception(
                 'Task %s: the verdict of merge %s did not reach the lane', self.task_id, self.merge_sha,
             )
 
-    def _red_verify_context(self) -> RedVerifyContext:
+    def _red_verify_context(self, facts: VerdictFacts | None) -> RedVerifyContext:
         # HOST-AFFINITY (task 2565): recorded, never steered by.  getattr's
         # True default covers a runner-like object that omits is_local.
         return RedVerifyContext(
@@ -925,6 +940,9 @@ class _PostMergeVerify:
             on_main_probe_answer=(
                 None if self.schedule is None else functools.partial(main_probe_answered, self.schedule)
             ),
+            root_commit=None if self.schedule_tree is None else self.schedule_tree.tree.root_commit,
+            known_red=self.known_red,
+            facts=facts,
         )
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:
