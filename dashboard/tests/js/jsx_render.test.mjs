@@ -1264,7 +1264,7 @@ for (const { name, task: buildTask, recorded } of FILED_CASES) {
       assert.notEqual(expected.text, harness.window.DF_DATUM.EM_DASH, 'fixture: the filing time is recorded');
       assert.ok(
         !detail.querySelector('.sub').textContent.includes(expected.text),
-        "the filing time is rendered on the .sub line beside fmtAge's unlabelled reading",
+        "the filing time is rendered on the .sub line beside taskAgeText's unlabelled reading",
       );
     }
   });

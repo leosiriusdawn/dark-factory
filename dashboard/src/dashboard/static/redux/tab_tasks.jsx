@@ -271,7 +271,10 @@ function TaskGraph({ tasks, selectedId, onSelect, onEnterFocus }) {
   );
 }
 
-function fmtAge(t) {
+// Not `fmtAge`: every .jsx top-level binding is a global var (the SCOPE note
+// in dashboard/tests/js/classic_script_scope.test.mjs), and scheduler_drawer.jsx,
+// loaded later, binds fmtAge to DF_SCHED_UTILS's seconds formatter.
+function taskAgeText(t) {
   if (t.status === 'done')             return t.completed ? window.DF_SHELL.timeago(t.completed) : '—';
   if (t.status === 'pending')          return 'unstarted';
   if (t.status === 'merge-deferred')   return 'parked for train';
@@ -412,7 +415,7 @@ function TaskDetail({ task, allTasks }) {
   return (
     <div className="task-detail">
       <h4>{task.title}</h4>
-      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {fmtAge(task)}</div>
+      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {taskAgeText(task)}</div>
 
       <div className="kv">
         <span className="k">status</span>
