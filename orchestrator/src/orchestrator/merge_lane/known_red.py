@@ -12,15 +12,20 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Protocol
+
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation
+from shared.task_statuses import OwnerLiveness, owner_liveness
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.main_health_fix_owner import FixOwner, MainBreak
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import TreeRun
 from orchestrator.merge_lane.root_control import FileCheck, failed_twice
+from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1, resolve_sentinel_l1
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +178,23 @@ class FixTaskFiler(Protocol):
 #: A task id's live status, None when it cannot be read.
 OwnerStatus = Callable[[str], Awaitable[str | None]]
 
+
+class TaskReader(Protocol):
+    """``chronic_flake.py::SchedulerChronicFlakeTaskClient``'s one read: ``(task, error)``, never raising."""
+
+    async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]: ...
+
+
+def task_owner_status(client: TaskReader) -> OwnerStatus:
+    """The production :data:`OwnerStatus`: *client*'s live read of a task's status, None when unread."""
+
+    async def status(task_id: str) -> str | None:
+        task, _error = await client.get_task(task_id)
+        raw = None if task is None else task.get('status')
+        return raw if isinstance(raw, str) and raw else None
+
+    return status
+
 #: ``is_ancestor(ancestor, descendant)``: True or False, None when it cannot be told.
 Ancestry = Callable[[str, str], bool | None]
 
@@ -235,6 +257,18 @@ TEST_IDS_CAP = 20
 
 #: ``by`` of a clear the lane made at a move of main.
 LANE = 'lane'
+
+#: The trailing window the storm guard counts root-control arms over.
+STORM_WINDOW = timedelta(hours=24)
+
+#: The ``agent_role`` of every escalation the book files.
+ROLE = 'orchestrator-known-red'
+STORM_SENTINEL = '__known_red_storm__'
+UNLOADABLE_SENTINEL = '__known_red_book_unloadable__'
+EXPIRED_SENTINEL_PREFIX = '__known_red_expired__'
+
+#: The MainBreak category of every fix task the book files; its signature is the episode's.
+FIX_CATEGORY = 'known_red'
 
 
 def known_red_event_data(
@@ -317,6 +351,7 @@ class KnownRedBook:
         composer: BriefComposer,
         clock: Callable[[], datetime],
         loaded: BookLoad,
+        load_error: str | None = None,
     ) -> None:
         self._tables = tables
         self._event_store = event_store
@@ -331,6 +366,7 @@ class KnownRedBook:
         self._clock = clock
         self._rows: dict[int, BookRow] = {row.entry_id: row for row in loaded.rows}
         self._releases: dict[str, int] = dict(loaded.releases)
+        self._load_error = load_error
 
     @classmethod
     async def load(
@@ -352,12 +388,21 @@ class KnownRedBook:
 
         Named ``load``, not ``open``: :meth:`open` is the PRD's list of open entries.
         """
-        loaded = await asyncio.to_thread(tables.load)
-        return cls(
+        load_error: str | None = None
+        try:
+            loaded = await asyncio.to_thread(tables.load)
+        except KnownRedLoadError as exc:
+            # K9: an unreadable book starts empty, says so, and the lane behaves as today.
+            loaded, load_error = BookLoad(rows=(), releases={}), str(exc)
+        book = cls(
             tables=tables, event_store=event_store, settings=settings, escalation_queue=escalation_queue,
             filer=filer, owner_status=owner_status, project_root=project_root, is_ancestor=is_ancestor,
             observer=observer or NullObserver(), composer=composer, clock=clock, loaded=loaded,
+            load_error=load_error,
         )
+        if load_error is not None:
+            await book._alarm_unloadable(load_error)
+        return book
 
     # -- reading ------------------------------------------------------------
 
@@ -382,13 +427,55 @@ class KnownRedBook:
             return False
         return self._behind(entry, root_sha) is True
 
+    def _in_storm_window(self, entry: KnownRed, now: datetime) -> bool:
+        return entry.armed_by is ArmSource.ROOT_CONTROL and entry.armed_at > now - STORM_WINDOW
+
     def cover_for(self, root_sha: str, *, member_task_ids: Collection[str]) -> Cover:
-        """What a dispatch on *root_sha* may subtract (K2): never an entry a member of its tree owns."""
+        """What a dispatch on *root_sha* may subtract (K2): never an entry a member of its tree owns.
+
+        While the storm guard is on, no root-control entry armed inside its window is covered.
+        """
+        now = self._clock()
+        storming = self.storming(now)
         checks = sorted(
-            (entry.check for entry in self.open() if self._covers(entry, root_sha, member_task_ids)),
+            (
+                entry.check for entry in self.open()
+                if self._covers(entry, root_sha, member_task_ids)
+                and not (storming and self._in_storm_window(entry, now))
+            ),
             key=lambda check: (check.file, check.test_id),
         )
         return Cover(root_sha=root_sha, checks=tuple(checks))
+
+    def _storm_files(self, now: datetime) -> frozenset[str]:
+        """Distinct files the root control armed in the trailing window, cleared rows included."""
+        return frozenset(row.entry.check.file for row in self._rows.values() if self._in_storm_window(row.entry, now))
+
+    def storming(self, now: datetime) -> bool:
+        """True while more than ``arm_storm_files`` files were armed by the control in 24 hours (D8, INV-4)."""
+        return len(self._storm_files(now)) > self._settings().arm_storm_files
+
+    def status(self, now: datetime) -> dict[str, Any]:
+        """The ``known_red`` block of the merge-halt status and the lane snapshot."""
+        items = [
+            {
+                'episode_id': group[0].episode_id,
+                'file': group[0].check.file,
+                'test_ids': sorted(entry.check.test_id for entry in group),
+                'first_red_sha': group[0].first_red_sha,
+                'age_secs': int((now - min(entry.armed_at for entry in group)).total_seconds()),
+                'fix_task_id': group[0].fix_task_id,
+                'passed_over': max(entry.passed_over for entry in group),
+            }
+            for group in _groups(self.open())
+        ]
+        return {
+            'mode': self._settings().mode.value,
+            'ok': self._load_error is None,
+            'reason': self._load_error,
+            'storm': self.storming(now),
+            'entries': items,
+        }
 
     def owned_by(self, task_ids: Collection[str]) -> frozenset[FileCheck]:
         """The open entries whose fix task is one of *task_ids*."""
@@ -458,7 +545,10 @@ class KnownRedBook:
         unique = tuple(dict.fromkeys(checks))
         _require_k1(unique, first_red_sha, evidence)
         now = self._clock()
-        prior = {row.entry.check.file: row.entry.episode_id for row in self._open_rows()}
+        from_control = source is ArmSource.ROOT_CONTROL
+        if from_control and self.storming(now):
+            return ()
+        prior = {row.entry.check.file: row.entry for row in self._open_rows()}
         fresh_episode = uuid.uuid4().hex
         opened: list[KnownRed] = []
         for check in unique:
@@ -466,18 +556,28 @@ class KnownRedBook:
             if row is not None:
                 await self._move_back(row, first_red_sha)
                 continue
+            same_file = prior.get(check.file)
             entry = KnownRed(
-                check=check, collects=collects, episode_id=prior.get(check.file, fresh_episode),
+                check=check, collects=collects,
+                episode_id=fresh_episode if same_file is None else same_file.episode_id,
                 first_red_sha=first_red_sha, last_green_sha=last_green_sha, armed_by=source, armed_at=now,
-                fix_task_id=fix_task_id, passed_over=0, expired_at=None,
+                fix_task_id=fix_task_id or (None if same_file is None else same_file.fix_task_id),
+                passed_over=0, expired_at=None,
             )
             written = await self._insert(entry)
             if written is not None:
                 opened.append(written)
         await self._announce_armed(opened, prior, source)
+        if from_control and self.storming(now):
+            await self._start_storm(now)
+        if not self._settings().search:
+            for episode_id in dict.fromkeys(entry.episode_id for entry in opened):
+                await self._file_episode(episode_id)
         return tuple(opened)
 
-    async def _announce_armed(self, opened: Sequence[KnownRed], prior: Mapping[str, str], source: ArmSource) -> None:
+    async def _announce_armed(
+        self, opened: Sequence[KnownRed], prior: Mapping[str, KnownRed], source: ArmSource,
+    ) -> None:
         for group in _groups(opened):
             transition = Transition.EXTENDED if group[0].check.file in prior else Transition.ARMED
             await self._emit(transition, group, source=source)
@@ -500,9 +600,7 @@ class KnownRedBook:
             closed = dataclasses.replace(row, cleared_at=now, cleared_reason=reason, cleared_by=by, cleared_note=note)
             if await self._update(row, changes, closed):
                 cleared.append(row.entry)
-            else:
-                # Cleared elsewhere (the operator CLI); the next tick reads its own reason back.
-                self._put(closed)
+            # Otherwise it was cleared elsewhere (the operator CLI): the next tick's re-read announces it.
         for group in _groups(cleared):
             await self._emit(Transition.CLEARED, group, reason=reason, by=by, moved_sha=moved_sha)
         if cleared:
@@ -559,3 +657,183 @@ class KnownRedBook:
             joined = dataclasses.replace(row, entry=dataclasses.replace(row.entry, episode_id=keep))
             await self._update(row, {'episode_id': keep}, joined)
         return True
+
+    # -- escalations ---------------------------------------------------------
+
+    async def _file_l1(self, l1: SentinelL1) -> None:
+        await asyncio.to_thread(file_sentinel_l1, self._escalations, l1)
+
+    async def _resolve_l1(self, sentinel: str, resolution: str) -> None:
+        await asyncio.to_thread(resolve_sentinel_l1, self._escalations, sentinel, resolution, agent_role=ROLE)
+
+    async def _alarm_unloadable(self, reason: str) -> None:
+        logger.warning('known-red: the book could not be loaded and starts empty: %s', reason)
+        await self._file_l1(SentinelL1(
+            sentinel=UNLOADABLE_SENTINEL,
+            category=EscalationCategory.KNOWN_RED_BOOK_UNLOADABLE.value,
+            summary='The known-red book could not be loaded; it runs empty',
+            detail=f'Loading main_known_red from runs.db failed: {reason}\n'
+            'The lane treats every red on main as a first sighting until the tables read again.',
+            suggested_action='Repair or move aside the corrupt runs.db rows; the next tick reloads them.',
+            agent_role=ROLE,
+        ))
+
+    async def _start_storm(self, now: datetime) -> None:
+        files = len(self._storm_files(now))
+        logger.warning('known-red: storm guard on, %d files armed by the control in 24 h', files)
+        await self._emit(Transition.STORM, (), armed_files_24h=files)
+        await self._file_l1(SentinelL1(
+            sentinel=STORM_SENTINEL,
+            category=EscalationCategory.KNOWN_RED_STORM.value,
+            summary=f'Known-red storm guard: {files} files armed by the root control in 24 h',
+            detail=f'More than {self._settings().arm_storm_files} test files were armed from root controls in '
+            'the trailing 24 hours. The book stops arming from the control and covers none of those entries; '
+            'their reds take the ordinary path. A broken environment on the dispatching host reads this way.',
+            suggested_action='Check the verify host environment; the guard lifts by itself once the window passes.',
+            agent_role=ROLE,
+        ))
+
+    async def _alarm_expired(self, episode_id: str, entries: Sequence[KnownRed]) -> None:
+        queue = self._escalations
+        sentinel = f'{EXPIRED_SENTINEL_PREFIX}{episode_id}'
+        if queue is None or await asyncio.to_thread(queue.get_by_task, sentinel, status='pending', level=2):
+            return
+        fix_task_id = entries[0].fix_task_id
+        status = await self._owner_status(fix_task_id) if fix_task_id and self._owner_status else None
+        checks = ', '.join(sorted(entry.check.test_id for entry in entries))
+        esc = Escalation(
+            id=queue.make_id(sentinel),
+            task_id=sentinel,
+            agent_role=ROLE,
+            severity='blocking',
+            level=2,
+            category=EscalationCategory.KNOWN_RED_EXPIRED.value,
+            summary=f'Known red on main past {self._settings().max_red_hours:g} h: {entries[0].check.file}',
+            detail=f'Episode {episode_id}: {checks} have failed on main since {entries[0].first_red_sha}.\n'
+            f'Fix task: {fix_task_id or "none"}, status {status or "unknown"}.',
+            suggested_action='Drive the fix task to land, or clear the entries with orchestrator known-red clear.',
+        )
+        await asyncio.to_thread(queue.submit, esc)
+
+    # -- owners --------------------------------------------------------------
+
+    async def _ensure_owner(self, episode_id: str, rows: Sequence[BookRow]) -> str | None:
+        if self._filer is None:
+            return None
+        entries = [row.entry for row in rows]
+        brk = MainBreak(category=FIX_CATEGORY, cause_hint=episode_id, reason=self._composer(entries, rows[0].brief_note))
+        owner = await self._filer.ensure(brk, project_root=self._project_root)
+        return owner.task_id
+
+    async def _set_owner(self, rows: Sequence[BookRow], task_id: str, replacements: int) -> tuple[KnownRed, ...]:
+        owned: list[KnownRed] = []
+        for row in rows:
+            entry = dataclasses.replace(row.entry, fix_task_id=task_id)
+            if await self._update(
+                row, {'fix_task_id': task_id, 'replacements': replacements},
+                dataclasses.replace(row, entry=entry, replacements=replacements),
+            ):
+                owned.append(entry)
+        return tuple(owned)
+
+    async def _file_episode(self, episode_id: str) -> None:
+        rows = self._episode_rows(episode_id)
+        if not rows or any(row.entry.fix_task_id for row in rows):
+            return
+        task_id = await self._ensure_owner(episode_id, rows)
+        if task_id is None:
+            return
+        owned = await self._set_owner(rows, task_id, max(row.replacements for row in rows))
+        for group in _groups(owned):
+            await self._emit(Transition.OWNER_FILED, group)
+
+    async def _replace_owner(self, task_id: str, rows: Sequence[BookRow]) -> None:
+        status = await self._owner_status(task_id) if self._owner_status else None
+        # None is an unread status, not a gone owner.
+        if status is None or owner_liveness(status) not in (OwnerLiveness.CLOSED, OwnerLiveness.DONE):
+            return
+        replacement = await self._ensure_owner(rows[0].entry.episode_id, rows)
+        if replacement is None or replacement == task_id:
+            return
+        replacements = max(row.replacements for row in rows) + 1
+        owned = await self._set_owner(rows, replacement, replacements)
+        for group in _groups(owned):
+            await self._emit(Transition.OWNER_REPLACED, group, replacements=replacements)
+
+    def _rows_by(self, key: Callable[[BookRow], str | None]) -> dict[str, list[BookRow]]:
+        grouped: dict[str, list[BookRow]] = {}
+        for row in self._open_rows():
+            value = key(row)
+            if value is not None:
+                grouped.setdefault(value, []).append(row)
+        return grouped
+
+    # -- the tick ------------------------------------------------------------
+
+    async def _reread(self) -> None:
+        """Take the tables' rows as the truth, announcing a clear made outside the book (the CLI)."""
+        try:
+            loaded = await asyncio.to_thread(self._tables.load)
+        except KnownRedLoadError as exc:
+            if self._load_error is None:
+                self._load_error = str(exc)
+                await self._alarm_unloadable(str(exc))
+            return
+        before = self._rows
+        self._rows = {row.entry_id: row for row in loaded.rows}
+        self._releases = dict(loaded.releases)
+        if self._load_error is not None:
+            self._load_error = None
+            await self._resolve_l1(UNLOADABLE_SENTINEL, 'the known-red book loaded again')
+        outside = [
+            row for row in loaded.rows
+            if not row.is_open and row.entry_id in before and before[row.entry_id].is_open
+        ]
+        await self._announce_outside_clears(outside)
+
+    async def _announce_outside_clears(self, rows: Sequence[BookRow]) -> None:
+        by_reason: dict[tuple[ClearReason, str], list[KnownRed]] = {}
+        for row in rows:
+            key = (row.cleared_reason or ClearReason.OPERATOR, row.cleared_by or '')
+            by_reason.setdefault(key, []).append(row.entry)
+        for (reason, by), entries in by_reason.items():
+            for group in _groups(entries):
+                await self._emit(Transition.CLEARED, group, reason=reason, by=by or None)
+            self._observer.on_cleared(tuple(entries), reason)
+
+    async def _expire(self, now: datetime) -> None:
+        limit = timedelta(hours=self._settings().max_red_hours)
+        for episode_id, rows in self._rows_by(lambda row: row.entry.episode_id).items():
+            expired: list[KnownRed] = []
+            for row in rows:
+                if row.entry.expired_at is not None or now - row.entry.armed_at < limit:
+                    continue
+                entry = dataclasses.replace(row.entry, expired_at=now)
+                if await self._update(row, {'expired_at': now}, dataclasses.replace(row, entry=entry)):
+                    expired.append(entry)
+            if expired:
+                for group in _groups(expired):
+                    await self._emit(Transition.EXPIRED, group)
+                await self._alarm_expired(episode_id, expired)
+
+    def _due(self, rows: Sequence[BookRow], now: datetime, settings: MergeKnownRedConfig) -> bool:
+        if not settings.search or any(row.search_done_at is not None for row in rows):
+            return True
+        oldest = min(row.entry.armed_at for row in rows)
+        return now - oldest >= timedelta(seconds=settings.fix_filing_wait_secs)
+
+    async def _file_due(self, now: datetime) -> None:
+        settings = self._settings()
+        for episode_id, rows in self._rows_by(lambda row: row.entry.episode_id).items():
+            if not any(row.entry.fix_task_id for row in rows) and self._due(rows, now, settings):
+                await self._file_episode(episode_id)
+
+    async def tick(self, now: datetime) -> None:
+        """Re-read the tables, expire, replace gone owners, file what is due, and lift a spent storm."""
+        await self._reread()
+        await self._expire(now)
+        for task_id, rows in self._rows_by(lambda row: row.entry.fix_task_id).items():
+            await self._replace_owner(task_id, rows)
+        await self._file_due(now)
+        if not self.storming(now):
+            await self._resolve_l1(STORM_SENTINEL, 'fewer files armed by the root control in the last 24 h')
