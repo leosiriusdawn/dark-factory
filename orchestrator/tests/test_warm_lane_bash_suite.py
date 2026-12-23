@@ -318,9 +318,12 @@ PYTEST_TIMEOUT = 960
 
 # The ordering the two constants' comments assert, made checkable instead of
 # merely stated.  Raising ``SUBPROC_TIMEOUT`` to or past the marker is the exact
-# footgun the marker exists to prevent — pytest-timeout would fire FIRST, inside
-# the kill path, and fail the item with a bare timeout instead of the suite's
-# captured output.  A module-level assert, not a test: it must fire at
+# footgun the marker exists to prevent — pytest-timeout would fire FIRST, while
+# the suite is still being awaited (or, within 30s of the marker, during the
+# post-kill recovery).  That fails the item with a bare timeout instead of the
+# suite's captured output, and an alarm before the ``killpg`` leaves the bash
+# process group running past the item, possibly still holding a lane flock.
+# A module-level assert, not a test: it must fire at
 # COLLECTION, before a mis-set pair can run, and it adds no pytest item
 # (the README's "12 pytest items … measured 47s" figure stays a true statement
 # about the same set).  The 30s margin is the post-kill recovery

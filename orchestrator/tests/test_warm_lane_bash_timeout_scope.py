@@ -38,12 +38,12 @@ def _driver_timeout_keywords() -> dict[str, object]:
         source = ast.unparse(keyword)
         if keyword.arg is None:
             raise AssertionError(f'{_DRIVER}: a ** splat in the timeout mark is unreadable: {source}')
+        if keyword.arg == 'timeout':
+            continue
         try:
-            value = ast.literal_eval(keyword.value)
+            keywords[keyword.arg] = ast.literal_eval(keyword.value)
         except ValueError as exc:
             raise AssertionError(f'{_DRIVER}: timeout-mark keyword is not a literal: {source}') from exc
-        if keyword.arg != 'timeout':
-            keywords[keyword.arg] = value
     return keywords
 
 
@@ -77,6 +77,9 @@ def _ini_timeout_method() -> str:
 
 
 @pytest.mark.large
+@pytest.mark.timing(
+    reason='the pytest-timeout alarm firing during report formatting is the behaviour under test',
+)
 def test_a_failure_slower_to_report_than_the_budget_is_still_one_failed_item(
     tmp_path: Path,
 ) -> None:
