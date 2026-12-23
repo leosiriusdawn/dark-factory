@@ -45,6 +45,11 @@ class TriageRolloutConfig(BaseModel):
     heartbeat_expiry_seconds: float = _restart_only(
         120.0, 'a heartbeat older than this disables overrides.', gt=0,
     )
+    renderer_witness_expiry_seconds: float = _restart_only(
+        900.0,
+        "a renderer witness older than this holds promotion; the watchdog's watch rewrites it every ~300 s.",
+        gt=0,
+    )
     evaluation_interval_seconds: float = _restart_only(
         3600.0, 'cadence of the off-loop rollout evaluation.', gt=0,
     )

@@ -606,7 +606,7 @@ async def evaluate_once(
         logger.warning('triage evaluation: epoch %s cut by its %.0f s bound', epoch.epoch_id, timeout)
         return applied
     renderers = (await control.beats()).get(Pulse.RENDERERS)
-    renderer_ok = not blocked_renderers(renderers, now=now, expiry_seconds=config.heartbeat_expiry_seconds)
+    renderer_ok = not blocked_renderers(renderers, now=now, expiry_seconds=config.renderer_witness_expiry_seconds)
     return await apply_decision(
         decision, epoch=epoch, store=store, control=control, renderer_ok=renderer_ok, now=now,
         suspended=suspended,

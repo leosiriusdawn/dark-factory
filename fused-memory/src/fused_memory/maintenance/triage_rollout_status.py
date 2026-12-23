@@ -365,7 +365,8 @@ def blocked_renderers(beat: Beat | None, *, now: datetime, expiry_seconds: float
 
 def _renderers(status: RolloutStatus) -> list[Finding]:
     blocked = blocked_renderers(
-        status.beats.get(Pulse.RENDERERS), now=status.now, expiry_seconds=status.config.heartbeat_expiry_seconds,
+        status.beats.get(Pulse.RENDERERS), now=status.now,
+        expiry_seconds=status.config.renderer_witness_expiry_seconds,
     )
     return [Finding(WatchFinding.RENDERER_BLOCKED, unit) for unit in blocked]
 
