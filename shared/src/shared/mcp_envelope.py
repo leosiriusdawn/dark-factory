@@ -39,7 +39,7 @@ Public API::
 
 The module is intentionally NOT re-exported from ``shared/__init__.py``.
 Consumers import via the fully-qualified path (see above), consistent with the
-``proc_group``/``config_dir``/``pytest_jobserver`` sub-module convention.
+``proc_group``/``config_dir`` sub-module convention.
 """
 
 from __future__ import annotations
