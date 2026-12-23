@@ -37,6 +37,7 @@ import {
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
+  MEMORY_EVAL_RUN_STAMPS,
   memoryEvalCard,
   memoryEvalEscalation,
   memoryEvalIssue,
@@ -225,18 +226,21 @@ const MEMORY_EVAL_ID = 'e1-retrieval-health';
 const TRIPWIRE = 'topic-canonical-present';
 
 // The section mounted over `payload`, with every onNavigate call recorded.
-function mountMemoryEvals(t, payload) {
-  const harness = openWindow(t);
+// `options` pass through to openWindow (a beforeScripts hook); `props`, when
+// given, replace the recording onNavigate. `handle` is the mount's, for a
+// rerender; `harness` mounts more beside it in the same window.
+function mountMemoryEvals(t, payload, { options, props } = {}) {
+  const harness = openWindow(t, options);
   const { window } = harness;
   seedDashboardData(window, {
     MEMORY_EVALS: payload,
     __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_EVALS']),
   });
   const navigations = [];
-  const { container } = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, {
+  const handle = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, props ?? {
     onNavigate: (...args) => navigations.push(args),
   });
-  return { window, container, navigations };
+  return { window, container: handle.container, navigations, harness, handle };
 }
 
 const STORM_NOTE = 'link suppressed — storm aggregate';
@@ -616,4 +620,115 @@ test("absent scalars read as dash's em-dash, zeros as 0, and the Kind cell shows
   const kind = zeroRow[1];
   assert.equal(kind.firstChild.textContent, zero.kind);
   assert.equal(kind.querySelector('div').textContent, zero.rule_kind);
+});
+
+// ── The trend cell ───────────────────────────────────────────────────────
+
+const TREND_STATES = [
+  'memory-eval-trend-chart',
+  'memory-eval-trend-no-kind',
+  'memory-eval-trend-mismatch',
+  'memory-eval-trend-no-runs',
+  'memory-eval-trend-all-gaps',
+];
+
+// Which of the five trend states `tr` renders.
+function trendStates(tr) {
+  return TREND_STATES.filter(testId => tr.querySelector(`[data-testid="${testId}"]`));
+}
+
+// The trend cell's 'N pts' footer lines.
+function trendFooters(tr) {
+  return [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
+}
+
+// What the DF_CHARTS primitive `name` draws of `values` in the section's
+// colour, mounted on its own in the same window.
+function drawing(harness, name, values) {
+  const { DF_CHARTS } = harness.window;
+  return harness.mount(DF_CHARTS[name], { values, color: DF_CHARTS.PALETTE.accent }).container.innerHTML;
+}
+
+// The one metric row of a card over `runStamps` holding `metric`, and the
+// metric's trend values as the window holds them.
+function mountTrendRow(t, metric, runStamps = THREE_RUN_STAMPS) {
+  const mounted = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, [metric], runStamps)] }));
+  const [{ tr }] = metricRowElements(mounted.container, [metric]);
+  const values = mounted.window.DF_DATA.MEMORY_EVALS.evals[0].metrics[0].trend.values;
+  return { ...mounted, tr, values };
+}
+
+for (const { kind, primitive, other, values } of [
+  { kind: 'proportion', primitive: 'Sparkline', other: 'StepSpark', values: [0.9, 0.7, 0.8] },
+  { kind: 'tripwire', primitive: 'StepSpark', other: 'Sparkline', values: [0, 1, 1] },
+]) {
+  test(`a '${kind}' metric's trend cell holds exactly DF_CHARTS.${primitive}'s drawing of its values`, t => {
+    const metric = memoryEvalMetric({ kind, rule_kind: kind, trend: { values } });
+    const { harness, tr, values: seeded } = mountTrendRow(t, metric);
+    const expected = drawing(harness, primitive, seeded);
+    assert.notEqual(expected, drawing(harness, other, seeded), `precondition: ${primitive} and ${other} draw the series differently`);
+
+    assert.equal(oneByTestId(tr, 'memory-eval-trend-chart').innerHTML, expected);
+  });
+}
+
+test('a holed trend is drawn verbatim, holes included, and its unusable runs are disclosed', t => {
+  const metric = memoryEvalMetric({ trend: { values: [0.9, null, 0.8] } });
+  const { window, harness, tr, values } = mountTrendRow(t, metric);
+  const gaps = window.DF_MEMORY_EVALS_FMT.trendGaps(values);
+  assert.ok(gaps > 0, 'precondition: the series has a hole');
+  const verbatim = drawing(harness, 'Sparkline', values);
+  assert.notEqual(verbatim, drawing(harness, 'Sparkline', values.filter(v => v !== null)), 'precondition: compacting redraws');
+
+  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
+
+  assert.equal(chart.innerHTML, verbatim, 'the holed series was not drawn verbatim');
+  const span = `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`;
+  assert.equal(chart.title, `${span} · ${gaps} of ${THREE_RUN_STAMPS.length} runs produced no usable sample`);
+  assert.deepEqual(trendFooters(tr), [`${values.length} pts · ${gaps} unusable`]);
+});
+
+for (const { arm, metric, runStamps = MEMORY_EVAL_RUN_STAMPS, state, names } of [
+  {
+    arm: 'an unknown kind',
+    metric: memoryEvalMetric({ kind: 'mystery', trend: { values: [0.9, 0.8] } }),
+    state: 'memory-eval-trend-no-kind',
+    names: /\bmystery\b/,
+  },
+  {
+    arm: 'a metric with no runs',
+    metric: memoryEvalMetric({ trend: { values: [] } }),
+    runStamps: [],
+    state: 'memory-eval-trend-no-runs',
+  },
+  {
+    arm: 'runs with no usable sample',
+    metric: memoryEvalMetric({ trend: { values: [null, null] } }),
+    state: 'memory-eval-trend-all-gaps',
+    names: /\b2\b/,
+  },
+  {
+    arm: 'an unknown kind whose values also disagree with the run_stamps',
+    metric: memoryEvalMetric({ kind: 'mystery', trend: { values: [0.9] } }),
+    state: 'memory-eval-trend-no-kind',
+    names: /\bmystery\b/,
+  },
+]) {
+  test(`the trend cell of ${arm} renders its own state alone, and no chart`, t => {
+    const { tr } = mountTrendRow(t, metric, runStamps);
+
+    assert.deepEqual(trendStates(tr), [state]);
+    if (names) assert.match(oneByTestId(tr, state).textContent, names);
+  });
+}
+
+test("a stray trend.labels does not title the chart: the card's run_stamps do", t => {
+  const labels = ['2026-06-01', '2026-06-02', '2026-06-03'];
+  const metric = memoryEvalMetric({ trend: { values: [0.9, 0.8, 0.9], labels } });
+  const { tr } = mountTrendRow(t, metric);
+
+  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
+
+  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
+  assert.ok(!chart.title.includes(labels[0]), chart.title);
 });
