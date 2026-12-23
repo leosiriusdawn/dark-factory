@@ -279,13 +279,49 @@ def _read_row(store: ScheduleStore, sql: str, args: tuple[str, ...] = ()) -> tup
 
 @dataclass(frozen=True)
 class _History:
-    """The tree's tip, its root's first-parent listing (index 0 is the root) and what the tree changes."""
+    """The tree's tip, the first-parent listing moves are placed on (index 0 is main_base) and what the tree changes.
+
+    ``tree_diff`` runs from the root, a superset of what the tree changes above main_base.
+    """
 
     tip: str
-    root: str
+    main_base: str
+    """The tree's newest commit main already holds: its last landed built-on member, else its root (PRD §6.3)."""
+    landed_members: int
+    """How many of the tree's members main already holds: those up to and including main_base's."""
     listing: tuple[str, ...]
     entries: Mapping[str, str]
     tree_diff: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _MainBase:
+    commit: str
+    landed_members: int
+
+
+def _main_base(git: ScheduleGit, tree: TestedTree, root: str, history_cap: int) -> _MainBase | ScheduleUnavailable:
+    """The tree's newest built-on member whose merge commit is on main's first-parent line, else *root*.
+
+    A stacked tree keeps the root of the bottom of its stack, so the entries it was built on that have landed
+    since sit above that root. A tree with no built-on member reads no git; one whose main git cannot list is
+    unavailable rather than counted on the root, which would leave those landed entries' moves out.
+    """
+    if all(member.own for member in tree.members):
+        return _MainBase(commit=root, landed_members=0)
+    head = git.main_head()
+    main_line = None if head is None else git.first_parent(head, history_cap)
+    if main_line is None:
+        return _unavailable(
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list main to find which built-on members of {tree.verified_commit} have landed',
+        )
+    on_main = frozenset(main_line)
+    landed = max(
+        (position + 1 for position, member in enumerate(tree.members) if not member.own and member.merge_commit in on_main),
+        default=0,
+    )
+    return _MainBase(commit=tree.members[landed - 1].merge_commit if landed else root, landed_members=landed)
 
 
 def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _History | ScheduleUnavailable:
@@ -298,14 +334,21 @@ def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _Hist
             ScheduleUnavailableReason.TIP_UNRESOLVED,
             f'verified commit {tree.verified_commit} or root {tree.root_commit} does not resolve',
         )
-    listing = git.first_parent(root, history_cap)
+    base = _main_base(git, tree, root, history_cap)
+    if isinstance(base, ScheduleUnavailable):
+        return base
+    listing = git.first_parent(base.commit, history_cap)
     entries = git.tree_entries(tip)
     tree_diff = git.changed_paths(root, tip)
     if listing is None or entries is None or tree_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not list the history of {root} or the tree of {tip}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list the history of {base.commit} or the tree of {tip}',
         )
-    return _History(tip=tip, root=root, listing=listing, entries=entries, tree_diff=tree_diff)
+    return _History(
+        tip=tip, main_base=base.commit, landed_members=base.landed_members, listing=listing, entries=entries,
+        tree_diff=tree_diff,
+    )
 
 
 def _read_store(
@@ -373,11 +416,11 @@ class _MainLine:
     placed: tuple[tuple[int, _MoveRow], ...]
     newest_recorded: int
 
-    def position(self, git: ScheduleGit, root: str, commit: str) -> int | None:
-        """Where a commit's coverage sits: its merge-base with the root, on the listing."""
+    def position(self, git: ScheduleGit, newest: str, commit: str) -> int | None:
+        """Where a commit's coverage sits: its merge-base with *newest*, the listing's index 0, on the listing."""
         if commit in self.index_of:
             return self.index_of[commit]
-        base = git.merge_base(commit, root)
+        base = git.merge_base(commit, newest)
         return None if base is None else self.index_of.get(base)
 
     def rows_above(self, position: int) -> tuple[_MoveRow, ...]:
@@ -399,7 +442,7 @@ def _top_segment_diff(git: ScheduleGit, line: _MainLine, history: _History) -> f
     """What the advances above the newest recorded move changed; empty when no recorded move is listed."""
     if line.newest_recorded in (0, len(history.listing)):
         return frozenset()
-    return git.changed_paths(history.listing[line.newest_recorded], history.root)
+    return git.changed_paths(history.listing[line.newest_recorded], history.main_base)
 
 
 @dataclass(frozen=True)
@@ -420,7 +463,7 @@ def _covered_at(
     changed_since = git.changed_paths(commit, history.tip)
     if changed_since is None:
         logger.warning('merge test schedule: files covered at %s count as changed; git could not diff it', commit)
-    position = line.position(git, history.root, commit)
+    position = line.position(git, history.main_base, commit)
     if position is None:
         return _CoveredAt(uncovered_members=None, uncovered_moves=None, changed_since=changed_since)
     rows = line.rows_above(position)
@@ -517,9 +560,10 @@ def _read_snapshot_sync(
     top_diff = _top_segment_diff(git, line, history)
     if top_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not diff the advances above the newest move to {history.root}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not diff the advances above the newest move to {history.main_base}',
         )
-    new_members = len(tree.members)
+    new_members = len(tree.members) - history.landed_members
     covered = {
         commit: _covered_at(git, commit, history, line, new_members, in_flight_below)
         for commit in sorted({view.coverage[path] for path in enumeration if path in view.coverage})
