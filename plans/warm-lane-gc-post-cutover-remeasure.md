@@ -434,3 +434,140 @@ good as the linear one span τ from 0.1 to 59.9 days and F∞ from −1,202 to
 At the soft floor, the orchestrator only throttles new allocations. At the
 emergency floor, the timer's `--disk-pressure` pass removes `target/` from
 assigned lanes with no live process, as Leo accepted at 7865.
+
+## Seed cost
+
+Script: `seed_cost.py.txt`.
+
+### (1) Whole-seed duration [m]
+
+The method is Round 3's: distinct `lane_seed.seed.seed_id` in the frozen
+ledger, `exited_at − started_at`, with seeds selected by `exited_at` in the
+window. Every seed in both windows has mode `fresh-checkout`.
+
+| lane class | PRE n, p50 / p99 (s) | POST n, p50 / p99 (s) |
+|---|---|---|
+| all | 139, **319 / 1,722** | 88, **635 / 2,479** |
+| `_lane-N` | 73, 289 / 1,880 | 43, 854 / 2,502 |
+| `_spec-N` | 22, 292 / 899 | 13, 541 / 2,077 |
+| `_mainprobe-*` | 29, 400 / 1,415 | 32, 448 / 1,848 |
+| other | 15, 402 / 1,256 | 0 |
+
+OCT [r]: Round 3's whole-seed p50 was 148 s and p99 899 s (n=401,
+10-15 → 10-30). Round 5's clone p50 was 118.6 s in W44.
+
+**Whole-seed time roughly doubled from PRE to POST** [m]. The rise holds
+within each concurrency stratum, so it is not a shift in load mix (see (3)).
+The two windows sample different seeds, though. The ledger sees only seeds a
+verify followed in the same lane. In PRE that includes the occasional timer
+sweep seed that a reuse kept. In POST every seed is an acquire-path or
+orchestrator-pass seed. The cause of the rise is not established here; see
+"Open / unverified".
+
+### (2) Clone vs post-clone [m]
+
+These come from `REIFY_SEED_TIMING` records, deduped on (lane, started_at)
+as reify `docs/notes/pruned-warm-base-seed-time-2026-12.md` §11 directs.
+The records per source:
+
+- timer journal: 363 (extract rc=0);
+- syslog: 371 (rc=1, 3 malformed);
+- PRE orchestrator journal: 46 (rc=1, 1 malformed);
+- POST orchestrator journal: 0 (rc=0).
+
+That is 409 distinct records.
+
+- **PRE**: 378 records, all started between 12-14 09:29Z and 12-15 16:50Z.
+  Task 11508's record began on 12-14, so this covers 31 h of PRE, not the
+  week. 363 are `_lane-N` and 15 `_spec-N`, from base gens 661–663. Most
+  (332) came from the timer arm's sweep.
+  - clone: p50 **173 s**, p99 1,375 s;
+  - post-clone (`seed_secs − clone_secs`): p50 **75 s**, p99 769 s;
+  - whole: p50 256 s, p99 1,902 s.
+- **POST: 0 records.** The 31 records outside both windows all started in
+  the 2 h 58 min gap, the last at 19:44:44Z. The POST split is not measurable
+  beyond the records found, which is none, and it is not imputed. The reasons:
+  - the timer arm does not seed in trash-and-emergency mode;
+  - the orchestrator arm drops a pass's stderr on rc=0
+    (`orchestrator/src/orchestrator/warm_lane_gc_summary.py::log_reclaim_outcome`);
+  - the acquire path keeps only `[warn]` and `[error]` seed lines;
+  - POST's two killed passes carried no record;
+  - dark-factory task 7858, which would log per-seed records, is pending.
+- OCT [r]: Round 5's W44 clone p50 was 118.6 s, and Round 3's whole-seed p50
+  148 s and p99 899 s. PRE's 31-hour sample has a slower clone (173 s) than
+  W44 had.
+
+### (3) ms per entry at equal verify concurrency
+
+**Entries per generation** [m]. At the snapshot only `target.gen.670`
+exists, with 30,583 entries (`find … -mindepth 1`, rc=0, no errors). By
+comparison, gen.602 had 164,254 (Round 5) and gen.658/659 had 107,996 (reify
+note §9) [r]. Missing, so not estimated:
+
+- the gens that served POST seeds: 664 (6 seeds), 665 (32), 666 (20),
+  667 (13), 668 (1) and 669 (12);
+- gen 663 (2 PRE seeds);
+- the gen of the other 137 PRE ledger seeds, whose stamps carry no
+  `base_gen` because they predate reify 9611.
+
+**Concurrency** is the number of ledger verify runs whose interval overlaps
+the seed's own [m]:
+
+| stratum | PRE n, whole p50 / p99 (s) | POST n, whole p50 / p99 (s) |
+|---|---|---|
+| 0 | 8, 27 / 329 | 5, 31 / 138 |
+| 1 | 22, 444 / 1,716 | 9, 587 / 2,012 |
+| 2 | 59, 259 / 1,428 | 35, 549 / 2,294 |
+| ≥3 | 50, 392 / 1,735 | 39, 1,096 / 2,504 |
+
+- **ms per entry** is measurable for 4 seeds only: the POST seeds from
+  gen.670, all in stratum 0, at about 1 ms per entry for the whole seed
+  (p50 31 s / 30,583). No PRE seed has a known entry count. So ms/entry
+  cannot be compared across windows within any stratum, and no clone ms/entry
+  exists, since no record has a gen still present.
+- **Within each stratum with work in it, POST is slower** [m]: ×1.3 in
+  stratum 1, ×2.1 in stratum 2 and ×2.8 at ≥3. Stratum 0 is flat (27 → 31 s)
+  but has n = 8 and 5, which is inconclusive.
+- **Cross-check against runs.db `verify_admission_heartbeat`** [m]. For the
+  139 seeds with a heartbeat within 5 min of their midpoint, the heartbeat
+  lists exactly 1 holder every time, whatever the ledger stratum. It records
+  the local admission slot, not overall verify concurrency, so it cannot
+  confirm or refute the ledger strata.
+
+### (4) Seed-lock timeouts [m]
+
+| window | rc=124 seed-lock timeouts | acquire lane-lock refusals (30 s, requeue) | steal-retry `lane_lock_contended` |
+|---|---|---|---|
+| PRE | 0 | 45 (6.4/day), 13 lanes | 4 |
+| POST | **2** (0.29/day) | 56 (8.0/day), 12 lanes | 0 |
+
+- **The two POST timeouts** were both `acquire_spec_lane` on `_spec-0`, at
+  12-17 13:42:31Z and 12-19 21:14:56Z. Each is logged twice:
+  `_seed_warm_lane: timed out after 30.0s waiting for …/_spec-0.lock (rc=124)`,
+  then `seed waited 30.0s … — releasing it; trying another FREE _spec- lane`.
+  Neither led to a `cold_build_fallback` event.
+- **Earlier rc=124 events** [m]: runs.db's `spec_lane` / `seed_failed`
+  rc=124 fallbacks at 12-06 20:12Z and 12-08 06:16Z both predate PRE.
+- **Overlap with GC passes** [m]. All 2 POST timeouts and all 56 POST
+  refusals fell inside an orchestrator GC pass, against a pass duty cycle of
+  11.9%. **Inference** [i]: the GC pass holds lane locks long enough to make
+  acquires wait out their 30 s. The lines name the kernel flock holder by pid
+  only, and that pid was not resolved to a process, so this stays an
+  inference. In PRE both arms were busy about 99% of the time, so the 100%
+  overlap there carries no information.
+
+### (5) Cold-fallback verifies [m]
+
+| window | runs.db `cold_build_fallback` | ledger rows in unseeded `_merge-<hex>` lanes |
+|---|---|---|
+| PRE | 0 | 2 (0.29/day) |
+| POST | 3 (0.43/day): `main_probe_seed` / `seed_failed` / "warm seed failed (rc=-15)" at 12-18 14:06:54Z (×2) and 17:59:07Z | 2 (0.29/day) |
+
+**None of the three POST fallbacks was GC contention** [m]. rc=−15 is
+SIGTERM, and each coincides with an orchestrator-reify stop:
+
+- 14:06:52Z: the same instant the GC pass in flight was killed with rc=−15;
+- 17:59:07Z: `systemd[2626]: Stopping orchestrator-reify.service` and
+  `SIGTERM received — cancelling main task`.
+
+In each case the main-probe seed was killed by the shutdown.
