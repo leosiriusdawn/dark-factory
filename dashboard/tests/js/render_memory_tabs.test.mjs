@@ -1045,3 +1045,107 @@ test('a card whose limits disappear on a rerender renders the no-limits explanat
   assert.ok(panel.querySelector('.panel-body').lastElementChild.textContent.trim().length > 0);
   assert.deepEqual(harness.consoleErrors, [], 'the rerender reported to console.error');
 });
+
+// ── The section renders through DF_MEMORY_EVALS_FMT's own helpers ─────────
+// tab_memory_evals.jsx binds its seven helpers from window.DF_MEMORY_EVALS_FMT
+// when it loads, so a swap after the build is too late. Each test instead
+// passes openWindow a beforeScripts hook whose accessor substitutes one helper
+// as memory_evals_fmt.js assigns the global. A helper the .jsx redefined, or
+// inlined, ignores the sentinel, and its case fails.
+
+function swapping(helper, sentinel) {
+  return {
+    beforeScripts(window) {
+      let api;
+      Object.defineProperty(window, 'DF_MEMORY_EVALS_FMT', {
+        configurable: true,
+        enumerable: true,
+        get: () => api,
+        set(assigned) {
+          assert.equal(typeof assigned[helper], 'function', `DF_MEMORY_EVALS_FMT has no ${helper} to swap`);
+          api = { ...assigned, [helper]: sentinel };
+        },
+      });
+    },
+  };
+}
+
+// One card over MEMORY_EVAL_RUN_STAMPS holding `metric`.
+const oneMetricCard = metric => memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, [metric])] });
+
+const SENTINELS = [
+  {
+    helper: 'verdictBadge',
+    sentinel: () => ({ cls: 'badge probe', label: 'badge-probe' }),
+    payload: () => oneMetricCard(memoryEvalMetric({ verdicts: [memoryEvalVerdict({ verdict: 'alarm', parity: 'alarmed_unlinked' })] })),
+    observe({ container }) {
+      const tr = container.querySelector('tbody tr');
+      assert.equal(spansDescribedBy(tr, { cls: 'badge probe', label: 'badge-probe', title: '' }).length, 1);
+    },
+  },
+  {
+    helper: 'chartForKind',
+    sentinel: () => 'step',
+    payload: () => oneMetricCard(memoryEvalMetric({ kind: 'proportion', trend: { values: [0.9, 0.7] } })),
+    observe({ window, harness, container }) {
+      const values = window.DF_DATA.MEMORY_EVALS.evals[0].metrics[0].trend.values;
+      const step = drawing(harness, 'StepSpark', values);
+      assert.notEqual(step, drawing(harness, 'Sparkline', values), 'precondition: the primitives draw the series differently');
+      assert.equal(oneByTestId(container, 'memory-eval-trend-chart').innerHTML, step);
+    },
+  },
+  {
+    helper: 'trendGaps',
+    sentinel: () => 1,
+    payload: () => oneMetricCard(memoryEvalMetric({ trend: { values: [0.9, 0.8] } })),
+    observe({ container }) {
+      const tr = container.querySelector('tbody tr');
+      assert.deepEqual(trendFooters(tr), ['2 pts · 1 unusable']);
+      const span = `${MEMORY_EVAL_RUN_STAMPS[0]} → ${MEMORY_EVAL_RUN_STAMPS[1]}`;
+      assert.equal(oneByTestId(tr, 'memory-eval-trend-chart').title, `${span} · 1 of 2 runs produced no usable sample`);
+    },
+  },
+  {
+    helper: 'dash',
+    sentinel: () => 'dash-probe',
+    payload: () => oneMetricCard(memoryEvalMetric()),
+    observe({ container }) {
+      const cells = [...container.querySelector('tbody tr').children].map(td => td.textContent);
+      // Judged, Artifact, n, Denom, Direction.
+      assert.deepEqual(cells.slice(3, 8), Array(5).fill('dash-probe'));
+    },
+  },
+  {
+    helper: 'ageText',
+    sentinel: () => 'age-probe',
+    payload: () => oneMetricCard(memoryEvalMetric()),
+    observe({ container }) {
+      const meta = cardPanels(container)[0].querySelector('.panel-head > .meta').textContent;
+      assert.ok(meta.endsWith('age-probe'), meta);
+    },
+  },
+  {
+    helper: 'splitVerdicts',
+    sentinel: verdicts => ({ own: [], items: verdicts.map((entry, i) => ({ ...entry, item: `probe-${i}` })) }),
+    payload: () => oneMetricCard(memoryEvalMetric()),
+    observe({ container }) {
+      const firstCells = [...container.querySelectorAll('tbody tr')].map(tr => tr.querySelector('td').textContent);
+      assert.deepEqual(firstCells.slice(1), ['item probe-0']);
+    },
+  },
+  {
+    helper: 'unmatchedReasonText',
+    sentinel: () => 'reason-probe',
+    payload: () => memoryEvalsPayload({ evals: [], unmatched_escalations: [memoryEvalUnmatched('esc-orphan', 'no_matching_verdict')] }),
+    observe({ container }) {
+      const [line] = unmatchedPanels(container)[0].querySelector('.panel-body').children;
+      assert.ok(line.textContent.endsWith('no_matching_verdict — reason-probe'), line.textContent);
+    },
+  },
+];
+
+for (const { helper, sentinel, payload, observe } of SENTINELS) {
+  test(`tab_memory_evals.jsx renders through DF_MEMORY_EVALS_FMT.${helper}, not a copy of its own`, t => {
+    observe(mountMemoryEvals(t, payload(), { options: swapping(helper, sentinel) }));
+  });
+}
