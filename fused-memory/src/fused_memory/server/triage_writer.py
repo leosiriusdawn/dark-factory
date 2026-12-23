@@ -29,7 +29,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
@@ -179,8 +179,28 @@ class WriterStatus:
     candidate_keeps: Mapping[KeepReason, int]
 
 
+class _Lateness(Enum):
+    ON_TIME = 'on_time'
+    LATE = 'late'
+    #: Late by more than :data:`CANCELLATION_ALLOWANCE_SECONDS`: the overrun latches a stop.
+    OVERRUN = 'overrun'
+
+
+def _lateness(now: float, deadline: float) -> _Lateness:
+    """How a clock reading of *now* stands against *deadline*."""
+    if now <= deadline:
+        return _Lateness.ON_TIME
+    if now - deadline > CANCELLATION_ALLOWANCE_SECONDS:
+        return _Lateness.OVERRUN
+    return _Lateness.LATE
+
+
 class _IntentGate:
-    """One override's authorization, asked once by the journal inside the unit that commits its intent."""
+    """One override's authorization, asked once by the journal inside the unit that commits its intent.
+
+    It runs inside the journal's write unit, so it only classifies and
+    records: an overrun is reported by the writer once that unit has closed.
+    """
 
     def __init__(self, authority: OverrideAuthority, grant: OverrideGrant, *, deadline: float,
                  clock: Callable[[], float]) -> None:
@@ -191,22 +211,42 @@ class _IntentGate:
         self.asked = False
         self.refused: LiveKeep | None = None
         self.refusal: OverrideRefusal | None = None
+        #: How far past the deadline a refusal overran the cancellation allowance; None when it did not.
+        self.overrun_seconds: float | None = None
 
     async def __call__(self) -> bool:
         if self.asked:  # one override authorizes one intent
             return False
         self.asked = True
-        if self._clock() > self._deadline:
+        if self._late():
+            return False
+        bound = min(GATE_SECONDS, self._deadline - self._clock())
+        try:
+            async with asyncio.timeout(bound):
+                confirmed: OverrideGrant | OverrideRefusal | None = await self._authority.confirm(self._grant)
+        except TimeoutError:
+            confirmed = None
+        if self._late():  # lateness first, so a refusal never masks an overrun
+            return False
+        if confirmed is None and bound < GATE_SECONDS:  # cut off by the deadline itself
             self.refused = LiveKeep.LATE
             return False
-        try:
-            async with asyncio.timeout(GATE_SECONDS):
-                confirmed = await self._authority.confirm(self._grant)
-        except TimeoutError:
+        if confirmed is None:
             confirmed = OverrideRefusal.STORE_UNAVAILABLE
         if isinstance(confirmed, OverrideRefusal):
             self.refused, self.refusal = LiveKeep.NOT_CONFIRMED, confirmed
             return False
+        return True
+
+    def _late(self) -> bool:
+        """Whether the deadline has passed, recording the refusal and any overrun when it has."""
+        now = self._clock()
+        lateness = _lateness(now, self._deadline)
+        if lateness is _Lateness.ON_TIME:
+            return False
+        self.refused = LiveKeep.LATE
+        if lateness is _Lateness.OVERRUN:
+            self.overrun_seconds = now - self._deadline
         return True
 
 
@@ -283,7 +323,7 @@ class TriageWriter:
         try:
             target = await self._read_target(request, deadline)
         except TimeoutError:
-            return LiveKeep.LATE
+            return await self._past_deadline(grant, deadline) or LiveKeep.LATE
         except Exception:
             return LiveKeep.TARGET_UNREADABLE
         decision = await decide_candidate(
@@ -325,13 +365,17 @@ class TriageWriter:
     async def _past_deadline(self, grant: OverrideGrant, deadline: float) -> LiveKeep | None:
         """LATE once *deadline* passed; past it by more than the cancellation allowance, the overrun stops the epoch."""
         now = self._clock()
-        if now <= deadline:
+        lateness = _lateness(now, deadline)
+        if lateness is _Lateness.ON_TIME:
             return None
-        if now > deadline + CANCELLATION_ALLOWANCE_SECONDS:
-            self._overruns += 1
-            logger.warning('triage writer: inline overrun of %.3f s; latching a stop', now - deadline)
-            await self._authority.report_overrun(grant)
+        if lateness is _Lateness.OVERRUN:
+            await self._latch_overrun(grant, now - deadline)
         return LiveKeep.LATE
+
+    async def _latch_overrun(self, grant: OverrideGrant, seconds_past: float) -> None:
+        self._overruns += 1
+        logger.warning('triage writer: inline overrun of %.3f s; latching a stop', seconds_past)
+        await self._authority.report_overrun(grant)
 
     # -- finalize ------------------------------------------------------------
 
@@ -357,6 +401,8 @@ class TriageWriter:
         try:
             response = await write(related_note=override.reference, intent_authority=gate)
         except Mem0IntentNotCommitted:
+            if gate.overrun_seconds is not None:  # the journal unit has closed: the stop may write now
+                await self._latch_overrun(override.grant, gate.overrun_seconds)
             if gate.refusal is not None:
                 self._refusals[gate.refusal] += 1
             self._keep(gate.refused or LiveKeep.INTENT_NOT_DURABLE, request)
