@@ -57,6 +57,7 @@ from orchestrator.merge_test_schedule.state import (
 )
 from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.offline_lane_episode_state import CommandRecord, Episode, EpisodeStore
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_outcome_store import NodeExecution, Outcome, RunIdentity, Stage, record_leg
 
@@ -280,6 +281,13 @@ class ReadoutScene:
                 verify_outcomes_db(self.root), run, leg=leg, segment=None, executions=executions, recorded_at=at,
             )
 
+    def own(self, *nodes: str, task_id: str = '9001') -> None:
+        """The lane's red path owning *nodes*: merge-schedule-replay episodes with a covering task, saved through
+        EpisodeStore as offline_lane_episode_state.py writes them (precedent: _lane_episode_fakes.py)."""
+        episodes = {node: _covered_episode(node, task_id) for node in nodes}
+        record = dataclasses.replace(CommandRecord.empty(REPLAY_COMMAND), episodes=episodes)
+        EpisodeStore(self.root, clock=lambda: NOW).save(record)
+
     def replay(self, record: ReplayRecord) -> Path:
         return write_replay_record(self.root, record)
 
@@ -455,3 +463,55 @@ def replay_record(
         baseline=baseline, no_baseline='no plain pass on this host' if baseline is None else None,
         merge_verify_wall_seconds=None, failing=failing, failing_overflow=failing_overflow,
     )
+
+
+def _covered_episode(node: str, task_id: str) -> Episode:
+    return Episode(
+        node=node, kind='failed', counted_passes=('p0',), last_counted_started_at=RECENT, first_red_head='h' * 40,
+        reproduced_heads=('h' * 40,), last_green_head=None, had_outage_pass=False, covering_task_id=task_id,
+        planning_committed=True, filed_at=RECENT, filing_due=False, filing_due_since=None, escalation_id=None,
+        notes=(), prior_task_ids=(), ended_at=None, last_refreshed_at=RECENT,
+    )
+
+
+#: The turn-on scenes' landing minimum: stop.window_landings lowered from 300 so a scene stays small.
+TURN_ON_LANDINGS = 5
+#: A failing id of the turn-on replay, as replay.py records one (module::node).
+FAILING = 'alpha::tests/test_a1.py::test_a1'
+
+
+def all_marks_met(
+    scene: ReadoutScene,
+    *,
+    landings: int = TURN_ON_LANDINGS,
+    blocks: bool = True,
+    moves: bool = True,
+    replays: bool = True,
+    baseline: bool = True,
+    replay_wall: float = 50.0,
+    owned: bool = True,
+    failing_overflow: int = 0,
+) -> Path:
+    """A scene meeting every turn-on mark, each knob taking one producer or one figure away; returns the config.
+
+    rk1 ran A1 only (10 of U 200), so its replay may take (1 - 0.95/2) x 100 = 52.5 s; the lane move left out a
+    covered file, so no bound breach; the replay's failure is owned by a lane episode.
+    """
+    config = scene.write_config(stop={'window_landings': TURN_ON_LANDINGS})
+    fit = scene.fit()
+    for n in range(landings):
+        scene.landing(f'req-{n}')
+    if blocks:
+        scene.verify_row(planned_block('rk1', fit=fit, files=Files(changed=(A1,))))
+        scene.verify_row(planned_block('rk2', fit=fit))
+    if moves:
+        scene.cover('rk-cover')
+        scene.move('mk1', selection=selection('0' * 40, (A1,)))
+    if replays:
+        scene.replay(replay_record(
+            'rk1', wall_seconds=replay_wall, baseline_wall=100.0 if baseline else None, failing=(FAILING,),
+            failing_overflow=failing_overflow,
+        ))
+    if owned:
+        scene.own(FAILING)
+    return config
