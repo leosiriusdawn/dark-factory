@@ -18,19 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
-from _git_fixtures import seed_repo
-from _orch_helpers import pydantic_spec, wait_responsive
+import pytest_asyncio
+from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
-from _workflow_helpers import _make_git_ops
+from _scene_git import commit, git_async
+from _workflow_merge_scene import TASK, scene_workflow, spec_config, task_repo
 
-from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import intake, tip_relation
 from orchestrator.merge_lane.queue_store import (
@@ -49,49 +47,33 @@ from orchestrator.workflow_types import WorkflowOutcome
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
-TASK = '7'
-FULL_BRANCH = f'task/{TASK}'
-
 
 # ---------------------------------------------------------------------------
 # Real-git scene
 # ---------------------------------------------------------------------------
 
 
-async def _git(cwd: Path, *args: str) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        'git', *args, cwd=cwd,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate()
-    assert proc.returncode == 0, f'git {args} failed: {err.decode()}'
-    return out.decode().strip()
-
-
-async def _commit(cwd: Path, name: str) -> str:
-    (cwd / f'{name}.txt').write_text(f'{name}\n')
-    await _git(cwd, 'add', f'{name}.txt')
-    await _git(cwd, 'commit', '-q', '-m', name)
-    return await _git(cwd, 'rev-parse', 'HEAD')
+def _commit_file(root: Path, name: str) -> str:
+    return commit(root, name, {f'{name}.txt': f'{name}\n'})
 
 
 class _Scene:
     """A repo with main, plus a task/<id> worktree one commit ahead of it."""
 
-    def __init__(self, repo: Path, worktree: Path, journal: Path) -> None:
+    def __init__(self, repo: Path, git_ops: GitOps, worktree: Path, journal: Path) -> None:
         self.repo = repo
         self.worktree = worktree
         self.journal = journal
-        self.git_ops: GitOps = _make_git_ops(repo)
-        self.config = _spec_config(repo)
+        self.git_ops = git_ops
+        self.config = spec_config(repo)
         self.events = _RecordingEventStore()
 
     async def head(self) -> str:
-        return await _git(self.worktree, 'rev-parse', 'HEAD')
+        return await git_async(self.worktree, 'rev-parse', 'HEAD')
 
     async def rebase_onto_newer_main(self, name: str) -> str:
-        await _commit(self.repo, name)
-        await _git(self.worktree, 'rebase', '-q', 'main')
+        _commit_file(self.repo, name)
+        await git_async(self.worktree, 'rebase', '-q', 'main')
         return await self.head()
 
     def queue(self, store: MergeQueueStore | None = None) -> JournaledMergeQueue:
@@ -100,22 +82,10 @@ class _Scene:
     def workflow(
         self, queue: asyncio.Queue, registry: InFlightMergeRegistry,
     ) -> TaskWorkflow:
-        assignment = MagicMock()
-        assignment.task_id = TASK
-        assignment.task = {'id': TASK, 'title': 'T', 'description': 'd'}
-        assignment.modules = []
-        wf = TaskWorkflow(
-            assignment=assignment,
-            config=self.config,
-            git_ops=self.git_ops,
-            scheduler=MagicMock(),
-            briefing=MagicMock(),
-            mcp=MagicMock(),
-            merge_queue=queue,
-            merge_inflight_registry=registry,
+        wf = scene_workflow(
+            config=self.config, git_ops=self.git_ops, worktree=self.worktree,
+            merge_queue=queue, registry=registry,
         )
-        wf.worktree = self.worktree
-        wf.plan = {}
         wf.event_store = self.events
         return wf
 
@@ -144,35 +114,10 @@ class _Scene:
         return [fields['data'] for k, fields in self.events.events if k == kind]
 
 
-def _spec_config(repo: Path) -> MagicMock:
-    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-    config.git.branch_prefix = 'task/'
-    config.git.main_branch = 'main'
-    config.fused_memory.project_id = 'dark_factory'
-    config.fused_memory.url = 'http://localhost:8002'
-    config.max_review_cycles = 2
-    config.max_amendment_rounds = 1
-    config.lock_depth = 2
-    config.steward_completion_timeout = 300.0
-    config.project_root = repo
-    config.narrow_merge_gate.enabled = False  # intake reads no git to pick a lane
-    return config
-
-
-def _git_sync(cwd: Path, *args: str) -> None:
-    subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True)
-
-
-@pytest.fixture
-def scene(tmp_path: Path) -> _Scene:
-    repo = seed_repo(tmp_path / 'repo')
-    (repo / '.git' / 'info' / 'exclude').write_text('.worktrees/\n')
-    worktree = repo / '.worktrees' / TASK
-    _git_sync(repo, 'worktree', 'add', '-q', '-b', FULL_BRANCH, str(worktree), 'main')
-    (worktree / 'task-work.txt').write_text('task-work\n')
-    _git_sync(worktree, 'add', 'task-work.txt')
-    _git_sync(worktree, 'commit', '-q', '-m', 'task-work')
-    return _Scene(repo, worktree, tmp_path / 'merge_queue.json')
+@pytest_asyncio.fixture
+async def scene(tmp_path: Path) -> _Scene:
+    repo, git_ops, worktree = await task_repo(tmp_path / 'repo')
+    return _Scene(repo, git_ops, worktree, tmp_path / 'merge_queue.json')
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +182,7 @@ async def test_workflow_submit_records_branch_tip_on_merge_queued_and_merge_fina
         journaled = MergeQueueStore(scene.journal).load()
         assert [r.snapshot_tip for r in journaled] == [head]
 
-        main_sha = await _git(scene.repo, 'rev-parse', 'main')
+        main_sha = await git_async(scene.repo, 'rev-parse', 'main')
         req.result.set_result(MergeOutcome('done', merge_sha=main_sha))
         outcome = await wait_responsive(task, label='submit returns after done')
     assert outcome is WorkflowOutcome.DONE
@@ -327,7 +272,7 @@ async def test_mcp_submit_ahead_of_a_recovered_workflow_request_replaces_it(
     report, queue = await scene.recover(registry)
     [recovered] = report['requests']
 
-    t2 = await _commit(scene.worktree, 'more-work')
+    t2 = _commit_file(scene.worktree, 'more-work')
     mcp_req = MergeRequest(
         task_id=TASK,
         branch=QueuedBranch.parse(TASK, 'task/'),
