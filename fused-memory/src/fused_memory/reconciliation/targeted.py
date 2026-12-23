@@ -627,8 +627,8 @@ class TargetedReconciler:
         # Task 2642 amendment (reviewer_comprehensive robustness_over_suppression):
         # this step used to be the only uncaught one in _on_task_done — a
         # search/journal hiccup here raised straight out of the method,
-        # skipping planned-episode promotion (1.5), sparse-knowledge
-        # verification (2), and the dependent-unblock check (3) entirely,
+        # skipping planned-episode promotion (1.5), the dependent-unblock
+        # check (2), and sparse-knowledge verification (3) entirely,
         # even though step 0 above had already durably persisted a
         # stage2_suppress-tagged completion echo. Stage 2's PRIMARY
         # suppression gate (prompts/stage2.py's "For each done task in the
@@ -737,7 +737,24 @@ class TargetedReconciler:
             except Exception as e:
                 logger.warning(f'Planned episode promotion failed for task {task_id}: {e}')
 
-        # 2. If sparse knowledge, verify against codebase and write findings
+        # 2. Check dependent tasks: observe already-pending ones, and durably
+        #    unblock ones stuck at 'blocked' whose dependencies are now done.
+        #    Ahead of the verify (task 14768): the verify waits out a usage cap
+        #    with the default patience, and unblocking must not wait behind it.
+        try:
+            all_tasks_data = await self.taskmaster.get_tasks(project_root=scope.project_root)
+            all_tasks = all_tasks_data.get('tasks', [])
+            if isinstance(all_tasks, list):
+                result['actions'].extend(await self._sweep_unblock_dependents(
+                    task_id=task_id,
+                    project_root=scope.project_root,
+                    all_tasks=all_tasks,
+                    run_id=run_id,
+                ))
+        except Exception as e:
+            logger.warning(f'Dependency check failed: {e}')
+
+        # 3. If sparse knowledge, verify against codebase and write findings
         if len(related) < 2:
             # Declared OUTSIDE the try so the except arm can always read it:
             # False means the verifier itself never produced an outcome, True
@@ -897,21 +914,6 @@ class TargetedReconciler:
                     {'task_id': task_id, 'error': str(e)[:500], 'stage': stage},
                     causation_id=run_id,
                 )
-
-        # 3. Check dependent tasks: observe already-pending ones, and durably
-        #    unblock ones stuck at 'blocked' whose dependencies are now done.
-        try:
-            all_tasks_data = await self.taskmaster.get_tasks(project_root=scope.project_root)
-            all_tasks = all_tasks_data.get('tasks', [])
-            if isinstance(all_tasks, list):
-                result['actions'].extend(await self._sweep_unblock_dependents(
-                    task_id=task_id,
-                    project_root=scope.project_root,
-                    all_tasks=all_tasks,
-                    run_id=run_id,
-                ))
-        except Exception as e:
-            logger.warning(f'Dependency check failed: {e}')
 
         return result
 
