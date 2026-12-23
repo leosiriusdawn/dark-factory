@@ -1,0 +1,236 @@
+"""The live write boundary: one authorized filing decision per fresh write (PRD write-triage-shadow §§1–3, 5–6, leaf θ).
+
+The subject is ``server/triage_writer.py::TriageWriter`` behind the real
+add_memory handler. The rig (``_triage_writer_fixtures.py``) is real on disk:
+MemoryService over ``ShadowMem0``, WriteJournal, the η controller and its
+stores, AddMemoryReplay and the related-note decoration. A veto files the note
+as an ordinary standalone exactly once; every other path keeps the baseline
+amendment and names its reason.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from _triage_observer_fixtures import throttled
+from _triage_writer_fixtures import (
+    CHILD_TEXT,
+    EXTENSION,
+    PARENT_ID,
+    PARENT_TEXT,
+    PROJECT,
+    CheckTransport,
+    content_in_arm,
+    writer_rig,
+)
+
+from fused_memory.maintenance.link_heal_store import text_sha256
+from fused_memory.server.triage_candidate import Check
+from fused_memory.server.triage_writer import LiveKeep
+from fused_memory.services.triage_evidence import Phase
+from fused_memory.services.write_journal import Mem0IntentStatus
+
+pytestmark = pytest.mark.medium
+
+_ALL_CHECKS = {Check.SHARED_CLAIM, Check.INDEPENDENT_SUMMARIES, Check.PROTECT_READER}
+
+
+async def _last_op(rig) -> str:
+    """The write_op_id the latest fresh write was journaled under, from its trial."""
+    trials = await rig.controller.store.unsettled(100)
+    return max(trials, key=lambda trial: trial.offered_at).write_op_id
+
+
+def _kept(rig, reason: LiveKeep) -> int:
+    return rig.writer.status().kept.get(reason, 0)
+
+
+class TestOneAuthorizedOverride:
+    @pytest.mark.asyncio
+    async def test_a_treated_amendment_is_filed_standalone_once(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            ack = await rig.add()
+
+            assert ack['routed'] == 'stored', ack
+            assert 'canonical_id' not in ack
+            [(memory_id, point)] = rig.mem0.written().items()
+            assert ack['memory_ids'] == [memory_id]
+            assert 'parent_id' not in point and 'kind' not in point and 'related_note' not in point
+            assert rig.transport.calls[0] is Check.SHARED_CLAIM
+            assert set(rig.transport.calls) == _ALL_CHECKS and len(rig.transport.calls) == 3
+            [intent] = await rig.intents(await _last_op(rig))
+            assert intent.status is Mem0IntentStatus.COMPLETED
+            assert intent.parent_id is None and intent.memory_ids == (memory_id,)
+            assert rig.writer.status().applied == 1
+
+    @pytest.mark.asyncio
+    async def test_a_preview_veto_carries_its_reference_to_the_parent(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies=dict(EXTENSION))
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            ack = await rig.add()
+
+            assert ack['routed'] == 'stored' and 'canonical_id' not in ack, ack
+            [point] = rig.mem0.written().values()
+            assert 'parent_id' not in point
+            assert point['related_note'] == {
+                'earlier_id': PARENT_ID,
+                'scope': PROJECT,
+                'source_digest': text_sha256(CHILD_TEXT),
+                'earlier_digest': text_sha256(PARENT_TEXT),
+                'policy_version': point['related_note']['policy_version'],
+            }
+
+    @pytest.mark.asyncio
+    async def test_a_preview_no_reader_can_show_keeps_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies=dict(EXTENSION))
+        async with writer_rig(
+            tmp_path, mock_config, build_memory_service, transport=transport, previews=False,
+        ) as rig:
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            [point] = rig.mem0.written().values()
+            assert point['parent_id'] == PARENT_ID
+            assert _kept(rig, LiveKeep.PREVIEW_UNREADABLE) == 1
+            assert rig.writer.status().applied == 0
+
+    @pytest.mark.asyncio
+    async def test_a_transient_mem0_failure_retries_with_the_preview_kept(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies=dict(EXTENSION))
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            rig.mem0.fail_adds = 1
+            ack = await rig.add()
+            assert 'mem0' in ack.get('stores_pending_retry', []), ack
+            assert 'canonical_id' not in ack
+
+            retried = await rig.service.retry_due_mem0_intents(now=datetime.now(UTC) + timedelta(days=1))
+
+            assert retried.landed == 1
+            [point] = rig.mem0.written().values()
+            assert 'parent_id' not in point
+            assert point['related_note']['earlier_id'] == PARENT_ID
+
+
+class TestArmsAndDisabledBehaviour:
+    @pytest.mark.asyncio
+    async def test_a_canary_overrides_only_its_treated_arm(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service, phase=Phase.CANARY) as rig:
+            treated = content_in_arm(rig.epoch, treated=True)
+            controls = [content_in_arm(rig.epoch, treated=False, base=f'{CHILD_TEXT} Control {n}.') for n in (1, 2)]
+
+            control_acks = [await rig.add(content) for content in controls]
+            calls_after_controls = len(rig.transport.calls)
+            treated_ack = await rig.add(treated)
+
+            assert [ack.get('canonical_id') for ack in control_acks] == [PARENT_ID, PARENT_ID]
+            assert calls_after_controls == 0
+            assert _kept(rig, LiveKeep.CONTROL_ARM) == 2
+            assert treated_ack['routed'] == 'stored' and 'canonical_id' not in treated_ack
+
+    @pytest.mark.asyncio
+    async def test_shadow_and_unwired_acks_are_byte_identical(self, tmp_path, mock_config, build_memory_service):
+        async def acks(name: str, **rig_args) -> list[dict]:
+            async with writer_rig(tmp_path / name, mock_config, build_memory_service, **rig_args) as rig:
+                written = [await rig.add(), await rig.add(), await rig.add(f'{CHILD_TEXT} Again.')]
+                return [written, rig.transport.calls]
+
+        unwired, unwired_calls = await acks('unwired', wire_writer=False)
+        shadow, shadow_calls = await acks('shadow', phase=Phase.SHADOW)
+
+        assert unwired[0].get('canonical_id') == PARENT_ID, unwired[0]
+        assert unwired_calls == shadow_calls == []
+        assert json.dumps(shadow, sort_keys=True) == json.dumps(unwired, sort_keys=True)
+
+
+class TestTheBaselineIsKept:
+    @pytest.mark.asyncio
+    async def test_a_caller_control_is_never_judged(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            ack = await rig.add(metadata={'allow_near_duplicate': True})
+
+            assert 'error' not in ack, ack
+            assert rig.transport.calls == []
+            assert rig.writer.status().applied == 0
+
+    @pytest.mark.asyncio
+    async def test_a_target_edited_mid_decision_keeps_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def edit_parent() -> None:
+                rig.mem0.points[PARENT_ID]['data'] = f'{PARENT_TEXT} Edited.'
+
+            rig.transport.on_call = edit_parent
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.TARGET_CHANGED) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_exact_duplicate_standalone_keeps_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            rig.mem0.put('mem-duplicate', f'  {CHILD_TEXT}\n', category='procedural_knowledge')
+
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.DUPLICATE_RISK) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_throttled_candidate_keeps_baseline_and_backs_off(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            first = await rig.add()
+            second = await rig.add(f'{CHILD_TEXT} Later.')
+
+            assert first.get('canonical_id') == second.get('canonical_id') == PARENT_ID
+            assert rig.transport.calls == [Check.SHARED_CLAIM]
+            assert _kept(rig, LiveKeep.CANDIDATE_KEPT) == 1
+            assert _kept(rig, LiveKeep.BACKING_OFF) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_decision_past_its_deadline_is_never_promoted(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def slow() -> None:
+                rig.clock.advance(5.02)
+
+            rig.transport.on_call = slow
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.LATE) == 1
+            assert not await rig.controller.control.faults(rig.epoch.epoch_id)
+
+    @pytest.mark.asyncio
+    async def test_an_intent_the_journal_cannot_commit_reverts_to_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            with sqlite3.connect(rig.journal.db_path) as conn:
+                conn.execute(
+                    "CREATE TRIGGER refuse_standalone BEFORE INSERT ON mem0_intents"
+                    " WHEN NEW.metadata NOT LIKE '%parent_id%'"
+                    " BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                )
+
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            [point] = rig.mem0.written().values()
+            assert point['parent_id'] == PARENT_ID
+            [intent] = await rig.intents(await _last_op(rig))
+            assert intent.parent_id == PARENT_ID
+            assert _kept(rig, LiveKeep.INTENT_NOT_DURABLE) == 1
