@@ -367,6 +367,26 @@ def open_escalation_channel(project_root: Path) -> EscalationFiler | None:
         return None
 
 
+@dataclass(frozen=True)
+class MarkupChannels:
+    """Where a boundary guard's markup records go: the queue's project root and its filer.
+
+    Both servers' ``create_server`` require it (PRD
+    ``plans/review-all-s17-scheduler-seams-and-tick-state-prd.md`` D12).
+    Nothing is resolved or opened until the first markup record.
+    """
+
+    resolve_project_root: Callable[[Path], Path | None]
+    open_escalation_channel: Callable[[Path], EscalationFiler | None]
+
+    @classmethod
+    def production(cls) -> MarkupChannels:
+        return cls(
+            resolve_project_root=resolve_project_root,
+            open_escalation_channel=open_escalation_channel,
+        )
+
+
 def _residue_account(record: Mapping[str, Any], spec: MarkupSinkSpec) -> list[str]:
     """Who filed the record, then what happened to the call and its payload.
 

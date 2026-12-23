@@ -13,6 +13,7 @@ from fastmcp import Client
 from orchestrator.artifacts import PlanState, TaskArtifacts
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL, UnmadeGrantEdit, append_grant_steps
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import _close_grant_step_unchanged
 
 pytestmark = pytest.mark.medium
@@ -126,7 +127,8 @@ def test_a_multi_file_grant_refused_after_its_first_drop_writes_nothing(tmp_path
 async def test_the_registered_tool_closes_the_grant(tmp_path):
     artifacts, census = _artifacts(tmp_path, ['a.py', 'lib.py'])
 
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         result = await client.call_tool(CLOSE_UNCHANGED_TOOL, {
             'step_id': 'grant-esc-42-4', 'confirmed_by_step': 'step-15', 'reason': _REASON,
         })

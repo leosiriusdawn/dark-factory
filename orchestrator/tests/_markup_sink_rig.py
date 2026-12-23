@@ -1,13 +1,14 @@
 """What a suite needs to drive ``orchestrator.mcp.markup_sink.make_escalation_sink``.
 
-Shared by every suite that builds the sink directly or reads who a server's
-sink attributed a record to, so a change to the queue interface the sink
-drives, to its loss-sink contract or to how a subject is seeded is one edit
-here.
+Shared by every suite that builds the sink directly, reads who a server's
+sink attributed a record to, or steers a server's markup channels, so a change
+to the queue interface the sink drives, to its loss-sink contract, to how a
+subject is seeded or to how channels are steered is one edit here.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.mcp.markup_sink import LossCause
+from orchestrator.mcp.markup_sink import LossCause, MarkupChannels
 
 
 class LossRecorder:
@@ -83,3 +84,14 @@ def seed_plan(artifacts: TaskArtifacts, task_id: str) -> None:
         'prerequisites': [],
         'steps': [],
     })
+
+
+def channels_rooted_at(root: Path | None) -> MarkupChannels:
+    """Production markup channels whose project root is *root* for every worktree.
+
+    The real opener files into *root*'s queue and the fact journal lands
+    under *root*; ``None`` makes the root unresolvable, so neither is reached.
+    """
+    return dataclasses.replace(
+        MarkupChannels.production(), resolve_project_root=lambda _worktree: root,
+    )

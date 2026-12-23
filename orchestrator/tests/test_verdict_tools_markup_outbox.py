@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from _git_checkouts import main_checkout_with_lane
 from _markup_corpus import corpus_specimen
-from _markup_sink_rig import seed_plan
+from _markup_sink_rig import channels_rooted_at, seed_plan
 from escalation.queue import EscalationQueue
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -104,7 +104,7 @@ async def refuse_a_verdict(server: FastMCP) -> dict[str, Any]:
 def outbox_server(lane: Lane) -> FastMCP:
     return verdict_tools.create_server(
         lane.artifacts, 'judge', markup_outbox=True,
-        resolve_project_root=lambda _worktree: lane.checkout,
+        channels=channels_rooted_at(lane.checkout),
     )
 
 
@@ -146,7 +146,7 @@ class TestTheDefaultModeFilesDirectly:
     @pytest.mark.asyncio
     async def test_the_residue_is_queued_and_no_outbox_is_made(self, lane):
         payload = await refuse_a_verdict(verdict_tools.create_server(
-            lane.artifacts, 'judge', resolve_project_root=lambda _worktree: lane.checkout,
+            lane.artifacts, 'judge', channels=channels_rooted_at(lane.checkout),
         ))
 
         assert isinstance(payload['escalation_id'], str)

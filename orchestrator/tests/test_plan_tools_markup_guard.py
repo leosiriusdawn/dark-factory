@@ -26,7 +26,7 @@ plan-tools suites — ``test_plan_tools_markup_repair.py`` calls the standalone
 suites drive ``tool.fn`` / ``tool.run``.
 
 Unlike shared's toy harness, this module drives the REAL
-``create_server(artifacts)``: the thing under test is the registration, and a
+``create_server(artifacts, channels=...)``: the thing under test is the registration, and a
 toy server would prove nothing about it.
 
 ## Async marker
@@ -53,14 +53,13 @@ enforces the rule on this module, repo-wide.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _git_checkouts import git, main_checkout_with_lane
 from _markup_corpus import corpus_specimen
 from _markup_helpers import (
     INVOKE_CLOSER,
@@ -79,9 +78,7 @@ from shared.mcp_markup_middleware import (
     MARKUP_RECURRENCE_ROUTING,
     MarkupGuardMiddleware,
     RepairPolicy,
-    ResiduePreservation,
 )
-from shared.project_layout import escalation_queue_dir
 from shared.toolcall_markup import ENVELOPE_LITERALS, MARKUP_OVERRIDE_KEY, detect, repair
 
 from orchestrator.artifacts import TaskArtifacts
@@ -92,6 +89,7 @@ from orchestrator.mcp import (
     plan_markup_stamp,
     plan_tools,
 )
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.workflow import _is_gating_escalation
 
 pytestmark = pytest.mark.medium
@@ -190,9 +188,9 @@ def journal_lines(root: Path) -> list[dict[str, Any]]:
 class Harness:
     """The REAL plan-tools server over a temp worktree, driven by a Client."""
 
-    def __init__(self, artifacts: TaskArtifacts) -> None:
+    def __init__(self, artifacts: TaskArtifacts, channels: MarkupChannels) -> None:
         self.artifacts = artifacts
-        self.server = plan_tools.create_server(artifacts)
+        self.server = plan_tools.create_server(artifacts, channels=channels)
 
     async def call(self, tool: str, arguments: dict[str, Any]):
         async with Client(self.server) as client:
@@ -272,13 +270,13 @@ def artifacts(tmp_path) -> TaskArtifacts:
 
 @pytest.fixture()
 def harness(artifacts: TaskArtifacts) -> Harness:
-    """A plan-tools server over a temp worktree.
+    """A plan-tools server over a temp worktree, on the production markup channels.
 
-    Kept SEPARATE from ``artifacts`` because the residue rows below must
-    install their fakes BEFORE ``create_server`` runs — the escalation sink is
-    built once, at the registration site.
+    Kept SEPARATE from ``artifacts`` because the residue rows below hand
+    ``create_server`` channels of their own — the escalation sink is built
+    once, at the registration site.
     """
-    return Harness(artifacts)
+    return Harness(artifacts, MarkupChannels.production())
 
 
 def _refusal(excinfo) -> dict[str, Any]:
@@ -611,7 +609,7 @@ class TestDeliberateQuotingOverride:
         """
         artifacts = TaskArtifacts(root)
         artifacts.init('test-1', 'Test task', 'A test')
-        harness = Harness(artifacts)
+        harness = Harness(artifacts, MarkupChannels.production())
         await harness.seed_plan()
 
         arguments: dict[str, Any] = {
@@ -646,7 +644,7 @@ class TestDeliberateQuotingOverride:
 
     @pytest.mark.asyncio
     async def test_the_same_call_without_the_flag_is_still_refused(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(b) Without it, (a) would prove nothing: the guard must still bite.
 
@@ -655,7 +653,7 @@ class TestDeliberateQuotingOverride:
         files residue, and the rig is this suite's way of keeping that in a
         fake queue.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -1049,30 +1047,11 @@ def _queue_dir(artifacts: TaskArtifacts) -> Path:
 
 
 class ResidueRig:
-    """A real plan-tools server whose escalation channel points at a fake queue.
+    """A real plan-tools server whose markup channels file into a fake queue."""
 
-    ``records`` holds every record the MIDDLEWARE handed the sink, so the
-    contracted keys are assertable directly rather than reconstructed from what
-    the queue happens to have kept.
-    """
-
-    def __init__(
-        self,
-        harness: Harness,
-        queue: _FakeQueue,
-        records: list[dict[str, Any]],
-        returns: list[ResiduePreservation],
-    ):
+    def __init__(self, harness: Harness, queue: _FakeQueue):
         self.harness = harness
         self.queue = queue
-        self.records = records
-        #: What the sink handed BACK for each record, in the same order. The
-        #: middleware discards a storm's return value, so this is the only way
-        #: to see that a deduped storm reported the still-open record's id.
-        self.returns = returns
-
-    def storm_records(self) -> list[dict[str, Any]]:
-        return [r for r in self.records if r.get('error_type') == 'mcp_markup_storm']
 
     async def refuse(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Drive one call that must be refused; return the refusal payload."""
@@ -1081,50 +1060,27 @@ class ResidueRig:
         return _refusal(excinfo)
 
 
-def build_residue_rig(
-    monkeypatch, artifacts: TaskArtifacts, queue: _FakeQueue | None = None
-) -> ResidueRig:
-    """The REAL sink, with only its queue-facing seams faked.
+def residue_channels(artifacts: TaskArtifacts, queue: _FakeQueue) -> MarkupChannels:
+    """Channels rooted at the task's own worktree that file through *queue*.
 
-    The two patched seams are the ones step-4 introduces: where this server
-    files (``_markup_project_root``, normally derived from git) and what it
-    files through (``_escalation_channel``, normally the lazily imported
-    ``EscalationQueue``). The record BUILDER — attribution, level, category,
-    the raw payload — is the real one, which is the part under test.
-
-    ``_markup_project_root`` steers BOTH injected channels, so this also lands
-    the task-4744 fact journal under ``artifacts.worktree`` (which is the
-    ``tmp_path`` the fixtures are built over) instead of shelling out to
+    The root also lands the task-4744 fact journal under ``artifacts.worktree``
+    (the ``tmp_path`` the fixtures are built over) instead of shelling out to
     ``git rev-parse`` per leak. Read it with :func:`journal_lines`.
     """
+    return MarkupChannels(
+        resolve_project_root=lambda _worktree: artifacts.worktree,
+        open_escalation_channel=lambda _root: EscalationFiler(queue),
+    )
+
+
+def build_residue_rig(artifacts: TaskArtifacts, queue: _FakeQueue | None = None) -> ResidueRig:
+    """The REAL sink, with only where it files and what it files through faked.
+
+    The record BUILDER — attribution, level, category, the raw payload — is
+    the real one, which is the part under test.
+    """
     queue = _FakeQueue(_queue_dir(artifacts)) if queue is None else queue
-    records: list[dict[str, Any]] = []
-    returns: list[ResiduePreservation] = []
-
-    monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree)
-    monkeypatch.setattr(plan_tools, '_escalation_channel', lambda root: EscalationFiler(queue))
-
-    real_factory = plan_tools._markup_escalation_sink
-
-    def recording_factory(sink_artifacts: TaskArtifacts, loss_sink):
-        sink = real_factory(sink_artifacts, loss_sink)
-
-        # ASYNC, because the real sink is: it does its blocking work on a
-        # worker thread so a git subprocess and two fsync'd queue writes never
-        # sit on the server's event loop. A sync wrapper here would hand the
-        # middleware a coroutine it awaits into `returns` as an un-awaited
-        # object, so the wrapper has to keep the same shape as the thing it
-        # wraps.
-        async def wrapper(record: dict[str, Any]):
-            records.append(record)
-            result = await sink(record)
-            returns.append(result)
-            return result
-
-        return wrapper
-
-    monkeypatch.setattr(plan_tools, '_markup_escalation_sink', recording_factory)
-    return ResidueRig(Harness(artifacts), queue, records, returns)
+    return ResidueRig(Harness(artifacts, residue_channels(artifacts, queue)), queue)
 
 
 class TestTheSpecimenIsReal:
@@ -1154,10 +1110,10 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_refusal_names_the_escalation_holding_the_payload(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(a) The hint promises a named record; an unwired sink makes it a lie."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -1176,7 +1132,7 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_residue_record_carries_the_caller_payload_verbatim(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(b) INV-7's contracted keys, and the only surviving copy of the data.
 
@@ -1201,32 +1157,35 @@ class TestUnrepairableResidueIsPreserved:
         so the widened value is the HEAD of the leak and the blanket one
         trails it by twelve characters.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
-        await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
+        payload = await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
 
-        assert len(rig.records) == 1
-        record = rig.records[0]
-        assert record['error_type'] == 'mcp_markup_unrepairable'
-        assert record['category'] == 'mcp_markup_residue'
-        assert record['owner'] == 'l2-escalation-watcher'
-        assert record['level'] == 2
-        assert record['tool'] == 'add_design_decision'
-        assert record['field'] == 'decision'
-        assert record['matched_pattern'] == closer('decision')
-        assert record['raw_value'] == UNREPAIRABLE_DECISION
+        assert payload['error_type'] == 'mcp_markup_unrepairable'
+        (filed,) = rig.queue.submitted
+        assert filed.category == 'mcp_markup_residue'
+        assert filed.level == 2
+        lines = filed.detail.splitlines()
+        for line in (
+            "owner='l2-escalation-watcher'",
+            "tool='add_design_decision'",
+            "field='decision'",
+            f'matched_pattern={closer("decision")!r}',
+        ):
+            assert line in lines, line
+        assert filed.detail.endswith('RAW PAYLOAD (verbatim):\n' + UNREPAIRABLE_DECISION)
 
     @pytest.mark.asyncio
     async def test_the_filed_escalation_holds_the_payload_byte_for_byte(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The record is only preserved if it reaches the QUEUE intact.
 
         Asserted against the exact string sent — not a prefix, not an excerpt:
         after the refusal this is the only copy that exists anywhere.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -1251,10 +1210,10 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_residue_record_routes_a_recurrence_through_the_shared_sentence(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The queued record is where an operator reads the route (task 5698)."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
@@ -1268,7 +1227,7 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_residue_never_gates_the_leaking_task(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The record is filed under a NON-TASK anchor, and that is deliberate.
 
@@ -1285,16 +1244,16 @@ class TestUnrepairableResidueIsPreserved:
         own copy and carry on. Same posture ``markup_tripwire`` takes with its
         own anchor.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
 
         esc = rig.queue.submitted[0]
         assert rig.harness.plan()['task_id'] == 'test-1'
-        assert esc.task_id == plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID
+        assert esc.task_id == plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id
         assert esc.task_id != 'test-1'
-        assert esc.id.startswith(f'esc-{plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID}')
+        assert esc.id.startswith(f'esc-{plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id}')
         # The record is gating-SHAPED and stays that way: level 2 is the
         # middleware's own declaration (INV-7) and is not re-decided here. The
         # ANCHOR is therefore the only thing keeping it out of the running
@@ -1306,13 +1265,13 @@ class TestUnrepairableResidueIsPreserved:
         )
         assert esc.id in [
             e.id for e in rig.queue.get_by_task(
-                plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID, status='pending'
+                plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending'
             )
         ], 'it must still be visible to the L2 watcher under the anchor'
 
     @pytest.mark.asyncio
     async def test_the_subject_task_comes_from_the_plan(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(c) The middleware's own identity fields are structurally None here.
 
@@ -1322,7 +1281,7 @@ class TestUnrepairableResidueIsPreserved:
         the queue's ``task_id`` is the non-gating anchor, that attribution has
         to survive in the summary and the detail instead.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
@@ -1334,10 +1293,10 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_subject_task_falls_back_to_the_worktree_name(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(c) The create_plan-rejected-before-any-plan-exists case."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
 
         await rig.refuse(
             'create_plan',
@@ -1364,7 +1323,7 @@ class TestUnrepairableResidueIsPreserved:
         parsed must degrade to the worktree-name fallback rather than take the
         filing down with it.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
         monkeypatch.setattr(
             TaskArtifacts, 'read_plan',
@@ -1383,7 +1342,7 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_a_queue_failure_never_changes_the_refusal(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(d) A queue outage costs visibility, never a working guard.
 
@@ -1412,7 +1371,7 @@ class TestUnrepairableResidueIsPreserved:
         trails it by twelve characters.
         """
         queue = _FakeQueue(_queue_dir(artifacts), submit_error=OSError('queue is unwritable'))
-        rig = build_residue_rig(monkeypatch, artifacts, queue)
+        rig = build_residue_rig(artifacts, queue)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -1428,10 +1387,10 @@ class TestUnrepairableResidueIsPreserved:
 
     @pytest.mark.asyncio
     async def test_the_unrepairable_path_writes_nothing(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(e) Refusing is what makes the residue the ONLY copy — so it must hold."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
         before = rig.harness.authored_plan()
 
@@ -1493,28 +1452,30 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_a_burst_files_exactly_one_storm_escalation(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, caplog, artifacts: TaskArtifacts
     ):
         """(a) One alarm per window, naming the outcome that actually burst."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
 
-        for _ in range(3):
-            await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
+        with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
+            for _ in range(3):
+                await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
 
-        storms = rig.storm_records()
-        assert len(storms) == 1, 'the per-window rate limit is what keeps it one'
-        assert storms[0]['count'] == 2
-        assert storms[0]['threshold'] == 2
-        assert storms[0]['window_seconds'] == 3600.0
-        assert storms[0]['outcome'] == 'rejected'
-
-        assert len(rig.queue.submitted) == 1
+        folds = [r.getMessage() for r in caplog.records if 'already open' in r.getMessage()]
+        assert folds == [], (
+            'a second storm inside the window reached the sink and was folded: '
+            'the rate limit, not the dedup, must be what keeps it one'
+        )
+        assert len(rig.queue.submitted) == 1, 'the per-window rate limit is what keeps it one'
         filed = rig.queue.submitted[0]
         assert filed.category == MARKUP_BOUNDARY_STORM_CATEGORY
-        assert filed.task_id == plan_tools._MARKUP_STORM_ANCHOR_TASK_ID, (
+        lines = filed.detail.splitlines()
+        for line in ('count=2', 'threshold=2', 'window_seconds=3600.0', "outcome='rejected'"):
+            assert line in lines, line
+        assert filed.task_id == plan_tools.MARKUP_SINK_SPEC.storm_anchor_task_id, (
             'the burst is a property of the SERVER window, not of one task '
             "payload — pinning the anchor is what makes the dedup lookup stable"
         )
@@ -1526,10 +1487,10 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_a_second_burst_folds_into_the_still_open_record(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, caplog, artifacts: TaskArtifacts
     ):
         """(b) A leak running for hours must not file one record per window."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1539,14 +1500,20 @@ class TestTheStormEscape:
         # Past the window, so the counter may fire again — while the record
         # filed by the first burst is still OPEN in the queue.
         clock.advance(4_000.0)
-        for _ in range(2):
-            await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
+        with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
+            for _ in range(2):
+                await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
 
-        assert len(rig.storm_records()) == 2, 'two bursts really did fire'
-        assert len(rig.queue.submitted) == 1, 'but only one record was filed'
-        assert rig.returns[-1] == rig.queue.submitted[0].id, (
-            'the deduped burst reports the OPEN record, so the caller-facing '
-            'trail still points somewhere real'
+        assert len(rig.queue.submitted) == 1, 'only one record was filed'
+        open_id = rig.queue.submitted[0].id
+        folds = [
+            r.getMessage() for r in caplog.records
+            if 'already open for this burst' in r.getMessage()
+        ]
+        assert len(folds) == 1, 'the second burst really did fire, and folded'
+        assert open_id in folds[0], (
+            "the fold names the OPEN record in the server's log, so the "
+            'trail from the second burst still points somewhere real'
         )
 
     def _file_storm(self, queue: _FakeQueue, subject_task_id: str, record=None):
@@ -1647,14 +1614,14 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_residue_records_never_dedup(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(c) Each residue record is the only surviving copy of a DIFFERENT payload.
 
         Folding them would destroy one. They share a task_id, so an
         anchor-style dedup would have collapsed them.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
@@ -1665,18 +1632,18 @@ class TestTheStormEscape:
         assert first.id != second.id
         assert UNREPAIRABLE_DECISION in first.detail
         assert SECOND_UNREPAIRABLE_DECISION in second.detail
-        pending = rig.queue.get_by_task(plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID, status='pending')
+        pending = rig.queue.get_by_task(plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending')
         assert sorted(e.id for e in pending) == sorted([first.id, second.id]), (
             'both payloads are open records of their own: neither folded into the other'
         )
 
     @pytest.mark.asyncio
     async def test_a_read_failure_falls_through_to_filing(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(d) Losing duplicate suppression beats losing the alarm."""
         queue = _FakeQueue(_queue_dir(artifacts), read_error=OSError('queue is unreadable'))
-        rig = build_residue_rig(monkeypatch, artifacts, queue)
+        rig = build_residue_rig(artifacts, queue)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1689,7 +1656,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_a_storm_filing_failure_never_changes_the_refusal(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(e) The burst summary reaches the caller even when the queue is down.
 
@@ -1698,7 +1665,7 @@ class TestTheStormEscape:
         also the tier a queue outage silences.
         """
         queue = _FakeQueue(_queue_dir(artifacts), submit_error=OSError('queue is unwritable'))
-        rig = build_residue_rig(monkeypatch, artifacts, queue)
+        rig = build_residue_rig(artifacts, queue)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1720,7 +1687,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_the_storm_escalation_names_its_subject_task(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(f) The half that fixes the measured plan-tools records.
 
@@ -1731,7 +1698,7 @@ class TestTheStormEscape:
         record because it reads the plan's own ``task_id``. The residue branch
         has evaluated it all along; the storm branch simply did not use it.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1748,7 +1715,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_the_storm_summary_carries_the_subject_prefix(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(g) ``file_residue``'s prefix, on the record kind that lacked it.
 
@@ -1756,7 +1723,7 @@ class TestTheStormEscape:
         suggested_action and nothing else, so an unprefixed summary is
         unattributed exactly where it is actually read.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1768,7 +1735,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_the_storm_detail_renders_the_middlewares_own_axes(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(h) Both attribution axes reach the operator, nulls included.
 
@@ -1777,7 +1744,7 @@ class TestTheStormEscape:
         reader the guard resolved nothing rather than that the sink dropped a
         field.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1834,7 +1801,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_the_remedy_is_dischargeable_from_the_record(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(j) The defect this task exists to fix.
 
@@ -1847,7 +1814,7 @@ class TestTheStormEscape:
         the record's own attribution leads, and the grep is demoted to
         corroboration.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1869,7 +1836,7 @@ class TestTheStormEscape:
 
     @pytest.mark.asyncio
     async def test_the_dedup_anchor_and_routing_are_untouched(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """(k) The subject rides the summary and the detail, and nowhere else.
 
@@ -1877,7 +1844,7 @@ class TestTheStormEscape:
         at a live task and file a level-1 record against it — the failure
         ``MarkupSinkSpec.storm_anchor_task_id`` exists to rule out.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -1886,30 +1853,27 @@ class TestTheStormEscape:
             await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
 
         filed = rig.queue.submitted[0]
-        assert filed.task_id == plan_tools._MARKUP_STORM_ANCHOR_TASK_ID
+        assert filed.task_id == plan_tools.MARKUP_SINK_SPEC.storm_anchor_task_id
         assert filed.level == markup_sink.MARKUP_STORM_LEVEL
         assert len(rig.queue.submitted) == 1
 
     @pytest.mark.asyncio
     async def test_attribution_never_costs_the_alarm(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
-        """(l) A raising thunk degrades the SUBJECT, never the record.
+        """(l) An unreadable plan degrades the SUBJECT, never the record.
 
         The alarm says a leak is running right now; losing it to a failure of
         the thing that merely names the caller would be the fail-soft this PRD
-        exists to end. ``_subject()`` already never raises — it degrades to the
-        worktree name and then to ``MARKUP_UNATTRIBUTED_SUBJECT`` — so the
-        storm branch inherits that whole, and this pins that it does.
+        exists to end. Attribution degrades to the worktree name and then to
+        ``MARKUP_UNATTRIBUTED_SUBJECT``, so the storm branch inherits that
+        whole, and this pins that it does.
         """
-        def boom(_artifacts):
-            raise OSError('the plan is unreadable')
-
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
-        monkeypatch.setattr(plan_tools, '_markup_subject_task_id', boom)
+        rig.harness.plan_path.write_text('{ this is not a plan', encoding='utf-8')
 
         for _ in range(2):
             await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
@@ -1917,66 +1881,65 @@ class TestTheStormEscape:
         assert len(rig.queue.submitted) == 1
         filed = rig.queue.submitted[0]
         assert filed.category == MARKUP_BOUNDARY_STORM_CATEGORY
-        assert filed.summary.startswith(f'[{artifacts.worktree.name}] ')
+        assert filed.summary.startswith(f'[{artifacts.worktree.name}] '), filed.summary
 
 
 # ---------------------------------------------------------------------------
-# The sink's own degraded paths — where the record lands, and what happens
-# when it cannot land there.
+# The markup channels create_server is handed — when they are asked, and what
+# happens when they cannot answer.
 # ---------------------------------------------------------------------------
 #
-# Every row above patches ``_markup_project_root`` and ``_escalation_channel``
-# away, because the record BUILDER is what those rows are about. These are the
-# rows that exercise the seams themselves: a residue record is the only
-# surviving copy of a caller's payload, so a sink that resolves the wrong
-# project root, or gives up permanently after one transient git failure, loses
-# data exactly where this leaf promises none is lost.
+# Every row above hands the server channels rooted at its own worktree,
+# because the record BUILDER is what those rows are about. These rows exercise
+# the channels themselves: a residue record is the only surviving copy of a
+# caller's payload, so a sink that gives up permanently after one transient
+# git failure loses data exactly where this leaf promises none is lost. Which
+# checkout the production resolver names is pinned in
+# test_markup_sink_channels.py, beside the code.
 
 
-class TestWhereTheRecordLands:
-    """``_markup_project_root`` decides which queue every record reaches."""
+class TestTheServerTakesItsMarkupChannels:
+    """PRD S17 boundary row 20: lazy, and resolved once per channel.
 
-    def test_a_plain_checkout_resolves_to_its_own_root(self, tmp_path):
-        """The relative-``.git`` branch: git answers ``.git``, not a path.
+    That the channels are required is pyright's to enforce, at every call site.
+    """
 
-        Resolved against the worktree it was run in, which is what makes the
-        branch correct rather than merely non-crashing.
+    @pytest.mark.asyncio
+    async def test_the_first_record_asks_and_later_records_do_not(
+        self, artifacts: TaskArtifacts
+    ):
+        """Construction asks nothing; the first record asks with the server's worktree.
+
+        Each channel memoises its own success (the fact journal and the
+        escalation sink both resolve), so this pins "nothing more after the
+        first record" rather than one resolution in total.
         """
-        checkout = tmp_path / 'repo'
-        checkout.mkdir()
-        git('init', cwd=checkout)
+        queue = _FakeQueue(_queue_dir(artifacts))
+        asked: list[Path] = []
+        opened: list[Path] = []
 
-        assert plan_tools._markup_project_root(checkout) == checkout.resolve()
+        def resolve(worktree: Path) -> Path:
+            asked.append(worktree)
+            return artifacts.worktree
 
-    def test_a_linked_worktree_resolves_to_the_MAIN_checkout(self, tmp_path):
-        """The load-bearing case, and the reason it is not ``--show-toplevel``.
+        def open_channel(root: Path) -> EscalationFiler:
+            opened.append(root)
+            return EscalationFiler(queue)
 
-        Every task runs in a linked worktree, and its records belong in the ONE
-        queue the fleet's watchers read — the main checkout's. ``--show-toplevel``
-        would answer with the lane itself, filing each record into a directory
-        that is deleted when the lane is reset.
-        """
-        checkout, lane = main_checkout_with_lane(tmp_path)
+        rig = ResidueRig(Harness(artifacts, MarkupChannels(resolve, open_channel)), queue)
+        assert (asked, opened) == ([], [])
+        await rig.harness.seed_plan()
 
-        assert plan_tools._markup_project_root(lane) == checkout.resolve()
-        assert plan_tools._markup_project_root(lane) != lane.resolve()
+        first = await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
+        asked_by_the_first, opened_by_the_first = list(asked), list(opened)
+        await rig.refuse('add_design_decision', {'decision': SECOND_UNREPAIRABLE_DECISION})
 
-    def test_a_git_failure_degrades_to_None(self, tmp_path):
-        """Outside any repository there is no answer — and no guess either."""
-        assert plan_tools._markup_project_root(tmp_path) is None
-
-    def test_an_empty_answer_degrades_to_None(self, monkeypatch, tmp_path):
-        """A git that succeeds while naming nothing is still no answer.
-
-        ``Path('').parent`` is ``Path('.')``, so without the emptiness check
-        this branch would silently file every record under the CWD.
-        """
-        monkeypatch.setattr(
-            subprocess, 'run',
-            lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout='  \n', stderr=''),
-        )
-
-        assert plan_tools._markup_project_root(tmp_path) is None
+        assert asked_by_the_first
+        assert set(asked_by_the_first) == {artifacts.worktree}
+        assert opened_by_the_first == [artifacts.worktree]
+        assert queue.submitted[0].id == first['escalation_id']
+        assert (asked, opened) == (asked_by_the_first, opened_by_the_first)
+        assert len(queue.submitted) == 2
 
 
 class TestTheSinkNeverGivesUpPermanently:
@@ -1984,27 +1947,24 @@ class TestTheSinkNeverGivesUpPermanently:
 
     @pytest.mark.asyncio
     async def test_a_failed_project_root_is_retried_on_the_next_record(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """Memoising a FAILURE would lose every later payload on this server.
 
-        ``_markup_project_root`` shells out to git, so it can fail for reasons
+        The project-root resolver shells out to git, so it can fail for reasons
         that have nothing to do with this worktree — a fork failure under load,
         an EINTR, a transient timeout, an index.lock storm. Caching that answer
         for the life of the server would turn one such blip into permanent,
         silent data loss.
 
         The outage is modelled as a STATE that clears between the two records,
-        rather than as a fixed list of answers to pop. That seam feeds BOTH
+        rather than as a fixed list of answers to pop. The resolver feeds BOTH
         injected channels (task 4744 routes the fact journal through it too), so
         a per-call script would silently encode how many consumers there happen
         to be — and would start failing for a reason that has nothing to do with
         the memoization this row is about.
         """
         queue = _FakeQueue(_queue_dir(artifacts))
-        rig = build_residue_rig(monkeypatch, artifacts, queue)
-        await rig.harness.seed_plan()
-
         git_is_down = True
         asked: list[Path] = []
 
@@ -2012,7 +1972,11 @@ class TestTheSinkNeverGivesUpPermanently:
             asked.append(worktree)
             return None if git_is_down else artifacts.worktree
 
-        monkeypatch.setattr(plan_tools, '_markup_project_root', flaky_root)
+        channels = dataclasses.replace(
+            residue_channels(artifacts, queue), resolve_project_root=flaky_root,
+        )
+        rig = ResidueRig(Harness(artifacts, channels), queue)
+        await rig.harness.seed_plan()
 
         first = await rig.refuse(
             'add_design_decision', {'decision': UNREPAIRABLE_DECISION}
@@ -2024,7 +1988,6 @@ class TestTheSinkNeverGivesUpPermanently:
         )
 
         assert first['escalation_id'] is None
-        assert rig.returns[0] is None
         assert asked_during_the_outage > 0, 'the first record really did ask'
         assert len(asked) > asked_during_the_outage, (
             'the second record must have RE-ASKED git — a cached failure would '
@@ -2036,17 +1999,17 @@ class TestTheSinkNeverGivesUpPermanently:
 
     @pytest.mark.asyncio
     async def test_a_failed_channel_is_retried_on_the_next_record(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
-        """Same argument one seam further in: opening the queue can also blip."""
+        """Same argument one channel further in: opening the queue can also blip."""
         queue = _FakeQueue(_queue_dir(artifacts))
-        rig = build_residue_rig(monkeypatch, artifacts, queue)
-        await rig.harness.seed_plan()
-
-        channels: list[Any] = [None, EscalationFiler(queue)]
-        monkeypatch.setattr(
-            plan_tools, '_escalation_channel', lambda root: channels.pop(0)
+        filers: list[EscalationFiler | None] = [None, EscalationFiler(queue)]
+        channels = dataclasses.replace(
+            residue_channels(artifacts, queue),
+            open_escalation_channel=lambda _root: filers.pop(0),
         )
+        rig = ResidueRig(Harness(artifacts, channels), queue)
+        await rig.harness.seed_plan()
 
         first = await rig.refuse(
             'add_design_decision', {'decision': UNREPAIRABLE_DECISION}
@@ -2056,66 +2019,9 @@ class TestTheSinkNeverGivesUpPermanently:
         )
 
         assert first['escalation_id'] is None
-        assert channels == [], 'the second record must have re-opened the queue'
+        assert filers == [], 'the second record must have re-opened the queue'
         assert isinstance(second['escalation_id'], str) and second['escalation_id']
         assert len(rig.queue.submitted) == 1
-
-    def test_an_unopenable_queue_degrades_to_None(self, monkeypatch, tmp_path):
-        """``_escalation_channel``'s own failure branch, at the seam it guards.
-
-        A queue whose directory cannot be opened costs the record, never the
-        refusal — so the branch must return ``None`` rather than propagate.
-        """
-        # A file where the queue's parent directory belongs: the queue cannot
-        # create its directory, as on a read-only or wedged filesystem.
-        escalation_queue_dir(tmp_path).parent.parent.mkdir(parents=True, exist_ok=True)
-        escalation_queue_dir(tmp_path).parent.write_text('not a directory', encoding='utf-8')
-
-        assert plan_tools._escalation_channel(tmp_path) is None
-
-
-class TestAnUnrecognisedRecordKindIsStillFiled:
-    """Silently discarding a record kind is the fail-soft this PRD ends."""
-
-    @pytest.mark.asyncio
-    async def test_it_is_filed_under_the_fallback_vocabulary(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
-        """A kind the middleware grows LATER reaches an operator regardless.
-
-        Driven straight at the sink because there is, by construction, no way
-        to make today's middleware emit tomorrow's record. The record carries
-        neither ``category`` nor ``summary`` — the shape a future emitter is
-        least likely to get right — so both fallbacks are exercised.
-        """
-        queue = _FakeQueue(_queue_dir(artifacts))
-        monkeypatch.setattr(
-            plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree
-        )
-        monkeypatch.setattr(
-            plan_tools, '_escalation_channel', lambda root: EscalationFiler(queue)
-        )
-        sink = plan_tools._markup_escalation_sink(artifacts, _RecordingArm())
-
-        esc_id = await sink({
-            'error_type': 'mcp_markup_something_new',
-            'tool': 'add_design_decision',
-            'field': 'decision',
-            'raw_value': UNREPAIRABLE_DECISION,
-        })
-
-        assert len(queue.submitted) == 1
-        esc = queue.submitted[0]
-        assert esc.id == esc_id
-        assert esc.category == markup_sink.ESCALATION_FALLBACK_CATEGORY
-        assert plan_tools.MARKUP_SINK_SPEC.fallback_summary in esc.summary
-        assert UNREPAIRABLE_DECISION in esc.detail, (
-            'an unfamiliar record still carries a payload — filing it without '
-            'that payload would discard the very thing worth keeping'
-        )
-        assert [e.id for e in queue.get_by_task(plan_tools._MARKUP_RESIDUE_ANCHOR_TASK_ID)] == [esc_id], (
-            'filed as residue under its own anchor'
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2144,10 +2050,10 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_a_rejected_call_is_journalled_with_its_task_id(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(a) THE user-observable signal, on the measured leak shape."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
@@ -2164,7 +2070,7 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_the_unrepairable_outcome_is_journalled_too(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(b) All three outcomes, not just the ones that reach the queue.
 
@@ -2172,7 +2078,7 @@ class TestTheRejectionReachesADurableJournal:
         it never sees an ordinary REJECTED call, which is what the 35 measured
         rejections were. The fact channel sees all of them.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': UNREPAIRABLE_DECISION})
@@ -2184,7 +2090,7 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_a_leak_before_any_plan_exists_still_lands(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(c) A ``create_plan`` refused before there is a plan to attribute to.
 
@@ -2192,7 +2098,7 @@ class TestTheRejectionReachesADurableJournal:
         directory name — which in the fleet IS the task's lane id. Losing the
         record instead would be the opposite of the point.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
 
         await rig.refuse(
             'create_plan',
@@ -2207,7 +2113,7 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_a_burst_is_three_journal_lines_and_one_escalation(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(d) The journal is per-EVENT; the escalation is per-WINDOW.
 
@@ -2217,7 +2123,7 @@ class TestTheRejectionReachesADurableJournal:
         on this boundary. Which caller leaked is a per-event fact, and the
         journal is where it now lives.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -2232,7 +2138,7 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_a_journal_outage_never_changes_a_refusal(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(f) The journal is ADDITIVE: the outcome is decided before it runs.
 
@@ -2240,7 +2146,7 @@ class TestTheRejectionReachesADurableJournal:
         append cannot open it.
         """
         markup_journal.journal_path(tmp_path, 'plan-tools').mkdir(parents=True)
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -2270,7 +2176,7 @@ class TestTheRejectionReachesADurableJournal:
 
     @pytest.mark.asyncio
     async def test_a_rejection_still_writes_no_caller_content_to_the_plan(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """The fact channels are additive in the other direction too.
 
@@ -2291,7 +2197,7 @@ class TestTheRejectionReachesADurableJournal:
         now composed: a fan-out that silently cost the journal its line would
         move the dead end task 4744 closed rather than close it.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
         before = rig.harness.authored_plan()
 
@@ -2319,10 +2225,10 @@ class TestTheStormRecordNamesTheJournal:
 
     @pytest.mark.asyncio
     async def test_the_detail_names_the_journal_not_the_logs(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(a) The record tells the reader where the answer actually is."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -2342,10 +2248,10 @@ class TestTheStormRecordNamesTheJournal:
 
     @pytest.mark.asyncio
     async def test_the_suggested_action_names_the_journal(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(b) The one line an operator reads first."""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -2361,7 +2267,7 @@ class TestTheStormRecordNamesTheJournal:
 
     @pytest.mark.asyncio
     async def test_following_the_records_own_instruction_now_succeeds(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """(c) The direct inverse of the measurement that opened this task.
 
@@ -2369,7 +2275,7 @@ class TestTheStormRecordNamesTheJournal:
         that window, each naming the leaking task. Asserting the record's prose
         without this would pin an instruction that is merely better-worded.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         clock = _Clock()
         tune_storm(rig, threshold=2, clock=clock)
         await rig.harness.seed_plan()
@@ -2408,16 +2314,6 @@ class _RecordingArm:
         return self.locator
 
 
-def _compose(monkeypatch, artifacts, journal: _RecordingArm, stamp: _RecordingArm):
-    """Build ``_markup_fact_sink`` over two fake arms.
-
-    The journal is handed in, as ``create_server`` hands in the one it shares
-    with the escalation sink; the stamp is substituted at its module-level seam.
-    """
-    monkeypatch.setattr(plan_tools, '_markup_plan_stamp', lambda _a: stamp)
-    return plan_tools._markup_fact_sink(artifacts, journal)
-
-
 class TestTheFactSinkFansOutToBothChannels:
     """The middleware takes exactly ONE ``fact_sink``, so plan-tools composes.
 
@@ -2429,11 +2325,9 @@ class TestTheFactSinkFansOutToBothChannels:
     """
 
     @pytest.mark.asyncio
-    async def test_both_arms_see_the_same_record(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_both_arms_see_the_same_record(self):
         journal, stamp = _RecordingArm('journal.jsonl'), _RecordingArm('plan.json')
-        sink = _compose(monkeypatch, artifacts, journal, stamp)
+        sink = plan_tools.journal_then_stamp(journal, stamp)
         record = {'fact': 'markup_detected', 'tool': 'add_design_decision'}
 
         await sink(record)
@@ -2442,9 +2336,7 @@ class TestTheFactSinkFansOutToBothChannels:
         assert stamp.seen == [record]
 
     @pytest.mark.asyncio
-    async def test_the_journals_locator_is_what_comes_back(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_the_journals_locator_is_what_comes_back(self):
         """The existing fact-sink return contract is unchanged.
 
         The journal is the established durable record and the one the storm
@@ -2452,7 +2344,7 @@ class TestTheFactSinkFansOutToBothChannels:
         value; the stamp is additive.
         """
         journal, stamp = _RecordingArm('journal.jsonl'), _RecordingArm('plan.json')
-        sink = _compose(monkeypatch, artifacts, journal, stamp)
+        sink = plan_tools.journal_then_stamp(journal, stamp)
 
         assert await sink({'tool': 'add_design_decision'}) == 'journal.jsonl'
 
@@ -2468,12 +2360,10 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
     """
 
     @pytest.mark.asyncio
-    async def test_a_failing_journal_still_lets_the_stamp_run(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_a_failing_journal_still_lets_the_stamp_run(self):
         journal = _RecordingArm(error=OSError('the journal is unwritable'))
         stamp = _RecordingArm('plan.json')
-        sink = _compose(monkeypatch, artifacts, journal, stamp)
+        sink = plan_tools.journal_then_stamp(journal, stamp)
 
         result = await sink({'tool': 'add_design_decision'})
 
@@ -2481,30 +2371,24 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
         assert result is None, 'no journal line, so no journal locator to report'
 
     @pytest.mark.asyncio
-    async def test_a_failing_stamp_still_returns_the_journals_locator(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_a_failing_stamp_still_returns_the_journals_locator(self):
         journal = _RecordingArm('journal.jsonl')
         stamp = _RecordingArm(error=ValueError('the plan is unwritable'))
-        sink = _compose(monkeypatch, artifacts, journal, stamp)
+        sink = plan_tools.journal_then_stamp(journal, stamp)
 
         assert await sink({'tool': 'add_design_decision'}) == 'journal.jsonl'
 
     @pytest.mark.asyncio
-    async def test_the_composed_sink_never_raises_even_when_both_arms_fail(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_the_composed_sink_never_raises_even_when_both_arms_fail(self):
         """The outcome is already DECIDED by the time either arm runs."""
         journal = _RecordingArm(error=OSError('boom'))
         stamp = _RecordingArm(error=OSError('boom'))
-        sink = _compose(monkeypatch, artifacts, journal, stamp)
+        sink = plan_tools.journal_then_stamp(journal, stamp)
 
         assert await sink({'tool': 'add_design_decision'}) is None
 
     @pytest.mark.asyncio
-    async def test_the_journal_runs_first(
-        self, monkeypatch, artifacts: TaskArtifacts
-    ):
+    async def test_the_journal_runs_first(self):
         """Order is a DECLARATION, not an accident.
 
         The journal is the established durable record, so a stamp failure can
@@ -2520,9 +2404,7 @@ class TestTheTwoArmsAreIsolatedFromEachOther:
             order.append('stamp')
             return 'plan.json'
 
-        monkeypatch.setattr(plan_tools, '_markup_plan_stamp', lambda _a: stamp)
-
-        await plan_tools._markup_fact_sink(artifacts, journal)({'tool': 'add_design_decision'})
+        await plan_tools.journal_then_stamp(journal, stamp)({'tool': 'add_design_decision'})
 
         assert order == ['journal', 'stamp']
 
@@ -2552,9 +2434,9 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_a_rejected_call_is_counted_with_its_tool_and_parameter(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -2573,7 +2455,7 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_the_authored_document_is_exactly_what_it_was(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The counter records the LOSS; it does not stand in for the call.
 
@@ -2581,7 +2463,7 @@ class TestTheRefusalIsCountedOnThePlan:
         appended to — the whole point of the reject policy is that nothing
         guessed reaches the document.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
         before = rig.harness.plan()
 
@@ -2594,7 +2476,7 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_the_block_carries_no_markup_and_no_refused_payload(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The load-bearing control, on the artifact every reader opens.
 
@@ -2604,7 +2486,7 @@ class TestTheRefusalIsCountedOnThePlan:
         the sweep exists to report. The raw payload has exactly one owner, the
         residue escalation.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
@@ -2618,7 +2500,7 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_the_unrepairable_path_is_counted_under_its_own_outcome(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The seventh-call shape from esc-4528 — a payload that cannot be repaired.
 
@@ -2627,7 +2509,7 @@ class TestTheRefusalIsCountedOnThePlan:
         respelled: the reject-path literal lives inline in the middleware's
         private ``_reject`` and is not exported.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         payload = await rig.refuse(
@@ -2642,10 +2524,10 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_repeated_refusals_accumulate_across_tools(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """The question the block exists to answer: were five calls lost?"""
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         for _ in range(3):
@@ -2660,7 +2542,7 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_the_journal_line_is_still_written(
-        self, monkeypatch, artifacts: TaskArtifacts, tmp_path
+        self, artifacts: TaskArtifacts, tmp_path
     ):
         """The composition JOINED a channel; it did not displace one.
 
@@ -2668,7 +2550,7 @@ class TestTheRefusalIsCountedOnThePlan:
         fan-out that silently cost it its line would move the dead end task
         4744 closed rather than close it.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
@@ -2680,14 +2562,14 @@ class TestTheRefusalIsCountedOnThePlan:
 
     @pytest.mark.asyncio
     async def test_a_clean_plan_never_grows_the_key(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """THE OVERWHELMINGLY COMMON PATH stays byte-identical to today.
 
         Absent, not present-and-zero: the block's PRESENCE is the whole signal,
         so a key that appeared on every plan in the fleet would mean nothing.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
 
         await rig.harness.call(
@@ -2754,7 +2636,7 @@ class TestARefusalBeforeThePlanExistsIsAdoptedByIt:
 
     @pytest.mark.asyncio
     async def test_a_second_create_plan_carries_the_block_forward(
-        self, monkeypatch, artifacts: TaskArtifacts
+        self, artifacts: TaskArtifacts
     ):
         """``_create_plan`` overwrites ``plan.json`` WHOLESALE.
 
@@ -2762,7 +2644,7 @@ class TestARefusalBeforeThePlanExistsIsAdoptedByIt:
         earlier in the same session — losing exactly the record it exists to
         keep, at the moment a reader most wants it.
         """
-        rig = build_residue_rig(monkeypatch, artifacts)
+        rig = build_residue_rig(artifacts)
         await rig.harness.seed_plan()
         await rig.refuse('add_design_decision', {'decision': ABSORBED_RATIONALE})
         assert rig.harness.plan()[plan_markup_stamp.PLAN_MARKUP_REJECTIONS_KEY]['count'] == 1

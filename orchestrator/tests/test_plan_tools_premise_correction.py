@@ -11,6 +11,7 @@ import pytest
 
 from orchestrator.artifacts import Plan, PlanState, TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     _add_plan_step,
     _confirm_plan,
@@ -104,7 +105,7 @@ def test_recording_after_confirmation_keeps_the_plan_confirmed(artifacts):
 @pytest.mark.asyncio
 async def test_the_tool_is_registered_and_dispatches(artifacts):
     _seed_plan(artifacts)
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
 
     listed = {tool.name for tool in await server.list_tools()}
     assert 'record_premise_correction' in listed

@@ -29,6 +29,7 @@ from fastmcp.exceptions import ToolError
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, plan_markup_repair, plan_markup_stamp, plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.stored_markup_journal import (
     READ_BY_ROLE_KEY,
     READ_BY_TOOL_KEY,
@@ -78,17 +79,20 @@ def _clear_pending_refusals():
 class Lane:
     """The real plan-tools server over a temp worktree whose plan belongs to 3382."""
 
-    def __init__(self, monkeypatch, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.artifacts = TaskArtifacts(tmp_path)
         self.artifacts.init(SUBJECT, 'Test task', 'A test')
         seed_plan(self.artifacts, SUBJECT)
         self.root = tmp_path
-        monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: tmp_path)
-        monkeypatch.setattr(
-            plan_tools, '_escalation_channel',
-            lambda root: EscalationFiler(RecordingQueue(tmp_path / 'queue')),
+        channels = MarkupChannels(
+            resolve_project_root=lambda _worktree: tmp_path,
+            open_escalation_channel=(
+                lambda _root: EscalationFiler(RecordingQueue(tmp_path / 'queue'))
+            ),
         )
-        self.server = plan_tools.create_server(self.artifacts, caller_role=READER_ROLE)
+        self.server = plan_tools.create_server(
+            self.artifacts, caller_role=READER_ROLE, channels=channels,
+        )
         self._steps = 0
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
@@ -129,8 +133,8 @@ class Lane:
 
 
 @pytest.fixture()
-def lane(monkeypatch, tmp_path) -> Lane:
-    return Lane(monkeypatch, tmp_path)
+def lane(tmp_path) -> Lane:
+    return Lane(tmp_path)
 
 
 def locators(facts: list[dict[str, Any]]) -> list[tuple[Any, ...]]:

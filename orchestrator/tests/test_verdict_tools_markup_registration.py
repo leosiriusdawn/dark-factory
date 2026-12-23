@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +40,7 @@ from _markup_sink_rig import (
     QUEUE_LOSS_SHAPES,
     LossRecorder,
     RecordingQueue,
+    channels_rooted_at,
     seed_plan,
 )
 from escalation.filing import EscalationFiler
@@ -60,6 +60,7 @@ from shared.toolcall_markup import MARKUP_OVERRIDE_KEY, repair
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink, verdict_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.verdict_tools import _SINGLETON_ROLE_TOOLS, create_server
 
 pytestmark = pytest.mark.medium
@@ -140,16 +141,6 @@ def queued_residue(root: Path) -> list[Any]:
     )
 
 
-def rooted_at(root: Path | None) -> Callable[[Path], Path | None]:
-    """A project-root resolver that answers *root* for every worktree.
-
-    Passed to ``create_server``, it points BOTH injected channels — escalation
-    sink and fact journal — at *root*; ``None`` makes the root unresolvable, so
-    the queue is unreachable.
-    """
-    return lambda worktree: root
-
-
 def on_the_current_issue_contract(record: dict[str, Any]) -> dict[str, Any]:
     """*record* with a ``kind`` added to every issue its leak absorbed.
 
@@ -178,9 +169,7 @@ def on_the_current_issue_contract(record: dict[str, Any]) -> dict[str, Any]:
 async def repaired_call(
     artifacts: TaskArtifacts,
     *,
-    resolve_project_root: Callable[[Path], Path | None] = (
-        markup_sink.resolve_project_root
-    ),
+    channels: MarkupChannels,
 ):
     """Drive the ``ISSUES_SPECIMEN`` leak through the REAL server, repaired.
 
@@ -195,9 +184,7 @@ async def repaired_call(
     # three, which is exactly what the specimen's own `supplied` records.
     assert sorted(record['supplied']) == ['reviewer', 'summary', 'verdict']
 
-    server = create_server(
-        artifacts, REVIEWER_ROLE, resolve_project_root=resolve_project_root,
-    )
+    server = create_server(artifacts, REVIEWER_ROLE, channels=channels)
     async with Client(server) as client:
         return await client.call_tool('submit_review_verdict', {
             'reviewer': REVIEWER_ROLE,
@@ -216,7 +203,7 @@ class TestSubmitReviewVerdictForwardsRepaired:
     """
 
     async def _call(self, artifacts: TaskArtifacts):
-        return await repaired_call(artifacts)
+        return await repaired_call(artifacts, channels=MarkupChannels.production())
 
     @pytest.mark.asyncio
     async def test_the_call_succeeds(self, artifacts: TaskArtifacts):
@@ -292,7 +279,7 @@ class TestPolicyDeclaredAndStrictValidationOff:
 
     @pytest.mark.parametrize('role', ALL_BRANCHES)
     def test_the_guard_is_registered(self, artifacts: TaskArtifacts, role: str):
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
 
         assert guard_of(server) is not None
 
@@ -303,7 +290,7 @@ class TestPolicyDeclaredAndStrictValidationOff:
         A registration-time enum, never inferred per call from the shape of the
         damage or from a tool's name.
         """
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
 
         assert guard_of(server).policy is RepairPolicy.FORWARD_REPAIR
 
@@ -316,7 +303,7 @@ class TestPolicyDeclaredAndStrictValidationOff:
         agent-facing ``mcp__verdict-tools__submit_review_verdict`` spelling the
         specimen corpus records).
         """
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
 
         assert guard_of(server).exempt_tools == frozenset()
 
@@ -332,7 +319,7 @@ class TestPolicyDeclaredAndStrictValidationOff:
         unrepairable. Which is EVERY leak on this server: all four of
         ``submit_review_verdict``'s parameters are required.
         """
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
 
         assert not getattr(server, 'strict_input_validation', False)
 
@@ -417,7 +404,7 @@ class TestCorpusReplayAgainstRealServer:
         assert record['expected_outcome'] == 'repaired'
         assert '__unparsedToolInput' in record['schema_params']
 
-        server = create_server(artifacts, REVIEWER_ROLE)
+        server = create_server(artifacts, REVIEWER_ROLE, channels=MarkupChannels.production())
         async with Client(server) as client:
             result = await client.call_tool(
                 'submit_review_verdict', replay_args(record)
@@ -469,9 +456,7 @@ def unrepairable_value() -> str:
 async def refused_call(
     artifacts: TaskArtifacts,
     *,
-    resolve_project_root: Callable[[Path], Path | None] = (
-        markup_sink.resolve_project_root
-    ),
+    channels: MarkupChannels,
 ) -> dict[str, Any]:
     """Drive the specimen as ``submit_review_verdict.summary`` through the REAL
     server, and return the refusal's payload.
@@ -480,9 +465,7 @@ async def refused_call(
     the refusal rows below and the resolver rows, which want the one outcome
     where both injected channels fire.
     """
-    server = create_server(
-        artifacts, REVIEWER_ROLE, resolve_project_root=resolve_project_root,
-    )
+    server = create_server(artifacts, REVIEWER_ROLE, channels=channels)
     async with Client(server) as client:
         with pytest.raises(ToolError) as excinfo:
             await client.call_tool('submit_review_verdict', {
@@ -514,7 +497,7 @@ class TestUnrepairableResidueIsPreserved:
         Also the self-verifying half of the cross-tool specimen reuse: the
         observed outcome is asserted, not assumed.
         """
-        payload = await refused_call(artifacts)
+        payload = await refused_call(artifacts, channels=MarkupChannels.production())
 
         assert payload['error_type'] == 'mcp_markup_unrepairable'
         assert payload['outcome'] == 'unrepairable'
@@ -527,7 +510,7 @@ class TestUnrepairableResidueIsPreserved:
         """(b) The tool body never ran, so no half-written verdict envelope
         carrying the corrupted ``summary`` exists. Mirrors the escalation
         suite's ``test_nothing_partial_was_written_for_the_caller``."""
-        await refused_call(artifacts)
+        await refused_call(artifacts, channels=MarkupChannels.production())
 
         assert artifacts.read_verdict(REVIEWER_ROLE) is None
 
@@ -544,7 +527,7 @@ class TestUnrepairableResidueIsPreserved:
         value = unrepairable_value()
         assert len(value) == 3525
 
-        await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         queued = queued_residue(tmp_path)
         assert len(queued) == 1, f'expected exactly one residue record, got {queued!r}'
@@ -557,7 +540,7 @@ class TestUnrepairableResidueIsPreserved:
         """(d) A bounced reviewer must be able to point an operator at its own
         preserved data — an id it cannot look up is no better than none."""
 
-        payload = await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        payload = await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         filed = queue_under(tmp_path).get(payload['escalation_id'])
         assert filed is not None
@@ -570,7 +553,7 @@ class TestUnrepairableResidueIsPreserved:
         """(e) INV-7: a machine-readable owner plus the standing L2 bound, and
         the flat fields locating the leak."""
 
-        await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         (filed,) = queued_residue(tmp_path)
         assert filed.category == 'mcp_markup_residue'
@@ -586,7 +569,7 @@ class TestUnrepairableResidueIsPreserved:
         """The guard row for the kind dispatch: a REFUSED call's record keeps
         saying what the refusal cost, and never that the call was forwarded."""
 
-        await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         (filed,) = queued_residue(tmp_path)
         assert verdict_tools.MARKUP_SINK_SPEC.refusal_consequence in filed.detail
@@ -599,7 +582,7 @@ class TestUnrepairableResidueIsPreserved:
         """(f) On this server preservation ACTUALLY happened, so the
         preserved variant of the hint is the true one."""
 
-        payload = await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        payload = await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         assert 'preserved verbatim' in payload['hint']
 
@@ -614,7 +597,7 @@ class TestUnrepairableResidueIsPreserved:
         middleware and so bought the caller a preservation claim that was
         false. The caller still holds the payload, and must be told to keep it.
         """
-        payload = await refused_call(artifacts, resolve_project_root=rooted_at(None))
+        payload = await refused_call(artifacts, channels=channels_rooted_at(None))
 
         assert payload['escalation_id'] is None
         assert 'nothing was preserved' in payload['hint'].lower()
@@ -640,7 +623,7 @@ class TestUnrepairableResidueIsPreserved:
         gone.init('test-1', 'Test task', 'A test')
         shutil.rmtree(worktree)
 
-        payload = await refused_call(gone)
+        payload = await refused_call(gone, channels=MarkupChannels.production())
 
         assert payload['escalation_id'] is None
         assert 'preserved verbatim' not in payload['hint']
@@ -662,7 +645,7 @@ class TestUnrepairableResidueIsPreserved:
         not: the fact must still fire on the outcome nothing else records
         per-event.
 
-        The resolver passed to ``create_server`` steers the escalation sink to
+        The channels passed to ``create_server`` steer the escalation sink to
         ``tmp_path`` as well, so this row's residue filing opens a real
         ``EscalationQueue`` under the temp tree. That is hermetic, and it is
         what makes this the ONE outcome where BOTH channels fire — so it is
@@ -676,7 +659,7 @@ class TestUnrepairableResidueIsPreserved:
         """
         seed_plan(artifacts, 'test-1')
 
-        await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await refused_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         facts = journal_lines(tmp_path)
         assert len(facts) == 1, f'expected exactly one fact, got {facts!r}'
@@ -732,7 +715,7 @@ class TestEveryRoleToolDeclaresTheOverrideParameter:
     @staticmethod
     async def _schema(artifacts: TaskArtifacts, role: str) -> dict[str, Any]:
         """This role's one tool's ``inputSchema``, off a real ``tools/list``."""
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
         async with Client(server) as client:
             tools = await client.list_tools()
         assert [tool.name for tool in tools] == [_ROLE_TOOL[role]], (
@@ -847,7 +830,7 @@ class TestTheDeliberateQuotingOverrideOnThisServer:
         }
         if metadata is not None:
             arguments['metadata'] = metadata
-        server = create_server(artifacts, REVIEWER_ROLE)
+        server = create_server(artifacts, REVIEWER_ROLE, channels=MarkupChannels.production())
         async with Client(server) as client:
             return await client.call_tool('submit_review_verdict', arguments)
 
@@ -953,13 +936,9 @@ class TestTheWidenedRepairVocabularyStaysContained:
         artifacts: TaskArtifacts,
         reviewer: str = REVIEWER_ROLE,
         *,
-        resolve_project_root: Callable[[Path], Path | None] = (
-            markup_sink.resolve_project_root
-        ),
+        channels: MarkupChannels,
     ):
-        server = create_server(
-            artifacts, REVIEWER_ROLE, resolve_project_root=resolve_project_root,
-        )
+        server = create_server(artifacts, REVIEWER_ROLE, channels=channels)
         async with Client(server) as client:
             return await client.call_tool('submit_review_verdict', {
                 'reviewer': reviewer,
@@ -971,7 +950,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
     @pytest.mark.asyncio
     async def test_the_call_still_lands(self, artifacts: TaskArtifacts):
         """INV-6 first: the review gate must not be stranded by the ripple."""
-        result = await self._submit(artifacts)
+        result = await self._submit(artifacts, channels=MarkupChannels.production())
 
         assert result.data['status'] == 'ok'
         assert artifacts.read_verdict(REVIEWER_ROLE) is not None
@@ -981,7 +960,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         self, artifacts: TaskArtifacts
     ):
         """Over the whole document: the envelope nests the payload."""
-        await self._submit(artifacts)
+        await self._submit(artifacts, channels=MarkupChannels.production())
 
         text = (artifacts.artifact_path('verdicts') / f'{REVIEWER_ROLE}.json').read_text('utf-8')
         assert 'metadata' not in text
@@ -992,7 +971,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         self, artifacts: TaskArtifacts
     ):
         """Dropped is acceptable; dropped and unreported is not."""
-        result = await self._submit(artifacts)
+        result = await self._submit(artifacts, channels=MarkupChannels.production())
 
         assert result.meta is not None
         warning = result.meta['markup_repair']
@@ -1006,7 +985,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
     ):
         """Nothing is guessed AND nothing is destroyed — the C2 pair."""
 
-        await self._submit(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await self._submit(artifacts, channels=channels_rooted_at(tmp_path))
 
         queued = queued_residue(tmp_path)
         assert len(queued) == 1, f'expected one residue record, got {queued!r}'
@@ -1026,7 +1005,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         sink really ran on this path.
         """
         with caplog.at_level(logging.WARNING, logger='orchestrator.mcp.markup_sink'):
-            await self._submit(artifacts, resolve_project_root=rooted_at(tmp_path))
+            await self._submit(artifacts, channels=channels_rooted_at(tmp_path))
 
         queued = queued_residue(tmp_path)
         assert len(queued) == 1, f'expected one residue record, got {queued!r}'
@@ -1048,7 +1027,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         (``test_the_call_still_lands``), so the record must not say the call
         was refused or that no verdict was written."""
 
-        await self._submit(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await self._submit(artifacts, channels=channels_rooted_at(tmp_path))
 
         (residue,) = queued_residue(tmp_path)
         assert verdict_tools.MARKUP_SINK_SPEC.refusal_consequence not in residue.detail
@@ -1067,7 +1046,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         result = await self._submit(
             artifacts,
             reviewer=f'not_{REVIEWER_ROLE}',
-            resolve_project_root=rooted_at(tmp_path),
+            channels=channels_rooted_at(tmp_path),
         )
 
         assert result.data['status'] == 'error'
@@ -1083,7 +1062,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         the dropped slice is reported as preserved nowhere rather than under a
         worktree-local filename that dies with the lane."""
 
-        result = await self._submit(artifacts, resolve_project_root=rooted_at(None))
+        result = await self._submit(artifacts, channels=channels_rooted_at(None))
 
         assert result.data['status'] == 'ok'
         assert result.meta is not None
@@ -1394,7 +1373,7 @@ class TestTheVerdictFactReachesADurableJournal:
     It is also the cleanest rig: because the repaired path never touches the
     escalation channel, these rows need no fake queue and no clock.
 
-    Every row passes a project-root resolver to ``create_server``. Without it
+    Every row passes channels rooted at ``tmp_path`` to ``create_server``. Without them
     the journal would run a real ``git rev-parse`` against a bare
     ``tmp_path``, resolve nothing, and write no line whether or not the wiring
     landed.
@@ -1407,7 +1386,7 @@ class TestTheVerdictFactReachesADurableJournal:
         """(a) THE user-observable signal, on the measured leak shape."""
         seed_plan(artifacts, 'test-1')
 
-        await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await repaired_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         (line,) = journal_lines(tmp_path)
         assert line['tool'] == 'submit_review_verdict'
@@ -1431,7 +1410,7 @@ class TestTheVerdictFactReachesADurableJournal:
         escalation channel is not consulted, so no residue record does either.
         Only the journal knows this happened at all.
         """
-        result = await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        result = await repaired_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         assert result.data['status'] == 'ok'
         assert artifacts.read_verdict(REVIEWER_ROLE) is not None
@@ -1455,7 +1434,7 @@ class TestTheVerdictFactReachesADurableJournal:
         seed_plan(artifacts, 'test-1')
 
         for _ in range(3):
-            await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+            await repaired_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         lines = journal_lines(tmp_path)
         assert len(lines) == 3, 'one line per repair, not one per window'
@@ -1473,7 +1452,7 @@ class TestTheVerdictFactReachesADurableJournal:
         """
         markup_journal.journal_path(tmp_path, 'verdict-tools').mkdir(parents=True)
 
-        result = await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        result = await repaired_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         assert result.data['status'] == 'ok'
         assert artifacts.read_verdict(REVIEWER_ROLE) is not None
@@ -1482,13 +1461,13 @@ class TestTheVerdictFactReachesADurableJournal:
 
 
 # ---------------------------------------------------------------------------
-# create_server takes the project-root resolver (task 6098).
+# create_server takes the markup channels (task 6098, then PRD S17 D12).
 # ---------------------------------------------------------------------------
 
 
-class TestCreateServerTakesAProjectRootResolver:
-    """One resolver, passed to ``create_server``, decides where BOTH injected
-    channels file: the residue escalation and the fact journal.
+class TestCreateServerTakesTheMarkupChannels:
+    """One resolver, in the channels passed to ``create_server``, decides where
+    BOTH injected channels file: the residue escalation and the fact journal.
 
     Each steered row resolves to a checkout DISTINCT from the server's own
     worktree, so a record that lands there can only have got there through the
@@ -1505,7 +1484,7 @@ class TestCreateServerTakesAProjectRootResolver:
         seed_plan(artifacts, 'test-1')
 
         payload = await refused_call(
-            artifacts, resolve_project_root=rooted_at(main_checkout),
+            artifacts, channels=channels_rooted_at(main_checkout),
         )
 
         queued = queued_residue(main_checkout)
@@ -1518,19 +1497,30 @@ class TestCreateServerTakesAProjectRootResolver:
     async def test_the_resolver_is_asked_lazily_with_the_servers_worktree(
         self, artifacts: TaskArtifacts, tmp_path: Path
     ):
-        """Construction resolves nothing: one ``git rev-parse`` per server start
-        would land on every agent invocation, not only on the calls that leak."""
+        """Construction resolves and opens nothing: one ``git rev-parse`` per
+        server start would land on every agent invocation, not only on the
+        calls that leak."""
         main_checkout = tmp_path / 'main'
         asked: list[Path] = []
+        opened: list[Path] = []
 
         def recording_resolver(worktree: Path) -> Path:
             asked.append(worktree)
             return main_checkout
 
+        def recording_opener(root: Path) -> EscalationFiler | None:
+            opened.append(root)
+            return markup_sink.open_escalation_channel(root)
+
         server = create_server(
-            artifacts, REVIEWER_ROLE, resolve_project_root=recording_resolver,
+            artifacts, REVIEWER_ROLE,
+            channels=MarkupChannels(
+                resolve_project_root=recording_resolver,
+                open_escalation_channel=recording_opener,
+            ),
         )
         assert asked == []
+        assert opened == []
         seed_plan(artifacts, 'test-1')
         record = on_the_current_issue_contract(corpus_specimen(ISSUES_SPECIMEN))
 
@@ -1547,17 +1537,17 @@ class TestCreateServerTakesAProjectRootResolver:
         assert line['outcome'] == 'repaired'
 
     @pytest.mark.asyncio
-    async def test_the_default_resolver_files_into_the_main_checkout(
+    async def test_the_production_channels_file_into_the_main_checkout(
         self, tmp_path: Path
     ):
-        """With no resolver passed, a lane's journal line reaches its MAIN
+        """With the production channels, a lane's journal line reaches its MAIN
         checkout — never the lane, which dies at ``git worktree remove``."""
         checkout, lane = main_checkout_with_lane(tmp_path)
         lane_artifacts = TaskArtifacts(lane)
         lane_artifacts.init('test-1', 'Test task', 'A test')
         seed_plan(lane_artifacts, 'test-1')
 
-        await repaired_call(lane_artifacts)
+        await repaired_call(lane_artifacts, channels=MarkupChannels.production())
 
         (line,) = journal_lines(checkout)
         assert line['subject_task_id'] == 'test-1'
@@ -1623,7 +1613,7 @@ class TestTheStormRecordNamesTheJournal:
         """
         seed_plan(artifacts, 'test-1')
 
-        await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
+        await repaired_call(artifacts, channels=channels_rooted_at(tmp_path))
 
         named = [tok for tok in self._storm_detail().split() if tok.endswith('.jsonl')]
         assert len(named) == 1, (

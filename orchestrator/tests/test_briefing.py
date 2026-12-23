@@ -39,6 +39,7 @@ from orchestrator.agents.memory_recall import MEMORY_CONTEXT_CAVEAT
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.plan_descope import DESCOPE_DISPOSITIONS, check_done_step_integrity
 
 
@@ -705,7 +706,7 @@ class TestPlanTighteningPromptToolGrants:
     ) -> None:
         artifacts = TaskArtifacts(tmp_path / 'wt')
         artifacts.init('4807', 'T', 'd')
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         registry = {tool.name for tool in await server.list_tools()}
 
         prompt = await _build_tightening_prompt(briefing)
