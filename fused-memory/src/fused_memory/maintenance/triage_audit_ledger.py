@@ -44,6 +44,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from shared.async_sqlite_base import CheckpointResult
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -420,6 +421,13 @@ class AuditLedger:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def checkpoint(self) -> CheckpointResult:
+        """Truncate the WAL, outside any transaction; a closed ledger or a sqlite failure raises :class:`AuditLedgerUnavailable`."""
+        with self._reading() as conn:
+            return CheckpointResult.from_pragma_rows(
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall(),
+            )
 
     @contextlib.contextmanager
     def _unit(self) -> Iterator[sqlite3.Connection]:

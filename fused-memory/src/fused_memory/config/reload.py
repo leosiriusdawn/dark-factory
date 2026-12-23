@@ -361,6 +361,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # memory_service.config holds; never captured by value. Restart-only would make the flip
     # follow-up, and turning it back off, wait for a redeploy.
     'cancel_reason.enforce',
+    # The write-triage rollout's emergency switch (PRD write-triage-shadow η). Read
+    # live per authorization by
+    # server/triage_controller.py::TriageController.authorize_override off the
+    # shared config object. It only removes authority, so a reload can never skip a
+    # phase; every other triage_rollout leaf is restart-only. A restart-only kill
+    # switch is no kill switch.
+    'triage_rollout.suspend_overrides',
 })
 
 # The nested submodels (``section.submodel``) whose own leaves are reloaded one by

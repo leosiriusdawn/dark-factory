@@ -63,11 +63,13 @@ from types import ModuleType
 
 # Flat siblings in scripts/, found because a directly executed script puts its
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
+from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
     CRASH_LOOP_SENTINEL_PREFIX,
     UNKNOWN_RESTART_STATUS,
     UnitRestartStatus,
     crash_loop_pass,
+    watchdog_uv_bin,
 )
 from _watchdog_dashboard_parity import print_unit_parity, unit_parity_pass
 from _watchdog_state import (
@@ -3279,7 +3281,9 @@ def _cli(argv: list[str] | None = None) -> int:
     unit_parity_pass() (the dashboard unit-parity check in
     scripts/_watchdog_dashboard_parity.py, task 4883), and returns 0 — grouping immediate brokenness-revives ahead of scheduled
     deploys (I5). The parity pass runs LAST on the same argument: it is purely
-    observational and must never delay a revive. Unknown flags are not treated
+    observational and must never delay a revive. The write-triage rollout pass
+    and its --report row (scripts/_triage_watchdog.py) follow it on each path,
+    and never touch a restart decision. Unknown flags are not treated
     as an error — they fall through to the timer path.
     """
     argv = sys.argv[1:] if argv is None else argv
@@ -3294,12 +3298,14 @@ def _cli(argv: list[str] | None = None) -> int:
         rc = report()
         _print_fused_memory_liveness()
         print_unit_parity(REPO_DIR, log)
+        print_triage_status(REPO_DIR, log)
         return rc
     main()
     fused_memory_liveness_pass()
     staleness_pass()
     fused_memory_staleness_pass()
     unit_parity_pass(REPO_DIR, log)
+    triage_watchdog_pass(REPO_DIR, log, uv_bin=watchdog_uv_bin())
     return 0
 
 

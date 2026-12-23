@@ -158,6 +158,7 @@ class EscalationCategory(StrEnum):
     WORKTREE_REBASE_CONFLICT = 'worktree_rebase_conflict'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write_classifier_fallback_storm'
     WRITE_TRIAGE_FAIL_OPEN_STORM = 'write_triage_fail_open_storm'
+    WRITE_TRIAGE_ROLLOUT_STOP = 'write_triage_rollout_stop'
 
 
 _REGISTERED_VALUES: frozenset[str] = frozenset(m.value for m in EscalationCategory)

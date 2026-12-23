@@ -1048,6 +1048,19 @@ def _provider_credentials(memory_service: Any, provider: str) -> _ProviderCreden
     return _ProviderCredentials(client_kwargs, serves_responses_api, route)
 
 
+def candidate_client_kwargs(memory_service: Any) -> dict[str, Any]:
+    """The judge route's OpenAI SDK kwargs, plan-route gated, for the shadow candidate.
+
+    The write-triage candidate (``server/triage_candidate.py::candidate_model_call``)
+    is an OpenAI Responses model, so this is the ``openai`` arm whatever the
+    judge's own provider: the same key and endpoint the judge would use there,
+    riding the plan route's gated client when that endpoint is the plan proxy.
+    Read once, by the rollout controller (``server/triage_controller.py``).
+    """
+    creds = _on_the_plan_route(_provider_credentials(memory_service, 'openai'), memory_service, 'openai')
+    return dict(creds.client_kwargs)
+
+
 class _JudgeReply(NamedTuple):
     """What one judge call returned: the raw answer text and the provider's usage."""
 
