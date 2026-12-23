@@ -177,7 +177,9 @@ from orchestrator.merge_lane.known_red_arm import (
     ControlRunner,
     KnownRedHandles,
     known_red_handles,
-    known_red_status,
+)
+from orchestrator.merge_lane.known_red_arm import (
+    known_red_status as known_red_block,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
@@ -9598,7 +9600,7 @@ class SpeculativeMergeWorker:
 
     def known_red_status(self, now: datetime) -> dict[str, Any] | None:
         """The known_red block: ``known_red_arm.py::known_red_status`` over this worker's book and controls."""
-        return known_red_status(self._known_red, now)
+        return known_red_block(self._known_red, now)
 
     def snapshot(self) -> dict:
         """Return a synchronous read-only snapshot of the merge worker pipeline state.
