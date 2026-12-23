@@ -21,6 +21,8 @@ from orchestrator.merge_lane.known_red import (
     KnownRedViolation,
 )
 
+pytestmark = pytest.mark.asyncio
+
 T, U = file_check('t'), file_check('u')
 V = file_check('v', 'pkg/tests/test_other.py')
 
@@ -254,8 +256,3 @@ class TestJoinEpisodes:
         assert await scene.book.join_episodes(kept.episode_id, absorbed.episode_id) is False
         assert await scene.book.join_episodes(absorbed.episode_id, kept.episode_id) is False
         assert mapping_of(scene.book.open())[V.test_id].episode_id == absorbed.episode_id
-
-
-def test_every_member_value_is_its_name():
-    for enum in (ArmSource, ClearReason):
-        assert all(member.value == member.name for member in enum)

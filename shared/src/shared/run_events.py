@@ -570,6 +570,20 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 12435 (plans/rotating-merge-test-schedule-prd.md §6.7, §6.11): one row per (transition,
+    # episode, file) of the known-red book, data built by
+    # orchestrator/src/orchestrator/merge_lane/known_red.py::known_red_event_data ({transition, episode_id,
+    # file, module, test_ids, test_ids_overflow, first_red_sha, last_green_sha, source, reason, by, moved_sha,
+    # fix_task_id, passed_over, collects, replacements, armed_files_24h}); task_id is the fix task, or null.
+    main_known_red = 'main_known_red'
+    # Task 12435 (§6.7): one row per request released past checks that fail on main; produced by the
+    # red path of leaf B3 of the same PRD.
+    merge_main_red_release = 'merge_main_red_release'
+    # Task 12435 (§6.6): one row per root control, written when it ends; data built by
+    # orchestrator/src/orchestrator/merge_lane/root_control.py::control_run_data ({mode, detached, sha,
+    # request_id, checks, checks_overflow, secs, budget_secs, over_budget, problem, failed_twice, armed}),
+    # emitted by merge_lane/known_red_arm.py; task_id is the request's task.
+    control_run = 'control_run'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
     # launch, detector, death, cascade), plus not_judged and failed findings. Produced by

@@ -179,7 +179,7 @@ class BookScene:
 
 
 async def _open(scene: BookScene) -> KnownRedBook:
-    return await KnownRedBook.open(
+    return await KnownRedBook.load(
         tables=scene.store,
         event_store=scene.event_store,
         settings=lambda: MergeKnownRedConfig(**scene.settings),
