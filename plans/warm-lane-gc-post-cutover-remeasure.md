@@ -370,8 +370,10 @@ predates the cutover, so it is not an effect of the record gate.
 
 None. No sample in PRE, POST or POST+ is below 500 GiB (soft floor) or
 200 GiB (emergency floor). The timer printed `not invoked` on all 671 POST
-runs (see GC arms), and the orchestrator logged no soft-pressure defer: its
-minimum free was 1,172 GiB.
+runs (see GC arms). The orchestrator's soft guard could not have reported
+soft pressure, since free space never went below 1,172 GiB. Its defer line
+is not in this task's extract pattern, so this rests on the series, not on
+a log count.
 
 ### Plateau
 
