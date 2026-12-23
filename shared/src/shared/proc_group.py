@@ -630,6 +630,12 @@ class SpawnedChild(Protocol):
     def returncode(self) -> int | None: ...
 
 
+class KillableChild(SpawnedChild, Protocol):
+    """What :func:`sigkill_process_group` reads of a child: its pid, whether it is reaped, and a direct kill."""
+
+    def kill(self) -> None: ...
+
+
 @contextlib.contextmanager
 def open_leader_pidfd(proc: SpawnedChild) -> Iterator[LeaderPidfd | None]:
     """Hold a pidfd naming *proc*, this process's unreaped child, for the block.
@@ -758,13 +764,13 @@ def sigterm_process_group(
 
 
 def sigkill_process_group(
-    proc: asyncio.subprocess.Process, pgid: int, *, leader_pidfd: LeaderPidfd | None = None
+    proc: KillableChild, pgid: int, *, leader_pidfd: LeaderPidfd | None = None
 ) -> SigkillDispatch:
     """SIGKILL group *pgid* at once; signal-only, never raises, never reaps.
 
     *pgid* must be the value frozen at a ``start_new_session=True`` spawn of
     *proc* — see the module docstring's "Why the caller captures pgid".  The
-    caller owns ``await proc.wait()``.
+    caller owns the reap (``await proc.wait()`` or ``proc.wait()``).
 
     No SIGTERM grace, unlike :func:`terminate_process_group`: for a caller
     that wants the group dead now and reaps it itself.
