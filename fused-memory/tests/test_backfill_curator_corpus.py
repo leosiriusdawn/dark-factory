@@ -7,7 +7,7 @@ import contextlib
 import logging
 import re
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -678,7 +678,7 @@ class TestBackfillPointIdConsistency:
 
         candidate = CandidateTask(title='T', description='D')
         # Explicitly override to None, simulating a caller that omits the defaults.
-        candidate.files = None  # type: ignore[assignment]
+        cast(Any, candidate).files = None
         candidate.priority = None  # type: ignore[assignment]
 
         with patch.object(curator, '_get_qdrant', return_value=mock_client), \
