@@ -11,8 +11,10 @@ until the test opens its gate.  Startup collaborators are stubbed the way
 ``Board`` records every dispatch tick, every wait for a slot to turn over (and
 whether a polite service restart could have fired during it), and every
 drained-queue sweep; ``build_board_harness`` wires it into a harness, whose
-service restarts it stubs out; ``run_driven`` runs ``h.run()``
-while a test coroutine steers it.  Nothing here sleeps in real time:
+service restarts it stubs out; ``run_driven`` runs ``h.run()`` until idle, and
+``run_forever_until`` runs it forever, as a service does, until a predicate
+over the board holds, each while a test coroutine steers it.  Nothing here
+sleeps in real time:
 ``Board.until`` wakes on each change the board records, ``Board.settle`` counts
 the loop's own polls, and ``until`` polls by yielding, for a predicate over
 state the board does not record.
@@ -21,6 +23,7 @@ state the board does not record.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -64,6 +67,10 @@ def plain(tid: str, priority: str = 'medium') -> dict:
     return task(tid, priority)
 
 
+class _StopRun(Exception):
+    """Raised by a dispatch tick to end a run-forever ``Harness.run``."""
+
+
 @dataclass(frozen=True)
 class Tick:
     """One ``acquire_next`` call: the board epoch it started in, its scope and its pick."""
@@ -91,9 +98,12 @@ class Board:
         self._change = asyncio.Event()
         self._all_open = False
         self._inside_next_restricted_tick: Callable[[], Awaitable[None]] | None = None
+        self._stop_run_when: Callable[[], bool] | None = None
         real_acquire = scheduler.acquire_next
 
         async def recorded_acquire(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
+            if self._stop_run_when is not None and self._stop_run_when():
+                raise _StopRun
             epoch = self.epoch
             if scope is DispatchScope.MAIN_HEALTH_FIX and self._inside_next_restricted_tick is not None:
                 action, self._inside_next_restricted_tick = self._inside_next_restricted_tick, None
@@ -123,6 +133,10 @@ class Board:
 
     def ticks_since(self, epoch: int) -> list[Tick]:
         return [tick for tick in self.ticks if tick.epoch >= epoch]
+
+    def picked_nothing_since(self, epoch: int) -> int:
+        """How many ticks that began in *epoch* or later picked no task."""
+        return sum(1 for tick in self.ticks_since(epoch) if tick.picked is None)
 
     def polls(self) -> int:
         """The run loop's polls so far: every dispatch tick and every wait for a slot to turn over."""
@@ -162,6 +176,10 @@ class Board:
 
     def started(self, tid: str) -> bool:
         return tid in self.live_at_start
+
+    def finished(self, tid: str) -> bool:
+        """Whether *tid*'s slot started and has ended."""
+        return self.started(tid) and tid not in self.live
 
     def open_all(self) -> None:
         self._all_open = True
@@ -296,6 +314,36 @@ async def run_driven(h: Harness, board: Board, drive: Callable[[], Awaitable[Non
 
     steering = asyncio.create_task(driver())
     await h.run(until_idle=True)
+    await steering
+
+
+async def run_forever_until(
+    h: Harness,
+    board: Board,
+    drive: Callable[[], Awaitable[None]],
+    stop_when: Callable[[], bool],
+) -> None:
+    """Run ``h.run()`` forever, as a service does, in this task while ``drive`` steers it.
+
+    The run ends at the first dispatch tick to begin once ``drive`` has
+    returned and ``stop_when()`` holds, or once ``drive`` has failed, whose
+    error is then raised.
+    """
+    steering = asyncio.create_task(drive())
+
+    def stop() -> bool:
+        if not steering.done():
+            return False
+        return steering.cancelled() or steering.exception() is not None or stop_when()
+
+    board._stop_run_when = stop
+    try:
+        with contextlib.suppress(_StopRun):
+            await h.run(until_idle=False)
+    finally:
+        board._stop_run_when = None
+        if not steering.done():
+            steering.cancel()
     await steering
 
 
