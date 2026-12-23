@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +27,7 @@ from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
     ambient_config_dir,
+    default_scratch_root,
     reset_sweep_once_state,
     sweep_stale_pid_dirs,
     sweep_stale_pid_dirs_once,
@@ -75,6 +77,42 @@ def plant(base: Path, name: str, *, aged: bool = True) -> Path:
     if aged:
         age(path)
     return path
+
+
+class TestDefaultScratchRoot:
+    """The single home of the scratch root an owner gets when it passes none."""
+
+    @pytest.fixture
+    def repointed(self, tmp_path, monkeypatch) -> Path:
+        root = tmp_path / 'later'
+        root.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(root))
+        return root
+
+    def test_it_is_the_system_tempdir(self):
+        assert default_scratch_root() == Path(tempfile.gettempdir())
+
+    def test_it_is_read_at_call_time_not_at_import(self, repointed):
+        assert default_scratch_root() == repointed
+
+    def test_a_task_config_dir_with_no_base_dir_lands_under_it(self, repointed):
+        config_dir = TaskConfigDir('df-9882-probe')
+        try:
+            assert config_dir.path.parent == default_scratch_root()
+        finally:
+            config_dir.cleanup()
+
+    def test_a_sweep_with_no_base_dir_reclaims_only_under_it(self, tmp_path, repointed):
+        dead = find_dead_pid()
+        inside = plant(repointed, f'{PROBE_PREFIX}ghost-{dead}')
+        sibling = tmp_path / 'sibling'
+        sibling.mkdir()
+        outside = plant(sibling, f'{PROBE_PREFIX}ghost-{dead}')
+
+        assert sweep_stale_pid_dirs(PROBE_PREFIX) == 1
+
+        assert not inside.exists()
+        assert outside.exists()
 
 
 # ---------------------------------------------------------------------------
