@@ -16,9 +16,11 @@ import path from 'node:path';
 import {
   allowAsyncAct,
   click,
+  openContainingWindow,
   openWindow,
   orchTaskRow,
   panelTitled,
+  railButton,
   settle,
   statTile,
   stubFetch,
@@ -30,6 +32,8 @@ import {
   burndownBlock,
   burndownProjectBlock,
   costsPayload,
+  escalationRow,
+  escalationsPayload,
   memoryOps,
   memoryStatus,
   orchestratorRow,
@@ -762,4 +766,142 @@ test("selecting terminal requests that project's window once, names the request 
 
 test('tabs.jsx refuses to load without window.DF_TASK_SNAPSHOT', () => {
   assertRefusesToLoad('tabs.jsx', 'DF_TASK_SNAPSHOT');
+});
+
+// ── App chrome: the topbar pills and the rail counts ──────────────────────
+// Page tests run app.jsx through mountPage() and assert the window's reports
+// inside the test body: a page left open past the body later logs a React
+// not-wrapped-in-act warning from App's timers, which openWindow's after-hook
+// would misreport.
+
+function openPage(t, seed = () => {}) {
+  const harness = openContainingWindow(t);
+  seed(harness.window);
+  return { ...harness, root: harness.mountPage() };
+}
+
+function seedPage(window, patch) {
+  seedDashboardData(window, { __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)), ...patch });
+}
+
+function statPill(root, label) {
+  const pills = [...root.querySelectorAll('.stat-pill')].filter(pill => pill.querySelector('.lbl')?.textContent === label);
+  assert.equal(pills.length, 1, `expected exactly one "${label}" stat pill`);
+  return pills[0].querySelector('.val');
+}
+
+// A DatumReading's text and its tooltip (null when it has none).
+function reading(element) {
+  return [element.textContent, element.querySelector('span[title]')?.getAttribute('title') ?? null];
+}
+
+function viewed(window, datum, format) {
+  const { text, title } = view(window, datum, format);
+  return [text, title || null];
+}
+
+function railCount(root, label) {
+  return railButton(root, label).querySelector('.count');
+}
+
+// 33 tasks in progress and 4 pending over one listed row, so a count taken
+// from the rows reads differently from the census.
+function seedOneCensus(window) {
+  const vocab = window.DF_TASK_VOCAB;
+  seedPage(window, {
+    TASKS_SNAPSHOT: {
+      [PA]: tasksSnapshotEntry([taskRow({ id: '11', project: PA })], taskCensus({ 'in-progress': 33, pending: 4 }, vocab)),
+    },
+  });
+}
+
+test("one fleet census feeds the topbar's tasks pill and the rail's Tasks count", t => {
+  const page = openPage(t, seedOneCensus);
+  const { window, root } = page;
+  const { censusOver, runningOfInFlight, inFlightCount } = window.DF_TASK_SNAPSHOT;
+  const census = censusOver(window.DF_DATA, null);
+  const inFlight = census.value.views.in_flight;
+  assert.equal(inFlight, 33, 'precondition: the census counts 33 in flight over one listed row');
+
+  const labels = [...root.querySelectorAll('.stat-pill .lbl')].map(label => label.textContent);
+  assert.ok(['live', 'paused'].includes(labels[0]), labels[0]);
+  assert.deepEqual(labels.slice(1), ['orch', 'tasks', 'queue', 'spend 24h']);
+  assert.deepEqual(reading(statPill(root, 'tasks')), viewed(window, census, runningOfInFlight));
+  assert.ok(statPill(root, 'tasks').textContent.includes(`of ${inFlight} in-flight`));
+  assert.deepEqual(reading(railCount(root, 'Tasks')), viewed(window, census, inFlightCount));
+  assert.equal(railCount(root, 'Tasks').textContent, String(inFlight));
+  assert.deepEqual(page.consoleErrors, []);
+});
+
+test('before /tasks delivers, the tasks pill and the rail Tasks count both read the not-yet-fetched hole', t => {
+  const page = openPage(t);
+  const { root } = page;
+
+  assert.deepEqual(reading(statPill(root, 'tasks')), ['—', 'not yet fetched']);
+  assert.deepEqual(reading(railCount(root, 'Tasks')), ['—', 'not yet fetched']);
+  assert.deepEqual(page.consoleErrors, []);
+});
+
+test("the rail's Escalations count reads the served pending count, 0 on a cold page", t => {
+  const cold = openPage(t);
+  assert.equal(railCount(cold.root, 'Escalations').textContent, '0');
+  assert.deepEqual(cold.consoleErrors, []);
+
+  const rows = ['1', '2'].map(id => escalationRow({ id: `esc-${id}-1`, taskId: id, summary: `s${id}`, project: PA }));
+  const page = openPage(t, window => seedPage(window, { ESCALATIONS: escalationsPayload([{ project: PA, rows }]) }));
+  const pending = page.window.DF_DATA.ESCALATIONS.summary.by_status.pending;
+  assert.equal(pending, 2, 'precondition: two pending escalations');
+
+  assert.equal(railCount(page.root, 'Escalations').textContent, String(pending));
+  assert.deepEqual(page.consoleErrors, []);
+});
+
+for (const { arm, queue } of [
+  { arm: 'an unmeasured queue', queue: wireDatum(null, { as_of: null, state: 'unknown', reason: 'get_queue_stats: connection refused' }) },
+  { arm: 'a measured queue', queue: wireDatum(writeQueueValue({ pending: 2, retry: 1 })) },
+]) {
+  test(`the topbar's queue pill reads the write queue Datum's pending count (${arm})`, t => {
+    const page = openPage(t, window => seedPage(window, { MEMORY_STATUS: memoryStatus({ queue }) }));
+    const { window, root } = page;
+    const expected = viewed(window, window.DF_MEMORY_READINGS.writeQueue(window.DF_DATA), q => String(q.pending));
+    assert.deepEqual(expected, queue.state === 'unknown' ? ['—', queue.reason] : ['2', null], 'precondition: the reading this arm stands for');
+
+    assert.deepEqual(reading(statPill(root, 'queue')), expected);
+    assert.deepEqual(page.consoleErrors, []);
+  });
+}
+
+for (const { arm, seed, expected } of [
+  { arm: 'before /costs delivers', seed: () => {}, expected: ['—', 'not yet fetched'] },
+  { arm: 'with the /costs receipt', seed: window => seedPage(window, { COSTS: costsPayload({ today: 12.5 }) }), expected: ['$12.50', null] },
+]) {
+  test(`the topbar's spend pill reads today's spend through spendText (${arm})`, t => {
+    const page = openPage(t, seed);
+    const { window, root } = page;
+    const { todaySpend, spendText } = window.DF_SPEND_READINGS;
+    assert.deepEqual(viewed(window, todaySpend(window.DF_DATA), spendText), expected, 'precondition: the reading this arm stands for');
+
+    assert.deepEqual(reading(statPill(root, 'spend 24h')), expected);
+    assert.deepEqual(page.consoleErrors, []);
+  });
+}
+
+for (const global of ['DF_TASK_SNAPSHOT', 'DF_SPEND_READINGS']) {
+  test(`app.jsx refuses to load without window.${global}`, t => {
+    const harness = openContainingWindow(t);
+    delete harness.window[global];
+
+    assert.throws(
+      () => harness.mountPage(),
+      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
+      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
+    );
+  });
+}
+
+test('the loaded page defines none of the retired interim modules\' globals', t => {
+  const page = openPage(t, seedOneCensus);
+
+  for (const global of ['DF_ORCH_SUMMARY', 'DF_TASK_DONE_COUNT']) assert.ok(!(global in page.window), global);
+  assert.deepEqual(page.consoleErrors, []);
 });
