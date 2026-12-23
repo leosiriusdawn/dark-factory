@@ -4,7 +4,9 @@ Contract: plans/rotating-merge-test-schedule-prd.md §6.7 (the red path's arm) a
 eligibility is one pure function, :func:`arm_decision`, shared by ``log`` now and ``on`` later.
 :class:`LogControls` starts a control as a background task of the merge worker, so the worker's
 stop() cancels it; it holds no verify host and no lease (K12), so at most
-:data:`MAX_RUNNING_CONTROLS` run at once and a start past that cap is recorded as skipped. This module imports neither
+:data:`MAX_RUNNING_CONTROLS` run at once. A start past that cap starts nothing and writes no ``control_run``
+row (a row records only a control that ran); it is counted in the known_red block's
+``controls.skipped_at_cap`` (:func:`known_red_status`). This module imports neither
 ``observation.py`` nor ``verify_failure_outcome.py``: the latter imports it.
 """
 from __future__ import annotations
@@ -137,22 +139,6 @@ def control_task_name(root_commit: str) -> str:
 #: Controls running at once; each provisions a worktree on the dispatching host and holds no verify host.
 MAX_RUNNING_CONTROLS = 2
 
-#: The ``problem`` of the control_run row a start past :data:`MAX_RUNNING_CONTROLS` writes: no tree ran.
-SKIPPED_AT_CAP = 'skipped_at_cap'
-
-
-def skipped_control_data(
-    checks: Collection[FileCheck], *, mode: KnownRedMode, sha: str, request_id: str | None, budget_secs: float,
-) -> dict[str, Any]:
-    """The control_run row of a control not started at the cap: every check unrun, no seconds spent."""
-    unrun = TreeRun(tree='root', statuses={}, confirm={}, failure=None, secs=0.0, problem=None)
-    data = control_run_data(
-        unrun, checks, mode=mode.value, detached=True, sha=sha, request_id=request_id, budget_secs=budget_secs,
-        armed=0,
-    )
-    return {**data, 'problem': SKIPPED_AT_CAP}
-
-
 class LogControls:
     """Starts detached root controls in the merge worker's *background_tasks* and records each one."""
 
@@ -166,6 +152,11 @@ class LogControls:
         self._run = run
         self._max_running = max_running
         self._controls: set[asyncio.Task[Any]] = set()
+        self._skipped_at_cap = 0
+
+    def status(self) -> dict[str, int]:
+        """The known_red block's ``controls``: controls running, the cap, and starts refused at it."""
+        return {'running': len(self._live()), 'cap': self._max_running, 'skipped_at_cap': self._skipped_at_cap}
 
     def _live(self) -> list[asyncio.Task[Any]]:
         return [task for task in self._controls if not task.done()]
@@ -179,30 +170,12 @@ class LogControls:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    def _skip(
-        self,
-        checks: tuple[FileCheck, ...],
-        *,
-        mode: KnownRedMode,
-        event_store: EventStore | None,
-        root_commit: str,
-        request_id: str | None,
-        task_id: str | None,
-        budget_secs: float,
-    ) -> None:
+    def _skip(self, root_commit: str) -> None:
         logger.warning(
             'known-red: %d controls already running; not starting the control of root %s',
             self._max_running, root_commit,
         )
-        if event_store is None:
-            return
-        data = skipped_control_data(
-            checks, mode=mode, sha=root_commit, request_id=request_id, budget_secs=budget_secs,
-        )
-        self._spawn(
-            asyncio.to_thread(event_store.emit, EventType.control_run, task_id=task_id, data=data),
-            name=f'known-red-control-skipped-{root_commit}',
-        )
+        self._skipped_at_cap += 1
 
     def start(
         self,
@@ -220,8 +193,8 @@ class LogControls:
     ) -> bool:
         """Start a control of *decision*'s checks on *root_commit* unless mode is off; True when one started.
 
-        A start past :data:`MAX_RUNNING_CONTROLS` starts nothing and writes a ``control_run`` row with
-        problem :data:`SKIPPED_AT_CAP`, so the readout counts the coverage the cap cost.
+        A start past :data:`MAX_RUNNING_CONTROLS` starts nothing and writes no ``control_run`` row; it is
+        counted in :meth:`status`'s ``skipped_at_cap``, which the known_red block reports.
         """
         if mode is KnownRedMode.OFF or not decision.takes:
             return False
@@ -230,10 +203,7 @@ class LogControls:
             logger.info('known-red: a control of root %s is already running; not starting another', root_commit)
             return False
         if len(self._live()) >= self._max_running:
-            self._skip(
-                decision.checks, mode=mode, event_store=event_store, root_commit=root_commit,
-                request_id=request_id, task_id=task_id, budget_secs=budget_secs,
-            )
+            self._skip(root_commit)
             return False
         task = self._spawn(
             self._control(
@@ -292,5 +262,7 @@ def known_red_handles(
 
 
 def known_red_status(handles: KnownRedHandles | None, now: datetime) -> dict[str, Any] | None:
-    """The lane snapshot's ``known_red`` block: the book's status, or None without a book."""
-    return None if handles is None else handles.book.status(now)
+    """The ``known_red`` block: the book's status plus its ``controls``, or None without a book."""
+    if handles is None:
+        return None
+    return {**handles.book.status(now), 'controls': handles.controls.status()}

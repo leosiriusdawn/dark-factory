@@ -9596,6 +9596,10 @@ class SpeculativeMergeWorker:
         self._duplicate_render_log.report(_duplicate_rids)
         return entries
 
+    def known_red_status(self, now: datetime) -> dict[str, Any] | None:
+        """The known_red block: ``known_red_arm.py::known_red_status`` over this worker's book and controls."""
+        return known_red_status(self._known_red, now)
+
     def snapshot(self) -> dict:
         """Return a synchronous read-only snapshot of the merge worker pipeline state.
 
@@ -9744,7 +9748,7 @@ class SpeculativeMergeWorker:
                 None if (record := self.operator_halt_record) is None else record.to_wire()
             ),
             'occupancy': occupancy,
-            'known_red': known_red_status(self._known_red, datetime.now(UTC)),
+            'known_red': self.known_red_status(datetime.now(UTC)),
             'evidence': {
                 'rebuilt_ok': self._batch_state.rebuilt_ok,
                 'scanning': self._scan_queue.scanning,

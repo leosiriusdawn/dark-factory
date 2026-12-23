@@ -20275,9 +20275,9 @@ class Harness:
         since_ts}``, or None;
         ``schedule`` is the rotating merge test schedule's status, from
         ``merge_test_schedule/record.py::schedule_status`` (task 12427);
-        ``known_red`` is the known-red book's block, from
-        ``merge_lane/known_red.py::KnownRedBook.status`` (task 12435), or None
-        before the book is built.
+        ``known_red`` is the known-red block, from
+        ``merge_lane/known_red_arm.py::known_red_status`` (task 12435): the
+        book's status plus its detached controls, or None without a book.
         """
         worker = self._merge_worker
         if worker is None:
@@ -20293,9 +20293,7 @@ class Harness:
             'schedule': schedule_record.schedule_status(
                 self.config, schedule_record.newest_schedule_row(self.event_store),
             ),
-            'known_red': (
-                None if self._known_red_book is None else self._known_red_book.status(datetime.now(UTC))
-            ),
+            'known_red': worker.known_red_status(datetime.now(UTC)),
         }
 
     def task_runtime_snapshot(self) -> list[TaskRuntimeState]:

@@ -582,7 +582,9 @@ class EventType(StrEnum):
     # Task 12435 (§6.6): one row per root control, written when it ends; data built by
     # orchestrator/src/orchestrator/merge_lane/root_control.py::control_run_data ({mode, detached, sha,
     # request_id, checks, checks_overflow, secs, budget_secs, over_budget, problem, failed_twice, armed}),
-    # emitted by merge_lane/known_red_arm.py; task_id is the request's task.
+    # emitted by merge_lane/known_red_arm.py; task_id is the request's task. A start refused at
+    # known_red_arm.py's control cap writes no row and is counted in the known_red block's
+    # controls.skipped_at_cap.
     control_run = 'control_run'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
