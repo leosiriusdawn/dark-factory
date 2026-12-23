@@ -1,7 +1,8 @@
 """Queries over runs.db's events table (contract C5).
 
-Two row constructors share one clause builder, so the window, task, cursor and
-limit rules have one home:
+Two row constructors share one statement builder, ``_events_query``, which
+holds the limit rule and builds its WHERE clause through the one clause
+builder, ``_where_clause``, home of the window, type, task and cursor rules:
 
 - :func:`events_of_types` reads rows of the given :class:`EventType` members;
 - :func:`events_of_any_type` reads every row whatever its stored type,
@@ -14,7 +15,7 @@ decodes its rows through it too.
 One constructor returns rows and aggregates together:
 
 - :func:`newest_events_per_type` is the newest rows of each type plus each
-  type's window total, in one statement.
+  type's window total, in one statement, over the same clause builder.
 
 Three aggregate constructors answer the task-activity reads:
 
@@ -196,7 +197,7 @@ def _events_query(
     newest_first: bool,
     limit: int | None,
 ) -> RunsQuery[list[EventRow]]:
-    """The one clause builder: *type_values* None means every stored type."""
+    """The row statement over :func:`_where_clause`: *type_values* None means every stored type."""
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit!r}")
     where, params = _where_clause(

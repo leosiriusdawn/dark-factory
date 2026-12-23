@@ -1,12 +1,13 @@
 """Queries over runs.db's merge-lane events (contract C5, S22 theta).
 
-Every constructor here composes over
-shared/src/shared/runs_read/events.py::events_of_types: it takes that query's
-SQL and params and decodes the rows through
-shared/src/shared/runs_read/events.py::decode_event_row. So the event-type IN
-list, the half-open ``since <= timestamp < until`` window, timestamp parsing
-and payload decoding have events.py as their one home, and this module holds
-no SQL text of its own.
+Every constructor here composes over a constructor of
+shared/src/shared/runs_read/events.py: most over ``events_of_types``, taking
+that query's SQL and params and decoding the rows through
+shared/src/shared/runs_read/events.py::decode_event_row, and the activity
+read over ``newest_events_per_type``, decoding through its ``NewestEvents``.
+So the event-type IN list, the half-open ``since <= timestamp < until``
+window, timestamp parsing and payload decoding have events.py as their one
+home, and this module holds no SQL text of its own.
 
 - :func:`merge_attempts_in_window` reads ``merge_attempt`` rows as
   :class:`MergeAttemptRow`;
