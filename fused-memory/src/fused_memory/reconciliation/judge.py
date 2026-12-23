@@ -47,7 +47,6 @@ from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import (
     RECONCILIATION_CLI_ENV_OVERRIDES,
     RECONCILIATION_CLI_SETTING_SOURCES,
-    RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
 )
 from fused_memory.reconciliation.prompts.judge import JUDGE_SYSTEM_PROMPT
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
@@ -804,13 +803,16 @@ Review this run and provide your verdict as JSON.
                 cwd=Path(self.config.explore_codebase_root),
                 setting_sources=list(RECONCILIATION_CLI_SETTING_SOURCES),
                 env_overrides=dict(RECONCILIATION_CLI_ENV_OVERRIDES),
-                cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+                # Default cap patience: the judge is a fire-and-forget task, deduped per
+                # run, excluded from recon_busy, whose durable judge_pending marker
+                # survives a restart (harness.py::ReconciliationHarness._spawn_judge),
+                # so a cap wait holds nothing.
                 work_class=RECONCILIATION_WORK_CLASS,
                 **ledger_invoke_kwargs(self._invocation_ledger(run_id, project_id)),
             )
         except AllAccountsCappedException as e:
-            # Cap-wait exhaustion (all accounts capped past the 1800s recon
-            # sanity bound) is a transport/infra failure, not a verdict. Re-raise
+            # Cap-wait exhaustion (all accounts capped past invoke_with_cap_retry's
+            # 14-day sanity bound) is a transport/infra failure, not a verdict. Re-raise
             # as JudgeInfraError so review_run counts/backs-off/escalates it
             # identically to other transport failures, instead of letting it
             # propagate opaquely into review_run's broad except (which would

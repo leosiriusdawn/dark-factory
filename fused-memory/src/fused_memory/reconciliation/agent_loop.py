@@ -31,7 +31,6 @@ from fused_memory.models.invocation_ledger import (
 from fused_memory.reconciliation import (
     RECONCILIATION_CLI_ENV_OVERRIDES,
     RECONCILIATION_CLI_SETTING_SOURCES,
-    RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
 )
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 
@@ -374,7 +373,6 @@ class AgentLoop:
             max_turns=_AGENT_CLI_MAX_TURNS,
             timeout_seconds=float(self.config.agent_cli_timeout_seconds),
             cwd=self.cwd,
-            cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
             **ledger_invoke_kwargs(self._ledger),
         )
         # Counted before the failure guard: a failed or refused result still

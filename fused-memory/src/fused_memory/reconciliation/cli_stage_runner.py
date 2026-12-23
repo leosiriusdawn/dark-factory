@@ -1023,6 +1023,7 @@ async def run_stage_via_cli(
             permission_mode='bypassPermissions',
             timeout_seconds=float(config.stage_timeout_seconds),
             startup_grace_secs=config.stage_startup_grace_secs,
+            # Non-cap reason: reconciliation/__init__.py::RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
             cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
             sandbox_wrap=sandbox_wrap,
             session_id=session_id,
