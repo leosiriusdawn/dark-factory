@@ -31,6 +31,7 @@ import pytest
 from _drift_lanes import registered_drift_lanes
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import seed_repo
+from _leaked_task_shapes import survives_one_cancel
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -38,6 +39,7 @@ from _merge_lane_fakes import (
     delegates_to,
     hangs_until,
     lane_scene_config,
+    passes,
 )
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import wait_responsive
@@ -1296,7 +1298,7 @@ class TestDriftCheckResumesAfterARestart:
 
         assert before.resume(scene.config) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
 
         assert DriftStateStore(state_path).load() == _owed_sample()
         assert scene.slot('local') == 'free'
@@ -1325,7 +1327,7 @@ class TestDriftCheckResumesAfterARestart:
         assert before.resume(scene.config) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='laptop leg entered')
         await _until(lambda: scene.store.load() != _owed_sample(remote=None))
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
         assert local_before.entered_count == 1
         persisted = DriftStateStore(state_path).load().sample
         assert persisted is not None and persisted.pending_legs == (DriftLeg.REMOTE,)
@@ -1550,7 +1552,7 @@ class TestARemoteLegMovesOffAnUnclaimableHost:
 
         assert await scene.land(before, _laptop_verdict()) is not None
         await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='desktop leg entered')
-        await before.stop()
+        await before.stop(timeout_secs=_WAIT_SECS)
 
         persisted = DriftStateStore(state_path).load().sample
         assert persisted is not None and persisted.remote_moved_to == 'desktop'
@@ -2358,6 +2360,52 @@ class TestTheLaneOwnsTheDriftCheck:
             assert scene.lane.snapshot()['occupancy']['leases'] == []
 
         assert EventType.verdict_parity_ok not in scene.events.types()
+
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
+    async def test_stopping_the_lane_ends_a_leg_that_survives_one_cancel_within_its_budget(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A leg cancelled mid-spawn absorbs one cancel; stop() cancels it again and returns (task 5817).
+
+        stop() is bounded with ``asyncio.wait``, which never cancels it, so an
+        unbounded drift stop really does not return. Whether the leg's unwind
+        (its throwaway worktree removal) also ends inside the second window is
+        not pinned: under load it may not.
+        """
+        entered = asyncio.Event()
+
+        async def _survives_one_cancel(*_args: object, **_kwargs: object) -> VerifyResult:
+            entered.set()
+            await survives_one_cancel()
+            return passes().result
+
+        verifier = FakeVerifier(default=delegates_to(_survives_one_cancel))
+        async with _running_drift_lane(tmp_path, verifier) as scene:
+            scene.lane.DETACHED_TASK_DRAIN_SECS = 1.5
+            legs = scene.lane.resume_drift_check(scene.config)
+            assert legs is not None
+            # Clockless: the leg reaches its verify behind a chain of git children.
+            entering = asyncio.create_task(entered.wait())
+            await asyncio.wait({entering, legs}, return_when=asyncio.FIRST_COMPLETED)
+            entering.cancel()
+            assert entered.is_set(), 'the leg ended before reaching its verify'
+
+            with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+                stopping = asyncio.create_task(scene.lane.stop())
+                try:
+                    done, _ = await asyncio.wait({stopping}, timeout=_WAIT_SECS)
+                finally:
+                    if not stopping.done():
+                        stopping.cancel()
+                        await asyncio.wait({stopping})
+
+            assert stopping in done, f'stop() did not return within {_WAIT_SECS}s of a leg that survives one cancel'
+            assert any(
+                record.levelno == logging.WARNING
+                and record.name == 'orchestrator.merge_lane'
+                and legs.get_name() in record.getMessage()
+                for record in caplog.records
+            ), [record.getMessage() for record in caplog.records]
 
     @pytest.mark.parametrize('halt', sorted(_LANE_HALTS))
     async def test_a_halted_lane_claims_no_slot_for_an_owed_leg_until_the_halt_lifts(
