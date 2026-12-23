@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.proc_group import open_leader_pidfd, sigkill_process_group
+
 
 @dataclass(frozen=True)
 class NodeBounds:
@@ -29,6 +31,10 @@ class NodeBounds:
 
 SUITE_BOUNDS = NodeBounds(deadline_s=390, file_timeout_s=300, heap_mib=2048, data_limit_mib=4096)
 PYTEST_TIMEOUT_S = int(SUITE_BOUNDS.deadline_s) + 30
+
+# How long to drain the pipes after the deadline's group kill: a descendant that
+# escaped the group with setsid and still holds them cannot hang the run.
+_DRAIN_S = 10
 
 
 @dataclass(frozen=True)
@@ -74,7 +80,12 @@ def run_node_tests(
     env: Mapping[str, str] | None = None,
     bounds: NodeBounds = SUITE_BOUNDS,
 ) -> NodeTestRun:
-    """Run ``node --test`` over *files* in *cwd* under *bounds*, TAP output captured."""
+    """Run ``node --test`` over *files* in *cwd* under *bounds*, TAP output captured.
+
+    However the run ends (exit, deadline, or an exception raised mid-wait such
+    as pytest-timeout's), its whole process group is SIGKILLed on the way out,
+    per-file children included, through a leader pidfd held from spawn.
+    """
     proc = subprocess.Popen(
         _argv(node, files, bounds),
         stdout=subprocess.PIPE,
@@ -84,7 +95,18 @@ def run_node_tests(
         env=_env(env, bounds),
         start_new_session=True,
     )
-    stdout, stderr = proc.communicate(timeout=bounds.deadline_s)
+    with open_leader_pidfd(proc) as leader_pidfd:
+        try:
+            stdout, stderr = proc.communicate(timeout=bounds.deadline_s)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            sigkill_process_group(proc, proc.pid, leader_pidfd=leader_pidfd)
+            stdout, stderr = proc.communicate(timeout=_DRAIN_S)
+            timed_out = True
+        finally:
+            sigkill_process_group(proc, proc.pid, leader_pidfd=leader_pidfd)
+            if proc.returncode is None:
+                proc.wait()
     return NodeTestRun(
-        returncode=proc.returncode, stdout=stdout, stderr=stderr, timed_out=False, deadline_s=bounds.deadline_s,
+        returncode=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out, deadline_s=bounds.deadline_s,
     )
