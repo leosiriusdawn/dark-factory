@@ -2914,3 +2914,152 @@ def test_a_stall_on_a_file_refused_by_any_write_gate_cannot_redden_the_status(
     assert summary.skipped_did_not_converge == 1
     assert summary.did_not_converge == 0
     assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+# --- the pure per-file classifier ------------------------------------------
+
+
+def _mu_escalation_target(path: Path) -> 'sweep.Target':
+    return sweep.Target(path=path, lane=sweep.LANE_ESCALATIONS)
+
+
+def _mu_archived(root: Path, name: str) -> Path:
+    return root / 'data' / 'escalations' / 'archive' / '2026-08-08' / name
+
+
+def test_classify_file_reports_a_load_gate_refusal_with_nothing_scanned(sweep_root):
+    """A load refusal is never scanned, so its verdict carries zero counts."""
+    target = _mu_escalation_target(sweep_root / 'data' / 'escalations' / 'esc-1-1.json')
+
+    verdict = sweep.classify_file(target, sweep_root)
+
+    assert verdict.refusal_reason == sweep.REASON_NON_TERMINAL
+    assert verdict.strings_detected == 0
+    assert verdict.repairs == 0
+    assert verdict.stalls == 0
+    assert verdict.leak_unrepaired == 0
+    assert verdict.quoted_only == 0
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_reports_a_write_gate_refusal_with_its_scan(meta_plans_root):
+    target = sweep.Target(path=_meta_plan(meta_plans_root, '7002'), lane=sweep.LANE_META_PLANS)
+
+    verdict = sweep.classify_file(target, meta_plans_root)
+
+    assert verdict.refusal_reason == sweep.REASON_LIVE_LANE_PRESENT
+    assert verdict.repairs == 1
+    assert verdict.strings_detected == 1
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_clears_a_dirty_writable_file_for_rewrite(sweep_root):
+    path = _mu_archived(sweep_root, 'esc-2-1.json')
+
+    verdict = sweep.classify_file(_mu_escalation_target(path), sweep_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.repairs == 1
+    assert verdict.rewrite is not None
+    assert isinstance(verdict.rewrite.target, sweep.ResolvedTarget)
+    assert verdict.rewrite.target.write_path == Path(os.path.realpath(path))
+    assert verdict.rewrite.raw == path.read_text(encoding='utf-8')
+    diff = verdict.diff()
+    assert '@@' in diff
+    assert str(path) in diff
+    assert str(path) + ' (repaired)' in diff
+
+    link = sweep_root / '.worktrees-orphaned' / '9002-2026' / '.task' / 'plan.json'
+    linked = sweep.classify_file(sweep.Target(path=link, lane=sweep.LANE_PLANS), sweep_root)
+    assert linked.rewrite is not None
+    assert linked.rewrite.target.write_path == Path(
+        os.path.realpath(_meta_plan(sweep_root, '9002'))
+    )
+
+
+def test_classify_file_gives_a_clean_writable_file_no_rewrite(sweep_root):
+    path = _mu_archived(sweep_root, 'esc-3-1.json')
+
+    verdict = sweep.classify_file(_mu_escalation_target(path), sweep_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.repairs == 0
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_counts_residue(tmp_path):
+    escalations = tmp_path / 'data' / 'escalations'
+    quote = write_escalation(
+        escalations / 'esc-quote.json',
+        make_escalation(
+            'esc-quote', 'resolved',
+            'The agent emitted ' + _closer('description') + ' and lost an argument.',
+        ),
+    )
+    leak = write_escalation(
+        escalations / 'esc-leak.json',
+        make_escalation('esc-leak', 'resolved', _swallowed('D.', 'detail', 'evidence', 'x')),
+    )
+
+    quoted = sweep.classify_file(_mu_escalation_target(quote), tmp_path)
+    leaked = sweep.classify_file(_mu_escalation_target(leak), tmp_path)
+
+    assert quoted.quoted_only == 1
+    assert quoted.strings_detected == 1
+    assert quoted.repairs == 0
+    assert leaked.leak_unrepaired == 1
+
+
+def test_classify_file_counts_stalls(meta_plans_root, monkeypatch):
+    monkeypatch.setattr(sweep, 'repair', _never_converges)
+    target = sweep.Target(path=_meta_plan(meta_plans_root, '7001'), lane=sweep.LANE_META_PLANS)
+
+    verdict = sweep.classify_file(target, meta_plans_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.stalls == 1
+
+
+def test_classify_file_writes_nothing(sweep_root):
+    before = _fingerprint(sweep_root)
+
+    for target in sweep.discover_targets(sweep_root):
+        sweep.classify_file(target, sweep_root)
+
+    assert _fingerprint(sweep_root) == before
+
+
+def _mu_rewrite() -> 'sweep.Rewrite':
+    """A Rewrite built without touching the filesystem."""
+    return sweep.Rewrite(
+        target=sweep.ResolvedTarget(path=Path('p'), lane=sweep.LANE_PLANS, write_path=Path('p')),
+        raw='{}',
+        new_obj={},
+    )
+
+
+@pytest.mark.parametrize(
+    ('refusal_reason', 'repairs', 'with_rewrite'),
+    [
+        # A refused file carrying a rewrite would be written.
+        (sweep.REASON_LIVE_LANE_PRESENT, 1, True),
+        # Repairable work silently dropped.
+        (None, 1, False),
+        # A rewrite with nothing repaired.
+        (None, 0, True),
+    ],
+    ids=['refused-with-rewrite', 'repairs-without-rewrite', 'rewrite-without-repairs'],
+)
+def test_a_file_verdict_refuses_an_inconsistent_rewrite(refusal_reason, repairs, with_rewrite):
+    rewrite = _mu_rewrite() if with_rewrite else None
+
+    with pytest.raises(ValueError) as excinfo:
+        sweep.FileVerdict(refusal_reason=refusal_reason, repairs=repairs, rewrite=rewrite)
+
+    message = str(excinfo.value)
+    assert f'refusal_reason={refusal_reason!r}' in message
+    assert f'repairs={repairs!r}' in message
+    assert 'rewrite=' + ('present' if with_rewrite else 'None') in message
