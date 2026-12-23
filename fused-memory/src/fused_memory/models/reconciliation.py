@@ -5,9 +5,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Final, Self
+from types import MappingProxyType
+from typing import Annotated, Final, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
 
 from fused_memory.utils.sqlite_classification import sqlite_classification
 
@@ -187,6 +196,14 @@ flat beside the reports stored under their StageId values."""
 _RESERVED_STORED_KEYS: Final = frozenset({RUN_ERROR_KEY, *(stage.value for stage in StageId)})
 
 
+def _read_only(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(dict(mapping))
+
+
+_ReadOnlyMap = Annotated[Mapping[str, object], AfterValidator(_read_only), PlainSerializer(dict)]
+"""A mapping field held as a read-only copy of its input, and dumped as a dict."""
+
+
 class RunError(BaseModel):
     """Why a reconciliation run ended without completing: the record the arm
     that ended it wrote. ``fused_memory/recon_state/journal.py::_row_to_run``
@@ -201,12 +218,13 @@ class RunError(BaseModel):
     traceback: str = ''
     deferred: bool = False
     """True when the run stood down for a usage cap rather than failing."""
-    sqlite: Mapping[str, object] = Field(default_factory=dict)
+    sqlite: _ReadOnlyMap = Field(default_factory=dict, validate_default=True)
     """``utils/sqlite_classification.py::sqlite_classification``'s keys
     verbatim; empty for an error recorded without an exception."""
-    diagnostics: Mapping[str, object] = Field(default_factory=dict)
+    diagnostics: _ReadOnlyMap = Field(default_factory=dict, validate_default=True)
     """Every other key recorded beside the error, for operators; no reader
-    branches on it."""
+    branches on it. Read-only: :meth:`with_diagnostic` is the one way to add a
+    key."""
 
     @classmethod
     def from_exception(
@@ -229,8 +247,8 @@ class RunError(BaseModel):
         )
 
     def with_diagnostic(self, key: str, value: object) -> Self:
-        """This record with *key* set to *value* in its diagnostics."""
-        return self.model_copy(update={'diagnostics': {**self.diagnostics, key: value}})
+        """A new record: this one with *key* set to *value* in its diagnostics."""
+        return self.model_validate({**dict(self), 'diagnostics': {**self.diagnostics, key: value}})
 
 
 class ReconciliationRun(BaseModel):

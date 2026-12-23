@@ -122,6 +122,26 @@ class TestRunErrorImmutability:
         assert stamped.error_type == err.error_type
         assert stamped.failed_stage is StageId.memory_consolidator
 
+    @pytest.mark.parametrize('field', ['sqlite', 'diagnostics'])
+    def test_its_maps_refuse_an_in_place_write(self, field):
+        built = RunError(error_type='E', error_message='m', failed_stage=None)
+        stamped = RunError.from_exception(_boom(), failed_stage=None).with_diagnostic('k', 1)
+
+        for err in (built, stamped):
+            with pytest.raises(TypeError):
+                getattr(err, field)['k'] = 2
+
+    def test_its_maps_dump_as_plain_dicts(self):
+        err = RunError.from_exception(_boom(), failed_stage=None).with_diagnostic('k', 1)
+
+        dumped = err.model_dump(mode='json')
+
+        assert type(dumped['sqlite']) is dict
+        assert dumped['sqlite'] == {'sqlite_errorname': None, 'sqlite_errorcode': None}
+        assert type(dumped['diagnostics']) is dict
+        assert dumped['diagnostics'] == {'k': 1}
+        assert RunError.model_validate(dumped) == err
+
 
 class TestReconciliationRunShape:
     def test_an_error_key_in_the_stage_map_is_rejected(self):
