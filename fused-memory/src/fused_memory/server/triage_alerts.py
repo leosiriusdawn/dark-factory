@@ -29,7 +29,7 @@ from typing import Any, Final
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.services.triage_control_store import TriageControlStore, TriageControlUnavailable
-from fused_memory.services.triage_controls import AlertKind, AlertRecord
+from fused_memory.services.triage_controls import AlertKind, AlertRecord, ControlFault
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,16 @@ def alert_anchor(kind: AlertKind, epoch_id: str | None) -> str:
     return f'{ANCHOR_PREFIX}-{kind.value}-{epoch_id or "none"}'
 
 
+def stop_alert_key(epoch_id: str, report_id: str) -> str:
+    """The outbox dedup key of the stop of *epoch_id* frozen as *report_id*, whoever applied it."""
+    return f'stop:{epoch_id}:{report_id}'
+
+
+def fault_alert_key(epoch_id: str, fault: ControlFault) -> str:
+    """The outbox dedup key of *fault* latched for *epoch_id*: the controller and ``watch`` share it."""
+    return f'fault:{epoch_id}:{fault.value}'
+
+
 def _values(values: Mapping[str, Any]) -> str:
     return ', '.join(f'{name}={value!r}' for name, value in sorted(values.items())) or '(none)'
 
@@ -133,6 +143,17 @@ def emit_triage_rollout_escalation(
         context=f'rollout alert {alert.dedup_key}',
         level=1,
     )
+
+
+def escalation_emitter(project_root: str | None) -> Emit:
+    """The :data:`Emit` that files into *project_root*'s queue, rendering each alert's stored facts."""
+
+    def emit(alert: AlertRecord, *, reminder: bool) -> str | None:
+        return emit_triage_rollout_escalation(
+            project_root, alert, AlertFacts.from_record(alert.facts), reminder=reminder,
+        )
+
+    return emit
 
 
 def retry_delay(attempts: int, config: TriageRolloutConfig) -> timedelta:

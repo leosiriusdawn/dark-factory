@@ -75,7 +75,7 @@ from fused_memory.maintenance.triage_rollout_status import (
     blocked_renderers,
 )
 from fused_memory.maintenance.triage_sweep_evidence import ProjectBacklog, SweepRating
-from fused_memory.server.triage_alerts import AlertFacts
+from fused_memory.server.triage_alerts import AlertFacts, stop_alert_key
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import AlertKind, Beat, Pulse, StopFlag, StopReason
 from fused_memory.services.triage_evidence import (
@@ -479,7 +479,7 @@ async def _stop(
     affected = _affected(decision.findings)
     held = await control.record_remediation(report_id, affected, at=now)
     alerted = await control.enqueue_alert(
-        f'stop:{epoch.epoch_id}:{report_id}', AlertKind.STOP, epoch.epoch_id, report_id,
+        stop_alert_key(epoch.epoch_id, report_id), AlertKind.STOP, epoch.epoch_id, report_id,
         at=now, facts=stop_facts(decision, len(affected)).as_record(),
     )
     change = await store.stop(

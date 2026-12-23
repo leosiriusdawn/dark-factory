@@ -72,7 +72,8 @@ from fused_memory.maintenance.triage_rollout_status import LIVE_PHASES, RolloutS
 from fused_memory.server.triage_alerts import (
     AlertFacts,
     deliver_due_alerts,
-    emit_triage_rollout_escalation,
+    escalation_emitter,
+    fault_alert_key,
 )
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY_DIGEST,
@@ -93,7 +94,6 @@ from fused_memory.server.write_triage_judge import candidate_client_kwargs
 from fused_memory.services.triage_control_store import TriageControlStore, TriageControlUnavailable
 from fused_memory.services.triage_controls import (
     AlertKind,
-    AlertRecord,
     ControlFault,
     EpochFreeze,
     Pulse,
@@ -113,6 +113,7 @@ __all__ = [
     'OverrideRefusal',
     'TriageController',
     'current_freeze',
+    'epoch_scope',
     'mem0_parent_reader',
 ]
 
@@ -212,6 +213,17 @@ def current_freeze(config: FusedMemoryConfig, memory_service: Any, *, project_sc
         adjudicator_fingerprint=f'{adjudicator.model}:{adjudicator.prompt_sha256 or "legacy"}',
         project_scope=frozenset(project_scope),
     )
+
+
+def epoch_scope(config: FusedMemoryConfig) -> frozenset[str]:
+    """The projects an epoch armed now is frozen over: ``link_heal.projects`` while ``write_triage.enabled``, else none.
+
+    PRD §5 freezes the intersection of the enabled triage projects, the
+    readers' authorized scopes and the nightly link_heal projects. On this
+    base triage is enabled service-wide and the readers carry no per-project
+    setting, so neither narrows the sweep's projects.
+    """
+    return frozenset(config.link_heal.projects) if config.write_triage.enabled else frozenset()
 
 
 def _drifted(frozen: EpochFreeze, current: EpochFreeze) -> list[str]:
@@ -390,7 +402,7 @@ class TriageController:
         ))
         facts = AlertFacts(reason=fault.value, observed=observed or {})
         await self.control.enqueue_alert(
-            f'fault:{epoch.epoch_id}:{fault.value}', AlertKind.FAULT, epoch.epoch_id, None,
+            fault_alert_key(epoch.epoch_id, fault), AlertKind.FAULT, epoch.epoch_id, None,
             at=now, facts=facts.as_record(),
         )
         if epoch.phase is Phase.STOPPED:
@@ -482,15 +494,10 @@ class TriageController:
         task, self._evaluation = self._evaluation, None
         return None if task is None else await task
 
-    def _emit(self, alert: AlertRecord, *, reminder: bool) -> str | None:
-        return emit_triage_rollout_escalation(
-            self._operator_root, alert, AlertFacts.from_record(alert.facts), reminder=reminder,
-        )
-
     async def _deliver(self, now: datetime) -> None:
         stop = await self.control.stop_flag()
         await deliver_due_alerts(
-            self.control, self._emit, now, self._rollout,
+            self.control, escalation_emitter(self._operator_root), now, self._rollout,
             standing=lambda alert: stop is not None and stop.epoch_id == alert.epoch_id,
         )
 

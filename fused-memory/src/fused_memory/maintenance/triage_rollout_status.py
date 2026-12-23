@@ -53,9 +53,25 @@ LIVE_PHASES: Final = frozenset({Phase.BASELINE, Phase.SHADOW, Phase.CANARY, Phas
 PRODUCER_RUNNING: Final = 'running'
 PRODUCER_ATTEMPTS: Final = 'attempts'
 PRODUCER_JOURNAL_ADDS: Final = 'journal_adds'
+
+
+class RendererVerdict(StrEnum):
+    """One unit's renderer witness, as the watchdog's mirror of
+    ``orchestrator/src/orchestrator/fleet_heartbeat.py::RendererWitnessVerdict`` reads it.
+
+    Only CURRENT lets a PROMOTE proceed (:func:`blocked_renderers`).
+    """
+
+    CURRENT = 'current'
+    ABSENT = 'absent'
+    OUTDATED = 'outdated'
+    UNREFRESHED = 'unrefreshed'
+    MALFORMED = 'malformed'
+
+
 #: The RENDERERS beat's detail key: ``{unit: renderer verdict}``.
 RENDERER_UNITS: Final = 'units'
-RENDERER_CURRENT: Final = 'current'
+RENDERER_CURRENT: Final = RendererVerdict.CURRENT.value
 
 #: How many audit runs and transitions one status reads.
 _RUNS_READ: Final = 8
