@@ -1262,6 +1262,7 @@ class TestProducerBeatFreshness:
 
 @_needs_escalation
 class TestWatchAlertDeliveryByTheController:
+    @pytest.mark.defect('review:14601:c392726d2661')
     @pytest.mark.asyncio
     async def test_a_standing_watch_alert_is_reminded_not_resolved_at_its_first_reminder(self, rig):
         """``watch`` owns a watch incident's end; the controller, ticking first, only reminds it.

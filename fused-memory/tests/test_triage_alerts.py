@@ -115,6 +115,7 @@ class TestTheEscalation:
         assert first == second
         assert len(_filed(tmp_path)) == 1
 
+    @pytest.mark.defect('review:14601:6c44897dede6')
     def test_two_different_incidents_of_one_kind_and_epoch_file_two_records(self, tmp_path: Path):
         stale = _watch('watch:e1:worker_stale:-#0')
         audit = _watch('watch:e1:audit_stale:-#0')
@@ -130,6 +131,7 @@ class TestTheEscalation:
         assert 'dedup_key=watch:e1:worker_stale:-#0' in by_id[first]
         assert 'dedup_key=watch:e1:audit_stale:-#0' in by_id[second]
 
+    @pytest.mark.defect('review:14601:6c44897dede6')
     def test_a_reminder_folds_into_its_own_incident_and_a_recurrence_files_anew(self, tmp_path: Path):
         first = emit_triage_rollout_escalation(str(tmp_path), _watch('watch:e1:worker_stale:-#0'), FACTS)
         reminder = emit_triage_rollout_escalation(
