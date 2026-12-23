@@ -15,6 +15,50 @@ at the snapshot, 2026-12-23T10:26:59Z. The evidence scripts are in
 Tags: [m] measured here from the frozen inputs, [r] read from a record,
 [i] inferred.
 
+## Bottom line
+
+| measure | OCT [r] | PRE [m] | POST [m] |
+|---|---|---|---|
+| timer resets/day | 390 | 834 | **0** |
+| orchestrator resets/day | not logged | 568 | **17.7** |
+| freed per reset (share freeing) | 8% freed about 19.6 GiB, so a mean of about 1.26 GiB [i] | +0.6 ± 1.2 (timer), +2.0 ± 1.3 (orchestrator) GiB; CIs span 0 | +8.4 ± 1.1 GiB (about 43–52% freeing [i]) |
+| GC CPU-h/day | 5.5 (timer) | 8.67 timer + 5.9–7.5 orchestrator [i] | 0.003 timer + 0.18–1.07 orchestrator [i] |
+| busy % | 97 (timer) | 99.0 timer, 83.4 orchestrator | 0.4 timer, 11.9 orchestrator |
+| between-phase resets of live tasks/day | about 20 | 0.29 lower bound (2 in the week); 685 upper bound (resets of assigned lanes) | **0** (mechanism and outcome) |
+| free-space slope; minimum | 3.2 TB (2,980 GiB) free; minimum since 08-17 1,603 GiB | −120 GiB/day [−210, −31]; 2,100 GiB | −93 GiB/day [−203, +17]; 1,172 GiB (12-20 14:51Z) |
+| floor events | emergency arm 0 (floor 2 GiB) | 0 | 0 (soft 500, emergency 200) |
+| whole seed p50 / p99 | 148 / 899 s | 319 / 1,722 s | 635 / 2,479 s |
+| seed-lock timeouts/day | 4 lock timeouts in the window, forcing cold verifies | 0 | 0.29 (2, neither fell back cold) |
+| cold fallbacks/day | 4 in the window (the same 4) | 0 | 0.43 (3, all killed by orchestrator stops) |
+
+OCT sources: task 7866's text (timer 390/day, 92% freeing nothing,
+5.5 CPU-h/day, busy 97%, 3.2 TB) and Rounds 3–5 of
+`plans/3190-deep-canary-few-verifies-2026-10-29.md`: the freed split, about
+20/day between phases, the minimum since 08-17, the emergency arm, the seed
+p50/p99, and the 4 lock timeouts forcing cold verifies.
+
+- **Most resets stopped** [m]. Across both arms, resets fell from 1,402/day
+  to 17.7/day (−98.7%). The timer arm did no reclaim at all: 671 of 671 runs
+  printed `not invoked`. The record gate preserves 51.4 assigned lanes per
+  pass, and B skips 4.9 more.
+- **No live task's lane was reseeded in POST** [m]. Downgrades and
+  `--disk-pressure` passes were both 0, and all 70 same-task, same-lane
+  verify pairs kept their seed. PRE had 2 such reseeds by the same method.
+- **Free space fell, but not because of the cutover** [m]. POST lost
+  93 GiB/day against PRE's 120, reached 1,172 GiB on 12-20, then recovered to
+  1,959 GiB at the snapshot. No floor was reached. The plateau is not
+  identifiable from one week [i], and large steps of up to +485 GiB are
+  unexplained by either GC arm.
+- **Seed cost doubled for reasons this report cannot attribute** [m].
+  Whole-seed p50 went from 319 to 635 s, within each concurrency stratum.
+  POST has no clone split, because no seed record survives (task 7858).
+- **A+ would buy little now** [i]. At most 17.7 resets/day and about
+  1 CPU-h/day remain to remove. The cost is 0.7–2.8 GC-clone reuses/day ×
+  854 s of seed time on task starts, plus a two-repo lock design. Task 7867's
+  text assumes about 15 seeds/day at about 167 s [r]; both figures are off.
+- **The 14-day bound is untested** [m]. No lane reached it in the week. Its
+  first effect is due about 12-29.
+
 ## Windows and data
 
 ### Three columns
@@ -307,7 +351,7 @@ POST has none. No POST case exists to list.
   with work visible on both sides, and they see only phases that ended in a
   verify. (3) is the upper bound on harm, and (2) and (3b) are the lower
   bound. OCT's ~20/day, which used agent activity rather than verifies, would
-  fall between them.
+  fall between them [i].
 - **For POST, the bound collapses** [m]. Mechanism (1) allows no reset of a
   record-assigned lane in POST, and none occurred. The lower bound (2) is 0
   of 70 pairs. So under the record gate the upper bound is 0 too, short of a
@@ -384,7 +428,7 @@ a log count.
 - re-key rate: 278 acquires gave a `_lane-N` to a different task than its
   previous acquirer, 39.7/day over 57 lanes. Routes: recycle 241, reuse 173,
   reset_in_place_reattach 32, disk_backstop_reuse 2 [m]. (OCT: 32 of 56
-  records re-keyed in 1.5 days [r].)
+  records re-keyed in 1.5 days, Round 7 [r].)
 - lane lifetime: a tenure is one task's hold on a lane, from its acquire to
   the next acquire by another task. 278 tenures started in POST, censored at
   POST end. Mean 1.02 days, p50 0.54 days, steady-state mean age
@@ -667,8 +711,8 @@ nothing is pooled across bases.
   42), the figure is about 2.8/day [i]. So 0.7–2.8/day.
 - **Acquire-path whole-seed p50 for task lanes** [m]: 854 s (p99 2,502 s,
   n=43, `_lane-N`, POST; see Seed cost). PRE was 289 s.
-- **Gate 7867's assumption**, "about 15 seeds/day at about 167 s", is wrong
-  on both counts:
+- **Gate 7867's assumption** [r], from task 7867's text: A+ "moves about 15
+  seeds/day onto task acquire at about 167 s each". It is wrong on both counts:
   - GC-clone reuses are 0.7–2.8/day, not about 15;
   - the task-lane seed p50 is 854 s in POST, not 167.
   - The seeding acquires already on task critical paths run 34.4/day in POST,
@@ -678,3 +722,150 @@ nothing is pooled across bases.
   would get a fresh acquire seed instead, and a fresh acquire seed wrote the
   same units (844 PRE, 904 POST). The cost of A+ is the seed time it adds to
   the critical path. On this proxy, warmth is no reason against it.
+
+## What the numbers say about A+
+
+A+ means: delete a lane's `target/` instead of reseeding it, and seed if
+absent in `GitOps._reuse_warm_lane`. Only figures from the sections above
+are used.
+
+**Benefit: what delete would remove from the orchestrator arm in POST.**
+Task 7867's text says A+ "would shrink passes to minutes" [r]. POST passes
+are already p50 9 s and p90 111 s [m], so that benefit has largely been
+delivered by the record gate and B.
+
+
+- 17.7 resets/day, each a reseed under the lane lock [m].
+- 0.18–1.07 CPU-h/day [i] (GC arms, two models).
+- A pass length of p50 9 s, p90 111 s, max 5,207 s, and 11.9% busy [m].
+  Most of that time is enumeration and stamp checks, which delete would not
+  remove.
+- Lock holds. All 56 POST acquire lane-lock refusals and both rc=124 seed
+  timeouts fell inside an orchestrator pass [m]. Delete would end each lock
+  hold without a seed, which shortens it [i].
+- **Bytes.** A reset frees +8.4 ± 1.1 GiB on average in POST, and that
+  figure is net of the reseed's clone [m]. Delete would also free the clone's
+  own unique bytes. A reflink clone shares its data extents with the base, so
+  that is metadata-scale [i]. It is not measured here: no instrument
+  separates it, and the regression's SE (1.1 GiB per reset) is larger than
+  it could plausibly be.
+
+**Cost: what A+ moves onto the task's critical path.**
+
+- GC-clone reuses, 0.7–2.8/day in POST (5 classified in the week; up to 2.8
+  if the unclassified reuses split alike [i]), × the task-lane acquire seed
+  p50 of 854 s. That is about 10 to 40 minutes a day of seed time added to
+  task starts: 0.71 × 854 = 606 s and 2.8 × 854 = 2,391 s [i].
+- Warmth is not a cost. A fresh acquire seed wrote as many units after it as
+  a GC clone did (Reuse warmth, step 3) [m].
+- The lock design 7867's text names: seed-if-absent in `_reuse_warm_lane`
+  must take the lane lock and coordinate with gc's delete in both repos. That
+  is design work, not a measured cost.
+
+**Disk.** The plateau is not identifiable (Free space), and the decline is
+not bounded by lane turnover [m]. A+ changes neither of the two things the
+disk depends on here. The 51.4 preserved assigned lanes are untouched by A+,
+and the clone bytes a delete would add back are metadata-scale. So the
+plateau question is not expected to move under A+ [i].
+
+**What POST already removed** (OCT → PRE → POST; [r] → [m] → [m]):
+
+| measure | OCT | PRE | POST |
+|---|---|---|---|
+| timer resets/day | 390 | 834 | 0 |
+| orchestrator resets/day | not logged | 568 | 17.7 |
+| GC CPU-h/day | 5.5 (timer only) | 8.67 timer + [i] 5.9–7.5 | 0.003 timer + [i] 0.18–1.07 |
+| busy % | 97 (timer) | 99.0 timer, 83.4 orchestrator | 0.4 timer, 11.9 orchestrator |
+| GC-clone reuses/day (A+'s cost base) | – | 5.1 | 0.71 |
+| live-task reseeds/day, lower bound | about 20 (other method) | 0.29 | 0 |
+
+**Evidence verdict for gate 7867.** The decision is Leo's. What the numbers
+support:
+
+- **They favour keep.** The cutover removed 98.7% of resets: 1,402/day in
+  PRE, 17.7/day in POST. It removed nearly all GC CPU: about 15 CPU-h/day in
+  PRE (8.67 measured plus the 5.9–7.5 inferred), at most about 1.1 in POST.
+  No live task's lane was reseeded in POST. A+'s remaining benefit is at most
+  17.7 resets/day and about 1 CPU-h/day. Its cost is 10–40 minutes a day of
+  seed time on task starts, plus a lock design in two repos. Nothing here
+  makes that trade favourable.
+- **The 14-day bound cannot be judged yet.** No lane reached it in the
+  week: `downgraded_assigned` is 0 in all 689 passes. Its first effect is due
+  about 12-29, 14 days after the flip.
+- **The floors were not exercised.** The POST minimum was 1,172 GiB, above
+  the 500 GiB soft floor and the 200 GiB emergency floor. The decline,
+  −93 GiB/day in POST with a CI that includes 0, predates the cutover:
+  PRE was −120 GiB/day. Its cause is not established, and the plateau is not
+  identifiable from one week. The linear projection to the soft floor is
+  15.7 days from the snapshot, 7.2 days at the CI's steep end and never at
+  its shallow end. That is a reason to re-measure free space at the 14-day
+  mark (gate 3078's soak), not evidence for changing a floor now.
+- **Seed cost moved, but not because of the GC.** Whole-seed p50 doubled
+  (319 → 635 s), within every concurrency stratum with work in it. POST's
+  only cold fallbacks were the three killed by orchestrator stops. The two
+  seed-lock timeouts did not fall back cold. Neither A+ nor a rollback
+  addresses the doubling, whose cause is open.
+
+## Open / unverified
+
+- **POST clone/post-clone split.** No POST seed record exists. The timer
+  arm does not seed in trash-and-emergency mode, the orchestrator arm drops
+  stderr on rc=0, and the acquire path keeps only warn/error lines.
+  Dark-factory task 7858 is pending. Until it lands, POST seed cost is
+  whole-seed only.
+- **Orchestrator-arm CPU is inferred**, from 0.18 to 1.07 CPU-h/day in POST.
+  Its processes share `service@df-reify.slice` with the whole daemon.
+- **The freed-bytes regression is noisy.** Long PRE passes take in hours of
+  concurrent accretion, so both PRE CIs span 0. The POST fit (n=689) is
+  tight, but its implied "43–52% freed" assumes OCT's 19.6 GiB per freeing
+  reset still holds.
+- **The plateau is not identifiable yet.** The decline's driver is unknown.
+  Seven POST+ steps of +150 GiB or more were seen, the largest +485 GiB at
+  12-20 17:35Z, which neither GC arm explains. Something else on the pool
+  frees and consumes hundreds of GiB.
+- **Between-phase counts disagree in PRE.** The ledger and verify-bracketed
+  counts give 2 cases (0.29/day). The assigned-interval count gives 685/day.
+  They measure different things (Between-phase resets), and they are not
+  reconciled here. Round 4's agent-activity count was not repeated: its input
+  lines are not in this task's extracts.
+- **Whole-seed doubling, PRE → POST.** It holds at equal ledger concurrency.
+  Candidates not separated include device load, base generation (only
+  gen.670's 30,583 entries are known), and the different seed populations
+  each window samples.
+- **Lane-lock refusals and GC passes.** All 56 POST refusals overlap an
+  orchestrator pass, against an 11.9% duty cycle. The flock holder is logged
+  by pid only and was not resolved to a process.
+- **PRE had no B** (reify 9611 landed 4 h before PRE ended). So no
+  PRE → POST change is attributable to B alone.
+- **The timer journal lost the lines of 49 POST runs.** Syslog was used for
+  the timer's POST counts.
+
+## Queries (all read-only)
+
+Snapshot 2026-12-23T10:26:59Z. Scripts are in
+`plans/warm-lane-gc-post-cutover-remeasure/`, run with `python3 -I <file>`
+from any directory. `gc_arms.py.txt` runs first, because it writes
+`/tmp/7866-gc.json`.
+
+| what | command | rc | count |
+|---|---|---|---|
+| snapshot | `date -u; df -BG /home/leo/src/warm-lanes` | 0 | 1,959 GiB available |
+| orchestrator journal, PRE | `/tmp/7866-bin/orch_chunks.sh pre 1796749035 7` (README (a)), then `cat` of the 7 chunks | 0 for every chunk | 2,782 lines |
+| orchestrator journal, POST | `/tmp/7866-bin/orch_chunks.sh post 1797364528 7` | 0 for every chunk | 4,227 lines |
+| timer journal | `journalctl --user -u reify-warm-lane-gc.service --since '2026-12-08 16:57:15 UTC' --until '2026-12-23 10:26:59 UTC' -o short-iso` | 0 | 180,921 lines |
+| syslog | `( zcat /var/log/syslog.2.gz; cat /var/log/syslog.1 /var/log/syslog ) \| grep -a -F -e reify-pool-health-alert.sh -e REIFY_SEED_TIMING -e 'acquire_warm_lane: route='` | 0 (PIPESTATUS 0 0) | 6,515 lines |
+| syslog sweep lines | `cat /var/log/syslog.1 /var/log/syslog \| grep -a -F warm-lane-gc-sweep` | 0 (0 0) | 38,461 lines |
+| ledger | `cp /home/leo/src/reify/data/verify-logs/verify-runs.jsonl /tmp/7866-verify-runs.jsonl` | 0 | 6,123 lines, 1 unparseable |
+| seed records, timer journal | `python3 /home/leo/src/reify/scripts/seed_timing_record.py extract /tmp/7866-timer.log` | 0 | 363 |
+| seed records, syslog | same, on `/tmp/7866-syslog-all.log` | 1 | 371, 3 malformed reported |
+| seed records, orchestrator PRE | same, on `/tmp/7866-orch-pre.log` | 1 | 46, 1 malformed |
+| seed records, orchestrator POST | same, on `/tmp/7866-orch-post.log` | 0 | 0 |
+| base gen entries | `find /home/leo/src/warm-lanes/base/target.gen.670 -mindepth 1` | 0, empty stderr | 30,583 |
+| runs.db events | `sqlite3` via `file:/home/leo/src/reify/data/orchestrator/runs.db?mode=ro`: `cold_build_fallback`, `verify_admission_heartbeat`, and `task_completed`/`task_started` for the between-phase cases, in `seed_cost.py.txt` and `between_phase.py.txt` | 0 | cold_build_fallback: PRE 0, POST 3; heartbeats 1,840 |
+| consumer CPU | `file:/home/leo/src/dark-factory/data/load-samples.db?mode=ro`, `consumer_cpu_usec` for `shared@reify-warm-lane-gc.service` and `service@df-reify.slice`, in `gc_arms.py.txt` | 0 | 19,085 PRE and 64 POST rows for the timer unit |
+| reify history | `git -C /home/leo/src/reify log --grep=9611` | 0 | "Merge task/9611 into main" at 2026-12-15T12:55:55Z |
+| timer drop-in | `systemctl --user cat reify-warm-lane-gc.service` | 0 | `df-sweep.conf`: trash-and-emergency, floor 200 |
+
+Script outputs, reproducible while the extracts exist: `/tmp/7866-gc-arms.out`,
+`/tmp/7866-between.out`, `/tmp/7866-free.out`, `/tmp/7866-seed.out`,
+`/tmp/7866-reuse.out`.

@@ -94,3 +94,17 @@ journal did not attribute (49 of 671 in POST):
 ```bash
 cat /var/log/syslog.1 /var/log/syslog | grep -a -F 'warm-lane-gc-sweep' > /tmp/7866-syslog-sweep.log
 ```
+
+(h) Seed records and the base generation's entry count, which
+`seed_cost.py.txt` reads:
+
+```bash
+for x in timer syslog-all orch-pre orch-post; do
+  python3 /home/leo/src/reify/scripts/seed_timing_record.py extract /tmp/7866-$x.log \
+    > /tmp/7866-seedrec-${x%-all}.jsonl 2>/tmp/7866-seedrec-${x%-all}.err; echo "$x rc=$?"
+done
+find /home/leo/src/warm-lanes/base/target.gen.670 -mindepth 1 > /tmp/7866-gen670-find.txt
+```
+
+At the snapshot the rcs were timer 0, syslog 1 (3 malformed), orch-pre 1
+(1 malformed) and orch-post 0, and gen.670 was the only generation on disk.
