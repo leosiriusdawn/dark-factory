@@ -11,16 +11,17 @@
 // contained throws the test checks itself; clicking, switching the page's tab
 // from its rail, and finding a task's graph node, its Orchestrators-table row
 // and its Tasks-tab detail pane; finding the one element carrying a
-// data-testid, the one StatTile with a label, the one panel with a title, the
-// one button reading a text, the spans carrying a badge descriptor, a
-// ProjectGroup by its label and a toolbar filter by its label; mounting the
-// whole page on a seeded window; reading a colour back as the window's CSSOM
-// serialises it; mounting a child inside a RenderFailureBoundary and reading
-// render-failure notices; letting React's async act() run; answering
-// on-demand fetches by url; checking that a script loaded at build time
-// refuses to load without a global it reads; recording every render of named
-// DF_CHARTS components from load; and listing the keys in a window's storage,
-// reading one stored value back, or filling storage to its quota.
+// data-testid, the one StatTile with a label and its spark line, the one
+// panel with a title, the one button reading a text, the spans carrying a
+// badge descriptor, a ProjectGroup by its label and a toolbar filter by its
+// label; mounting the whole page on a seeded window; reading a colour back as
+// the window's CSSOM serialises it; mounting a child inside a
+// RenderFailureBoundary and reading render-failure notices; letting React's
+// async act() run; answering on-demand fetches by url; checking that a script
+// loaded at build time refuses to load without a global it reads; recording
+// every render of named DF_CHARTS components from load; and listing the keys
+// in a window's storage, reading one stored value back, or filling storage to
+// its quota.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -191,6 +192,13 @@ export function statTile(container, label) {
   );
   assert.equal(tiles.length, 1, `expected exactly one "${label}" StatTile`);
   return tiles[0];
+}
+
+// The `d` of a StatTile's Sparkline line: its last path, drawn over the
+// area; null when the tile draws no spark.
+export function sparkLine(tile) {
+  const paths = tile.querySelectorAll('.spark svg path');
+  return paths.length === 0 ? null : paths[paths.length - 1].getAttribute('d');
 }
 
 // The one panel whose title starts with `prefix`.

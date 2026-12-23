@@ -25,10 +25,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  assertRefusesToLoad,
   click,
   oneByTestId,
   openWindow,
+  panelTitled,
   spansDescribedBy,
+  sparkLine,
+  statTile,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -37,8 +41,180 @@ import {
   memoryEvalMetric,
   memoryEvalVerdict,
   memoryEvalsPayload,
+  memoryOps,
+  memoryStatus,
   receiptsFor,
+  wireDatum,
+  writeQueueValue,
 } from './wire_fixtures.mjs';
+
+// Assertions compare text, counts and booleans, never a DOM element: a failing
+// assert.equal on a jsdom element inspects the whole window to print its diff.
+
+function view(window, datum, format) {
+  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
+}
+
+// The tab's count formatter: a grouped count, so 1234 reads 1,234.
+const COUNT = n => n.toLocaleString();
+
+function metaOf(panel) {
+  return panel.querySelector('.panel-head > .meta');
+}
+
+// ── MemoryTab (tabs.jsx::MemoryTab) ───────────────────────────────────────
+
+// A reachable queue holding enough pending writes that the count formatter
+// groups them, with parked rows and an oldest pending age, so its hint has
+// every part.
+function busyQueue() {
+  return wireDatum(writeQueueValue({ pending: 1234, retry: 1, parked: 2, oldestPendingAgeSeconds: 90 }));
+}
+
+// An hourly window whose newest hour (120 ops) is neither its first hour (60)
+// nor its sum (190), and whose by_operation slices sum to 1,900, not to the
+// served totals.total of 190: a tile, caption or donut reading the wrong part
+// of the payload, or re-counting the slices, cannot match.
+function measuredOps() {
+  return memoryOps({
+    labels: ['07:00', '08:00', '09:00'], reads: [30, 0, 90], writes: [20, 10, 20], other: [10, 0, 10],
+    byOperation: [['search', 1200], ['add_memory', 700]],
+  });
+}
+
+// A referent window whose one project serves fractions (37%, 12%) that are no
+// ratio of its own counts, so a cell dividing the counts itself cannot match.
+const REFERENT_WINDOW = Object.freeze({
+  since: '2026-10-07T10:00:00+00:00',
+  until: '2026-10-14T10:00:00+00:00',
+  unit: 'writes',
+  sources: ['declared', 'metadata', 'derived', 'none'],
+  projects: [
+    {
+      project_id: 'dark_factory',
+      writes: { declared: 1, metadata: 1, derived: 1, none: 1 },
+      unrecorded: 1, recorded: 4, undeclared_fraction: 0.37, none_fraction: 0.12,
+    },
+  ],
+});
+
+// MemoryTab's data as the polls would land it; each named part replaces its
+// default.
+function seedMemoryTab(window, { status, ops, referents } = {}) {
+  const patch = {
+    MEMORY_STATUS: status ?? memoryStatus({ queue: busyQueue() }),
+    MEMORY_OPS: ops ?? measuredOps(),
+    REFERENT_SOURCE_COUNTS: wireDatum(referents ?? REFERENT_WINDOW),
+  };
+  seedDashboardData(window, { ...patch, __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)) });
+}
+
+function mountMemoryTab(t, arm) {
+  const harness = openWindow(t);
+  seedMemoryTab(harness.window, arm);
+  const { container } = harness.mount(harness.window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+  return { window: harness.window, container };
+}
+
+test('tabs.jsx refuses to load without DF_MEMORY_READINGS: the Memory tab reads its readers with no fallback', () => {
+  assertRefusesToLoad('tabs.jsx', 'DF_MEMORY_READINGS');
+});
+
+test("the 'Write queue' tile reads its count and its hint from one writeQueue Datum", t => {
+  const { window, container } = mountMemoryTab(t);
+  const { writeQueue, queueHint } = window.DF_MEMORY_READINGS;
+  const queue = writeQueue(window.DF_DATA);
+  const reading = view(window, queue, q => COUNT(q.pending));
+  const hint = queueHint(queue);
+  assert.notEqual(reading.text, String(queue.value.pending), 'precondition: the count formatter groups the digits');
+  assert.ok(hint, 'precondition: a reachable queue has a hint');
+
+  const tile = statTile(container, 'Write queue');
+
+  const value = tile.querySelector('.val').textContent;
+  assert.ok(value.startsWith(reading.text), `the tile reads ${value}, not ${reading.text}`);
+  assert.equal(tile.querySelector('.lbl').textContent, `Write queue · ${hint}`);
+});
+
+test("an unknown queue reads the 'Write queue' tile as the hole, titled with its reason, with no hint", t => {
+  const reason = 'the write queue could not be reached';
+  const unknown = wireDatum(null, { as_of: null, state: 'unknown', reason });
+  const { window, container } = mountMemoryTab(t, { status: memoryStatus({ queue: unknown }) });
+  const { writeQueue, queueHint } = window.DF_MEMORY_READINGS;
+  const queue = writeQueue(window.DF_DATA);
+  const reading = view(window, queue, q => COUNT(q.pending));
+  assert.ok(reading.isHole, 'precondition: the unknown queue reaches the tab as a hole');
+  assert.equal(queueHint(queue), null, 'precondition: a hole has no hint');
+
+  const tile = statTile(container, 'Write queue');
+
+  const value = tile.querySelector('.val');
+  assert.ok(value.textContent.startsWith(reading.text), value.textContent);
+  assert.equal(value.getAttribute('title'), reason);
+  assert.equal(tile.querySelector('.lbl').textContent, 'Write queue');
+});
+
+test("the 'Ops / hr' tile reads the newest served hour, over the served hourly totals", t => {
+  const { window, container } = mountMemoryTab(t);
+  const D = window.DF_DATA;
+  const reading = view(window, window.DF_MEMORY_READINGS.newestHourOps(D), COUNT);
+  const hours = D.MEMORY_OPS.total;
+  assert.notEqual(reading.text, COUNT(hours[0]), 'precondition: the newest hour is not the first');
+  assert.notEqual(reading.text, COUNT(hours.reduce((n, x) => n + x, 0)), 'precondition: the newest hour is not the sum');
+
+  const tile = statTile(container, 'Ops / hr');
+
+  assert.ok(tile.querySelector('.val').textContent.startsWith(reading.text), tile.querySelector('.val').textContent);
+  assert.equal(sparkLine(tile), window.DF_SPARK_PATH.sparkPaths(hours, 100, 28).line);
+});
+
+test("the Operations donut's centre reads the served total, not a re-count of its slices", t => {
+  const { window, container } = mountMemoryTab(t);
+  const D = window.DF_DATA;
+  const expected = window.DF_MEMORY_READINGS.opsTotalText(D);
+  const slices = COUNT(D.MEMORY_OPS.by_operation.reduce((n, slice) => n + slice.value, 0));
+  assert.notEqual(expected, slices, 'precondition: the slices do not sum to the served total');
+
+  const texts = [...panelTitled(container, 'Operations · 24h').querySelectorAll('svg text')].map(text => text.textContent);
+
+  assert.deepEqual(texts, [expected, 'ops']);
+});
+
+for (const { arm, ops } of [
+  { arm: 'measured', ops: measuredOps },
+  { arm: 'unmeasured', ops: () => memoryOps({ unmeasured: 'the write journal could not be read' }) },
+]) {
+  test(`the 'Reads vs writes' panel's meta states the window's served totals (${arm})`, t => {
+    const { window, container } = mountMemoryTab(t, { ops: ops() });
+    const { opsTotals, opsCaption } = window.DF_MEMORY_READINGS;
+    const reading = view(window, opsTotals(window.DF_DATA), opsCaption);
+    assert.equal(reading.isHole, arm === 'unmeasured', `precondition: the ${arm} window reaches the tab as such`);
+
+    const meta = metaOf(panelTitled(container, 'Reads vs writes · last 24h'));
+
+    assert.equal(meta.textContent, reading.text);
+    assert.equal(meta.querySelector('span').getAttribute('title'), reading.title || null);
+  });
+}
+
+test("the referent panel's undeclared and none % cells read the served fractions, never a ratio of the counts", t => {
+  const { window, container } = mountMemoryTab(t);
+  const { referentSourceCounts, referentSourceRows } = window.DF_MEMORY_READINGS;
+  const [expected] = referentSourceRows(referentSourceCounts(window.DF_DATA), []);
+  const served = REFERENT_WINDOW.projects[0];
+  const counts = [...Object.values(served.writes), served.unrecorded, served.recorded];
+  const ratios = new Set(counts.flatMap(a => counts.filter(b => b > 0).map(b => `${Math.round((a / b) * 100)}%`)));
+  for (const text of [expected.undeclared_text, expected.none_text]) {
+    assert.ok(!ratios.has(text), `precondition: ${text} is no ratio of the row's own counts`);
+  }
+
+  const panel = panelTitled(container, 'Referent declarations · last 7d');
+  const row = [...panel.querySelectorAll('tbody tr')].find(tr => tr.firstChild.textContent === served.project_id);
+  const cells = [...row.children].map(td => td.textContent);
+
+  assert.deepEqual(cells.slice(-2), [expected.undeclared_text, expected.none_text]);
+});
+
 
 // ── The memory-eval section (tab_memory_evals.jsx::MemoryEvalsSection) ──
 

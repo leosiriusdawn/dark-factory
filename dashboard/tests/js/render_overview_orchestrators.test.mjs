@@ -21,6 +21,7 @@ import {
   panelTitled,
   railButton,
   settle,
+  sparkLine,
   statTile,
   stubFetch,
   styledColor,
@@ -129,12 +130,6 @@ function seededOverview(t, arm) {
 
 function view(window, datum, format) {
   return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
-}
-
-// The `d` of a Sparkline's line: its last path, drawn over the area.
-function sparkLine(tile) {
-  const paths = tile.querySelectorAll('.spark svg path');
-  return paths.length === 0 ? null : paths[paths.length - 1].getAttribute('d');
 }
 
 function metaOf(panel) {
