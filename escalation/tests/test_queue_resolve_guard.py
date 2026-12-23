@@ -47,11 +47,14 @@ def test_a_raising_guard_propagates_and_writes_nothing(tmp_path: Path) -> None:
     assert out == blank_resolve_outcome()
 
 
-def test_the_guard_sees_the_record_as_read_under_the_lock(tmp_path: Path) -> None:
+def test_the_guard_is_handed_the_stored_record_not_a_caller_snapshot(tmp_path: Path) -> None:
+    """The record changed since it was seeded; the guard sees the stored one.
+
+    That the read happens under the lock is pinned by the server's race tests
+    (``test_policy_table_boundary.py::TestIdentityGateHoldsUnderTheLock``).
+    """
     queue = EscalationQueue(tmp_path / 'esc')
     seeded = seed_escalation(queue, level=1, task_id='8477')
-    snapshot = queue.get(seeded.id)
-    assert snapshot is not None and snapshot.claimed_at is None
     claimed = queue.claim_policy_class(
         seeded.id, policy_class='landing_provenance', claimed_by=_EXECUTOR,
         refuse=lambda _r: None,
