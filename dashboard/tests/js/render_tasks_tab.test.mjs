@@ -790,3 +790,159 @@ test('tab_tasks.jsx calls the layout helpers only inside taskGraphLayout, never 
 test('tab_tasks.jsx refuses to load without window.DF_GRAPH_LAYOUT', () => {
   assertRefusesToLoad('tab_tasks.jsx', 'DF_GRAPH_LAYOUT');
 });
+
+// ── Terminal window (PRD decision 5, task 4416): requested once, as a project enters the wanted set ──
+
+const EVERY_VIEW_ON = { in_flight: true, backlog: true, terminal: true };
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(settleWith => {
+    resolve = settleWith;
+  });
+  return { promise, resolve };
+}
+
+function terminalUrl(window, project) {
+  return window.DF_DATA_LOADER.ON_DEMAND_KEYS.terminal.url(project);
+}
+
+// How many times `asked` holds project's terminal url.
+function terminalAsks(window, asked, project) {
+  return asked.filter(url => url === terminalUrl(window, project)).length;
+}
+
+// p and q each holding one in-flight row, both listed flat.
+function twoProjects(window) {
+  seedTasks(window, {
+    [P]: [taskRow({ id: '1', project: P, title: 'p row' })],
+    [Q]: [taskRow({ id: '2', project: Q, title: 'q row' })],
+  });
+}
+
+test('tab_tasks.jsx::TasksTab requests each visible terminal window once, as it enters the wanted set', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  twoProjects(window);
+  const asked = answerTerminal(window, {});
+  const handle = mountTasks(harness);
+  assert.equal(terminalAsks(window, asked, P) + terminalAsks(window, asked, Q), 0, 'nothing is requested with terminal off');
+
+  click(window, viewButton(window, handle.container, 'terminal'));
+  await settle(window);
+  assert.equal(terminalAsks(window, asked, P), 1);
+  assert.equal(terminalAsks(window, asked, Q), 1);
+
+  handle.rerender(TAB_PROPS);
+  twoProjects(window);
+  handle.rerender(TAB_PROPS);
+  click(window, viewButton(window, handle.container, 'backlog'));
+  click(window, viewButton(window, handle.container, 'backlog'));
+  await settle(window);
+  assert.equal(terminalAsks(window, asked, P), 1, 're-renders, a poll and a backlog flip ask for nothing more');
+  assert.equal(terminalAsks(window, asked, Q), 1, 're-renders, a poll and a backlog flip ask for nothing more');
+});
+
+test("tab_tasks.jsx::TasksTab requests only the visible projects' terminal windows", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  twoProjects(window);
+  const asked = answerTerminal(window, {});
+  const { container } = mountTasks(harness, { projectFilter: [P] });
+  click(window, viewButton(window, container, 'terminal'));
+  await settle(window);
+
+  assert.equal(terminalAsks(window, asked, P), 1);
+  assert.equal(terminalAsks(window, asked, Q), 0, 'a filtered-out project is not requested');
+});
+
+test('tab_tasks.jsx::TasksTab requests only the entrants when the visible set grows, and keeps settled windows', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  twoProjects(window);
+  const finished = taskRow({ id: '9', project: P, title: 'p finished', status: 'done' });
+  const asked = answerTerminal(window, { [P]: [finished], [Q]: [] });
+  const handle = mountTasks(harness, { projectFilter: [P] });
+  click(window, viewButton(window, handle.container, 'terminal'));
+  await settle(window);
+  assert.ok(graphNode(group(handle.container, P), finished), "precondition: p's answered window is listed");
+
+  handle.rerender({ ...TAB_PROPS, projectFilter: [] });
+  await settle(window);
+  assert.equal(terminalAsks(window, asked, Q), 1, 'the entrant q is requested');
+  assert.equal(terminalAsks(window, asked, P), 1, 'p, already wanted, is not requested again');
+  assert.ok(graphNode(group(handle.container, P), finished), "p's settled window survives q's entry");
+});
+
+test("tab_tasks.jsx::TasksTab shows a requesting project's own outcome: pending, failed, then the rows", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const loader = window.DF_DATA_LOADER;
+  const { viewRows, projectRows } = window.DF_TASK_SNAPSHOT;
+  seedTasks(window, { [P]: [taskRow({ id: '1', project: P, title: 'p row' })] });
+  const listing = outcome => viewRows(projectRows(window.DF_DATA, P), loader.onDemandDatum('terminal', P, outcome), EVERY_VIEW_ON);
+  const titledEmpties = (container, title) =>
+    [...group(container, P).querySelectorAll('.empty')].filter(empty => empty.title === title);
+
+  const pending = deferred();
+  answerTerminal(window, { [P]: pending.promise });
+  const first = mountTasks(harness);
+  click(window, viewButton(window, first.container, 'terminal'));
+  const waiting = listing(null).placeholder;
+  assert.ok(waiting, 'precondition: a pending request lists a placeholder');
+  assert.equal(titledEmpties(first.container, waiting.title).length, 1, 'the pending placeholder names the request');
+
+  pending.resolve({ ok: false, status: 500, json: async () => ({}) });
+  await settle(window);
+  const failed = listing(loader.REFRESH_OUTCOMES.failed).placeholder;
+  assert.ok(failed && failed.title !== waiting.title, 'precondition: a failed request reads differently from a pending one');
+  assert.equal(titledEmpties(first.container, failed.title).length, 1, 'the failed placeholder names the failure');
+  first.unmount();
+
+  // A fresh window, so the on-demand ledger has no settled request for p.
+  const second = openWindow(t);
+  const w2 = second.window;
+  const rows = [taskRow({ id: '7', project: P, title: 'done one', status: 'done' }), taskRow({ id: '8', project: P, title: 'done two', status: 'cancelled' })];
+  seedTasks(w2, { [P]: [taskRow({ id: '1', project: P, title: 'p row' })] });
+  answerTerminal(w2, { [P]: rows });
+  const { container } = mountTasks(second);
+  click(w2, viewButton(w2, container, 'terminal'));
+  await settle(w2);
+  for (const row of rows) assert.ok(graphNode(group(container, P), row), `${row.title} is listed`);
+  assert.deepEqual(emptyTexts(group(container, P)), [], 'no placeholder remains once the window lands');
+});
+
+test('tab_tasks.jsx::TasksTab counts an answered terminal window in both "n" and "m" of its head', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const listedRow = taskRow({ id: '1', project: P, title: 'p row' });
+  const terminal = [
+    taskRow({ id: '7', project: P, title: 'done one', status: 'done' }),
+    taskRow({ id: '8', project: P, title: 'done two', status: 'done' }),
+  ];
+  seedTasks(window, { [P]: [listedRow] });
+  answerTerminal(window, { [P]: terminal });
+  const { container } = mountTasks(harness);
+  click(window, viewButton(window, container, 'terminal'));
+  await settle(window);
+
+  const held = 1 + terminal.length;
+  assert.equal(nodeCount(group(container, P)), held, 'every held row is drawn with every view on');
+  assert.equal(shownLabel(group(container, P)), `${held}/${held} shown`);
+});
+
+test('tab_tasks.jsx::TaskDetail opens on a selected terminal-window row, beyond the snapshot rows', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const finished = taskRow({ id: '9', project: P, title: 'p finished', status: 'done' });
+  seedTasks(window, { [P]: [taskRow({ id: '1', project: P, title: 'p row' })] });
+  answerTerminal(window, { [P]: [finished] });
+  const { container } = mountTasks(harness);
+  click(window, viewButton(window, container, 'terminal'));
+  await settle(window);
+
+  click(window, graphNode(container, finished));
+  const sub = container.querySelector('.task-detail .sub');
+  assert.ok(sub, 'the detail pane did not open');
+  assert.ok(sub.textContent.includes(window.DF_SHELL.taskId(finished.id)), `the pane names the terminal row: "${sub.textContent}"`);
+});
