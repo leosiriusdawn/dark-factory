@@ -673,7 +673,7 @@ def build_stale_run_diagnostics(
     }
 
 
-def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bool:
+def _cycle_summary_ledger_write_missing(report: StageReport, stage_prefix: str) -> bool:
     """Shared core of :func:`_stage1_ledger_write_missing` and
     :func:`_stage2_ledger_write_missing` — the two differ only in the
     ``stage1``/``stage2`` stat prefix, so the predicate lives once (task 3732
@@ -685,9 +685,7 @@ def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bo
     ``<prefix>_cycle_summary_degraded_backstop`` /
     ``<prefix>_cycle_summary_write_recovered_backstop`` stat names.
     """
-    stats = getattr(report, 'stats', None)
-    if not isinstance(stats, dict):
-        return False
+    stats = report.stats
     if stats.get(f'{stage_prefix}_cycle_summary_degraded_backstop') is True:
         return False
     if stats.get(f'{stage_prefix}_cycle_summary_write_recovered_backstop') is True:
@@ -707,7 +705,7 @@ def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bo
     return stats.get(f'{stage_prefix}_cycle_summary_ledger_written') == 0
 
 
-def _stage1_ledger_write_missing(report: object) -> bool:
+def _stage1_ledger_write_missing(report: StageReport) -> bool:
     """Return True iff *report* is a Stage 1 report whose own in-stage
     ``cycle_summary`` ledger upsert failed (task 2734).
 
@@ -737,15 +735,11 @@ def _stage1_ledger_write_missing(report: object) -> bool:
     after the pre-Stage-3 flush recovered it. ``is True`` only: a ``False``
     marker means that attempt did not confirm, and the ``finally`` keeps its
     last chance.
-
-    Returns False for anything whose ``.stats`` isn't a dict — including a
-    non-``StageReport`` object such as a plain dict — so this predicate never
-    raises, whatever it is handed.
     """
     return _cycle_summary_ledger_write_missing(report, 'stage1')
 
 
-def _stage2_ledger_write_missing(report: object) -> bool:
+def _stage2_ledger_write_missing(report: StageReport) -> bool:
     """Return True iff *report* is a Stage 2 report whose own in-stage
     ``cycle_summary`` ledger upsert failed (task 3732).
 
@@ -776,10 +770,6 @@ def _stage2_ledger_write_missing(report: object) -> bool:
     after the pre-Stage-3 flush recovered it. ``is True`` only: a ``False``
     marker means that attempt did not confirm, and the ``finally`` keeps its
     last chance.
-
-    Returns False for anything whose ``.stats`` isn't a dict — including a
-    non-``StageReport`` object such as a plain dict — so this predicate never
-    raises, whatever it is handed.
     """
     return _cycle_summary_ledger_write_missing(report, 'stage2')
 

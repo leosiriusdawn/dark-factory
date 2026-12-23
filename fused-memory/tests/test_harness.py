@@ -1196,20 +1196,13 @@ class TestStage1LedgerWriteMissingPredicate:
         )
         assert _stage1_ledger_write_missing(report) is True
 
-    def test_non_stagereport_object_returns_false(self):
-        """A plain dict has no .stats attribute at all and must not raise."""
-        from fused_memory.reconciliation.harness import _stage1_ledger_write_missing
-
-        assert _stage1_ledger_write_missing({'error_type': 'RuntimeError'}) is False
-
 
 class TestStage2LedgerWriteMissingPredicate:
     """`_stage2_ledger_write_missing(report)` is a pure, synchronous
     predicate — no harness/journal/ledger fixtures needed (task 3732).
 
     Mirrors TestStage1LedgerWriteMissingPredicate above: the Stage 2
-    backstop must inherit the same structural properties — `== 0` (never
-    `!= 1`) keying and non-StageReport tolerance.
+    backstop must inherit the same `== 0` (never `!= 1`) keying.
     """
 
     @staticmethod
@@ -1285,14 +1278,6 @@ class TestStage2LedgerWriteMissingPredicate:
             stage2_cycle_summary_write_recovered_backstop=False,
         )
         assert _stage2_ledger_write_missing(report) is True
-
-    def test_non_stagereport_object_returns_false(self):
-        """A plain dict — the `_error` / journal-round-trip shape
-        `run.stage_reports` is typed to allow — has no .stats attribute at
-        all and must not raise."""
-        from fused_memory.reconciliation.harness import _stage2_ledger_write_missing
-
-        assert _stage2_ledger_write_missing({'error_type': 'RuntimeError'}) is False
 
 
 # ---------------------------------------------------------------------------
