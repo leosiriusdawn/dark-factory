@@ -1,10 +1,11 @@
 /* Escalations tab — read-only queue view.
  *
- * Its render decisions are exercised in a jsdom window: the sidebar and the
+ * Its render decisions are exercised in a jsdom window: the table, the stat
+ * strip, the queue pills and the focus notices by
+ * dashboard/tests/js/render_escalation_tabs.test.mjs, the sidebar and the
  * cross-tab focus handoff by dashboard/tests/js/jsx_render_escalations.test.mjs,
- * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
- * this file are covered by `node --test` under dashboard/tests/js/, and the
- * remaining wiring contracts by dashboard/tests/test_tab_escalations.py.
+ * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions
+ * lifted OUT of this file are covered by `node --test` under dashboard/tests/js/.
  *
  * Load order: tabs.jsx → tab_escalations.jsx → app.jsx
  * Export:     window.DF_TABS.EscalationsTab  (additive mutation of the object
