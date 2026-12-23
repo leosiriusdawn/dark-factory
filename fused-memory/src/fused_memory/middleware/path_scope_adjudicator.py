@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from shared.account_reserve import WorkClass, WorkKind
 from shared.claude_argv import no_mcp_servers_config
-from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import (
     AgentResult,  # (re-exported for tests)
     CliSubtype,
@@ -125,13 +125,14 @@ Respond ONLY with the JSON object specified in the output schema.
 Do not add explanatory text outside the JSON.
 """.strip()
 
-# Cap-wait sanity for the adjudicator.  The adjudication runs INLINE in
-# submit_task (before the ticket is persisted), so a stalled cap-wait stalls
-# the client-facing create call.  We keep this tight:
-#   timeout_seconds (default 60s) + cap_wait (60s) = ~120s worst-case latency
-# on a capped account before the call fails safe back to the heuristic reject.
-# The curator uses a longer cap-wait because it runs out-of-band; here speed
-# of failure matters more than exhausting wait-for-cap credit.
+# The inline call's cap patience.  The non-cap reason to narrow the 14-day
+# default is latency: the inline adjudication runs inside submit_task, a
+# synchronous MCP call answered to a client whose own deadline is 60 s, before
+# the ticket is persisted.  Its only caller
+# (task_interceptor.py::TaskInterceptor._soft_scope_branch) never blocks
+# creation on the verdict, and it re-runs a capped adjudication
+# (AdjudicationVerdict.capped) in the background with the default patience, so
+# the cap is still waited out; only the client is not made to wait for it.
 _ADJUDICATOR_CAP_WAIT_SANITY_SECS: float = 60.0
 
 # The invocations-ledger role this adjudicator's calls are recorded under.
@@ -161,6 +162,9 @@ class AdjudicationVerdict:
     reason: str = ''
     failed: bool = False
     llm_used: bool = False
+    # The cap patience ran out: no verdict was measured; the caller defers.
+    # Set only with failed=True.
+    capped: bool = False
 
     @property
     def should_allow_creation(self) -> bool:
@@ -306,6 +310,7 @@ class PathScopeAdjudicator:
         project_id: str,
         suggested_project: str | None,
         project_root: str,
+        cap_wait_sanity_secs: float | None = _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
     ) -> AdjudicationVerdict:
         """Run the LLM adjudication and return a structured verdict.
 
@@ -320,6 +325,9 @@ class PathScopeAdjudicator:
             project_id: The project the task was filed in.
             suggested_project: The project the guard believes it belongs to.
             project_root: The filing project's root directory.
+            cap_wait_sanity_secs: The cap patience forwarded to
+                ``invoke_with_cap_retry``; the inline bound by default.  When
+                it runs out the verdict is ``capped`` and the caller defers.
         """
         now = self._clock()
 
@@ -365,11 +373,24 @@ class PathScopeAdjudicator:
                 strict_mcp_config=True,
                 permission_mode='bypassPermissions',
                 timeout_seconds=self._config.timeout_seconds,
-                cap_wait_sanity_secs=_ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+                cap_wait_sanity_secs=cap_wait_sanity_secs,
                 work_class=WorkClass(
                     kind=WorkKind.ESSENTIAL, project_id=project_id, role=_LEDGER_ROLE,
                 ),
                 **self._ledger_kwargs(),
+            )
+        except AllAccountsCappedException as exc:
+            logger.warning(
+                'path_scope_adjudicator: cap patience (%ss) ran out for project %r: %s; '
+                'no verdict measured, the caller defers',
+                cap_wait_sanity_secs, project_id, exc,
+            )
+            return AdjudicationVerdict(
+                verdict='uncertain',
+                reason=f'cap-wait-exhausted: {exc}',
+                failed=True,
+                llm_used=False,
+                capped=True,
             )
         except Exception as exc:
             logger.warning(
