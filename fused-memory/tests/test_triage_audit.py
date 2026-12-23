@@ -75,6 +75,7 @@ from fused_memory.maintenance.triage_readers import (
     Question,
     QuoteField,
     QuoteRef,
+    ReaderFault,
     ReaderId,
     ReaderOutcome,
     ReaderRoute,
@@ -639,10 +640,10 @@ def _item_id(user: str) -> str:
     return match.group(1)
 
 
-def reader_route(reader: ReaderId) -> ReaderRoute:
+def reader_route(reader: ReaderId, *, plan_billed: bool = False) -> ReaderRoute:
     return ReaderRoute(
         reader=reader, base_url=None, api_key='synthetic-key',
-        call_timeout_seconds=30.0, throttle_floor_seconds=60.0,
+        call_timeout_seconds=30.0, throttle_floor_seconds=60.0, plan_billed=plan_billed,
     )
 
 
@@ -1067,6 +1068,52 @@ class TestRouteHealth:
         assert rig.audit.route_health(ReaderId.OPUS, at=at).state is RouteState.LATCHED
         await rig.run(at=at + timedelta(days=1))
         assert len(rig.opus.requests) == 5, 'a latched route is never called'
+
+
+class TestPlanCap:
+    """A plan-billed route's 429 is the plan's cap: deferred and retried, never a failure.
+
+    Leo's rule (``shared/src/shared/cli_invoke.py``): no reading is recorded,
+    the route backs off without counting toward the latch, the reader is shed
+    for the run and the item stays due for a later run.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_plan_cap_defers_the_item_and_backs_off_without_latching(self, rig):
+        await two_changed(rig)
+        rig.opus.queue('membership', 'opus_throttled.json')
+        routes = {
+            ReaderId.OPUS: reader_route(ReaderId.OPUS, plan_billed=True),
+            ReaderId.ASTRA: reader_route(ReaderId.ASTRA),
+        }
+        epoch_id = rig.epoch.epoch_id
+        start = rig.clock()
+
+        first = await rig.run(at=start, routes=routes)
+
+        [(question, item_id)] = rig.asked('opus')
+        capped = AuditKey(item_id, ReaderId.OPUS, Question(question))
+        assert first.outcome is RunOutcome.COMPLETED
+        assert first.counts['plan_capped'] == 1
+        assert first.counts['faults'] == 0
+        assert first.counts['skipped'] == 8, "the rest of Opus's work is shed for the run"
+        assert rig.audit.fault_counts(epoch_id) == {}, 'no faulted reading row'
+        assert capped not in {reading.key for reading in rig.audit.readings(epoch_id)}
+        assert capped in {due.key for due in rig.audit.due(epoch_id, at=rig.clock())}
+        health = rig.audit.route_health(ReaderId.OPUS, at=start)
+        assert health.state is RouteState.BACKING_OFF
+        assert health.backing_off_until == start + timedelta(seconds=120)
+        assert health.consecutive_failures == 0
+        assert health.last_fault is ReaderFault.PLAN_CAPPED
+        assert rig.audit.last_runs(limit=1)[0].counts['plan_capped'] == 1
+
+        second = await rig.run(at=start + timedelta(seconds=121), routes=routes)
+
+        assert rig.asked('opus')[1] == (question, item_id), 'the deferred item is asked again'
+        assert second.counts['plan_capped'] == 0
+        assert capped in {reading.key for reading in rig.audit.readings(epoch_id)}
+        assert capped not in {due.key for due in rig.audit.due(epoch_id, at=rig.clock())}
+        assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
 
 
 class TestBounds:

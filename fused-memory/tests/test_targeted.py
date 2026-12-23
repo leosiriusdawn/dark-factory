@@ -30,7 +30,11 @@ from fused_memory.middleware.recall_annotation import Binding, bind_tasks
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.memory import MemoryResult
-from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict
+from fused_memory.models.reconciliation import (
+    RunStatus,
+    VerificationResult,
+    VerificationVerdict,
+)
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.recon_state.backlog_policy import BacklogVerdict
 from fused_memory.recon_state.journal import ReconciliationJournal
@@ -1953,7 +1957,7 @@ class TestHandlersAcceptProjectScope:
             'description': 'Test suite',
         }
 
-        result = await reconciler._on_task_done('1', scope, task_before, 'run-1')
+        result = (await reconciler._on_task_done('1', scope, task_before, 'run-1')).result
 
         assert any(a['type'] == 'knowledge_captured_fast' for a in result.get('actions', []))
         assert any(
@@ -4262,6 +4266,175 @@ async def test_on_task_done_unblocks_blocked_dependent_when_last_dep_completes(
         f'dependent_unblocked must stay reserved for already-pending dependents, '
         f'got: {result.get("actions")}'
     )
+
+
+@pytest.mark.asyncio
+async def test_on_task_done_unblocks_dependents_before_the_verify_returns(
+    wired_reconciler, mock_taskmaster, journal, tmp_path,
+):
+    """Task 14768: the dependent-unblock sweep does not wait behind the verify.
+
+    The sparse-knowledge verify now waits out a usage cap with
+    invoke_with_cap_retry's default (14-day) patience, so a dependent whose
+    last dependency just went done must be unblocked while that verify is
+    still pending, not after it returns.
+    """
+    import asyncio
+
+    project_root = str(tmp_path)
+    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
+        {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
+    ))
+    verify_may_return = asyncio.Event()
+    verify_started = asyncio.Event()
+    unblocked = asyncio.Event()
+
+    async def _held_verify(**_kwargs):
+        verify_started.set()
+        await verify_may_return.wait()
+        return VerificationResult(
+            verdict=VerificationVerdict.confirmed,
+            confidence=0.9,
+            evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+            summary='Confirmed via test.py',
+        )
+
+    wired_reconciler.verifier.verify = AsyncMock(side_effect=_held_verify)
+    interceptor = wired_reconciler.task_interceptor
+    applied_reply = interceptor.set_task_status.return_value
+
+    async def _unblock_write(**_kwargs):
+        unblocked.set()
+        return applied_reply
+
+    interceptor.set_task_status = AsyncMock(side_effect=_unblock_write)
+
+    run = asyncio.create_task(wired_reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=project_root,
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    ))
+    verify_parked = asyncio.ensure_future(verify_started.wait())
+    try:
+        # reconcile_task starts the verify only after _on_task_done, unblock
+        # sweep included, has returned and the run row has settled, so the
+        # unblock write must already have happened once the verify has parked.
+        # Waiting on the run too means a run that never reaches the verify
+        # fails instead of hanging.
+        await asyncio.wait({verify_parked, run}, return_when=asyncio.FIRST_COMPLETED)
+        assert verify_parked.done(), 'the run returned without starting the verify'
+        assert unblocked.is_set(), (
+            'the dependent was not unblocked while the verify was still pending'
+        )
+        assert not run.done()
+    finally:
+        verify_parked.cancel()
+        verify_may_return.set()
+        result = await run
+
+    applied = [a for a in result['actions'] if a['type'] == 'dependent_unblock_applied']
+    assert [a['task_id'] for a in applied] == ['2']
+    assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
+    assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:14768:5b217aaa1823')
+async def test_a_parked_verify_leaves_no_running_run_row_for_the_stale_run_reaper(
+    wired_reconciler, journal, tmp_path,
+):
+    """Task 14768: the targeted run's row settles before the verify waits.
+
+    The verify waits out a usage cap with the default patience, and the
+    harness's stale-run reaper terminalises every status='running' row past
+    its cutoff whatever its run_type. Both recovery passes read only
+    status='running' rows, so an empty get_running_runs while the verify is
+    parked means neither can reach this run.
+    """
+    import asyncio
+
+    verify_may_return = asyncio.Event()
+    verify_started = asyncio.Event()
+
+    async def _held_verify(**_kwargs):
+        verify_started.set()
+        await verify_may_return.wait()
+        return VerificationResult(
+            verdict=VerificationVerdict.confirmed,
+            confidence=0.9,
+            evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+            summary='Confirmed via test.py',
+        )
+
+    wired_reconciler.verifier.verify = AsyncMock(side_effect=_held_verify)
+
+    run = asyncio.create_task(wired_reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=str(tmp_path),
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    ))
+    verify_parked = asyncio.ensure_future(verify_started.wait())
+    try:
+        await asyncio.wait({verify_parked, run}, return_when=asyncio.FIRST_COMPLETED)
+        assert verify_parked.done(), 'the run returned without starting the verify'
+        assert not run.done()
+
+        assert await journal.get_running_runs() == []
+        row = (await journal.get_recent_runs('test-project', limit=1))[0]
+        assert row.status == RunStatus.completed
+        settled_at = row.completed_at
+        assert settled_at is not None
+        assert not await journal.complete_run_if_status(
+            row, expected_status=RunStatus.running, status=RunStatus.failed,
+        )
+    finally:
+        verify_parked.cancel()
+        verify_may_return.set()
+        result = await run
+
+    row = (await journal.get_recent_runs('test-project', limit=1))[0]
+    assert row.status == RunStatus.completed
+    assert row.completed_at == settled_at
+    assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
+    assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
+
+
+@pytest.mark.asyncio
+async def test_the_verify_logs_its_own_completion_after_the_run_row_settles(
+    wired_reconciler, tmp_path, caplog,
+):
+    """Task 14768: the settled run's completion line excludes the verify.
+
+    So the verify reports its own duration and action count on a second line,
+    and the two action counts together are the run's whole result.
+    """
+    wired_reconciler.verifier.verify = AsyncMock(return_value=VerificationResult(
+        verdict=VerificationVerdict.confirmed,
+        confidence=0.9,
+        evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+        summary='Confirmed via test.py',
+    ))
+
+    with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.targeted'):
+        result = await wired_reconciler.reconcile_task(
+            task_id='1', transition='done', project_id='test-project',
+            project_root=str(tmp_path),
+            task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+        )
+
+    lines = {
+        r.getMessage(): r.__dict__ for r in caplog.records
+        if r.getMessage().startswith('reconciliation.targeted_')
+    }
+    assert list(lines) == [
+        'reconciliation.targeted_completed', 'reconciliation.targeted_verify_completed',
+    ]
+    run_line = lines['reconciliation.targeted_completed']
+    verify_line = lines['reconciliation.targeted_verify_completed']
+    assert verify_line['task_id'] == '1'
+    assert verify_line['actions'] >= 1
+    assert run_line['actions'] + verify_line['actions'] == len(result['actions'])
+    assert isinstance(verify_line['duration_seconds'], float)
 
 
 # The full vocabulary this sweep emits, keyed off the dependent's own

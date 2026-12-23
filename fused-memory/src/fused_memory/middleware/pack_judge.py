@@ -32,10 +32,10 @@ from shared.followup_items import FollowupItem
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.prompt_artifact import PromptArtifactStore, PromptSpec, default_artifacts_root
 
+from fused_memory.middleware.curation_deferral import CURATION_CAP_WAIT_SANITY_SECS
 from fused_memory.middleware.curator_types import CuratorFailureError, clip_for_prompt
 from fused_memory.middleware.followup_packing import CandidatePack, PackMember
 from fused_memory.middleware.task_curator import (
-    _CURATOR_CAP_WAIT_SANITY_SECS,
     _CURATOR_HEURISTICS,
     TaskCurator,
 )
@@ -405,7 +405,8 @@ async def judge_pack(
         output_schema=CURATOR_PACK_OUTPUT_SCHEMA,
         permission_mode='bypassPermissions',
         timeout_seconds=cfg.timeout_seconds,
-        cap_wait_sanity_secs=_CURATOR_CAP_WAIT_SANITY_SECS,
+        # Patience and park opt-out: middleware/curation_deferral.py::CURATION_CAP_WAIT_SANITY_SECS
+        cap_wait_sanity_secs=CURATION_CAP_WAIT_SANITY_SECS,
         park_on_frozen_pool=False,
         work_class=WorkClass(kind=WorkKind.ESSENTIAL, project_id=project_id, role=PACK_LEDGER_ROLE),
         **curator._ledger_kwargs(PACK_LEDGER_ROLE),

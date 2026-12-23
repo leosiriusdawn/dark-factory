@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import logging
@@ -22,6 +23,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.declared_files import (
     DECLARED_FILES_KEY,
     FilesToModifyRetiredError,
@@ -3593,6 +3595,8 @@ class TaskInterceptor:
         kwargs: dict[str, Any],
         project_root: str,
         project_id: str,
+        *,
+        cap_wait_sanity_secs: float | None = None,
     ) -> None:
         """Soft-signal branch: adjudicate a fileless misfile candidate.
 
@@ -3627,6 +3631,15 @@ class TaskInterceptor:
           is solely about producing a signal where none exists at all.
         * PROSE-ADVISORY fired — already stamped and escalated; running here
           would double-stamp.
+
+        A CAPPED inline adjudication (task 14768) is deferred, never censused
+        as a failure: :meth:`_defer_soft_scope_branch` re-runs this branch in a
+        tracked background task with *cap_wait_sanity_secs* set to the shared
+        default patience, on a deep copy of *kwargs* because the submission
+        has moved on by then.  That run's census line (``deferred=True``) and
+        enforce-mode advisory are its product; its metadata stamp lands only
+        on the copy.  ``None`` (the inline call) means the adjudicator's own
+        inline bound.
         """
         finding = self._soft_scope_check(candidate, kwargs, project_id)
         adjudicator = self._path_scope_adjudicator
@@ -3641,6 +3654,10 @@ class TaskInterceptor:
         # matched on, via the same extraction helper.
         title, description, details = self._soft_scope_texts(candidate, kwargs)
         prompt_description = '\n'.join(p for p in (description, details) if p)
+        patience = (
+            {} if cap_wait_sanity_secs is None
+            else {'cap_wait_sanity_secs': cap_wait_sanity_secs}
+        )
         try:
             adjudication = await adjudicator.adjudicate(
                 title=title,
@@ -3649,6 +3666,7 @@ class TaskInterceptor:
                 project_id=project_id,
                 suggested_project=finding.suggested_project,
                 project_root=project_root,
+                **patience,
             )
         except Exception:
             # adjudicate() is documented never to raise, but this branch is a
@@ -3661,6 +3679,15 @@ class TaskInterceptor:
                 'treating as no-signal',
                 project_id,
                 exc_info=True,
+            )
+            return None
+
+        kinds = ','.join(sig.kind for sig in finding.signals)
+        deferred_run = cap_wait_sanity_secs is not None
+        if getattr(adjudication, 'capped', False) and not deferred_run:
+            self._defer_soft_scope_branch(
+                candidate, kwargs, project_root, project_id,
+                kinds=kinds, suggested_project=finding.suggested_project,
             )
             return None
 
@@ -3678,12 +3705,13 @@ class TaskInterceptor:
         enforced = soft_scope_enforced()
         logger.warning(
             'soft_scope_lint.flagged kinds=%s suggested_project=%s '
-            'verdict=%s failed=%s enforced=%s',
-            ','.join(sig.kind for sig in finding.signals),
+            'verdict=%s failed=%s enforced=%s deferred=%s',
+            kinds,
             finding.suggested_project,
             getattr(adjudication, 'verdict', None),
             getattr(adjudication, 'failed', None),
             enforced,
+            deferred_run,
         )
 
         # ENFORCE — advisory only, and ONLY on an affirmatively CONFIRMED
@@ -3717,6 +3745,56 @@ class TaskInterceptor:
             kwargs, transport, source='soft-signal',
         )
         return None
+
+    def _defer_soft_scope_branch(
+        self,
+        candidate: CandidateTask | None,
+        kwargs: dict[str, Any],
+        project_root: str,
+        project_id: str,
+        *,
+        kinds: str,
+        suggested_project: str | None,
+    ) -> None:
+        """Re-run a capped soft-scope adjudication in a tracked background task.
+
+        The ``soft_scope_lint.deferred`` line is written before the wait, so a
+        firing whose deferred run a restart loses is still counted: it is a
+        deferral with no ``deferred=True`` census line after it.  The deferred
+        run has no caller left to see it raise, so its own done-callback logs
+        the failure when it happens rather than at :meth:`drain`.
+        """
+        logger.warning(
+            'soft_scope_lint.deferred kinds=%s suggested_project=%s enforced=%s',
+            kinds, suggested_project, soft_scope_enforced(),
+        )
+        deferred = asyncio.create_task(
+            self._soft_scope_branch(
+                candidate, copy.deepcopy(kwargs), project_root, project_id,
+                cap_wait_sanity_secs=DEFAULT_CAP_WAIT_SANITY_SECS,
+            ),
+            name=f'soft-scope-deferred-{project_id}',
+        )
+        self._background_tasks.add(deferred)
+        deferred.add_done_callback(self._background_tasks.discard)
+        deferred.add_done_callback(
+            lambda t: self._log_soft_scope_deferral_failure(
+                t, project_id=project_id, suggested_project=suggested_project,
+            ),
+        )
+
+    @staticmethod
+    def _log_soft_scope_deferral_failure(
+        task: asyncio.Task, *, project_id: str, suggested_project: str | None,
+    ) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                'soft_scope_lint.deferred_run_failed project_id=%s suggested_project=%s',
+                project_id, suggested_project, exc_info=exc,
+            )
 
     def _escalation_suggested_root(self, suggested_project: str | None) -> str | None:
         """Resolve the filesystem root of *suggested_project*, or ``None``.
