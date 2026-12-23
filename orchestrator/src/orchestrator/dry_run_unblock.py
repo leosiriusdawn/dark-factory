@@ -38,6 +38,7 @@ from shared.git_async import GitResult, run_git
 from shared.git_read_rules import git_read_rules
 from shared.transcript_archive import archive_task_transcripts
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.agents.sandbox_dispatch import (
@@ -50,6 +51,7 @@ from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.merge_lane.completion import merge_completion_eligible
 from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
@@ -800,7 +802,10 @@ async def run_dry_run_unblock(
                 allowed_tools=_ALLOWED_TOOLS,
                 disallowed_tools=_DISALLOWED_TOOLS,
                 setting_sources=[],
-                env_overrides=dict(_INVESTIGATION_ENV_OVERRIDES),
+                env_overrides={
+                    **_INVESTIGATION_ENV_OVERRIDES,
+                    ESCALATION_IDENTITY_ENV: caller_agent_id(task_id, 'unblock_auto'),
+                },
                 mcp_config=mcp_config,
                 output_schema=DRY_RUN_PROPOSAL_SCHEMA,
                 effort=decision.effort,
