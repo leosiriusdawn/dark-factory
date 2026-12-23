@@ -6,11 +6,12 @@ Contract: C1/C2 of plans/review-all-s12-reconciliation-run-lifecycle-and-stage-i
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from fused_memory.models.reconciliation import (
@@ -21,6 +22,9 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.scope import ProjectScope
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.utils.validation import require_run_id
+
+C = TypeVar('C')
 
 
 @dataclass
@@ -317,5 +321,20 @@ class RunContext:
     cycle_fence: datetime
     tree_read_at: datetime | None
 
+    def __post_init__(self) -> None:
+        require_run_id(self.run_id)
+
     def for_stage(self, stage: StageId) -> RunContext:
         return dataclasses.replace(self, stage=stage)
+
+
+@dataclass(frozen=True)
+class PayloadResult(Generic[C]):
+    """What assemble_payload hands back: the prompt text, the stats BaseStage.run merges into the report, and the stage-typed carry its after_report reads (PRD D6)."""
+
+    text: str
+    stats: Mapping[str, Any]
+    carry: C | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'stats', MappingProxyType(dict(self.stats)))
