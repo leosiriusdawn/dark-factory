@@ -362,7 +362,7 @@ Which arm you are extending decides whether `authority.py` is in your diff.
 
 **Never shadow-stamp a record this session will itself rule.**
 
-`escalation/src/escalation/classify.py::_HUMAN_RESOLVERS` contains
+`escalation/src/escalation/authority.py::HUMAN_IDENTITIES` contains
 `escalation-watcher`, so the session's own close is reported in the same `human`
 tier as a Leo ruling. A stamp plus a self-close is therefore the session
 agreeing with itself — and without a defence it would inflate a class toward its

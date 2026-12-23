@@ -8,8 +8,12 @@ omitting the X-Escalation-Levels header (default-open).
 
 These tables constrain ONLY identified callers whose identity is a key of
 ``ROLE_LEVEL_ALLOWLIST`` / a member of ``PROMOTE_ALLOWED``. A header-less
-connection (no X-Escalation-Identity) — the esc-2087-2 human-channel
-guarantee — is NEVER narrowed by this module and keeps full authority.
+connection (no X-Escalation-Identity) was the esc-2087-2 human-channel
+guarantee. Since S2 ε (``plans/review-all-s2-typed-escalation-record-facts-prd.md``
+ε, C6, D11) a header-less HTTP connection is UNIDENTIFIED: it keeps its
+authority, but every authority-bearing act (:data:`AUTHORITY_BEARING`) is
+warned with :class:`IdentityRequired`'s text and stamped ``resolved_via``
+(INV-11), until ο refuses it.
 Policy is DATA at module scope (mirrors
 ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS`` and
 ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES``), not an
@@ -89,6 +93,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
+from typing import ClassVar
 
 from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.categories import EscalationCategory, require_registered_category
@@ -96,6 +101,8 @@ from escalation.models import (
     IDENTITY_HEADER,
     LEVELS_HEADER,
     WATCHER_AUTO_IDENTITY,
+    CallerChannel,
+    CallerIdentity,
     Escalation,
 )
 from escalation.store_identity import QueueKind
@@ -117,6 +124,19 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     WATCHER_AUTO_IDENTITY: frozenset({0, 1}),
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
+
+
+def effective_levels(caller: CallerIdentity) -> frozenset[int] | None:
+    """The one ceiling: the levels *caller* may change, None for unrestricted (decision D7).
+
+    A role in ROLE_LEVEL_ALLOWLIST is authoritative and a levels header only narrows it. Any
+    other caller gets its header's levels, and one with no levels header is never default-denied.
+    """
+    identity, levels = caller.identity, caller.levels
+    role_ceiling = ROLE_LEVEL_ALLOWLIST.get(identity) if identity is not None else None
+    if role_ceiling is None:
+        return levels
+    return role_ceiling & levels if levels is not None else role_ceiling
 
 
 def watcher_connection_headers() -> Mapping[str, str]:
@@ -177,14 +197,94 @@ def halt_close_blockers(identity: str | None, records: Iterable[Escalation]) -> 
         if record.status == 'pending' and record.category in MERGE_HALT_CATEGORIES
     )
 
-# Identities permitted to mint a new L2 via promote_to_l2. Header-less
-# (absent identity) callers are unaffected — this only gates identified
-# callers not in this set. The coordinator is a member because PRD §3
-# decision 3 gives it full levels, denied only on a fresh executor claim;
-# refusing it promote_to_l2 would be a second, unstated denial.
-PROMOTE_ALLOWED: frozenset[str] = frozenset({
-    WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY, COORDINATOR_IDENTITY,
+# The human identities, the one human set (S2 PRD D11): the identity header
+# names the channel, and these channels are human. classify.py's human tier
+# and PROMOTE_ALLOWED read it.
+HUMAN_IDENTITIES: frozenset[str] = frozenset({
+    'interactive', 'escalation-watcher', COORDINATOR_IDENTITY,
 })
+
+# Identities permitted to mint a new L2 via promote_to_l2: the auto-watcher,
+# the executor (plans/decision-stream-prd.md §3 decision 3) and every human
+# identity (D11; the coordinator's "full levels" would be contradicted by a
+# refused promote). An identified caller outside this set is refused. Since
+# S2 ε a header-less caller is admitted but warned and stamped unidentified;
+# ο will refuse it.
+PROMOTE_ALLOWED: frozenset[str] = frozenset({WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY}) | HUMAN_IDENTITIES
+
+# The authority-bearing escalation acts (S2 PRD ε, row 18a), one row per
+# (tool, action). The resolve_issue rows are derived from the action table, so
+# a new action is authority-bearing by construction; the other tools have one
+# tool-level row (action None). Filings and reads are never authority-bearing.
+AUTHORITY_BEARING: frozenset[tuple[str, str | None]] = frozenset(
+    {('resolve_issue', str(action)) for action in RESOLVE_ACTIONS}
+    | {
+        (tool, None)
+        for tool in ('promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class', 'declare_pin')
+    }
+)
+
+# The wire code of the identity refusal (S2 PRD ε / ο).
+IDENTITY_REQUIRED_CODE = 'identity_required'
+
+
+@dataclass(frozen=True)
+class IdentityRequired:
+    """An authority-bearing act by an UNIDENTIFIED connection, and the text that explains the fix.
+
+    Before ο the text is returned beside a successful answer under ``identity_warning``
+    (``escalation/src/escalation/policy_gate.py::with_identity_warning``); from ο it is
+    returned as ``{'error': message(), 'code': code}``. The text therefore never claims
+    the call was allowed.
+    """
+
+    tool: str
+    action: str | None
+    level: int | None
+
+    code: ClassVar[str] = IDENTITY_REQUIRED_CODE
+
+    def message(self) -> str:
+        return (
+            f'{self.tool}(action={self.action!r}, level={self.level!r}) is an authority-bearing '
+            f'escalation act, and this connection sent no {IDENTITY_HEADER} header. Add the '
+            "header to the escalation server's entry in the MCP configuration this session was "
+            "launched with (the project's .mcp.json, or the file passed to --mcp-config): "
+            f'"headers": {{"{IDENTITY_HEADER}": "<your identity>"}}'
+        )
+
+
+def identity_required_refusal(
+    caller: CallerIdentity, *, tool: str, action: str | None, level: int | None,
+) -> IdentityRequired | None:
+    """The identity refusal for an UNIDENTIFIED authority-bearing act, else None."""
+    if caller.channel is not CallerChannel.UNIDENTIFIED or (tool, action) not in AUTHORITY_BEARING:
+        return None
+    return IdentityRequired(tool=tool, action=action, level=level)
+
+
+@dataclass(frozen=True)
+class Attribution:
+    """Who a resolve or park is stamped as: ``resolved_by`` and a human's own ``resolver_detail``."""
+
+    resolved_by: str | None
+    resolver_detail: str | None
+
+
+def resolve_attribution(caller: CallerIdentity, claimed: str | None) -> Attribution:
+    """D11: an asserted identity names the resolver; a human identity keeps a differing claim as detail.
+
+    With no identity the *claimed* ``resolved_by`` argument is kept as sent.
+    """
+    identity = caller.identity
+    if identity is None:
+        return Attribution(resolved_by=claimed, resolver_detail=None)
+    detail = (
+        claimed
+        if identity in HUMAN_IDENTITIES and claimed is not None and claimed != identity
+        else None
+    )
+    return Attribution(resolved_by=identity, resolver_detail=detail)
 
 # MEMBER agent_roles (not caller identities — disjoint from PROMOTE_ALLOWED)
 # whose records live under a SYNTHETIC sentinel task id. An L2 clustering only

@@ -594,7 +594,7 @@ def agreement_report(
 
     ``self_resolved`` — ``triaged_by is not None and triaged_by ==
     resolved_by`` — is the bucket task 5361 made necessary.
-    ``escalation/src/escalation/classify.py::_HUMAN_RESOLVERS`` contains
+    ``escalation/src/escalation/authority.py::HUMAN_IDENTITIES`` contains
     ``escalation-watcher``, so a watcher that stamps a proposal and then closes
     the record itself under that standing rule would otherwise be read back as
     a human agreeing with itself, inflating the very ``design_concern`` class
