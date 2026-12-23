@@ -123,7 +123,8 @@ def emit_triage_rollout_escalation(
         '  triage_rollout.py status',
         f'  triage_rollout.py report {report}',
         f'  triage_rollout.py remediation {report}',
-        f'  triage_rollout.py rearm --expected-epoch {alert.epoch_id}  (a fresh epoch starts from baseline)',
+        f'  triage_rollout.py rearm --expected-epoch {alert.epoch_id} --release <fresh release id>'
+        ' --policy-digest <deployed digest>  (a fresh epoch starts from baseline)',
         f'Runbook: {_RUNBOOK}.',
     ])
     return file_folded_escalation(

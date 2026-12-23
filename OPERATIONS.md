@@ -10737,6 +10737,193 @@ entry is re-owned.
 
 ---
 
+## 12b. Write-triage rollout controller (PRD write-triage-shadow η)
+
+The supervised trial of `plans/write-triage-shadow-prd.md` §§4–6: one
+service-wide epoch that moves BASELINE → SHADOW → CANARY → FULL only on ζ's
+gates (`maintenance/triage_gates.py`), and stops, latched, on any safety or
+operational finding. η (task 14601) ships the controller, the operator
+command and the watchdog pass. θ connects override authority to the write
+path, and κ arms the first baseline.
+
+### What ships inert, and what κ arms
+
+`triage_rollout.enabled` is false and `triage_rollout.release_id` is null, so
+`server/main.py::start_triage_controller` builds nothing: there is no worker,
+no observer and no store open in the server. Every `triage_rollout` leaf is
+restart-only except `suspend_overrides` (below). κ ships the commissioned
+policy version in watched fused-memory source, together with
+`triage_rollout.enabled: true`, a `release_id` and an
+`operator_project_root` (the queue that receives the alerts). Either half
+alone stays inert. After the next fused-memory deploy the controller opens
+three owner-only stores in the data dir:
+
+| File | Owner | Holds |
+|---|---|---|
+| `write_triage.db` | `services/triage_store.py` | epochs, transitions, frozen reports, trials, watermarks, consumed releases |
+| `write_triage_audit.db` | `maintenance/triage_audit_ledger.py` | audit runs, receipts, reader routes, call budget |
+| `write_triage_control.db` | `services/triage_control_store.py` | the independent stop flag, sticky faults, heartbeats, the alert outbox, each epoch's freeze, the evaluation carry, release first sightings, remediation ids |
+
+All three are in the server's periodic WAL checkpoint loop
+(`server/background_loops.py::collect_checkpoint_targets`, targets
+`write_triage`, `write_triage_audit` and `write_triage_control`).
+
+The watchdog's `watch` opens the same three files through the operator
+command, so on a host whose watchdog runs they exist even while the config
+is inert. They stay empty until an epoch is armed.
+
+### Normal controls
+
+Run them on the fused-memory host, with or without the server:
+
+```bash
+cd /home/leo/src/dark-factory
+export CONFIG_PATH=fused-memory/config/config.yaml
+uv run --no-sync --project fused-memory python fused-memory/scripts/triage_rollout.py status
+```
+
+Each command prints JSON. It exits 0 when it succeeded, 1 when it refused and
+wrote nothing, and 3 when a store could not be read.
+
+| Command | Does |
+|---|---|
+| `status` | `maintenance/triage_rollout_status.py::read_status`: the same durable reading the server and the watchdog use, whether or not the worker is up. |
+| `report <report_id>` | A frozen report's metrics, plus how many remediation ids it holds. |
+| `stop --epoch E [--reason operator]` | Latches the independent stop flag, stops the epoch by β's CAS (`operator_stop`, with a frozen `operator_stop-…` report), and enqueues one alert. A stale `E`, or a second stop, exits 1. Only `operator` is accepted as a reason: gates and faults stop through the controller. |
+| `rearm --expected-epoch E --release R --policy-digest D` | Arms a fresh BASELINE only when `E` is the latest epoch and STOPPED, `R` has never been consumed and `D` is the deployed `CANDIDATE_POLICY_DIGEST`. It writes the new epoch's freeze, then clears the stop it supersedes. It never reopens `E` or touches its decisions. `E`'s faults and transitions stay as history, and the new epoch starts clean. The frozen project scope is `link_heal.projects` while `write_triage.enabled` (`server/triage_controller.py::epoch_scope`). An empty scope is refused. |
+| `remediation <report_id> [--limit N]` | The restricted op ids a stop kept behind its report (`N` ≤ 256). They never appear in an alert. |
+| `watch [--renderer UNIT=VERDICT …]` | The watchdog's pass (below). An operator may run it. |
+
+A rearm needs a fresh release id, and a live epoch whose release differs from
+the configured `release_id` shows `release_mismatch`. So after a rearm, set
+`triage_rollout.release_id` to the new release with the next restart.
+
+### Emergency controls
+
+- **`triage_rollout.suspend_overrides: true`** through
+  `mcp__escalation__reload_config` (green tier). It forces baseline on every
+  write and holds every PROMOTE (`hold: suspended`), without a restart. It
+  only withholds authority, so a reload can never skip a phase. Set it back
+  to false to restore.
+- **`triage_rollout.py stop`** works with the server down. The stop flag
+  lives in `write_triage_control.db`, apart from the epoch row, so it latches
+  even when `write_triage.db` cannot be read (exit 3, `epoch_stopped: false`).
+  The server checks the epoch row and the flag before every override and
+  again just before the write commits (`TriageController.confirm`).
+
+### Commissioning deadline
+
+The first `watch` that sees a configured `release_id` with no epoch carrying
+it records that release's first sighting in the control store. Until
+`first sighting + commissioning_deadline_hours` (default 12, the 8 h deploy
+interval plus grace), status shows `awaiting_deployment` (a notice). After it,
+`commissioning_overdue` alerts once, with the daily reminder.
+
+### The watchdog pass and the scheduled audit
+
+`scripts/_triage_watchdog.py::triage_watchdog_pass` runs LAST on
+`scripts/orchestrator-watchdog.py`'s timer path, behind its own clock
+(`data/orchestrator/last_triage_watch.json`,
+`ORCH_TRIAGE_WATCH_MIN_INTERVAL_SECS`, default 300 s, stamped on attempt). It:
+
+1. reads each `<unit>.json` heartbeat in the fleet dir (`ORCH_FLEET_DIR`)
+   with a stdlib mirror of `orchestrator.fleet_heartbeat.renderer_verdict`;
+   a heartbeat older than `ORCH_TRIAGE_HEARTBEAT_MAX_AGE_SECS` (900 s) is
+   `unrefreshed`;
+2. runs `scripts/fused-memory-triage.sh watch --renderer unit=verdict …`
+   (bounded at 120 s), which records the RENDERERS beat and any first
+   sighting, raises the alerts and attempts delivery once;
+3. logs every finding on one journal line and records the outcome in
+   `data/orchestrator/last_triage_watch_outcome.json` for the `--report`
+   row;
+4. when status says `audit_due`, registers
+   `systemd-run --user --collect --no-block --unit=fm-triage-audit.service
+   --property=RuntimeMaxSec=<audit run deadline + 300>
+   scripts/fused-memory-triage.sh audit`. The fixed unit name is the overlap
+   guard (a refused registration while it runs is one no-op line), and ε's
+   run lock (`write_triage_audit.lock`) is the second one.
+
+The pass never restarts, resets or stamps a deploy clock, so it has no
+effect on restart decisions, and it never raises. `--report` prints a
+read-only `write-triage rollout:` row from the last recorded outcome.
+
+Only a CURRENT witness from every unit lets a PROMOTE proceed. Any other
+verdict, an absent RENDERERS beat, or one older than
+`renderer_witness_expiry_seconds` (900 s) holds it (`hold:
+renderer_unwitnessed`) and never stops the epoch. A stale heartbeat file left
+by a decommissioned unit holds promotion until the file is removed.
+
+### Status fields and findings
+
+`status` carries the epoch (phase, version, policy digest, release, phase
+start), watermarks, pending count against capacity, gap counts, recent
+transitions and report ids, the stop flag, faults, every beat (WORKER,
+PRODUCER, RENDERERS, EVALUATION with its outcome, hold and timeout count),
+audit runs, `audit_due`, `undelivered_alerts` and the stores it could not
+read. `findings` is `watch_findings`, with each finding's severity from the
+one table `triage_rollout_status.py::SEVERITY`:
+
+| Alert | Notice |
+|---|---|
+| `store_unavailable`, `worker_stale`, `producer_absent`, `expired_holds`, `audit_stale`, `commissioning_overdue`, `release_mismatch`, `policy_mismatch`, `faulted` | `inert`, `zero_writes`, `queue_pressure`, `awaiting_deployment`, `stopped`, `renderer_blocked` |
+
+A PROMOTE or gate STOP freezes ζ's `RolloutDecision.metrics` (D, the readers'
+wrong links avoided and useful links lost, coverage and the operational
+measures) under its report id, which `report` prints. An operator stop's
+report holds `from_version`.
+
+### Sticky faults and recovery
+
+A fault latched for an epoch turns overrides off, latches the stop flag
+(`reason: fault`), stops the epoch and enqueues one alert. It stays for that
+epoch: recovery is always `rearm` to a fresh epoch, after fixing the cause.
+
+| Fault | Raised when | Before rearming |
+|---|---|---|
+| `store_lost` | the evidence store stopped answering | check the file, its permissions and the disk |
+| `auth_lost` | the candidate route's key was refused | restore the judge route's credentials |
+| `probe_failures` | `failure_latch` (5) consecutive failed probes or candidate failures | check the candidate route |
+| `saturation` | the pending queue stayed full for `saturation_latch_seconds` (300) | find what is starving the worker |
+| `drift` | at startup, the live settings, embedder, policy digests, renderer or adjudicator differ from the epoch's freeze | the epoch's evidence no longer describes the service: rearm under the new settings |
+| `untrusted_epoch` | at startup, a live epoch has no freeze (a crash between arm and freeze) | rearm |
+| `inline_overrun`, `evidence_expired` | reserved: no producer on this base | — |
+
+One 429 backs the candidate off for at least `throttle_floor_seconds` (60) or
+the longer Retry-After, sheds background work and reopens with one probe.
+That is a back-off, not a fault.
+
+### Alerts: dedup, retry and reminder
+
+Alerts go through `file_folded_escalation`, category
+`write_triage_rollout_stop`, at level 1 and severity blocking, under one
+anchor per (alert kind, epoch). An escalation carries the report handle, the
+observed against required values and the affected-op count. It never carries
+an op id or note text: those stay behind `remediation`. The durable dedup key
+is the control-store outbox key:
+
+- `stop:<epoch>:<report>`, for a gate stop or an operator stop;
+- `fault:<epoch>:<fault>`, shared by the controller and `watch`;
+- `watch:<epoch or release>:<finding>:<subject>#<n>`: one per incident. An
+  incident that clears is resolved, and a recurrence is incident `n+1`.
+
+An undelivered alert is retried from 60 s, doubling, capped at
+`alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what
+is still owed. While its incident stands, a delivered alert is reminded once
+per `alert_reminder_hours` (24). With the worker down, `watch` delivers.
+
+### Health fields with no producer yet
+
+Missing measurement fails closed (PRD §6): ζ treats a `None` health field as
+unproven, so a gate that needs it cannot pass, and a baseline that cannot
+prove its measurements stops at day 7. η fills only what the durable stores
+measure: coverage, reconciliation, repair backlog, sweep lateness, and
+liveness from beats, ledgers and verdicts. These `OperationalHealth` fields
+have no producer on this base and stay `None`: `fail_open`,
+`baseline_fail_open`, `control_fail_open`, `baseline_overdue_repair_max`,
+`decorated_read_extra_p95_ms` and `add_p95_extra_ms`.
+
+---
+
 ## 13. One-off: transcript archive gunzip migration
 
 `scripts/migrate_transcript_archive_gunzip.py` converts the agent-transcript
