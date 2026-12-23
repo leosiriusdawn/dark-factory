@@ -74,11 +74,9 @@ from escalation.queue import (
     subject_lock,
     unpersisted_response,
 )
+from escalation.task_status import TERMINAL_TASK_STATUSES, AsyncTaskStatusLookup
 
 logger = logging.getLogger(__name__)
-
-#: The store statuses a filing about a task auto-resolves against (C2 step 7).
-_TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({'done', 'cancelled'})
 
 # ---------------------------------------------------------------------------
 # Subjects
@@ -616,7 +614,7 @@ def expect_written(outcome: FilingOutcome, context: str) -> str:
 class FilingLookups:
     """The async store lookups ``file()`` awaits for a TaskSubject; each is fail-open."""
 
-    task_status: Callable[[str], Awaitable[str | None]] | None = field(default=None)
+    task_status: AsyncTaskStatusLookup | None = field(default=None)
     task_claimant: Callable[[str], Awaitable[str | None]] | None = field(default=None)
 
 
@@ -944,7 +942,7 @@ class EscalationFiler:
             return self._contain(draft, policy, self._mint(draft), decided.contained)
         if draft.note_to_file:
             return self._note(draft, decided)
-        if decided.task_status in _TERMINAL_TASK_STATUSES:
+        if decided.task_status in TERMINAL_TASK_STATUSES:
             record = queue.submit_resolved(
                 _record_from_draft(draft, esc_id=self._mint(draft), decided=decided),
                 f'auto-resolved: task already terminal (status={decided.task_status})',
