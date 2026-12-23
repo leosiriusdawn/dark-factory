@@ -15,9 +15,7 @@ half's one owner: ``test_graph_layout_js.py`` does not run it.
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -63,6 +61,7 @@ from _lock_chip_matrix import (
     heatmap_module,
     heatmap_row,
 )
+from _node_suite import PYTEST_TIMEOUT_S, run_node_tests
 from _scheduler_wire_node import expand_scheduler_wire
 from shared.task_statuses import TaskStatus
 
@@ -100,36 +99,26 @@ def served_bodies(substrates: Path) -> dict[str, Any]:
 
 
 @pytest.mark.large
+@pytest.mark.timeout(PYTEST_TIMEOUT_S)
 def test_the_boundary_suite_covers_every_sketch_row(served_bodies, tmp_path):
     for scenario, body in served_bodies.items():
         (tmp_path / f'{scenario}.json').write_text(json.dumps(body))
     files = sorted(_JS_DIR.glob('boundary_*.test.mjs'))
     assert files, f'no boundary_*.test.mjs under {_JS_DIR}, so no sketch row crosses the wire'
 
-    result = subprocess.run(
-        [node_path(), '--test', '--test-reporter=tap', *map(str, files)],
-        capture_output=True,
-        text=True,
-        cwd=_JS_DIR,
-        env={**os.environ, 'DF_BOUNDARY_PAYLOADS': str(tmp_path)},
-        timeout=300,
-        check=False,
-    )
+    run = run_node_tests(node_path(), files, cwd=_JS_DIR, env={'DF_BOUNDARY_PAYLOADS': str(tmp_path)})
 
-    assert result.returncode == 0, (
-        f'the boundary suite exited {result.returncode}\n'
-        f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
-    )
+    assert not run.timed_out and run.returncode == 0, f'the boundary suite: {run.report()}'
     for label, rows, pattern in (
         ('sketch', _SKETCH_ROWS, _PASSING_ROW_RE),
         ('prd lanes', _PRD_LANES_ROWS, _PASSING_PRD_LANES_ROW_RE),
         ('quality', _QUALITY_ROWS, _PASSING_QUALITY_ROW_RE),
     ):
-        covered = {int(row) for row in pattern.findall(result.stdout)}
+        covered = {int(row) for row in pattern.findall(run.stdout)}
         missing = sorted(rows - covered)
         assert not missing, (
             f'{label} row(s) {missing} have no passing top-level "{label} #N:" test in '
-            f'{[file.name for file in files]}\n--- stdout ---\n{result.stdout}'
+            f'{[file.name for file in files]}\n--- stdout ---\n{run.stdout}'
         )
 
 

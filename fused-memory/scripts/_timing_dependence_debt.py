@@ -437,7 +437,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/_payload_budget_history.py': 1,
     'dashboard/tests/_payload_fleet.py': 1,
     'dashboard/tests/_prd_lanes_tree.py': 1,
-    'dashboard/tests/test_boundary_js.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,
     'dashboard/tests/test_fixture_isolation.py': 1,
     'dashboard/tests/test_mcp_fanout_ambiguous_failure.py': 1,
