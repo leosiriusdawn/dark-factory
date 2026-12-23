@@ -205,7 +205,6 @@ def gather_facts(item: OpenItem, sources: Sources, preparation: Preparation | No
         session_terminated=agent.session_terminated,
         pins_recovery=agent.pins_recovery,
         pin_declared_by=item.pin_declared_by,
-        root_cause=item.root_cause,
         do_not_close_companions=_do_not_close_companions(item, sources.inventory.pending),
         sideways=sideways,
         members=members,
@@ -439,7 +438,7 @@ def _do_not_close_companions(item: OpenItem, pending: Mapping[str, PendingRecord
         return None
     return tuple(
         esc.id for esc in records.by_task.get(item.task_id, ())
-        if esc.id != item.escalation_id and esc.root_cause.startswith(gates.VETO_PIN_PREFIX)
+        if esc.id != item.escalation_id and esc.pin_declared_by
     )
 
 
@@ -451,10 +450,9 @@ def _standing(
         return recorded, 'ledger'
     if prep is not None and prep.standing is not None:
         return prep.standing, 'preparation'
-    if item.pin_declared_by or item.root_cause.startswith(gates.VETO_PIN_PREFIX):
+    if item.pin_declared_by:
         return Standing(
-            'pin', ', '.join(item.pin_declared_by) or item.root_cause, PIN_RELEASE,
-            f'pin_declared_by={list(item.pin_declared_by)} root_cause={item.root_cause!r}',
+            'pin', ', '.join(item.pin_declared_by), PIN_RELEASE, f'pin_declared_by={list(item.pin_declared_by)}',
         ), 'pin'
     if finding.owned:
         owner = finding.owners[0]

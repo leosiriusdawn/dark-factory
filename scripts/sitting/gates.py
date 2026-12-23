@@ -44,8 +44,6 @@ DOCUMENTED_RULING_SOURCES = frozenset({
     'task_metadata_ruling',
 })
 
-VETO_PIN_PREFIX = 'veto-pin-do-not-close:'
-
 TERMINAL_STATUSES = frozenset({'resolved', 'dismissed'})
 
 RECOMMEND_ONLY = 'recommend-only'
@@ -83,7 +81,6 @@ class CarveoutFacts:
     session_terminated: Fact = UNKNOWN
     pin_declared_by: tuple[str, ...] = ()
     pins_recovery: tuple[str, ...] | None = None
-    root_cause: str = ''
     do_not_close_companions: tuple[str, ...] | None = None
     sideways: Fact = UNKNOWN
     members: tuple[MemberOutcome, ...] = ()
@@ -199,15 +196,13 @@ def _gate_record_is_not_a_pin(facts: CarveoutFacts) -> GateResult:
         signals.append('pins_recovery unknown')
     elif facts.pins_recovery:
         signals.append(f'pins_recovery={list(facts.pins_recovery)}')
-    if facts.root_cause.startswith(VETO_PIN_PREFIX):
-        signals.append(f'root_cause={facts.root_cause!r}')
     if facts.do_not_close_companions is None:
         signals.append('do-not-close companions unknown')
     elif facts.do_not_close_companions:
         signals.append(f'do-not-close companions={list(facts.do_not_close_companions)}')
     evidence = (
         f'pin_declared_by={list(facts.pin_declared_by)} pins_recovery={facts.pins_recovery!r} '
-        f'root_cause={facts.root_cause!r} do_not_close_companions={facts.do_not_close_companions!r}'
+        f'do_not_close_companions={facts.do_not_close_companions!r}'
     )
     return _result(5, not signals, evidence, '; '.join(signals))
 

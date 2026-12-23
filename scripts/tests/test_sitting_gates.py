@@ -28,7 +28,6 @@ def _closeable_facts(**overrides) -> mod.CarveoutFacts:
         session_terminated=mod.Fact(held=True, evidence='session unblock-df-3881-4242 status=done'),
         pin_declared_by=(),
         pins_recovery=(),
-        root_cause='design-concern:3881:identity-seam',
         do_not_close_companions=(),
         sideways=mod.Fact(held=True, evidence='get_pending_escalations(task_id=3881): no twin L2'),
         members=(mod.MemberOutcome('esc-3881-2', 'pending', 'open'),),
@@ -62,7 +61,7 @@ class TestAllGatesHold:
         assert evidence['ruling_was_executed'] == 'task 3881 description opens RETARGETED 2026-09-01'
         assert evidence['session_terminated'] == 'session unblock-df-3881-4242 status=done'
         assert evidence['sideways_check_ran'] == 'get_pending_escalations(task_id=3881): no twin L2'
-        assert 'design-concern:3881:identity-seam' in evidence['record_is_not_a_pin']
+        assert evidence['record_is_not_a_pin'] == 'pin_declared_by=[] pins_recovery=() do_not_close_companions=()'
 
     @pytest.mark.parametrize('gate', sorted(SINGLE_MISSES))
     def test_any_single_miss_is_report_only_naming_that_gate(self, gate):
@@ -146,7 +145,6 @@ class TestGateFivePinProtection:
         {'pin_declared_by': ('leo',)},
         {'pins_recovery': ('task 3546 mu-gate specimen',)},
         {'pins_recovery': None},
-        {'root_cause': 'veto-pin-do-not-close:3881'},
         {'do_not_close_companions': ('esc-3881-9',)},
         {'do_not_close_companions': None},
     ])
@@ -172,7 +170,6 @@ class TestGateFivePinProtection:
             session_terminated=mod.Fact(held=True, evidence='no live session'),
             pin_declared_by=(),
             pins_recovery=(),
-            root_cause='design-concern:3105:mu-gate',
             do_not_close_companions=('esc-3105-5',),
             sideways=mod.Fact(held=True, evidence='15/15 members ruled'),
             members=ruled,
