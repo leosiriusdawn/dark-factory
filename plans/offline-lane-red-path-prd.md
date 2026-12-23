@@ -114,9 +114,12 @@ A **pass** is one execution of one lane command (or legacy leg) at one head: a d
 | cleared | ends |
 | passed: per-test evidence shows T passed; or there is no per-test evidence for T and the detection run exited 0 | ends |
 | inconclusive, skipped, deselected or not run; or T is absent from the failing set with no per-test evidence while the detection run exited non-zero | none |
+| the detection gave no verdict (a generic command's detection exited `NO_VERDICT_EXIT_STATUS` on its own, naming no test, with no per-test evidence) | none |
 | the pass is unconfirmable | none for T (the command's pseudo-test is reproduced) |
 | the pass is an outage | none, except that the episode is marked as having seen one |
 | the covering task is done and the head does not contain its commit | none (a stale head) |
+
+*Amended 2026-12 (task 15015):* the no-verdict row. A gated command that exited 0 when it did not run ended every held episode as passed (the exit-0 row), and at the head that had reproduced them the ledger read that as a recovery and opened false flake debt. A generic command's detection may now exit `shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS` (77) instead. The lane sets `NO_VERDICT_VARIABLE` (`DF_LANE_READS_NO_VERDICT=1`) only in a generic detection's environment, and a command exits 77 only when it sees it, because the command's code (run from main's head) and the deployed lane change at different times.
 
 A held episode that no pass extends within `red_unlanded_hours` expires; the one knob serves as both that expiry and D11's deadline. Per-test evidence is junit for a structured pytest command, mapped to node ids by a normaliser β owns and tests, and the per-test result lines for the infra leg; where the mapping fails for T there is no per-test evidence for T.
 

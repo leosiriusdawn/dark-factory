@@ -2004,10 +2004,12 @@ git:
     # The rotating merge test schedule's subset replay (plans/rotating-merge-test-schedule-prd.md
     # section 6.4, leaf A6): replays the newest log-mode main move on its own commit with the
     # files the schedule would have left out really out. It runs only while the schedule's
-    # effective mode is `log` (merge_test_schedule.mode above) and exits 0 at once otherwise,
-    # and at most replay_runs_per_day times a day. A red pass's confirm reruns only the detect's
-    # failing tests, as `merge-test-schedule replay <module>::<node id> ...`, so nothing may
-    # follow --config in the command.
+    # effective mode is `log` (merge_test_schedule.mode above) and otherwise exits the lane's
+    # no-verdict status (77) at once, as it does at the daily cap, so a replay that did not run
+    # never clears a held red; it runs at most replay_runs_per_day times a day. A red pass's
+    # confirm reruns only the detect's failing tests, as
+    # `merge-test-schedule replay <module>::<node id> ...`, so nothing may follow --config in
+    # the command.
     - name: merge-schedule-replay
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator merge-test-schedule replay --config dark-factory-orchestrator.yaml'
       cwd: "."

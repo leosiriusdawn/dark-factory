@@ -2443,7 +2443,9 @@ class LaneCommand(BaseModel):
             'exits non-zero while naming no test is held and filed under the '
             "lane's unconfirmable pseudo-test "
             '(``offline_lane_episode_state.py::UNCONFIRMABLE_SUFFIX``) rather '
-            'than being swallowed as a flake.'
+            'than being swallowed as a flake, except that a detect exiting '
+            '``shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS`` that '
+            'way gives no verdict instead.'
         ),
     )
     cwd: str = Field(
