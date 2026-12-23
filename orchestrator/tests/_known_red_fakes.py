@@ -1,0 +1,218 @@
+"""Fakes for the known-red book's ports, and a book over a real KnownRedStore and EventStore.
+
+``make_book`` is the one way a test builds a book: every collaborator but the two sqlite
+stores is a recording fake the returned :class:`BookScene` exposes.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from escalation.models import Escalation
+from shared.merge_evidence import Check, CheckKind
+
+from orchestrator.event_store import EventStore
+from orchestrator.main_health_fix_owner import FixOwner, MainBreak
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
+from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeRun
+from orchestrator.merge_lane.known_red import ArmEvidence, ClearReason, KnownRed, KnownRedBook
+from orchestrator.merge_lane.known_red_store import KnownRedStore
+from orchestrator.merge_lane.root_control import FileCheck
+
+START = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+ROOT = 'r' * 40
+OLDER = 'o' * 40
+OTHER = 'x' * 40
+
+
+def file_check(name: str, file: str = 'pkg/tests/test_probe.py') -> FileCheck:
+    """``test_<name>`` of *file*, its id module-relative to ``pkg``."""
+    relative = file.split('/', 1)[1] if file.startswith('pkg/') else file
+    return FileCheck(Check(CheckKind.TEST, None, f'{relative}::test_{name}'), file)
+
+
+def failed_run(failing: Sequence[FileCheck], passing: Sequence[FileCheck] = ()) -> TreeRun:
+    """A root control in which *failing* failed both runs and *passing* passed."""
+    statuses = {check.run_check: CheckStatus.FAIL for check in failing}
+    statuses.update({check.run_check: CheckStatus.PASS for check in passing})
+    confirm = {check.run_check: CheckStatus.FAIL for check in failing}
+    return TreeRun(tree='root', statuses=statuses, confirm=confirm, failure=None, secs=1.0, problem=None)
+
+
+def evidence(checks: Sequence[FileCheck], sha: str = ROOT) -> ArmEvidence:
+    """The control evidence that *checks* failed twice on *sha*."""
+    return ArmEvidence.of_control(failed_run(checks), checks, sha)
+
+
+class FakeFiler:
+    """Records each MainBreak; files task ``'1001'``, ``'1002'``, … in order."""
+
+    def __init__(self) -> None:
+        self.breaks: list[MainBreak] = []
+        self._next = 1000
+
+    async def ensure(self, brk: MainBreak, *, project_root: str) -> FixOwner:
+        self.breaks.append(brk)
+        self._next += 1
+        return FixOwner(brk.signature, task_id=str(self._next), filed=True)
+
+
+class FakeOwnerStatus:
+    """Answers each task id's status from :attr:`statuses`; an unknown id reads ``'pending'``."""
+
+    def __init__(self) -> None:
+        self.statuses: dict[str, str | None] = {}
+
+    async def __call__(self, task_id: str) -> str | None:
+        return self.statuses.get(task_id, 'pending')
+
+
+class FakeEscalations:
+    """The slice of ``escalation/queue.py::EscalationQueue`` the book and sentinel_l1 call."""
+
+    def __init__(self) -> None:
+        self.filed: list[Escalation] = []
+        self.status: dict[str, str] = {}
+
+    def make_id(self, key: str) -> str:
+        return f'esc-{key}-{len(self.filed) + 1}'
+
+    def submit(self, escalation: Escalation) -> str:
+        self.filed.append(escalation)
+        self.status[escalation.id] = 'pending'
+        return escalation.id
+
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None, agent_role: str | None = None,
+    ) -> list[Escalation]:
+        return [
+            esc for esc in self.filed
+            if esc.task_id == task_id
+            and (status is None or self.status[esc.id] == status)
+            and (level is None or esc.level == level)
+            and (agent_role is None or esc.agent_role == agent_role)
+        ]
+
+    def has_open_l1(self, task_id: str, **_: Any) -> bool:
+        return bool(self.get_by_task(task_id, status='pending', level=1))
+
+    def get_pending(self) -> list[Escalation]:
+        return [esc for esc in self.filed if self.status[esc.id] == 'pending']
+
+    def resolve(self, escalation_id: str, resolution: str, dismiss: bool = False, **_: Any) -> None:
+        self.status[escalation_id] = 'resolved'
+
+    def of_category(self, category: str) -> list[Escalation]:
+        return [esc for esc in self.filed if esc.category == category]
+
+
+@dataclass
+class FakeAncestry:
+    """``is_ancestor(ancestor, descendant)``: True for a commit itself, else :attr:`known`, else None."""
+
+    known: dict[tuple[str, str], bool] = field(default_factory=dict)
+
+    def __call__(self, ancestor: str, descendant: str) -> bool | None:
+        if ancestor == descendant:
+            return True
+        return self.known.get((ancestor, descendant))
+
+
+@dataclass
+class RecordingObserver:
+    armed: list[tuple[KnownRed, ...]] = field(default_factory=list)
+    cleared: list[tuple[tuple[KnownRed, ...], ClearReason]] = field(default_factory=list)
+
+    def on_armed(self, entries: tuple[KnownRed, ...]) -> None:
+        self.armed.append(entries)
+
+    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason) -> None:
+        self.cleared.append((entries, reason))
+
+
+@dataclass
+class Clock:
+    now: datetime = START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> datetime:
+        self.now = self.now + timedelta(**delta)
+        return self.now
+
+
+@dataclass
+class BookScene:
+    """A book and every fake it was built over."""
+
+    book: KnownRedBook
+    db: Path
+    store: KnownRedStore
+    event_store: EventStore
+    filer: FakeFiler
+    owners: FakeOwnerStatus
+    escalations: FakeEscalations
+    ancestry: FakeAncestry
+    observer: RecordingObserver
+    clock: Clock
+    settings: dict[str, Any]
+
+    async def reopen(self) -> KnownRedBook:
+        """A fresh book over the same stores and fakes, as a restart builds one."""
+        self.book = await _open(self)
+        return self.book
+
+    def events(self, transition: str | None = None) -> list[tuple[str | None, dict[str, Any]]]:
+        """``(task_id, data)`` of each ``main_known_red`` row, oldest first."""
+        with sqlite3.connect(self.db) as conn:
+            rows = conn.execute(
+                "SELECT task_id, data FROM events WHERE event_type = 'main_known_red' ORDER BY id",
+            ).fetchall()
+        decoded = [(task_id, json.loads(data)) for task_id, data in rows]
+        return [row for row in decoded if transition is None or row[1]['transition'] == transition]
+
+
+async def _open(scene: BookScene) -> KnownRedBook:
+    return await KnownRedBook.open(
+        tables=scene.store,
+        event_store=scene.event_store,
+        settings=lambda: MergeKnownRedConfig(**scene.settings),
+        escalation_queue=scene.escalations,
+        filer=scene.filer,
+        owner_status=scene.owners,
+        project_root=str(scene.db.parent),
+        is_ancestor=scene.ancestry,
+        observer=scene.observer,
+        clock=scene.clock,
+    )
+
+
+async def make_book(tmp_path: Path, **settings: Any) -> BookScene:
+    """A book over ``<tmp_path>/runs.db``, its settings *settings* over the config defaults."""
+    db = tmp_path / 'runs.db'
+    scene = BookScene(
+        book=None,  # type: ignore[arg-type]  # set by reopen below
+        db=db,
+        store=KnownRedStore(db),
+        event_store=EventStore(db, run_id='known-red-test'),
+        filer=FakeFiler(),
+        owners=FakeOwnerStatus(),
+        escalations=FakeEscalations(),
+        ancestry=FakeAncestry(),
+        observer=RecordingObserver(),
+        clock=Clock(),
+        settings=dict(settings),
+    )
+    await scene.reopen()
+    return scene
+
+
+def mapping_of(entries: tuple[KnownRed, ...]) -> Mapping[str, KnownRed]:
+    """*entries* by module-relative test id."""
+    return {entry.check.test_id: entry for entry in entries}
