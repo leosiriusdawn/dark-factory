@@ -580,6 +580,11 @@ def managed_runtime_data_dirs(project_id: str) -> tuple[Path, Path]:
     return root / 'queue', root / 'reconciliation'
 
 
+# The variable the tracked .mcp.json files expand into their escalation
+# identity header, and that every orchestrator spawn sets to its agent id.
+ESCALATION_IDENTITY_ENV = 'ESCALATION_IDENTITY'
+
+
 def _identified_escalation_headers(
     url: str, headers: Mapping[str, str], identity: str | None,
 ) -> dict[str, str]:

@@ -542,8 +542,8 @@ def _format_followup_items(raw: object) -> str:
     return _FOLLOWUP_ITEMS_BLOCK.render(raw, parse_item, _numbered_followup_items)
 
 
-def _caller_agent_id(task_id: str | None, role: str) -> str:
-    """The agent-id a dispatch is known by, in its prompt and in the journal.
+def caller_agent_id(task_id: str | None, role: str) -> str:
+    """The agent-id a dispatch is known by: in its prompt, in the journal, to the escalation server.
 
     One home for the format (INV-5): :meth:`BriefingAssembler._agent_identity`
     renders the prompt's ``## Agent Identity`` block from this, and every
@@ -556,7 +556,7 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
 
 def _caller(scope: BriefingScope, role: str) -> Caller:
     """Who a dispatch about *scope* by *role* asks the task store as."""
-    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+    return Caller(caller_agent_id(scope.task_id, role), scope.task_id)
 
 
 def _plan_scope(
@@ -714,7 +714,7 @@ class BriefingAssembler:
         )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
-        agent_id = _caller_agent_id(task_id, role)
+        agent_id = caller_agent_id(task_id, role)
         return (
             f'## Agent Identity\n\n'
             f'- **agent_id:** `{agent_id}`\n'
