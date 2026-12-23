@@ -63,6 +63,7 @@ from orchestrator.scheduler import (
     TaskAssignment,
     _reject_contradictory_metadata_mode,
 )
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -576,6 +577,7 @@ class FakeBriefing:
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         return f'Plan task: {task.get("title", "")}'
 

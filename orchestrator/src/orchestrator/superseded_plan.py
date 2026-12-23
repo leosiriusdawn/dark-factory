@@ -30,6 +30,10 @@ class SupersededPlan:
     archived_as: Path
     plan: Plan
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> SupersededPlan:
+        """Itself: every field is immutable, and Plan's read-only proxies cannot be deep-copied."""
+        return self
+
 
 def archive_superseded_plan(
     artifacts: TaskArtifacts, ruling: Ruling, *, at: datetime,

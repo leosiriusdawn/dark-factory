@@ -491,6 +491,7 @@ from orchestrator.stranded_verified_green import (
     merge_request_marker_is_fresh,
     submit_verified_green_merge_request,
 )
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import (
     ACTIVE_TASK_STATUSES,
@@ -992,6 +993,7 @@ class _BriefingLike(Protocol):
         committed_work: list[dict] | None = ...,
         rulings: Sequence[Ruling] = ...,
         retired_reviews: Sequence[RetiredReview] = ...,
+        superseded_plan: SupersededPlan | None = ...,
     ) -> str: ...
     async def build_resume_prompt(
         self,
