@@ -1461,8 +1461,25 @@ class TestClaimRefusal:
 
 
 class TestCoordinatorDenied:
-    def test_fresh_executor_claim_denies_the_coordinator(self) -> None:
-        assert coordinator_denied(_record(), _NOW) is True
+    def test_fresh_live_class_claim_denies_the_coordinator(self) -> None:
+        assert coordinator_denied(_record(), _LIVE, now=_NOW) is True
+
+    @pytest.mark.parametrize(
+        'state',
+        (
+            pytest.param({'landing_provenance': ClassSwitch.SHADOW}, id='shadow'),
+            pytest.param({'landing_provenance': ClassSwitch.OFF}, id='off'),
+            pytest.param({}, id='absent-means-initial-shadow'),
+        ),
+    )
+    def test_a_fresh_claim_on_a_class_that_is_not_live_leaves_the_coordinator_free(
+        self, state: dict[str, ClassSwitch],
+    ) -> None:
+        assert coordinator_denied(_record(), state, now=_NOW) is False
+
+    def test_a_fresh_claim_naming_no_row_leaves_the_coordinator_free(self) -> None:
+        record = _record(policy_class='nope')
+        assert coordinator_denied(record, {'nope': ClassSwitch.LIVE, **_LIVE}, now=_NOW) is False
 
     @pytest.mark.parametrize(
         ('claimed_at', 'claimed_by'),
@@ -1478,7 +1495,7 @@ class TestCoordinatorDenied:
         self, claimed_at: str | None, claimed_by: str | None,
     ) -> None:
         record = _record(claimed_at=claimed_at, claimed_by=claimed_by)
-        assert coordinator_denied(record, _NOW) is False
+        assert coordinator_denied(record, _LIVE, now=_NOW) is False
 
 
 class TestClassTransitions:

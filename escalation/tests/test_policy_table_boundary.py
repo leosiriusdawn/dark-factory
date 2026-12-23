@@ -162,10 +162,11 @@ class TestRow3DenyRoleRecord:
 
 
 class TestRows4To6CoordinatorAgainstAClaim:
-    async def test_row4_a_fresh_claim_refuses_the_coordinator(self, served):
+    async def test_row4_a_fresh_live_class_claim_refuses_the_coordinator(self, served):
         base_url, queue = served
         claim = _executor_claim(timedelta(minutes=10))
         record = _landing_record(queue, **claim)
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
 
         result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
 
@@ -173,6 +174,19 @@ class TestRows4To6CoordinatorAgainstAClaim:
         assert result.get('policy_class') == _LANDING
         assert result.get('claimed_at') == claim['claimed_at']
         assert _status(queue, record.id) == 'pending'
+
+    async def test_row4a_a_fresh_shadow_class_claim_leaves_the_coordinator_free(self, served):
+        base_url, queue = served
+        record = _landing_record(queue, **_executor_claim(timedelta(minutes=10)))
+
+        result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+        assert 'error' not in result, result
+
+        closed = queue.get(record.id)
+        assert closed is not None
+        assert closed.status == 'dismissed'
+        assert closed.resolved_by == COORDINATOR_IDENTITY
+        assert classify_resolver_tier(closed.resolved_by) == 'human'
 
     async def test_row5_a_record_the_executor_closed_is_left_as_it_closed_it(self, served):
         base_url, queue = served
@@ -193,6 +207,7 @@ class TestRows4To6CoordinatorAgainstAClaim:
     async def test_row6_an_expired_claim_lets_the_coordinator_apply(self, served):
         base_url, queue = served
         record = _landing_record(queue, **_executor_claim(timedelta(hours=7)))
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
 
         result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
         assert 'error' not in result, result
@@ -208,6 +223,7 @@ class TestRow7HeaderLessConnection:
     async def test_a_header_less_resolve_ignores_a_fresh_claim(self, served):
         base_url, queue = served
         record = _landing_record(queue, **_executor_claim(timedelta(minutes=10)))
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
 
         result = await _resolve(
             base_url, record.id, identity=None, resolved_by='interactive',
@@ -304,6 +320,16 @@ class TestStateFileAndPromotion:
 
         assert result.get('code') == 'policy_state_unreadable', result
         assert _status(queue, record.id) == 'pending'
+
+    async def test_an_unreadable_state_file_leaves_the_coordinator_free(self, served):
+        base_url, queue = served
+        record = _landing_record(queue, **_executor_claim(timedelta(minutes=10)))
+        policy_state_path(queue.queue_dir).write_text('not json')
+
+        result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+
+        assert 'error' not in result, result
+        assert _status(queue, record.id) == 'dismissed'
 
     @pytest.mark.parametrize('identity', [EXECUTOR_IDENTITY, COORDINATOR_IDENTITY])
     async def test_promote_to_l2_admits_the_executor_and_the_coordinator(
