@@ -6,7 +6,7 @@ The seam that keeps judgement in the loop: carve-out gates 1-4 and
 default to unknown, so ``--apply-closes`` alone never makes anything closeable.
 The agent must first ``record`` evidence for each gate it asserts. The script
 measures only what the stores state outright: the pin markers, the DO-NOT-CLOSE
-companions, and the member chain read by resolution text.
+companions, and the member chain read by duplicate_of.
 
 Every store of record is read, never written. The only files this writes are
 the ``--ledger`` and ``--preparation`` paths it is handed; each mutation of a
@@ -408,7 +408,7 @@ def _read_in_queue(found: Inventory, queue_dir: str, esc_id: str) -> Escalation 
 
 
 def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome, ...], Fact]:
-    """Each member located across the archive and read by resolution text, and the gate-6 sideways finding."""
+    """Each member located across the archive and classified by duplicate_of, and the gate-6 sideways finding."""
     if item.kind != 'esc' or item.queue_dir not in found.escalation_index:
         return (), Fact(None, 'not a pending escalation in a scanned queue; the sideways check cannot run')
     outcomes, unreadable = [], []
@@ -417,7 +417,9 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         if member is None:
             unreadable.append(member_id)
         else:
-            outcomes.append(MemberOutcome(member_id, member.status, member.resolution or ''))
+            parent = (_read_in_queue(found, item.queue_dir, member.cascade_parent_id)
+                      if member.cascade_parent_id else None)
+            outcomes.append(gates.member_outcome(member, parent))
     twins = sorted(
         other.escalation_id or '' for other in found.items
         if other.kind == 'esc' and other.queue_dir == item.queue_dir and other.key != item.key
@@ -427,8 +429,7 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         return tuple(outcomes), Fact(None, f'members {unreadable} are not readable in {item.queue_dir}')
     if twins:
         return tuple(outcomes), Fact(False, f'pending L2s {twins} share a member; disposition them in this sitting')
-    chain = ', '.join(f'{m.member_id} {m.status} ({gates.classify_member(m.status, m.resolution)})'
-                      for m in outcomes) or 'no members'
+    chain = ', '.join(f'{m.member_id} {m.status} ({m.member_class})' for m in outcomes) or 'no members'
     return tuple(outcomes), Fact(True, f'{chain}; no other pending L2 in {item.queue_dir} shares a member')
 
 
@@ -470,7 +471,7 @@ def _bucket(standing: Standing | None, verdict: Verdict, facts: CarveoutFacts) -
         return 'standing'
     if verdict.disposition == 'closeable':
         return 'closeable'
-    ruled_member = any(gates.classify_member(m.status, m.resolution) == 'ruled' for m in facts.members)
+    ruled_member = any(m.member_class == 'ruled' for m in facts.members)
     return 'report_only' if facts.ruling.held is True or ruled_member else 'live'
 
 
