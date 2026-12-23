@@ -10952,8 +10952,13 @@ under the fixed `write-triage-rollout-control-store-unavailable` anchor
 (`server/triage_alerts.py::emit_triage_control_store_escalation`), and
 prints its id as `alerts.control_store_escalation`. Every later watch over
 the same damage folds into that one open record. No override is authorized
-meanwhile (`store_unavailable`), so writes keep baseline. Recover as for a
-controller that fails to open, above.
+meanwhile (`store_unavailable`), so writes keep baseline. The record carries
+`reason=`, and `status` and `watch` print each unreadable store's reason
+under `unavailable_reasons`. For `busy` or `timeout`, re-run `watch`; if it
+persists, find what holds the store's write lock or slows its disk, and never
+move the store aside: it holds the stop flag, the sticky faults and each
+epoch's freeze. For any other reason, recover as for a controller that fails
+to open, above.
 
 An undelivered alert is retried from 60 s, doubling, capped at
 `alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what
