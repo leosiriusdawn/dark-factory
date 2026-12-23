@@ -1137,9 +1137,10 @@ class TestRecordFlakeOccurrence:
         assert _rows(db_path, 'SELECT COUNT(*) AS n FROM flake_occurrence')[0]['n'] == 1
 
 
-class TestOccurrenceEvidenceInDetail:
-    """A suppression's per-test evidence lands in that test's row's ``detail``; a row
-    with no evidence keeps today's bytes."""
+class TestOccurrenceDetail:
+    """A suppression's per-test evidence lands in that test's row's ``detail``, and an
+    offline-lane suppression's ``command`` in every row's (task 14537); a row with
+    neither keeps today's bytes."""
 
     A = 'tests/test_a.py::test_one'
     B = 'tests/test_a.py::test_two'
@@ -1249,20 +1250,6 @@ class TestOccurrenceEvidenceInDetail:
         assert self._details(db_path) == {self.A: '{}', self.B: '{}'}
         assert 'evidence' in caplog.text
 
-
-class TestOccurrenceCommandInDetail:
-    """An offline-lane suppression's ``command`` lands in every row's ``detail``; a
-    suppression without one keeps today's bytes (task 14537)."""
-
-    A = 'tests/test_a.py::test_one'
-    B = 'tests/test_a.py::test_two'
-
-    @staticmethod
-    def _details(db_path: Path) -> dict[str, str]:
-        from orchestrator.flake_ledger import read_occurrences
-
-        return {r.test_id: r.detail for r in read_occurrences(db_path)}
-
     def test_an_unknown_test_row_names_its_command(self, tmp_path: Path) -> None:
         from orchestrator.flake_ledger import UNKNOWN_TEST_ID, FlakeVerdict, record_flake_occurrence
 
@@ -1284,16 +1271,13 @@ class TestOccurrenceCommandInDetail:
         }
 
     def test_every_per_test_row_names_its_command_beside_its_evidence(self, tmp_path: Path) -> None:
-        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence, record_flake_occurrence
+        from orchestrator.flake_ledger import record_flake_occurrence
 
         db_path = tmp_path / 'runs.db'
-        evidence = FailureEvidence(
-            kind=EvidenceKind.failed, first_line='AssertionError: 1 != 2', record_dir='/records/p1',
-        )
         s = _suppression(
             test_ids=(self.A, self.B),
             call_site='offline_lane',
-            evidence={self.A: evidence},
+            evidence={self.A: self._evidence()},
             command='integration',
         )
         record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
@@ -1319,7 +1303,7 @@ class TestOccurrenceCommandInDetail:
         assert s.command is None
         record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
 
-        assert self._details(db_path) == {'tests/test_a.py::test_one': '{}'}
+        assert self._details(db_path) == {self.A: '{}'}
 
 
 class TestRecordFlakeOccurrenceIdempotence:

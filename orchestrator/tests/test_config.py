@@ -3765,10 +3765,11 @@ class TestLaneCommandNamesTests:
                 name='verify-cache-audit', command='audit-run', names_tests=False, confirm_appends_ids=True,
             )
 
-        message = str(excinfo.value)
+        (error,) = excinfo.value.errors()
+        message = error['msg']
         assert "'verify-cache-audit'" in message
-        assert 'names_tests' in message
-        assert 'confirm_appends_ids' in message
+        assert 'names_tests=False' in message
+        assert 'confirm_appends_ids=True' in message
 
 
 class TestLaneCommandValidation:
