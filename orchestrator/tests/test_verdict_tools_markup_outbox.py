@@ -15,6 +15,7 @@ module docstring), over a real main checkout and linked lane.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -130,7 +131,9 @@ class TestOutboxModeSpoolsTheResidue:
     async def test_delivery_files_the_spooled_residue_into_the_queue(self, lane):
         await refuse_a_verdict(outbox_server(lane))
 
-        report = verdict_tools.deliver_markup_outbox(lane.artifacts)
+        # Off the loop, as the orchestrator relays it: the filing door refuses
+        # a blocking filing on a thread running an event loop.
+        report = await asyncio.to_thread(verdict_tools.deliver_markup_outbox, lane.artifacts)
 
         assert report == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=0)
         (filed,) = lane.pending_residue()

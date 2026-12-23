@@ -1141,21 +1141,16 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # record carrying 'info' would be internally incoherent to every reader of the
 # consumer-per-level contract.
 #
-# THE SIBLING GUARDS FILE THE SAME RECORD CLASS AT 'blocking'
-# (``orchestrator.mcp.markup_sink.file_residue``), and that is ONE rule
-# resolving two ways, not two sites disagreeing.  The rule is the sentinel-role
-# gate ``escalation/models.py::is_harness_sentinel_role`` — which this repo applies
-# wherever a born-at-L2 severity is minted: ``escalation/filing.py::EscalationFiler`` downgrades
-# critical/urgent to 'blocking' for any non-sentinel role, and ``submit.py``
-# rejects a non-sentinel ``--agent-role`` outright.  This guard runs INSIDE the
-# escalation server and files as ``harness-markup-guard``, a sentinel; the
-# orchestrator-side guards file as ``plan-tools-markup-guard`` /
-# ``verdict-tools-markup-guard``, which are not, so 'blocking' is the only
-# severity those records may legally carry.  This site's record passes the
-# filing door, so the rule is enforced here, not merely honoured; the
-# orchestrator-side sites still write their records directly and honour it by
-# construction — which is why the answer is written down at both, and why
-# neither may be "made to match" the other by changing the severity alone.
+# EVERY MARKUP GUARD FILES THIS RECORD CLASS THE SAME WAY: a born-at-L2
+# severity under a harness sentinel role, through the filing door.  The door's
+# rule (``escalation/filing.py::EscalationFiler``, gated on
+# ``escalation/models.py::is_harness_sentinel_role``) stamps level 2 only for
+# that pair and downgrades critical/urgent to 'blocking' for any other role, so
+# the role and the severity are one decision.  This guard files as
+# ``harness-markup-guard``; the orchestrator-side guards
+# (``orchestrator.mcp.markup_sink.file_residue``) file as
+# ``harness-plan-tools-markup-guard`` / ``harness-verdict-tools-markup-guard``.
+# One rule, resolving one way at every site.
 #
 # The severity is NOT the flood control, and must not be mistaken for it: an
 # actively running leak files one undeduped level=2 record per refused call, and

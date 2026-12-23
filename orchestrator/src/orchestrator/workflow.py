@@ -136,6 +136,7 @@ from orchestrator.architect_phase_verdict import (
     read_exit_reports,
 )
 from orchestrator.artifacts import (
+    MARKUP_OUTBOX,
     PLAN_SCHEMA_VERSION,
     Amendment,
     CommitProvenance,
@@ -270,6 +271,7 @@ from orchestrator.main_health_fix_owner import (
 )
 from orchestrator.main_probe_events import main_probe_sink
 from orchestrator.main_probe_record import ProbeCallContext, skip_path
+from orchestrator.mcp.markup_outbox import has_outbox as has_markup_outbox
 from orchestrator.mcp.plan_tools import (
     deliver_markup_outbox as deliver_plan_tools_markup_outbox,
 )
@@ -17447,7 +17449,6 @@ class TaskWorkflow:
             raise
         finally:
             sidecar.close(cancelled=cancelled)
-            self._deliver_markup_outboxes()
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
@@ -17515,6 +17516,9 @@ class TaskWorkflow:
                             'session_id': archived_session_id,
                         },
                     )
+            # Last, so the archive hook above keeps its no-await guarantee.
+            if self._has_markup_outbox():
+                await asyncio.shield(asyncio.to_thread(self._deliver_markup_outboxes))
         completed_at = datetime.now(UTC).isoformat()
         if sandbox_modules is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.
@@ -19336,18 +19340,33 @@ class TaskWorkflow:
             data=data,
         )
 
+    def _has_markup_outbox(self) -> bool:
+        """Whether this task has a markup outbox for ``_invoke`` to deliver.
+
+        The rule is ``orchestrator/src/orchestrator/mcp/markup_outbox.py::has_outbox``.
+        A task whose servers never spooled, which covers every unsandboxed
+        one, has none. ``_invoke`` then skips the worker-thread hop and does
+        not yield the event loop in its ``finally``, as it did not before the
+        hop.
+        """
+        return self.artifacts is not None and has_markup_outbox(
+            self.artifacts.artifact_path(MARKUP_OUTBOX),
+        )
+
     def _deliver_markup_outboxes(self) -> None:
         """File what each sandboxed per-invocation server spooled; never raises.
 
         A sandboxed plan-tools or verdict-tools spools the markup escalation
         records it cannot file (tasks 7927, 3262). ``_invoke`` delivers after
-        EVERY invocation, so a leftover from an earlier failed delivery goes
-        out too, and synchronously, so a shutdown cancellation cannot skip it.
-        That blocks the loop only while entries wait: one git rev-parse and the
-        queue's fsync'd writes
-        (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
-        Each server's outbox has its own guard, so one failed delivery cannot
-        skip the other.
+        every invocation whose task has an outbox (``_has_markup_outbox``), so
+        a leftover from an earlier failed delivery goes out too. It runs on a
+        worker thread, because the delivery files through
+        the door's blocking entry, which refuses a thread running an event loop
+        (``escalation/filing.py::EscalationFiler.file_blocking``). ``_invoke``
+        awaits it under ``asyncio.shield``, so a shutdown cancellation cannot
+        skip it: the worker job runs to completion, and the default executor's
+        shutdown waits for it. Each server's outbox has its own guard, so one
+        failed delivery cannot skip the other.
         """
         if self.artifacts is None:
             return

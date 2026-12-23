@@ -28,7 +28,7 @@ import pytest
 from _git_checkouts import git
 from _markup_corpus import corpus_specimen
 from _markup_sink_rig import QUEUE_LOSS_SHAPES, RecordingQueue, seed_plan
-from escalation.models import Escalation
+from escalation.filing import EscalationFiler
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from shared.mcp_markup_middleware import (
@@ -251,11 +251,11 @@ class TestEveryLostRecordIsJournalled:
 
     @pytest.mark.asyncio
     async def test_a_filed_record_is_not_a_loss(self, tmp_path):
-        queue = RecordingQueue()
+        queue = RecordingQueue(tmp_path / 'queue')
         sink = sink_over(
             tmp_path,
             resolve_root=lambda worktree: worktree,
-            open_channel=lambda root: (Escalation, queue),
+            open_channel=lambda root: EscalationFiler(queue),
         )
 
         assert await sink(residue_record()) == 'esc-verdict-tools-markup-residue-1'

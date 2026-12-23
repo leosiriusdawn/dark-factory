@@ -49,8 +49,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Concatenate, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
+from escalation.models import Sentinel
 from fastmcp import FastMCP
 from pydantic import ValidationError
 from shared.defects import (
@@ -106,6 +107,9 @@ from orchestrator.mcp.stored_markup_journal import (
 )
 from orchestrator.plan_step_vocabulary import StepStatus, StepType
 from orchestrator.scope_drift import InvalidScopeRequest, ScopeRequest, pending_scope_paths
+
+if TYPE_CHECKING:
+    from escalation.filing import EscalationFiler
 
 logger = logging.getLogger(__name__)
 
@@ -1617,15 +1621,17 @@ def _mark_step_committed(
 # the functions), so a test that substitutes either one still steers the sink
 # a `create_server` already built.
 
-#: Filed-by attribution. Names the GUARD, not the leaking agent.
-_MARKUP_AGENT_ROLE = 'plan-tools-markup-guard'
+#: Filed-by attribution. Names the GUARD, not the leaking agent. A harness
+#: sentinel role (``escalation/models.py::is_harness_sentinel_role``), because
+#: the filing door keeps the residue's born-at-L2 level only under one.
+_MARKUP_AGENT_ROLE = 'harness-plan-tools-markup-guard'
 
 #: The two queue anchors. Both are NON-TASK ids, and the residue one is
 #: load-bearing at that: the middleware declares residue at ``level=2``, and a
 #: pending level>=2 record carrying a LIVE task id halts that task. See
 #: ``MarkupSinkSpec.residue_anchor_task_id`` for the full reading of the gate.
-_MARKUP_RESIDUE_ANCHOR_TASK_ID = 'plan-tools-markup-residue'
-_MARKUP_STORM_ANCHOR_TASK_ID = 'plan-tools-markup-storm'
+_MARKUP_RESIDUE_ANCHOR_TASK_ID = Sentinel.PLAN_TOOLS_MARKUP_RESIDUE.value
+_MARKUP_STORM_ANCHOR_TASK_ID = Sentinel.PLAN_TOOLS_MARKUP_STORM.value
 
 _MARKUP_UNATTRIBUTED_SUBJECT = markup_sink.MARKUP_UNATTRIBUTED_SUBJECT
 
@@ -1664,7 +1670,7 @@ def _markup_project_root(worktree: Path) -> Path | None:
     return markup_sink.resolve_project_root(worktree)
 
 
-def _escalation_channel(project_root: Path) -> tuple[Any, Any] | None:
+def _escalation_channel(project_root: Path) -> EscalationFiler | None:
     """plan-tools' seam onto :func:`markup_sink.open_escalation_channel`."""
     return markup_sink.open_escalation_channel(project_root)
 

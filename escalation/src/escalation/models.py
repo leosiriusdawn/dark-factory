@@ -1111,12 +1111,15 @@ class Sentinel(StrEnum):
     TRANSCRIPT_SECRET_SWEEP_SHORTFALL = 'transcript-secret-sweep-shortfall'
     UUID_PREFIX_STORM = 'uuid-prefix-storm'
     VERIFY_CACHE_KILL_SWITCH = 'verify-cache-kill-switch'
+    VERDICT_TOOLS_MARKUP_RESIDUE = 'verdict-tools-markup-residue'
+    VERDICT_TOOLS_MARKUP_STORM = 'verdict-tools-markup-storm'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write-classifier-fallback-storm'
     WRITE_JOURNAL_INSERT_RATE_CEILING = 'write-journal-insert-rate-ceiling'
     WRITE_JOURNAL_SIZE_CEILING = 'write-journal-size-ceiling'
     WRITE_TRIAGE_FAIL_OPEN = 'write-triage-fail-open'
     # Hyphenated / colon prefixes: the id is the value followed by a qualifier.
     CURATION_BACKLOG = 'curation-backlog-'
+    FLAKE_REGRESSED_AFTER_RESOLUTION = 'flake-regressed-after-resolution:'
     GRAPH = 'graph:'
     INV12_FINDING = 'inv12-finding:'
     LANE_LIFECYCLE = 'lane-lifecycle-'
@@ -1152,6 +1155,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.VERIFY_WORKTREE_CONTENTION,
     Sentinel.ZERO_PROGRESS_REQUEUE,
     Sentinel.CURATION_BACKLOG,
+    Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION,
     Sentinel.GRAPH,
     Sentinel.INV12_FINDING,
     Sentinel.LANE_LIFECYCLE,

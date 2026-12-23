@@ -43,7 +43,7 @@ from _markup_sink_rig import (
     RecordingQueue,
     seed_plan,
 )
-from escalation.models import Escalation
+from escalation.filing import EscalationFiler
 from escalation.queue import EscalationQueue
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -1105,13 +1105,13 @@ UNKNOWN_KIND = 'mcp_markup_some_future_kind'
 async def file_an_unknown_kind(root: Path) -> RecordingQueue:
     """Send one ``UNKNOWN_KIND`` record straight at a verdict-tools sink and
     return the queue it filed into."""
-    queue = RecordingQueue()
+    queue = RecordingQueue(root / 'queue')
     sink = markup_sink.make_escalation_sink(
         worktree=root,
         spec=verdict_tools.MARKUP_SINK_SPEC,
         subject_task_id=lambda: '6083',
         resolve_root=lambda worktree: root,
-        open_channel=lambda project_root: (Escalation, queue),
+        open_channel=lambda project_root: EscalationFiler(queue),
         loss_sink=LossRecorder(),
     )
     await sink({
@@ -1207,17 +1207,15 @@ class TestVerdictToolsResidueChannelIsShared:
         """The channel is the queue."""
         from orchestrator.mcp import markup_sink, verdict_tools
 
-        queue = RecordingQueue()
+        queue = RecordingQueue(tmp_path / 'queue')
         submitted = queue.submitted
-
-        from escalation.models import Escalation
 
         sink = markup_sink.make_escalation_sink(
             worktree=tmp_path,
             spec=verdict_tools.MARKUP_SINK_SPEC,
             subject_task_id=lambda: '3690',
             resolve_root=lambda worktree: tmp_path,
-            open_channel=lambda root: (Escalation, queue),
+            open_channel=lambda root: EscalationFiler(queue),
             loss_sink=LossRecorder(),
         )
         record = {
@@ -1236,7 +1234,7 @@ class TestVerdictToolsResidueChannelIsShared:
         assert len(submitted) == 1
         filed = submitted[0]
         assert filed.task_id == 'verdict-tools-markup-residue'
-        assert filed.agent_role == 'verdict-tools-markup-guard'
+        assert filed.agent_role == 'harness-verdict-tools-markup-guard'
         # INV-7: the middleware owns the vocabulary; the sink re-decides none of it.
         assert filed.category == 'mcp_markup_residue'
         assert filed.level == 2
