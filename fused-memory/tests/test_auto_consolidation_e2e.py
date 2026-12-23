@@ -84,7 +84,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from mcp.server.fastmcp import FastMCP
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
-from reconciliation.stage_builders import build_stage, finish_stage, set_stage_inputs
+from reconciliation.stage_builders import build_stage, finish_stage, rebuild_stage
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
@@ -231,10 +231,7 @@ class World:
         included), is called with this world's adjudicator and the clock *now*
         (None: the executor's own).
         """
-        set_stage_inputs(
-            self.stage,
-            filtered_task_tree=filter_task_tree({'tasks': list(active_tasks)}),
-        )
+        stage = rebuild_stage(self.stage, filtered_task_tree=filter_task_tree({'tasks': list(active_tasks)}))
         emissions: list[dict[str, Any]] = []
 
         # The LLM turn: the agent's proposals, then its (empty) report.
@@ -251,7 +248,7 @@ class World:
             now=now,
         )
         with patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor):
-            report = await finish_stage(self.stage, agent_report, run_id=run_id)
+            report = await finish_stage(stage, agent_report, run_id=run_id)
         return CycleResult(report=report, emissions=tuple(emissions))
 
     async def _propose(self, run_id: str, emission: Emission) -> dict[str, Any]:

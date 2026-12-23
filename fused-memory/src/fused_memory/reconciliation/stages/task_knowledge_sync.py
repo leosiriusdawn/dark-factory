@@ -60,7 +60,7 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage2Inputs
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -2548,7 +2548,7 @@ async def _write_escalation_markers(
             )
 
 
-class TaskKnowledgeSync(BaseStage):
+class TaskKnowledgeSync(BaseStage[Stage2Inputs]):
     """Stage 2: Reconcile tasks against memory, attach hints, fix inconsistencies."""
 
     # ── Inference-bearing payload sections (task 5113) ──────────────────────
@@ -2567,14 +2567,6 @@ class TaskKnowledgeSync(BaseStage):
 
     # FIX D's escalate_blocker is the one sanctioned escalation action in any stage.
     CONNECTS_ESCALATION_SERVER = True
-
-    # Remediation support — set by harness for second pass
-    remediation_mode: bool = False
-
-    # Active task tree — set by harness before run() (task 455)
-    filtered_task_tree: FilteredTaskTree | None = None
-    # Set with filtered_task_tree: the instant that tree, and every heartbeat_at in it, was read.
-    filtered_task_tree_fetched_at: datetime | None = None
 
     # Minimum number of tasks to proactively spot-check each run
     MIN_TASK_SAMPLE: int = 5
@@ -2611,7 +2603,7 @@ class TaskKnowledgeSync(BaseStage):
         await run_briefing_refresh(
             self.taskmaster,
             self.scope,
-            filtered_task_tree=self.filtered_task_tree,
+            filtered_task_tree=self.inputs.filtered_task_tree,
             run_id=run.run_id,
         )
         return await super().run(events, watermark, prior_reports, run)
@@ -2697,7 +2689,7 @@ class TaskKnowledgeSync(BaseStage):
         # the general semantics) — it documents what the upsert does WHEN a
         # run_id collides, not a claim that a remediation pass and its parent
         # cycle actually share a run_id in production; they don't.
-        # remediation=self.remediation_mode (task 2652): lets Stage 3
+        # remediation=self.inputs.remediation_mode (task 2652): lets Stage 3
         # distinguish a remediation pass's expected missing Stage 1
         # (memory_consolidator) cycle_summary — Stage 1 still runs a focused
         # turn and may emit findings on such a pass, but early-returns before
@@ -2715,7 +2707,7 @@ class TaskKnowledgeSync(BaseStage):
             self.project_id,
             report,
             run.run_id,
-            remediation=self.remediation_mode,
+            remediation=self.inputs.remediation_mode,
         )
         # Named "..._ledger_written", not "..._written" (reviewer finding
         # observability, task 2229 amendment pass round 2): this reflects
@@ -2860,7 +2852,7 @@ class TaskKnowledgeSync(BaseStage):
         )
         report.stats[ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY] = result['expired']
 
-        if not self.remediation_mode and self.escalation_queue is not None:
+        if not self.inputs.remediation_mode and self.escalation_queue is not None:
             await maybe_escalate_growth_sweep_failures(
                 self.escalation_queue,
                 self.journal,
@@ -2930,16 +2922,16 @@ class TaskKnowledgeSync(BaseStage):
     async def _resolve_task_tree(self, run_id: str) -> tuple[FilteredTaskTree, datetime]:
         """The task tree this payload renders, paired with the instant it was read.
 
-        Uses the harness-injected tree when there is one (task 455); otherwise
+        Uses the tree its Stage2Inputs carries when there is one (task 455); otherwise
         self-fetches from taskmaster and stamps the instant after the fetch.
         """
-        if self.filtered_task_tree is not None:
+        if self.inputs.filtered_task_tree is not None:
             read_at = resolve_tree_read_instant(
-                self.filtered_task_tree_fetched_at,
+                self.inputs.filtered_task_tree_fetched_at,
                 event='reconciliation.task_tree_read_instant_missing',
                 extra={'project_id': self.project_id, 'run_id': run_id},
             )
-            return self.filtered_task_tree, read_at
+            return self.inputs.filtered_task_tree, read_at
 
         # filter_task_tree accepts `object`; either GetTasksResult or {} is fine.
         tasks_data: object = {}
@@ -2977,7 +2969,7 @@ class TaskKnowledgeSync(BaseStage):
         )
 
         remediation_note = ''
-        if self.remediation_mode:
+        if self.inputs.remediation_mode:
             remediation_note = (
                 '### Remediation Mode\n'
                 'This is a focused remediation run. Address remaining task-level issues '
@@ -2985,7 +2977,7 @@ class TaskKnowledgeSync(BaseStage):
             )
 
         proactive_sample_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             if unavailable_notice is not None:
                 proactive_sample_section = (
                     f'\n### Proactive Task Sample\n{unavailable_notice}\n'
@@ -3012,10 +3004,10 @@ class TaskKnowledgeSync(BaseStage):
         # 5-item Proactive Task Sample for done-task completion-memory coverage,
         # which systematically missed done tasks as throughput grew (the sample
         # sorts done tasks last, so they rarely survive the top-5 cut).  Gated on
-        # `not self.remediation_mode` — mirrors proactive_sample_section
+        # `not self.inputs.remediation_mode` — mirrors proactive_sample_section
         # (remediation is a focused second pass, not general sync).
         done_audit_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             if unavailable_notice is not None:
                 done_audit_section = (
                     f'\n### Done-Task Completion-Memory Audit\n{unavailable_notice}\n'
@@ -3056,7 +3048,7 @@ class TaskKnowledgeSync(BaseStage):
         # sort ahead of blocked ones and evict them from the sample. Remediation-gated
         # like its siblings; selection and cap live in blocked_gate_audit_section.
         gate_audit_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             gate_audit_section = render_blocked_gate_audit_section(
                 filtered.active_tasks, project_id=self.project_id, run_id=run.run_id
             )
@@ -3075,14 +3067,14 @@ class TaskKnowledgeSync(BaseStage):
         # Compute the hint-attention section: active tasks whose memory_hints
         # need conversion from legacy list format (or are missing entirely), less
         # any task live-claimed when the tree was read (task 5093).
-        # Gated on `if not self.remediation_mode:` — mirrors proactive_sample_section
+        # Gated on `if not self.inputs.remediation_mode:` — mirrors proactive_sample_section
         # (above) because hint conversion is a general-sync activity, not a Stage 1
         # remediation task. Rendered conditionally within that gate — omitted on the
         # steady-state case where every active task already has valid dict-format hints.
         # Note: visible_active is only consumed inside the gate; active_tree_text is
         # always used for the prompt template slot regardless of remediation_mode.
         hint_conversion_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             tasks_needing_hint_attention = select_tasks_needing_hint_attention(
                 visible_active, claims_read_at=tree_read_at
             )
@@ -3446,9 +3438,9 @@ For cross-project routing see "Known Projects" above.
     ) -> str:
         """Return the Live-Workflow Signals section for *filtered*, or ``''``.
 
-        Takes the payload's RESOLVED tree — harness-injected or self-fetched by
+        Takes the payload's RESOLVED tree — from the inputs or self-fetched by
         :meth:`assemble_payload` — and the instant it was read, which is why it
-        is not a zero-arg reader of ``self.filtered_task_tree`` like Stage 1's
+        is not a zero-arg reader of ``self.inputs.filtered_task_tree`` like Stage 1's
         same-named renderer. Claimant heartbeats are aged at *tree_read_at*,
         not at render time (task 6027). An empty active list renders ``''``
         with no I/O.
@@ -3469,12 +3461,12 @@ For cross-project routing see "Known Projects" above.
         :attr:`REQUIRED_SECTIONS` for which sections qualify.
 
         Renderers receive the payload's resolved *filtered* tree AND
-        *tree_read_at*, the instant it was read (harness-injected, or stamped
+        *tree_read_at*, the instant it was read (from the inputs, or stamped
         after the self-fetch), because :meth:`assemble_payload` may self-fetch
-        the tree rather than use the harness-injected attribute. Each renderer
+        the tree rather than use the inputs' tree. Each renderer
         keeps its own conditional-empty contract, so ``''`` is a normal result
         and no separator is added. The sections render on remediation passes
-        too: the harness sets the tree there as well.
+        too: a remediation pass's Stage2Inputs carries the tree as well.
         """
         return ''.join(
             [

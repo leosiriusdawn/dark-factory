@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from fused_memory.models.reconciliation import (
-    AssembledPayload,
     ReconciliationEvent,
     StageReport,
     Watermark,
@@ -66,7 +65,7 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 )
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage1Inputs
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
@@ -103,7 +102,6 @@ from fused_memory.reconciliation.summary_pool import (
     write_cycle_summary,
 )
 from fused_memory.reconciliation.task_filter import (
-    FilteredTaskTree,
     available_tree,
     detect_census_inconsistency,
     format_filtered_task_tree,
@@ -117,7 +115,6 @@ from fused_memory.utils.clip_disclosure import clip_note, fetch_cap_note
 
 if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
-    from fused_memory.services.overreach_shadow import OverreachFlagPage
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +236,7 @@ class Stage1SectionInputs:
     live_workflow: LiveWorkflowSnapshot | None
 
 
-class MemoryConsolidator(BaseStage):
+class MemoryConsolidator(BaseStage[Stage1Inputs]):
     """Stage 1: Review and consolidate memories across Graphiti and Mem0."""
 
     # ── Inference-bearing payload sections (task 4708) ──────────────────────
@@ -280,47 +277,6 @@ class MemoryConsolidator(BaseStage):
         RequiredSection('### Live-Workflow Signals', '_build_live_workflow_section'),
     )
 
-    # Tier limits — set by harness before run(); None until explicitly assigned
-    episode_limit: int | None = None
-    memory_limit: int | None = None
-
-    # Remediation support — set by harness for second pass
-    remediation_findings: list[dict] | None = None
-    prior_s3_findings: list[dict] | None = None
-
-    # Cycle fence — set by harness to protect targeted-recon writes
-    cycle_fence_time: datetime | None = None
-
-    # Token-budget assembled payload — set by harness when using ContextAssembler.
-    # When set, assemble_payload() uses this instead of the generic time-windowed fetch.
-    assembled_payload: AssembledPayload | None = None
-
-    # Active task tree — set by harness before run() (task 455)
-    filtered_task_tree: FilteredTaskTree | None = None
-    # Set with filtered_task_tree: the instant that tree, and every heartbeat_at in it, was read.
-    filtered_task_tree_fetched_at: datetime | None = None
-
-    # Authoritative task-count cross-verification record — set by harness (task 1785).
-    # None when the status map was unavailable (e.g. taskmaster down) or in remediation passes.
-    task_count_verification: dict | None = None
-
-    # Graphiti async-queue health record — set by harness (task 1785).
-    # None when durable_queue was unavailable or in remediation passes.
-    graphiti_queue_health: dict | None = None
-
-    # FalkorDB index-provisioning health record — set by harness (task 3709).
-    # None when the graph was unreadable, absent, or in remediation passes.
-    index_health: dict | None = None
-
-    # The overreach shadow's next page of flags not yet handed over — set by harness
-    # (design.md §6.1 O4, task 6137). None when unavailable or in remediation passes.
-    overreach_flags: OverreachFlagPage | None = None
-
-    # Cached project_status_correction memory vs. live get_statuses census
-    # diff/supersede record — set by harness (task 1938).
-    # None when the status map was unavailable or in remediation passes.
-    status_correction_reconciliation: dict | None = None
-
     async def after_report(
         self,
         report: StageReport,
@@ -347,7 +303,7 @@ class MemoryConsolidator(BaseStage):
         preservation_result = await self._apply_preservation_specimen_guard(report)
         await self._escalate_preservation_disclosures(preservation_result, run.run_id)
         self._apply_live_workflow_citation_guard(report, payload.carry)
-        if self.remediation_findings is not None:
+        if self.inputs.remediation_findings is not None:
             return
 
         await self._append_curator_gate_sweep_flags(report, run.run_id)
@@ -382,8 +338,8 @@ class MemoryConsolidator(BaseStage):
         """
         report.stats.update({
             'stage1_assembled_budget': (
-                self.assembled_payload.budget_report()
-                if self.assembled_payload is not None
+                self.inputs.assembled_payload.budget_report()
+                if self.inputs.assembled_payload is not None
                 else None
             ),
             'stage1_completion_markers_self_deleted': 0,
@@ -486,7 +442,7 @@ class MemoryConsolidator(BaseStage):
         their ids resolve by construction: they come from a same-cycle Qdrant
         scroll, and the sweep emits no flag unless that scroll returned a row.
         """
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if tree is None:
             return
         active_tasks = tree.active_tasks
@@ -627,7 +583,7 @@ class MemoryConsolidator(BaseStage):
         )
 
     def _active_tasks(self) -> list[dict] | None:
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if tree is None:
             return None
         return tree.active_tasks
@@ -640,7 +596,7 @@ class MemoryConsolidator(BaseStage):
         Skipped when the max is 0 (an empty tree or no parseable id), where every
         id would read as above it: a false-positive flood, not a truncation signal.
         """
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if tree is None or tree.max_task_id <= 0:
             return
         event_task_ids = [
@@ -668,46 +624,46 @@ class MemoryConsolidator(BaseStage):
         Surfacing only. Index drift is escalated by the harness detector that
         the startup sweep shares, so the two paths never fork (task 3709).
         """
-        if self.task_count_verification is not None:
-            report.stats['task_count_verification'] = self.task_count_verification
-            if not self.task_count_verification.get('consistent', True):
+        if self.inputs.task_count_verification is not None:
+            report.stats['task_count_verification'] = self.inputs.task_count_verification
+            if not self.inputs.task_count_verification.get('consistent', True):
                 logger.warning(
                     'reconciliation.task_count_divergence',
                     extra={
                         'project_id': self.project_id,
                         'run_id': run_id,
-                        'authoritative': self.task_count_verification.get('authoritative'),
-                        'tree': self.task_count_verification.get('tree'),
+                        'authoritative': self.inputs.task_count_verification.get('authoritative'),
+                        'tree': self.inputs.task_count_verification.get('tree'),
                     },
                 )
-        if self.graphiti_queue_health is not None:
-            report.stats['graphiti_queue_health'] = self.graphiti_queue_health
-            if not self.graphiti_queue_health.get('healthy', True):
+        if self.inputs.graphiti_queue_health is not None:
+            report.stats['graphiti_queue_health'] = self.inputs.graphiti_queue_health
+            if not self.inputs.graphiti_queue_health.get('healthy', True):
                 logger.warning(
                     'reconciliation.graphiti_queue_unhealthy_stage1',
                     extra={
                         'project_id': self.project_id,
                         'run_id': run_id,
-                        'dead_count': self.graphiti_queue_health.get('dead_count'),
-                        'parked_count': self.graphiti_queue_health.get('parked_count'),
+                        'dead_count': self.inputs.graphiti_queue_health.get('dead_count'),
+                        'parked_count': self.inputs.graphiti_queue_health.get('parked_count'),
                     },
                 )
-        if self.index_health is not None:
-            report.stats['index_health'] = self.index_health
-            if not self.index_health.get('healthy', True):
+        if self.inputs.index_health is not None:
+            report.stats['index_health'] = self.inputs.index_health
+            if not self.inputs.index_health.get('healthy', True):
                 logger.warning(
                     'reconciliation.index_drift_stage1',
                     extra={
                         'project_id': self.project_id,
                         'run_id': run_id,
                         'group_id': self.project_id,
-                        'missing_count': len(self.index_health.get('missing') or []),
-                        'expected_total': self.index_health.get('expected_total'),
+                        'missing_count': len(self.inputs.index_health.get('missing') or []),
+                        'expected_total': self.inputs.index_health.get('expected_total'),
                     },
                 )
-        if self.status_correction_reconciliation is not None:
+        if self.inputs.status_correction_reconciliation is not None:
             report.stats['status_correction_reconciliation'] = (
-                self.status_correction_reconciliation
+                self.inputs.status_correction_reconciliation
             )
 
     async def _escalate_human_operator_stalls(self, report: StageReport, run_id: str) -> None:
@@ -748,7 +704,7 @@ class MemoryConsolidator(BaseStage):
         Stateless: it reads the durable stamp off the active task tree, so it
         needs no Mem0 marker and no LLM finding.
         """
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if self.escalation_queue is None or tree is None:
             return
         active_tasks = tree.active_tasks
@@ -776,7 +732,7 @@ class MemoryConsolidator(BaseStage):
         stats. Absent is honest there, where a False ``enumeration_complete``
         would claim a corpus was observed and found incomplete.
         """
-        terminal_ids = extract_terminal_task_ids(available_tree(self.filtered_task_tree))
+        terminal_ids = extract_terminal_task_ids(available_tree(self.inputs.filtered_task_tree))
         if terminal_ids:
             degenerate = await _await_best_effort(
                 lambda: sweep_degenerate_task_nodes(self.memory, self.project_id, terminal_ids),
@@ -934,22 +890,22 @@ class MemoryConsolidator(BaseStage):
         # This call's fetch facts; they leave only on the returned PayloadResult.
         fetches = _Stage1Fetches()
         # Token-budget assembled payload — skip generic fetch
-        if self.assembled_payload is not None:
+        if self.inputs.assembled_payload is not None:
             live_workflow = await self._build_live_workflow_snapshot()
-            text = await self._format_assembled_payload(watermark, live_workflow, fetches)
+            text = await self._format_assembled_payload(watermark, live_workflow, fetches, run.cycle_fence)
             return PayloadResult(text=text, stats=fetches.as_stats(), carry=live_workflow)
 
-        # Validate that limits were explicitly set by the harness
-        if self.episode_limit is None or self.memory_limit is None:
+        # The time-windowed and remediation payloads need both limits from the run's Stage1Inputs
+        if self.inputs.episode_limit is None or self.inputs.memory_limit is None:
             raise ValueError(
-                f'episode_limit and memory_limit must be explicitly set by the harness before run(); '
-                f'got episode_limit={self.episode_limit}, memory_limit={self.memory_limit}'
+                f'episode_limit and memory_limit come from Stage1Inputs and must both be given; '
+                f'got episode_limit={self.inputs.episode_limit}, memory_limit={self.inputs.memory_limit}'
             )
 
         live_workflow = await self._build_live_workflow_snapshot()
 
         # Remediation mode: return focused payload with findings only
-        if self.remediation_findings is not None:
+        if self.inputs.remediation_findings is not None:
             text = await self._assemble_remediation_payload(live_workflow)
             return PayloadResult(text=text, stats=fetches.as_stats(), carry=live_workflow)
 
@@ -959,7 +915,7 @@ class MemoryConsolidator(BaseStage):
         # 1. Episodes since last reconciliation
         try:
             episodes = await self.memory.get_episodes(
-                project_id=self.project_id, last_n=self.episode_limit
+                project_id=self.project_id, last_n=self.inputs.episode_limit
             )
         except Exception as e:
             logger.warning(
@@ -994,7 +950,7 @@ class MemoryConsolidator(BaseStage):
         # 2. Mem0 memories (recent)
         try:
             all_memories = await self.memory.list_memories(
-                project_id=self.project_id, limit=self.memory_limit,
+                project_id=self.project_id, limit=self.inputs.memory_limit,
             )
             results = all_memories.get('results') if isinstance(all_memories, dict) else None
             if not isinstance(results, list):
@@ -1038,24 +994,16 @@ class MemoryConsolidator(BaseStage):
 
         # 5. Prior S3 findings (backstop from last completed run)
         prior_s3_section = ''
-        if self.prior_s3_findings:
+        if self.inputs.prior_s3_findings:
             prior_s3_section = (
-                f'\n### Prior Stage 3 Findings ({len(self.prior_s3_findings)})\n'
+                f'\n### Prior Stage 3 Findings ({len(self.inputs.prior_s3_findings)})\n'
                 f'These issues were found in the last integrity check and should be addressed '
                 f'during this consolidation pass if possible.\n'
-                f'{format_findings(self.prior_s3_findings)}\n'
+                f'{format_findings(self.inputs.prior_s3_findings)}\n'
             )
 
         # 6. Cycle fence section
-        cycle_fence_section = ''
-        if self.cycle_fence_time:
-            cycle_fence_section = (
-                f'\n### Cycle Fence\n'
-                f'This cycle started at {self.cycle_fence_time.isoformat()}.\n'
-                f'Do NOT delete, merge, or modify any memory whose metadata includes '
-                f'`source=targeted_reconciliation` and was created after this timestamp. '
-                f'These are recent targeted reconciliation writes that must be preserved.\n'
-            )
+        cycle_fence_section = _cycle_fence_section(run.cycle_fence)
 
         # 7. Active task tree (task 455)
         task_tree_section = self._build_task_tree_section()
@@ -1064,7 +1012,7 @@ class MemoryConsolidator(BaseStage):
         task_count_census_section = self._build_task_count_census_section()
 
         # 7c. Overreach shadow flags (design.md §6.1 O4, task 6137)
-        overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
+        overreach_flags_section = render_overreach_flags_section(self.inputs.overreach_flags)
 
         # 8. Format
         episodes_str = format_episodes(new_episodes)
@@ -1074,11 +1022,11 @@ class MemoryConsolidator(BaseStage):
         # point-id order, which proves nothing, so its note rests on the count alone.
         if len(new_episodes) == len(episodes):
             episodes_str = append_note(episodes_str, fetch_cap_note(
-                fetched=len(episodes), noun='episode(s)', cap_name='episode_limit', cap=self.episode_limit,
+                fetched=len(episodes), noun='episode(s)', cap_name='episode_limit', cap=self.inputs.episode_limit,
             ))
         memories_str = append_note(memories_str, fetch_cap_note(
             fetched=len(mem0_memories), noun='memory record(s)', cap_name='memory_limit',
-            cap=self.memory_limit,
+            cap=self.inputs.memory_limit,
         ))
 
         stats = fetches.as_stats()
@@ -1132,9 +1080,10 @@ Review the above data and perform memory consolidation:
         watermark: Watermark,
         live_workflow: LiveWorkflowSnapshot | None,
         fetches: _Stage1Fetches,
+        cycle_fence: datetime,
     ) -> str:
         """Format a payload from ContextAssembler output — event-driven context."""
-        ap = self.assembled_payload
+        ap = self.inputs.assembled_payload
         assert ap is not None
 
         if ap.context_fetch_failures:
@@ -1155,24 +1104,16 @@ Review the above data and perform memory consolidation:
 
         # Prior S3 findings
         prior_s3_section = ''
-        if self.prior_s3_findings:
+        if self.inputs.prior_s3_findings:
             prior_s3_section = (
-                f'\n### Prior Stage 3 Findings ({len(self.prior_s3_findings)})\n'
+                f'\n### Prior Stage 3 Findings ({len(self.inputs.prior_s3_findings)})\n'
                 f'These issues were found in the last integrity check and should be addressed '
                 f'during this consolidation pass if possible.\n'
-                f'{format_findings(self.prior_s3_findings)}\n'
+                f'{format_findings(self.inputs.prior_s3_findings)}\n'
             )
 
         # Cycle fence
-        cycle_fence_section = ''
-        if self.cycle_fence_time:
-            cycle_fence_section = (
-                f'\n### Cycle Fence\n'
-                f'This cycle started at {self.cycle_fence_time.isoformat()}.\n'
-                f'Do NOT delete, merge, or modify any memory whose metadata includes '
-                f'`source=targeted_reconciliation` and was created after this timestamp. '
-                f'These are recent targeted reconciliation writes that must be preserved.\n'
-            )
+        cycle_fence_section = _cycle_fence_section(cycle_fence)
 
         # Active task tree (task 455)
         task_tree_section = self._build_task_tree_section()
@@ -1181,7 +1122,7 @@ Review the above data and perform memory consolidation:
         task_count_census_section = self._build_task_count_census_section()
 
         # Overreach shadow flags (design.md §6.1 O4, task 6137)
-        overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
+        overreach_flags_section = render_overreach_flags_section(self.inputs.overreach_flags)
 
         ctx_str = format_context_items(ap.context_items)
         ctx_str = append_note(ctx_str, format_context_fetch_failures(ap.context_fetch_failures))
@@ -1223,8 +1164,8 @@ Review the above data and perform memory consolidation:
         Each registered renderer keeps its own conditional-empty contract, so
         ``''`` is a normal result and keeps the payload tight — that is why this
         adds no separator of its own. Note the sections DO render on remediation
-        passes: the harness sets ``filtered_task_tree`` there too
-        (``ReconciliationHarness._configure_consolidator``), a measured fact from
+        passes: a remediation pass's Stage1Inputs carries ``filtered_task_tree``
+        too (``ReconciliationHarness._stage_inputs``), a measured fact from
         task 3839 — the remediation call site is not a no-op.
 
         Adding a section is a single :attr:`REQUIRED_SECTIONS` edit rather than
@@ -1255,14 +1196,14 @@ Review the above data and perform memory consolidation:
         Eliminates the duplicate block across assemble_payload and
         _format_assembled_payload. (task 455)
         """
-        if self.filtered_task_tree is None:
+        if self.inputs.filtered_task_tree is None:
             return ''
-        return '\n' + format_filtered_task_tree(self.filtered_task_tree) + '\n'
+        return '\n' + format_filtered_task_tree(self.inputs.filtered_task_tree) + '\n'
 
     async def _build_live_workflow_snapshot(self) -> LiveWorkflowSnapshot | None:
         """Probe this assembly's live-workflow signals once; None when no tree is available.
 
-        Probes over Stage 2's source, ``self.filtered_task_tree.active_tasks``
+        Probes over Stage 2's source, ``self.inputs.filtered_task_tree.active_tasks``
         (task 1655). A stage is only constructible with a validated
         ``ProjectScope``, so ``self.project_root`` is always a non-empty
         absolute path and is not part of this guard (task 2150).
@@ -1282,11 +1223,11 @@ Review the above data and perform memory consolidation:
         Claimant heartbeats are aged at ``filtered_task_tree_fetched_at``, the
         instant the tree was read, not at render time (task 6027).
         """
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if tree is None:
             return None
         claims_read_at = resolve_tree_read_instant(
-            self.filtered_task_tree_fetched_at,
+            self.inputs.filtered_task_tree_fetched_at,
             event='reconciliation.stage1_task_tree_read_instant_missing',
             extra={'project_id': self.project_id},
         )
@@ -1319,9 +1260,9 @@ Review the above data and perform memory consolidation:
         Returns '' when task_count_verification is None so the payload is unchanged
         for remediation passes and for cycles where get_statuses was unavailable.
         """
-        if self.task_count_verification is None:
+        if self.inputs.task_count_verification is None:
             return ''
-        v = self.task_count_verification
+        v = self.inputs.task_count_verification
         if not v.get('available'):
             return ''
         auth = v.get('authoritative') or {}
@@ -1341,7 +1282,7 @@ Review the above data and perform memory consolidation:
 
     async def _assemble_remediation_payload(self, live_workflow: LiveWorkflowSnapshot | None) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
-        findings = self.remediation_findings or []
+        findings = self.inputs.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}
 
@@ -1357,6 +1298,16 @@ This is a focused remediation run. Address ONLY the specific findings listed abo
 
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}
 """
+
+
+def _cycle_fence_section(cycle_fence: datetime) -> str:
+    return (
+        f'\n### Cycle Fence\n'
+        f'This cycle started at {cycle_fence.isoformat()}.\n'
+        f'Do NOT delete, merge, or modify any memory whose metadata includes '
+        f'`source=targeted_reconciliation` and was created after this timestamp. '
+        f'These are recent targeted reconciliation writes that must be preserved.\n'
+    )
 
 
 async def _await_best_effort(

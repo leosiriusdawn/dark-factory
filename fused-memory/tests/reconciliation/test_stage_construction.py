@@ -241,7 +241,7 @@ def test_stage_views_read_the_collaborators():
     assert stage.escalation_queue is queue
 
 
-@pytest.mark.parametrize('view', ['memory', 'known_projects', 'collaborators'])
+@pytest.mark.parametrize('view', ['memory', 'known_projects', 'collaborators', 'inputs'])
 def test_stage_views_are_read_only(view):
     stage = build_stage(TaskKnowledgeSync, mock_stage_deps())
 
@@ -364,14 +364,6 @@ def test_a_stage_refuses_another_stages_inputs():
     _assert_names(str(excinfo.value), StageId.memory_consolidator, Stage1Inputs, Stage2Inputs)
 
 
-def test_a_stages_inputs_cannot_be_replaced():
-    stage = build_stage(MemoryConsolidator, mock_stage_deps(), episode_limit=5)
-
-    with pytest.raises(AttributeError):
-        stage.inputs = Stage1Inputs()
-    assert stage.inputs == Stage1Inputs(episode_limit=5)
-
-
 def test_a_stages_inputs_fields_cannot_be_set():
     stage = build_stage(MemoryConsolidator, mock_stage_deps(), episode_limit=5)
 
@@ -453,6 +445,7 @@ def test_stage3_spot_check_reads_the_tree_of_its_inputs():
     assert report.stats['task_dump_spot_check']['contaminated'] is True
 
 
+@pytest.mark.medium
 @pytest.mark.asyncio
 async def test_one_stage_instance_per_run_renders_only_its_own_inputs():
     """Boundary row 9 of the S12 PRD: two runs' stages share no inputs."""

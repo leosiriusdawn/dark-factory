@@ -33,7 +33,7 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
 from fused_memory.reconciliation.stages import memory_consolidator as memory_consolidator_module
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import finish_stage, set_stage_inputs
+from reconciliation.stage_builders import finish_stage, rebuild_stage
 
 
 def _tree() -> FilteredTaskTree:
@@ -113,7 +113,7 @@ async def test_an_unstaged_full_cycle_publishes_the_adjudicator_identity(stage, 
 
 @pytest.mark.asyncio
 async def test_a_remediation_pass_still_publishes_every_key(stage):
-    set_stage_inputs(stage, remediation_findings=[])
+    stage = rebuild_stage(stage, remediation_findings=[])
 
     report = await _run(stage)
 
@@ -138,7 +138,7 @@ async def test_the_config_is_read_live_each_cycle(stage):
 @pytest.mark.asyncio
 async def test_no_task_tree_fails_closed(stage):
     stage.memory.config.consolidation_auto.enabled_projects = ['test_project']
-    set_stage_inputs(stage, filtered_task_tree=None)
+    stage = rebuild_stage(stage, filtered_task_tree=None)
 
     report = await _run(stage)
 
@@ -148,7 +148,7 @@ async def test_no_task_tree_fails_closed(stage):
 @pytest.mark.asyncio
 async def test_an_unavailable_task_tree_fails_closed(stage):
     stage.memory.config.consolidation_auto.enabled_projects = ['test_project']
-    set_stage_inputs(
+    stage = rebuild_stage(
         stage,
         filtered_task_tree=FilteredTaskTree(
             unavailable_reason=TaskTreeUnavailableReason.fetch_error,

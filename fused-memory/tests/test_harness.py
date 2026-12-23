@@ -37,7 +37,6 @@ from reconciliation.stage_builders import (
     StageSlot,
     assemble,
     build_stage,
-    mock_stage_deps,
 )
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir, tasks_db
@@ -4682,9 +4681,9 @@ async def test_each_run_builds_fresh_stage_instances(journal, event_buffer, mock
     assert not {id(stage) for stage in first} & {id(stage) for stage in second}
     stage1, stage2 = second[0], second[1]
     assert isinstance(stage1, MemoryConsolidator) and isinstance(stage2, TaskKnowledgeSync)
-    assert stage1.remediation_findings is None
-    assert stage1.assembled_payload is None
-    assert stage2.remediation_mode is False
+    assert stage1.inputs.remediation_findings is None
+    assert stage1.inputs.assembled_payload is None
+    assert stage2.inputs.remediation_mode is False
 
 
 @pytest.mark.asyncio
@@ -6645,8 +6644,8 @@ class TestSelectTier:
         captured: dict = {}
 
         async def capture_limits(stage):
-            captured['episode_limit'] = stage.episode_limit
-            captured['memory_limit'] = stage.memory_limit
+            captured['episode_limit'] = stage.inputs.episode_limit
+            captured['memory_limit'] = stage.inputs.memory_limit
 
         for stage in harness.stages:
             if stage.stage_id is StageId.memory_consolidator:
@@ -6779,7 +6778,7 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     """run_full_cycle propagates opus limits (500/1000) to MemoryConsolidator.
 
     When buffer size is 16 (> threshold 15.0), _select_tier returns opus tier.
-    run_full_cycle must set stage.episode_limit=500 and stage.memory_limit=1000
+    run_full_cycle must set stage.inputs.episode_limit=500 and stage.inputs.memory_limit=1000
     on the MemoryConsolidator before calling stage.run().
     """
 
@@ -6803,8 +6802,8 @@ async def test_opus_tier_propagates_limits_to_consolidator(
         run,
         _s=stage0,
     ):
-        captured['episode_limit'] = _s.built.episode_limit
-        captured['memory_limit'] = _s.built.memory_limit
+        captured['episode_limit'] = _s.built.inputs.episode_limit
+        captured['memory_limit'] = _s.built.inputs.memory_limit
         return StageReport(
             stage=_s.stage_id,
             started_at=datetime.now(UTC),
@@ -6848,9 +6847,9 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     captured: dict = {}
 
     async def capture_attrs(stage):
-        captured['episode_limit'] = stage.episode_limit
-        captured['memory_limit'] = stage.memory_limit
-        captured['remediation_findings'] = stage.remediation_findings
+        captured['episode_limit'] = stage.inputs.episode_limit
+        captured['memory_limit'] = stage.inputs.memory_limit
+        captured['remediation_findings'] = list(stage.inputs.remediation_findings or ())
 
     stage1 = stages[0]
     assert stage1.stage_id is StageId.memory_consolidator
@@ -6942,7 +6941,7 @@ async def test_remediation_sets_remediation_mode_on_task_knowledge_sync(
     assert stage2.stage_id is StageId.task_knowledge_sync
 
     async def capture_mode(s):
-        captured['remediation_mode'] = s.remediation_mode
+        captured['remediation_mode'] = s.inputs.remediation_mode
 
     _mock_stage_run(stages[0])
     _mock_stage_run(stage2, before_return=capture_mode)
@@ -7850,7 +7849,7 @@ class TestHarnessFilteredTaskTreeWiring:
         event_buffer,
         mock_memory_service,
     ):
-        """run_full_cycle passes fetched filtered_task_tree to MemoryConsolidator via _configure_consolidator."""
+        """run_full_cycle hands the fetched filtered_task_tree to MemoryConsolidator in its Stage1Inputs."""
         from unittest.mock import AsyncMock
 
 
@@ -7864,7 +7863,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert stage1.stage_id is StageId.memory_consolidator
 
         async def capture_tree(stage):
-            captured['filtered_task_tree'] = stage.filtered_task_tree
+            captured['filtered_task_tree'] = stage.inputs.filtered_task_tree
 
         _mock_stage_run(stage1, before_return=capture_tree)
         _mock_stage_run(harness.stages[1])
@@ -7875,7 +7874,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert captured.get('filtered_task_tree') is expected_tree, (
             f'Expected MemoryConsolidator.filtered_task_tree to be the fetched tree, '
             f'got {captured.get("filtered_task_tree")!r}. '
-            'run_full_cycle must call _configure_consolidator with filtered_task_tree kwarg.'
+            'run_full_cycle must hand Stage 1 the fetched tree in its Stage1Inputs.'
         )
 
     @pytest.mark.asyncio
@@ -7899,7 +7898,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert stage2.stage_id is StageId.task_knowledge_sync
 
         async def capture_tree(stage):
-            captured['filtered_task_tree'] = stage.filtered_task_tree
+            captured['filtered_task_tree'] = stage.inputs.filtered_task_tree
 
         _mock_stage_run(harness.stages[0])
         _mock_stage_run(stage2, before_return=capture_tree)
@@ -7910,7 +7909,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert captured.get('filtered_task_tree') is expected_tree, (
             f'Expected TaskKnowledgeSync.filtered_task_tree to be the fetched tree, '
             f'got {captured.get("filtered_task_tree")!r}. '
-            'run_full_cycle must set stage.filtered_task_tree on TaskKnowledgeSync instances.'
+            'run_full_cycle must set stage.inputs.filtered_task_tree on TaskKnowledgeSync instances.'
         )
 
     @pytest.mark.asyncio
@@ -7937,7 +7936,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert stage1.stage_id is StageId.memory_consolidator
 
         async def capture_tree(stage):
-            captured['filtered_task_tree'] = stage.filtered_task_tree
+            captured['filtered_task_tree'] = stage.inputs.filtered_task_tree
 
         _mock_stage_run(stage1, before_return=capture_tree)
         _mock_stage_run(stages[1])
@@ -7983,7 +7982,7 @@ class TestHarnessFilteredTaskTreeWiring:
         assert stage2.stage_id is StageId.task_knowledge_sync
 
         async def capture_tree(stage):
-            captured['filtered_task_tree'] = stage.filtered_task_tree
+            captured['filtered_task_tree'] = stage.inputs.filtered_task_tree
 
         _mock_stage_run(stages[0])
         _mock_stage_run(stage2, before_return=capture_tree)
@@ -8002,131 +8001,8 @@ class TestHarnessFilteredTaskTreeWiring:
         assert captured.get('filtered_task_tree') is expected_tree, (
             f'Expected TaskKnowledgeSync.filtered_task_tree to be the fetched tree in remediation, '
             f'got {captured.get("filtered_task_tree")!r}. '
-            '_run_remediation_pass must set stage.filtered_task_tree on TaskKnowledgeSync instances.'
+            '_run_remediation_pass must set stage.inputs.filtered_task_tree on TaskKnowledgeSync instances.'
         )
-
-    @pytest.mark.asyncio
-    async def test_run_full_cycle_uses_configure_task_sync_for_stage2(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """run_full_cycle calls _configure_task_sync (not naked assignment) for Stage-2 wiring."""
-        from unittest.mock import AsyncMock
-
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        expected_tree = self._make_tree()
-        harness._fetch_filtered_task_tree = AsyncMock(return_value=expected_tree)
-
-        spy_calls: list = []
-        # Accessing a staticmethod via the class already unwraps it to a plain function
-        real_helper = ReconciliationHarness._configure_task_sync
-
-        def spy(
-            stage, *, filtered_task_tree=None, filtered_task_tree_fetched_at=None, remediation_mode=False
-        ):
-            spy_calls.append(
-                {
-                    'stage': stage,
-                    'filtered_task_tree': filtered_task_tree,
-                    'filtered_task_tree_fetched_at': filtered_task_tree_fetched_at,
-                    'remediation_mode': remediation_mode,
-                }
-            )
-            real_helper(
-                stage,
-                filtered_task_tree=filtered_task_tree,
-                filtered_task_tree_fetched_at=filtered_task_tree_fetched_at,
-                remediation_mode=remediation_mode,
-            )
-
-        ReconciliationHarness._configure_task_sync = staticmethod(spy)  # type: ignore[method-assign]
-        try:
-            for stage in harness.stages:
-                _mock_stage_run(stage)
-
-            event = _make_event()
-            event.payload['_project_root'] = '/my/project'
-            await harness.run_full_cycle('test-project', 'test-trigger', events=[event])
-        finally:
-            ReconciliationHarness._configure_task_sync = staticmethod(real_helper)  # type: ignore[method-assign]
-
-        assert len(spy_calls) == 1, (
-            f'Expected _configure_task_sync called once, got {len(spy_calls)}'
-        )
-        call = spy_calls[0]
-        assert call['stage'] is harness.stages[1].built
-        assert call['filtered_task_tree'] is expected_tree
-        assert call['filtered_task_tree_fetched_at'] is not None
-        assert call['remediation_mode'] is False
-
-    @pytest.mark.asyncio
-    async def test_remediation_uses_configure_task_sync_for_stage2(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """_run_remediation_pass calls _configure_task_sync with remediation_mode=True for Stage 2."""
-        from unittest.mock import AsyncMock
-
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.run_context import TierConfig
-
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        stages = harness.stages
-
-        expected_tree = self._make_tree()
-        harness._fetch_filtered_task_tree = AsyncMock(return_value=expected_tree)
-
-        spy_calls: list = []
-        real_helper = ReconciliationHarness._configure_task_sync
-
-        def spy(
-            stage, *, filtered_task_tree=None, filtered_task_tree_fetched_at=None, remediation_mode=False
-        ):
-            spy_calls.append(
-                {
-                    'stage': stage,
-                    'filtered_task_tree': filtered_task_tree,
-                    'filtered_task_tree_fetched_at': filtered_task_tree_fetched_at,
-                    'remediation_mode': remediation_mode,
-                }
-            )
-            real_helper(
-                stage,
-                filtered_task_tree=filtered_task_tree,
-                filtered_task_tree_fetched_at=filtered_task_tree_fetched_at,
-                remediation_mode=remediation_mode,
-            )
-
-        ReconciliationHarness._configure_task_sync = staticmethod(spy)  # type: ignore[method-assign]
-        try:
-            _mock_stage_run(stages[0])
-            _mock_stage_run(stages[1])
-            _mock_stage_run(stages[2])
-
-            findings = [_make_s3_findings()[0]]
-            tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
-            await harness.drive(RunRequest.remediation(
-                _scope('test-project', '/tmp/test-project'),
-                parent_run_id='parent-run-id',
-                findings=findings,
-                tier=tier,
-            ))
-        finally:
-            ReconciliationHarness._configure_task_sync = staticmethod(real_helper)  # type: ignore[method-assign]
-
-        assert len(spy_calls) == 1, (
-            f'Expected _configure_task_sync called once, got {len(spy_calls)}'
-        )
-        call = spy_calls[0]
-        assert call['stage'] is stages[1].built
-        assert call['filtered_task_tree'] is expected_tree
-        assert call['remediation_mode'] is True
 
     @pytest.mark.asyncio
     async def test_run_remediation_pass_accepts_prefetched_tree(
@@ -8150,10 +8026,10 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         async def capture_s1(stage):
-            captured['s1_tree'] = stage.filtered_task_tree
+            captured['s1_tree'] = stage.inputs.filtered_task_tree
 
         async def capture_s2(stage):
-            captured['s2_tree'] = stage.filtered_task_tree
+            captured['s2_tree'] = stage.inputs.filtered_task_tree
 
         _mock_stage_run(stages[0], before_return=capture_s1)
         _mock_stage_run(stages[1], before_return=capture_s2)
@@ -8361,8 +8237,8 @@ class TestHarnessFilteredTaskTreeWiring:
             stage_state['stage_ran_at'] = datetime.now(UTC)
 
         async def _capture_stage2(stage):
-            stage_state['tree'] = stage.filtered_task_tree
-            stage_state['fetched_at'] = stage.filtered_task_tree_fetched_at
+            stage_state['tree'] = stage.inputs.filtered_task_tree
+            stage_state['fetched_at'] = stage.inputs.filtered_task_tree_fetched_at
 
         _mock_stage_run(harness.stages[0], before_return=_record_stage_ran)
         _mock_stage_run(harness.stages[1], before_return=_capture_stage2)
@@ -8393,7 +8269,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         async def capture_s2(stage):
-            captured['fetched_at'] = stage.filtered_task_tree_fetched_at
+            captured['fetched_at'] = stage.inputs.filtered_task_tree_fetched_at
 
         _mock_stage_run(stages[0])
         _mock_stage_run(stages[1], before_return=capture_s2)
@@ -8435,11 +8311,11 @@ class TestHarnessFilteredTaskTreeWiring:
         stage_state: dict = {}
 
         async def _capture_stage1(stage):
-            stage_state['stage1_fetched_at'] = stage.filtered_task_tree_fetched_at
+            stage_state['stage1_fetched_at'] = stage.inputs.filtered_task_tree_fetched_at
             await asyncio.sleep(0.05)
 
         async def _capture_stage2(stage):
-            stage_state['stage2_fetched_at'] = stage.filtered_task_tree_fetched_at
+            stage_state['stage2_fetched_at'] = stage.inputs.filtered_task_tree_fetched_at
 
         _mock_stage_run(harness.stages[0], before_return=_capture_stage1)
         _mock_stage_run(harness.stages[1], before_return=_capture_stage2)
@@ -8469,7 +8345,7 @@ class TestHarnessFilteredTaskTreeWiring:
         captured: dict = {}
 
         async def capture_s1(stage):
-            captured['fetched_at'] = stage.filtered_task_tree_fetched_at
+            captured['fetched_at'] = stage.inputs.filtered_task_tree_fetched_at
 
         _mock_stage_run(stages[0], before_return=capture_s1)
         _mock_stage_run(stages[1])
@@ -8485,96 +8361,6 @@ class TestHarnessFilteredTaskTreeWiring:
         ))
 
         assert captured.get('fetched_at') == instant
-
-
-class TestConfigureTaskSync:
-    """Unit tests for the _configure_task_sync staticmethod on ReconciliationHarness."""
-
-    def _make_tree(self):
-        """Return a small FilteredTaskTree for assertions."""
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
-
-        return FilteredTaskTree(
-            active_tasks=[
-                {'id': 2, 'title': 'T2', 'status': 'in-progress', 'dependencies': []},
-            ],
-            done_tasks=[],
-            done_count=0,
-            cancelled_count=0,
-            total_count=1,
-        )
-
-    def test_configure_task_sync_sets_filtered_task_tree(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """_configure_task_sync applies filtered_task_tree and remediation_mode=False to stage2."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-
-        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
-
-        tree = self._make_tree()
-        ReconciliationHarness._configure_task_sync(
-            stage2, filtered_task_tree=tree, remediation_mode=False
-        )
-
-        assert stage2.filtered_task_tree is tree
-        assert stage2.remediation_mode is False
-
-    def test_configure_task_sync_sets_remediation_mode(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """_configure_task_sync applies remediation_mode=True to stage2."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-
-        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
-
-        tree = self._make_tree()
-        ReconciliationHarness._configure_task_sync(
-            stage2, filtered_task_tree=tree, remediation_mode=True
-        )
-
-        assert stage2.remediation_mode is True
-        assert stage2.filtered_task_tree is tree
-
-    def test_configure_task_sync_sets_and_resets_tree_read_instant(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """The read instant travels with its tree; a configure call without one clears it."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-
-        stage2 = build_stage(TaskKnowledgeSync, mock_stage_deps())
-
-        instant = datetime.now(UTC)
-        ReconciliationHarness._configure_task_sync(
-            stage2, filtered_task_tree=self._make_tree(), filtered_task_tree_fetched_at=instant
-        )
-        assert stage2.filtered_task_tree_fetched_at is instant
-
-        ReconciliationHarness._configure_task_sync(stage2, filtered_task_tree=self._make_tree())
-        assert stage2.filtered_task_tree_fetched_at is None
-
-    def test_configure_task_sync_is_staticmethod(self):
-        """_configure_task_sync must be declared as a @staticmethod."""
-        import inspect
-
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-
-        assert isinstance(
-            inspect.getattr_static(ReconciliationHarness, '_configure_task_sync'),
-            staticmethod,
-        ), '_configure_task_sync must be a @staticmethod on ReconciliationHarness'
 
 
 # ── Deferred-write replay durability ─────────────────────────────────────────
@@ -11300,7 +11086,7 @@ async def test_run_full_cycle_with_relative_config_and_memory_only_events_still_
     captured_s2: dict = {}
 
     async def capture_stage2(stage):
-        captured_s2['filtered_task_tree'] = getattr(stage, 'filtered_task_tree', None)
+        captured_s2['filtered_task_tree'] = stage.inputs.filtered_task_tree
 
 
     for stage in harness.stages:
@@ -14040,7 +13826,7 @@ async def test_maybe_remediate_mixed_batch_excludes_placeholder_keeps_reference_
     funnel.
 
     RED on base branch: _maybe_remediate passes both findings through
-    unfiltered, so stage.remediation_findings contains the placeholder too.
+    unfiltered, so stage.inputs.remediation_findings contains the placeholder too.
     """
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -14052,7 +13838,7 @@ async def test_maybe_remediate_mixed_batch_excludes_placeholder_keeps_reference_
     captured: dict = {}
 
     async def capture_attrs(stage):
-        captured['remediation_findings'] = stage.remediation_findings
+        captured['remediation_findings'] = list(stage.inputs.remediation_findings or ())
 
     placeholder_finding = _make_placeholder_finding()
     reference_bearing_finding = _make_s3_findings()[0]  # carries affected_ids
@@ -14491,7 +14277,7 @@ async def test_maybe_remediate_mixed_batch_keeps_the_live_finding(
     captured: dict = {}
 
     async def capture_attrs(stage):
-        captured['remediation_findings'] = stage.remediation_findings
+        captured['remediation_findings'] = list(stage.inputs.remediation_findings or ())
 
     superseded = _make_superseded_finding()
     live = _make_s3_findings()[0]
@@ -14952,7 +14738,7 @@ async def test_maybe_remediate_phantom_cited_finding_still_dropped_from_remediat
     captured: dict = {}
 
     async def capture_attrs(stage):
-        captured['remediation_findings'] = stage.remediation_findings
+        captured['remediation_findings'] = list(stage.inputs.remediation_findings or ())
 
     phantom_finding = _make_phantom_cited_finding()
     reference_bearing_finding = _make_s3_findings()[0]  # carries affected_ids
@@ -16876,7 +16662,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
                 events, watermark, prior_reports, run, _s=stage
             ):
                 assert isinstance(_s.built, IntegrityCheck)
-                captured_tree['tree'] = _s.built.filtered_task_tree
+                captured_tree['tree'] = _s.built.inputs.filtered_task_tree
                 return StageReport(
                     stage=_s.stage_id,
                     started_at=datetime.now(UTC),
@@ -18823,166 +18609,15 @@ class TestHarnessReconcileStatusCorrection:
         )
 
 
-# ── Tests for task 1785: harness._configure_consolidator new kwargs ─────────────
-
-
-class TestConfigureConsolidatorNewKwargs:
-    """_configure_consolidator accepts and sets task_count_verification + graphiti_queue_health.
-
-    step-17 (RED): _configure_consolidator does not accept the new kwargs yet.
-    step-18 (GREEN): extend _configure_consolidator.
-    """
-
-    def test_sets_task_count_verification_on_stage(self):
-        """_configure_consolidator sets stage.task_count_verification from kwarg."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-
-        stage = MagicMock(spec=MemoryConsolidator)
-        tier = MagicMock()
-        tier.episode_limit = 5
-        tier.memory_limit = 10
-
-        verification_record = {
-            'available': True, 'consistent': False, 'done_mismatch': True,
-            'total_mismatch': False, 'authoritative': {'done': 608, 'total': 635},
-        }
-
-        ReconciliationHarness._configure_consolidator(
-            stage, tier,
-            task_count_verification=verification_record,
-        )
-
-        assert stage.task_count_verification == verification_record
-
-    def test_sets_graphiti_queue_health_on_stage(self):
-        """_configure_consolidator sets stage.graphiti_queue_health from kwarg."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-
-        stage = MagicMock(spec=MemoryConsolidator)
-        tier = MagicMock()
-        tier.episode_limit = 5
-        tier.memory_limit = 10
-
-        health_record = {'dead_count': 2, 'healthy': False}
-
-        ReconciliationHarness._configure_consolidator(
-            stage, tier,
-            graphiti_queue_health=health_record,
-        )
-
-        assert stage.graphiti_queue_health == health_record
-
-    def test_defaults_both_new_kwargs_to_none(self):
-        """_configure_consolidator defaults task_count_verification and graphiti_queue_health to None."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-
-        stage = MagicMock(spec=MemoryConsolidator)
-        tier = MagicMock()
-        tier.episode_limit = 5
-        tier.memory_limit = 10
-
-        ReconciliationHarness._configure_consolidator(stage, tier)
-
-        assert stage.task_count_verification is None
-        assert stage.graphiti_queue_health is None
-
-
-class TestConfigureConsolidatorTreeReadInstant:
-    """_configure_consolidator carries Stage 1's tree read instant with its tree (task 6027)."""
-
-    def test_configure_consolidator_sets_and_resets_tree_read_instant(
-        self,
-        journal,
-        event_buffer,
-        mock_memory_service,
-    ):
-        """The read instant travels with its tree; a configure call without one clears it."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.run_context import TierConfig
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
-
-        stage1 = build_stage(MemoryConsolidator, mock_stage_deps())
-        tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
-        tree = FilteredTaskTree(
-            active_tasks=[{'id': 3, 'title': 'T3', 'status': 'in-progress', 'dependencies': []}],
-            done_tasks=[],
-            done_count=0,
-            cancelled_count=0,
-            total_count=1,
-        )
-
-        instant = datetime.now(UTC)
-        ReconciliationHarness._configure_consolidator(
-            stage1, tier, filtered_task_tree=tree, filtered_task_tree_fetched_at=instant
-        )
-        assert stage1.filtered_task_tree_fetched_at is instant
-
-        ReconciliationHarness._configure_consolidator(stage1, tier, filtered_task_tree=tree)
-        assert stage1.filtered_task_tree_fetched_at is None
-
-
-# ── Tests for task 1938: harness._configure_consolidator status_correction_reconciliation kwarg ──
-
-
-class TestConfigureConsolidatorStatusCorrectionReconciliationKwarg:
-    """_configure_consolidator accepts and sets status_correction_reconciliation.
-
-    step-15 (RED): _configure_consolidator does not accept the new kwarg yet.
-    step-16 (GREEN): extend _configure_consolidator.
-    """
-
-    def test_sets_status_correction_reconciliation_on_stage(self):
-        """_configure_consolidator sets stage.status_correction_reconciliation from kwarg."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-
-        stage = MagicMock(spec=MemoryConsolidator)
-        tier = MagicMock()
-        tier.episode_limit = 5
-        tier.memory_limit = 10
-
-        reconciliation_record = {
-            'available': True, 'found': True, 'diverged': True,
-            'superseded': True, 'memory_id': 'af698512-stale-memory',
-        }
-
-        ReconciliationHarness._configure_consolidator(
-            stage, tier,
-            status_correction_reconciliation=reconciliation_record,
-        )
-
-        assert stage.status_correction_reconciliation == reconciliation_record
-
-    def test_defaults_status_correction_reconciliation_to_none(self):
-        """_configure_consolidator defaults status_correction_reconciliation to None."""
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-
-        stage = MagicMock(spec=MemoryConsolidator)
-        tier = MagicMock()
-        tier.episode_limit = 5
-        tier.memory_limit = 10
-
-        ReconciliationHarness._configure_consolidator(stage, tier)
-
-        assert stage.status_correction_reconciliation is None
-
-
 # ── Tests for task 1785: full-cycle wiring of diagnostics ─────────────────────
 
 
 class TestFullCycleWiringDiagnostics:
     """_run_full_cycle fetches and threads task_count_verification + graphiti_queue_health.
 
-    step-19 (RED): dead-code detection — _configure_consolidator at the production
-        call site omits both kwargs, so the class-default None survives to run() time.
-    step-20 (GREEN): wire _fetch_task_count_census / cross_verify_task_counts /
-        _check_graphiti_queue_health into _run_full_cycle and pass kwargs to
-        _configure_consolidator.
+    Dead-code detection: a record the production call site never hands Stage 1
+    reaches run() as None. _fetch_task_count_census / cross_verify_task_counts /
+    _check_graphiti_queue_health run in _run_full_cycle and land in Stage1Inputs.
     """
 
     @pytest.mark.asyncio
@@ -18996,7 +18631,7 @@ class TestFullCycleWiringDiagnostics:
 
         Proves that both _fetch_task_count_census + cross_verify_task_counts and
         _check_graphiti_queue_health are called in the production _run_full_cycle
-        path and that their results reach MemoryConsolidator via _configure_consolidator.
+        path and that their results reach MemoryConsolidator in its Stage1Inputs.
         """
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -19029,8 +18664,8 @@ class TestFullCycleWiringDiagnostics:
         captured: dict = {}
 
         async def capture_diags(stage):
-            captured['task_count_verification'] = stage.task_count_verification
-            captured['graphiti_queue_health'] = stage.graphiti_queue_health
+            captured['task_count_verification'] = stage.inputs.task_count_verification
+            captured['graphiti_queue_health'] = stage.inputs.graphiti_queue_health
 
         for stage in harness.stages:
             if stage.stage_id is StageId.memory_consolidator:
@@ -19053,8 +18688,7 @@ class TestFullCycleWiringDiagnostics:
         assert tcv is not None, (
             'MemoryConsolidator.task_count_verification is None — '
             'run_full_cycle must call _fetch_task_count_census + cross_verify_task_counts '
-            'and pass task_count_verification= to _configure_consolidator at the production '
-            'call site (harness.py:1451)'
+            'and hand task_count_verification to Stage 1 in its Stage1Inputs'
         )
         assert tcv.get('available') is True, (
             f'task_count_verification["available"] expected True, got {tcv.get("available")!r}; '
@@ -19065,8 +18699,7 @@ class TestFullCycleWiringDiagnostics:
         assert gqh is not None, (
             'MemoryConsolidator.graphiti_queue_health is None — '
             'run_full_cycle must call _check_graphiti_queue_health '
-            'and pass graphiti_queue_health= to _configure_consolidator at the production '
-            'call site (harness.py:1451)'
+            'and hand graphiti_queue_health to Stage 1 in its Stage1Inputs'
         )
         assert gqh.get('dead_count') == 2, (
             f'Expected graphiti_queue_health["dead_count"]==2, got {gqh.get("dead_count")!r}'
@@ -19118,7 +18751,7 @@ class TestFullCycleWiringDiagnostics:
             self, events, watermark, prior_reports, run,
         ):
             if isinstance(self, MemoryConsolidator):
-                stage1_queue_health.append(self.graphiti_queue_health)
+                stage1_queue_health.append(self.inputs.graphiti_queue_health)
             now = datetime.now(UTC)
             return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
@@ -19218,9 +18851,8 @@ class TestFullCycleWiringDiagnostics:
         """run_full_cycle calls _reconcile_status_correction with the same statuses
         used for task_count_verification and threads its result into Stage 1.
 
-        step-19 (RED): run_full_cycle does not call _reconcile_status_correction
-            nor pass status_correction_reconciliation= to _configure_consolidator yet.
-        step-20 (GREEN): wire it in immediately after cross_verify_task_counts.
+        run_full_cycle calls _reconcile_status_correction immediately after
+        cross_verify_task_counts and hands its record to Stage 1 in its Stage1Inputs.
         """
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -19259,7 +18891,7 @@ class TestFullCycleWiringDiagnostics:
 
         async def capture_diags(stage):
             captured['status_correction_reconciliation'] = (
-                stage.status_correction_reconciliation
+                stage.inputs.status_correction_reconciliation
             )
 
         for stage in harness.stages:
@@ -19292,7 +18924,7 @@ class TestFullCycleWiringDiagnostics:
         assert scr is not None, (
             'MemoryConsolidator.status_correction_reconciliation is None — '
             'run_full_cycle must call _reconcile_status_correction and pass '
-            'status_correction_reconciliation= to _configure_consolidator'
+            'status_correction_reconciliation to Stage 1 in its Stage1Inputs'
         )
         assert scr.get('superseded') is True, (
             f'Expected the record reaching Stage 1 to have superseded=True, got {scr!r}'
@@ -19397,11 +19029,10 @@ class TestFullCycleWiringIndexHealth:
     would silently revert index drift to invisible — exactly the four-month
     silent failure this PRD exists to end — while every unit test still passed.
 
-    step-15 (RED): run_full_cycle never calls the detector and
-        _configure_consolidator has no index_health parameter, so the class
-        default None survives to run() time.
-    step-16 (GREEN): call _detect_index_drift in run_full_cycle and thread it
-        through _configure_consolidator.
+    step-15 (RED): run_full_cycle never calls the detector, so Stage 1's
+        index_health is None at run() time.
+    step-16 (GREEN): call _detect_index_drift in run_full_cycle and hand its
+        record to Stage 1 in its Stage1Inputs.
     step-17 (RED): a record shape α fails closed on escapes run_full_cycle and
         wedges the cycle for every project.
     step-18 (GREEN): guard the cadence call site so the diagnostic degrades to
@@ -19426,7 +19057,7 @@ class TestFullCycleWiringIndexHealth:
         captured: dict = {}
 
         async def capture_diags(stage):
-            captured['index_health'] = stage.index_health
+            captured['index_health'] = stage.inputs.index_health
 
         for stage in harness.stages:
             if stage.stage_id is StageId.memory_consolidator:
@@ -19448,8 +19079,7 @@ class TestFullCycleWiringIndexHealth:
         ih = captured.get('index_health')
         assert ih is not None, (
             'MemoryConsolidator.index_health is None — run_full_cycle must call '
-            '_detect_index_drift and pass index_health= to _configure_consolidator '
-            'at the production call site'
+            '_detect_index_drift and hand index_health to Stage 1 in its Stage1Inputs'
         )
         assert ih['healthy'] is False, (
             f'Expected the mocked drifted graph to report unhealthy, got {ih!r}'
@@ -19472,7 +19102,7 @@ class TestFullCycleWiringIndexHealth:
         captured: dict = {}
 
         async def capture_diags(stage):
-            captured['index_health'] = stage.index_health
+            captured['index_health'] = stage.inputs.index_health
 
         for stage in harness.stages:
             if stage.stage_id is StageId.memory_consolidator:
@@ -19523,7 +19153,7 @@ class TestFullCycleWiringIndexHealth:
         captured: dict = {}
 
         async def capture_diags(stage):
-            captured['index_health'] = stage.index_health
+            captured['index_health'] = stage.inputs.index_health
 
         for stage in harness.stages:
             if stage.stage_id is StageId.memory_consolidator:
@@ -19577,9 +19207,8 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
     """_run_remediation_pass calls precheck_scope_correction_freshness and feeds
     Stage 1 the FILTERED findings list, not the original.
 
-    Task 2417: the harness-level findings list fed to
-    _configure_consolidator(..., remediation_findings=findings, ...)
-    (harness.py:~2649, attribute set at ~675) is the single choke point shared
+    Task 2417: the harness-level findings list handed to Stage 1 as
+    Stage1Inputs.remediation_findings is the single choke point shared
     by both Stage 1 (remediation_findings) and Stage 2 (remediation_mode=True
     — no findings list of its own) remediation re-derivation, so gating it
     there covers both stages with one edit.
@@ -19645,11 +19274,11 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
 
     # Stage 1 must receive the FILTERED (post-precheck) findings list, not the
     # original two-item list _run_remediation_pass was called with.
-    assert stage1.built.remediation_findings == freshness_result.to_reinvestigate, (
+    assert list(stage1.built.inputs.remediation_findings or ()) == freshness_result.to_reinvestigate, (
         f'Expected stage1.remediation_findings == {freshness_result.to_reinvestigate!r} '
-        f'(the pre-check-filtered list), got {stage1.built.remediation_findings!r}'
+        f'(the pre-check-filtered list), got {stage1.built.inputs.remediation_findings!r}'
     )
-    assert stage1.built.remediation_findings != findings, (
+    assert list(stage1.built.inputs.remediation_findings or ()) != findings, (
         'stage1.remediation_findings must be the FILTERED list, not the original two-item findings'
     )
 
@@ -19858,9 +19487,9 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
     # Every stage still ran — no short-circuit — fed the ORIGINAL findings.
     for mock in stage_run_mocks:
         mock.assert_awaited_once()
-    assert stage1.built.remediation_findings == findings, (
+    assert list(stage1.built.inputs.remediation_findings or ()) == findings, (
         'a raising pre-check must fall back to the ORIGINAL unfiltered findings, '
-        f'got {stage1.built.remediation_findings!r}'
+        f'got {stage1.built.inputs.remediation_findings!r}'
     )
 
     fail_logs = [

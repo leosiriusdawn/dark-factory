@@ -41,7 +41,7 @@ from reconciliation.stage_builders import (
     assemble_result,
     build_stage,
     finish_stage,
-    set_stage_inputs,
+    rebuild_stage,
 )
 
 
@@ -625,7 +625,7 @@ class TestWatermarkCutoffDisclosure:
 
 
 class TestAssembledPathOmitsFreshnessCutoffs:
-    """The assembled/token-budget path (self.assembled_payload set, formatted
+    """The assembled/token-budget path (self.inputs.assembled_payload set, formatted
     by _format_assembled_payload) does NO freshness filtering at all — it
     formats ContextAssembler's ``### Related Context`` items directly, never
     the episode/mem0 "new since last reconciliation" lists. It must
@@ -674,7 +674,7 @@ class TestAssembledPathOmitsFreshnessCutoffs:
         windowed = await assemble_result(
             stage, [], Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS), [],
         )
-        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
+        stage = rebuild_stage(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
 
         assembled = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
 
@@ -766,7 +766,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
+        stage = rebuild_stage(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats
@@ -780,7 +780,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+        stage = rebuild_stage(stage, remediation_findings=[{'description': 'fix me'}])
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats

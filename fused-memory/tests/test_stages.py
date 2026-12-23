@@ -38,6 +38,7 @@ from reconciliation.stage_builders import (
     assemble_result,
     build_stage,
     finish_stage,
+    rebuild_stage,
     run_stage,
 )
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
@@ -1547,7 +1548,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
     async def test_audit_section_absent_in_remediation_mode(self, mock_deps, tmp_path):
         """No Done-Task Completion-Memory Audit is rendered during a remediation pass.
 
-        The section is gated on ``not self.remediation_mode`` (mirroring the
+        The section is gated on ``not self.inputs.remediation_mode`` (mirroring the
         Proactive Task Sample gate): remediation is a focused second pass, not a
         general sync, so the potentially large audit must not be emitted there.
         """
@@ -2849,7 +2850,7 @@ class TestProactiveSampling:
 
     @pytest.mark.asyncio
     async def test_proactive_sample_skipped_in_remediation_mode(self, mock_deps, watermark):
-        """When stage.remediation_mode=True, payload does NOT contain '### Proactive Task Sample'."""
+        """When stage.inputs.remediation_mode=True, payload does NOT contain '### Proactive Task Sample'."""
         stage = build_stage(
             TaskKnowledgeSync,
             mock_deps,
@@ -3600,7 +3601,7 @@ class TestTierConfig:
             scope=_scope('test_project', '/tmp/test'),
         )
         watermark = Watermark(project_id='test_project')
-        with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
+        with pytest.raises(ValueError, match='episode_limit and memory_limit come from Stage1Inputs'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
     @pytest.mark.asyncio
@@ -3641,7 +3642,7 @@ class TestTierConfig:
         )
         # Set remediation findings but leave limits as None
         watermark = Watermark(project_id='test_project')
-        with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
+        with pytest.raises(ValueError, match='episode_limit and memory_limit come from Stage1Inputs'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
 
@@ -3994,7 +3995,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         Asserts on RENDERED OUTPUT (the '### Recently Completed Tasks' section), not on
         source text.  The tree is deliberately OVERSIZED
         (``MAX_DONE_TASKS_RETAINED + 5`` — a state ``filter_task_tree`` can never produce)
-        and injected through the ``stage.filtered_task_tree`` seam that ``assemble_payload``
+        and injected through the ``stage.inputs.filtered_task_tree`` seam that ``assemble_payload``
         honours ahead of its ``filter_task_tree`` fallback, because the sibling
         ``test_stage_does_not_apply_second_slice_on_done_tasks`` sits exactly at the cap
         where a re-introduced ``done_tasks[:30]`` passes all 30 through and stays green.
@@ -13231,7 +13232,7 @@ class TestStage2HintAttentionDetection:
     Tests that the new conditional ``### Tasks Needing Memory Hint Attention``
     section is produced by ``assemble_payload()`` exactly when active tasks fail
     ``_needs_hint_attention()``.  Uses the harness-injection pattern
-    (``stage.filtered_task_tree``) from ``TestTaskKnowledgeSyncFilteredTaskTree``
+    (``stage.inputs.filtered_task_tree``) from ``TestTaskKnowledgeSyncFilteredTaskTree``
     to control the task pool without calling taskmaster.
     """
 
@@ -14411,8 +14412,8 @@ class TestAssemblePayloadRequiredSections:
             'concatenated in REGISTRY ORDER, with no separator and no '
             f'post-processing; expected {self.EXPECTED_SECTIONS!r} in:\n{payload!r}'
         )
-        assert received['alpha'][0] is stage.filtered_task_tree
-        assert received['beta'][0] is stage.filtered_task_tree
+        assert received['alpha'][0] is stage.inputs.filtered_task_tree
+        assert received['beta'][0] is stage.inputs.filtered_task_tree
 
     @pytest.mark.asyncio
     async def test_self_fetched_tree_reaches_every_registry_renderer(
@@ -14421,7 +14422,7 @@ class TestAssemblePayloadRequiredSections:
         """With no harness-injected tree, renderers get the tree assemble_payload fetched.
 
         Pins Stage 2's contract over Stage 1's zero-arg aggregator: a renderer
-        reading self.filtered_task_tree would see None on this path.  The tree
+        reading self.inputs.filtered_task_tree would see None on this path.  The tree
         travels with the instant it was read, stamped once the fetch returned.
         """
         fetch_returned_by: list[datetime] = []
@@ -18317,12 +18318,7 @@ class TestMemoryConsolidatorSuppressionStreak:
             await self._suppressing_cycle(stage, 'r-rem-1')
             await self._suppressing_cycle(stage, 'r-rem-2')
 
-            remediation = build_stage(
-                MemoryConsolidator,
-                scope=stage.scope,
-                collaborators=stage.collaborators,
-                remediation_findings=[{'description': 'fix me'}],
-            )
+            remediation = rebuild_stage(stage, remediation_findings=[{'description': 'fix me'}])
             with patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'update_suppression_streaks',

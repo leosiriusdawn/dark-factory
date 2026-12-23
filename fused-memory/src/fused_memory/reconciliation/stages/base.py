@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
 from uuid import uuid4
 
 from shared.config_dir import TaskConfigDir
@@ -37,7 +37,13 @@ from fused_memory.reconciliation.cli_stage_runner import (
     recon_transcript_archive_key,
     run_stage_via_cli,
 )
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext, StageCollaborators
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    RunContext,
+    StageCollaborators,
+    StageInputs,
+    require_stage_inputs,
+)
 from fused_memory.utils.validation import require_project_id, require_run_id
 
 if TYPE_CHECKING:
@@ -49,6 +55,8 @@ if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
+
+InputsT = TypeVar('InputsT', bound=StageInputs)
 
 
 class RequiredSection(NamedTuple):
@@ -63,7 +71,7 @@ class RequiredSection(NamedTuple):
     renderer: str  # name of the stage method that renders it, dispatched via getattr
 
 
-class BaseStage:
+class BaseStage(Generic[InputsT]):
     """Base class for reconciliation pipeline stages.
 
     Each stage runs as a Claude CLI subprocess with access to fused-memory
@@ -74,15 +82,22 @@ class BaseStage:
     # stage is handed the reconciliation escalation server (task 14138).
     CONNECTS_ESCALATION_SERVER: bool = False
 
-    def __init__(self, stage_id: StageId, collaborators: StageCollaborators, *, scope: ProjectScope):
+    def __init__(self, stage_id: StageId, collaborators: StageCollaborators, inputs: InputsT, *, scope: ProjectScope):
+        require_stage_inputs(stage_id, inputs)
         self.stage_id = stage_id
         self.scope = scope
         self._collaborators = collaborators
+        self._inputs = inputs
 
     @property
     def collaborators(self) -> StageCollaborators:
         """Everything this stage talks to, handed over at construction (C2)."""
         return self._collaborators
+
+    @property
+    def inputs(self) -> InputsT:
+        """This run's inputs for this stage, handed over at construction (C2)."""
+        return self._inputs
 
     @property
     def memory(self) -> MemoryService:

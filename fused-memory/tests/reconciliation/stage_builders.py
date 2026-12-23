@@ -5,6 +5,7 @@ Why one place: plans/review-all-s12-reconciliation-run-lifecycle-and-stage-inter
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from fused_memory.reconciliation.degenerate_task_node_sweep import (
 )
 from fused_memory.reconciliation.harness import build_pipeline_stages
 from fused_memory.reconciliation.run_context import (
+    STAGE_INPUTS_TYPES,
     EscalationEndpoint,
     PayloadResult,
     PipelineInputs,
@@ -29,6 +31,7 @@ from fused_memory.reconciliation.run_context import (
     RunContext,
     RunKind,
     StageCollaborators,
+    StageInputs,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
@@ -38,7 +41,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledge
 __all__ = [
     'PIPELINE_STAGES',
     'PinnedStages',
-    'PipelineStage',
     'StageBuild',
     'StageSlot',
     'assemble',
@@ -46,65 +48,48 @@ __all__ = [
     'build_stage',
     'finish_stage',
     'mock_stage_deps',
+    'rebuild_stage',
     'run_context',
     'run_stage',
-    'set_stage_inputs',
+    'stage_input_names',
 ]
 
 S = TypeVar('S', bound=BaseStage)
 
 
-@dataclass(frozen=True)
-class PipelineStage:
-    stage_id: StageId
-    harness_set_inputs: frozenset[str]
-
-
-PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
-    MemoryConsolidator: PipelineStage(
-        StageId.memory_consolidator,
-        frozenset({
-            'episode_limit',
-            'memory_limit',
-            'remediation_findings',
-            'prior_s3_findings',
-            'cycle_fence_time',
-            'assembled_payload',
-            'filtered_task_tree',
-            'filtered_task_tree_fetched_at',
-            'task_count_verification',
-            'graphiti_queue_health',
-            'index_health',
-            'overreach_flags',
-            'status_correction_reconciliation',
-        }),
-    ),
-    TaskKnowledgeSync: PipelineStage(
-        StageId.task_knowledge_sync,
-        frozenset({'filtered_task_tree', 'filtered_task_tree_fetched_at', 'remediation_mode'}),
-    ),
-    IntegrityCheck: PipelineStage(StageId.integrity_check, frozenset({'filtered_task_tree'})),
+PIPELINE_STAGES: Mapping[type[BaseStage], StageId] = MappingProxyType({
+    MemoryConsolidator: StageId.memory_consolidator,
+    TaskKnowledgeSync: StageId.task_knowledge_sync,
+    IntegrityCheck: StageId.integrity_check,
 })
 
-_ANY_STAGE_INPUT = frozenset().union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
 _RECON_REPORT_PORT_DEFAULT: int = ServerConfig.model_fields['recon_report_port'].default
 _CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _pipeline_entry(stage_cls: type[BaseStage]) -> PipelineStage | None:
-    return next((PIPELINE_STAGES[cls] for cls in stage_cls.__mro__ if cls in PIPELINE_STAGES), None)
+def stage_input_names(stage_id: StageId) -> frozenset[str]:
+    """The input keywords a stage *stage_id* takes: its inputs dataclass's fields."""
+    return frozenset(field.name for field in dataclasses.fields(STAGE_INPUTS_TYPES[stage_id]))
 
 
-def _harness_set_inputs(stage_cls: type[BaseStage]) -> frozenset[str]:
-    entry = _pipeline_entry(stage_cls)
-    return entry.harness_set_inputs if entry is not None else frozenset()
+def _stage_id(stage_cls: type[BaseStage], keywords: dict[str, Any]) -> StageId:
+    if 'stage_id' in keywords:
+        return keywords.pop('stage_id')
+    stage_id = next((PIPELINE_STAGES[cls] for cls in stage_cls.__mro__ if cls in PIPELINE_STAGES), None)
+    if stage_id is None:
+        raise TypeError(f'{stage_cls.__name__} has no PIPELINE_STAGES entry; pass stage_id=')
+    return stage_id
 
 
-def _check_inputs(stage_cls: type[BaseStage], keys: Iterable[str]) -> None:
-    accepted = _harness_set_inputs(stage_cls)
-    for key in keys:
-        if key not in accepted:
-            raise TypeError(f'{stage_cls.__name__} takes no stage input {key!r}; it takes {sorted(accepted)}')
+def _stage_inputs(stage_cls: type[BaseStage], stage_id: StageId, keywords: dict[str, Any]) -> StageInputs:
+    """Pop the input keywords out of *keywords* into the inputs value *stage_id* takes, or pop a ready ``inputs=``."""
+    accepted = stage_input_names(stage_id)
+    given = sorted(keywords.keys() & accepted)
+    if 'inputs' in keywords:
+        if given:
+            raise TypeError(f'{stage_cls.__name__}: pass inputs= or input keywords {given}, not both')
+        return keywords.pop('inputs')
+    return STAGE_INPUTS_TYPES[stage_id](**{name: keywords.pop(name) for name in given})
 
 
 def _collaborators(stage_cls: type[BaseStage], keywords: dict[str, Any]) -> StageCollaborators:
@@ -154,36 +139,45 @@ def mock_stage_deps() -> dict:
     }
 
 
-def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({}), /, **inputs: Any) -> S:
-    """Construct *stage_cls* from *deps* overlaid with *inputs*, then apply its harness-set inputs.
+def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({}), /, **keywords: Any) -> S:
+    """Construct *stage_cls* from *deps* overlaid with *keywords*.
 
     The collaborator keywords (memory_service, taskmaster, journal, config,
     usage_gate, cost_store, known_projects, recon_report_port/state,
     escalation_url/queue, degenerate_lock_busy_streaks) become the stage's one
-    StageCollaborators. ``stage_id`` defaults to the class's PIPELINE_STAGES
+    StageCollaborators, unless a ready ``collaborators=`` is given (to build a
+    second stage over the first one's, sharing its harness-owned state). The
+    input keywords become the inputs value its stage id takes, unless a ready
+    ``inputs=`` is given. ``stage_id`` defaults to the class's PIPELINE_STAGES
     entry. Nothing else is defaulted, so the constructor's own errors (a missing
     ``scope``) still surface.
     """
-    merged = {**deps, **inputs}
-    _check_inputs(stage_cls, merged.keys() & _ANY_STAGE_INPUT)
-    entry = _pipeline_entry(stage_cls)
-    if 'stage_id' in merged:
-        stage_id = merged.pop('stage_id')
-    elif entry is not None:
-        stage_id = entry.stage_id
-    else:
-        raise TypeError(f'{stage_cls.__name__} has no PIPELINE_STAGES entry; pass stage_id=')
-    after_construction = {key: merged.pop(key) for key in _harness_set_inputs(stage_cls) if key in merged}
-    stage = stage_cls(stage_id, _collaborators(stage_cls, merged), **merged)
-    set_stage_inputs(stage, **after_construction)
-    return stage
+    merged = {**deps, **keywords}
+    stage_id = _stage_id(stage_cls, merged)
+    inputs = _stage_inputs(stage_cls, stage_id, merged)
+    collaborators = merged.pop('collaborators') if 'collaborators' in merged else _collaborators(stage_cls, merged)
+    stray = sorted(merged.keys() - {'scope'})
+    if stray:
+        raise TypeError(
+            f'{stage_cls.__name__} takes no stage input {stray[0]!r}; it takes {sorted(stage_input_names(stage_id))}'
+        )
+    return stage_cls(stage_id, collaborators, inputs, **merged)
 
 
-def set_stage_inputs(stage: BaseStage, **inputs: Any) -> None:
-    """Set inputs the harness writes onto a built stage, refusing one its class does not take."""
-    _check_inputs(type(stage), inputs)
-    for key, value in inputs.items():
-        setattr(stage, key, value)
+def rebuild_stage(stage: S, **input_changes: Any) -> S:
+    """A fresh stage of *stage*'s class, id, scope and collaborators, its inputs changed by *input_changes*.
+
+    The collaborators carry over whole, so harness-owned state (the degenerate
+    lock-busy streak) and the memory/task doubles are shared with *stage*.
+    """
+    current = {field.name: getattr(stage.inputs, field.name) for field in dataclasses.fields(stage.inputs)}
+    return build_stage(
+        type(stage),
+        stage_id=stage.stage_id,
+        scope=stage.scope,
+        collaborators=stage.collaborators,
+        **{**current, **input_changes},
+    )
 
 
 def run_context(

@@ -66,7 +66,7 @@ def make_consolidator(
     ``recon_report_port`` is forwarded only when given, so ServerConfig's
     default (which ``build_stage`` applies) stays the single point of truth for the port.
     ``project_id`` names the stage's scope project. ``stage_kwargs`` are
-    forwarded to ``build_stage``: collaborator keywords, harness-set inputs
+    forwarded to ``build_stage``: collaborator keywords, Stage1Inputs keywords
     (overriding the ``episode_limit=5`` / ``memory_limit=10`` defaults), and
     ``escalation_url`` / ``escalation_queue``.
 
@@ -76,9 +76,9 @@ def make_consolidator(
     site — a required ``scope`` can no longer carry a falsy root. The former
     empty-root tests were removed accordingly (task 2146).
 
-    ``filtered_task_tree`` is left at its class default of ``None``, which
-    several callers rely on as the "no section applies" state — set it
-    it (a ``filtered_task_tree=`` kwarg) when a section must render.
+    ``filtered_task_tree`` is left at its Stage1Inputs default of ``None``,
+    which several callers rely on as the "no section applies" state — pass a
+    ``filtered_task_tree=`` kwarg when a section must render.
     """
     config = ReconciliationConfig()
     memory_mock = AsyncMock()

@@ -610,10 +610,6 @@ class UnknownProjectError(ValueError):
     """
 
 
-def _listed(findings: Sequence[dict] | None) -> list[dict] | None:
-    return None if findings is None else list(findings)
-
-
 @dataclasses.dataclass(frozen=True)
 class _PipelinePrologue:
     """What :meth:`ReconciliationHarness._read_run_prologue` read before a
@@ -856,9 +852,9 @@ def build_pipeline_stages(
 ) -> Sequence[BaseStage]:
     """The production stage factory: Stage 1, Stage 2 and Stage 3, fresh for one run."""
     return (
-        MemoryConsolidator(StageId.memory_consolidator, collaborators, scope=scope),
-        TaskKnowledgeSync(StageId.task_knowledge_sync, collaborators, scope=scope),
-        IntegrityCheck(StageId.integrity_check, collaborators, scope=scope),
+        MemoryConsolidator(StageId.memory_consolidator, collaborators, inputs.stage1, scope=scope),
+        TaskKnowledgeSync(StageId.task_knowledge_sync, collaborators, inputs.stage2, scope=scope),
+        IntegrityCheck(StageId.integrity_check, collaborators, inputs.stage3, scope=scope),
     )
 
 
@@ -1410,82 +1406,6 @@ class ReconciliationHarness:
             # A remediation pass's Stage 3 does not do the task-dump spot-check (task 1661).
             stage3=Stage3Inputs(filtered_task_tree=None if remediation_mode else tree),
         )
-
-    @staticmethod
-    def _configure_consolidator(
-        stage: MemoryConsolidator,
-        tier: TierConfig,
-        *,
-        prior_s3_findings: list[dict] | None = None,
-        cycle_fence_time: datetime | None = None,
-        assembled_payload: AssembledPayload | None = None,
-        remediation_findings: list[dict] | None = None,
-        filtered_task_tree: FilteredTaskTree | None = None,
-        filtered_task_tree_fetched_at: datetime | None = None,
-        task_count_verification: dict | None = None,
-        graphiti_queue_health: dict | None = None,
-        index_health: dict | None = None,
-        status_correction_reconciliation: dict | None = None,
-        overreach_flags: OverreachFlagPage | None = None,
-    ) -> None:
-        """Apply tier limits and mode-specific attributes to MemoryConsolidator.
-
-        Called by :meth:`_wire_stage` for every run kind, so the kinds
-        cannot diverge in attribute configuration.
-
-        Note: filtered_task_tree and filtered_task_tree_fetched_at here apply
-        only to Stage 1 (MemoryConsolidator). Stage 2 (TaskKnowledgeSync)
-        wiring is handled by the symmetric _configure_task_sync helper.
-
-        filtered_task_tree_fetched_at: the instant filtered_task_tree was read,
-            against which Stage 1's Live-Workflow section ages claimant
-            heartbeats (task 6027). Set unconditionally with the tree, so a
-            call without one never leaves a previous tree's instant behind.
-        task_count_verification: cross_verify_task_counts record (available only
-            in full-cycle passes; None in remediation passes).
-        graphiti_queue_health: summarize_graphiti_queue_health record (available only
-            in full-cycle passes; None in remediation passes).
-        index_health: _detect_index_drift record (task 3709; available only in
-            full-cycle passes; None in remediation passes).
-        status_correction_reconciliation: _reconcile_status_correction record
-            (task 1938; available only in full-cycle passes; None in
-            remediation passes).
-        overreach_flags: fetch_overreach_flags page (task 6137; available only
-            in full-cycle passes; None in remediation passes).
-        """
-        stage.episode_limit = tier.episode_limit
-        stage.memory_limit = tier.memory_limit
-        stage.prior_s3_findings = prior_s3_findings
-        stage.cycle_fence_time = cycle_fence_time
-        stage.assembled_payload = assembled_payload
-        stage.remediation_findings = remediation_findings
-        stage.filtered_task_tree = filtered_task_tree
-        stage.filtered_task_tree_fetched_at = filtered_task_tree_fetched_at
-        stage.task_count_verification = task_count_verification
-        stage.graphiti_queue_health = graphiti_queue_health
-        stage.index_health = index_health
-        stage.status_correction_reconciliation = status_correction_reconciliation
-        stage.overreach_flags = overreach_flags
-
-    @staticmethod
-    def _configure_task_sync(
-        stage: TaskKnowledgeSync,
-        *,
-        filtered_task_tree: FilteredTaskTree | None = None,
-        filtered_task_tree_fetched_at: datetime | None = None,
-        remediation_mode: bool = False,
-    ) -> None:
-        """Apply Stage-2 attributes to TaskKnowledgeSync.
-
-        Mirrors _configure_consolidator for Stage 1 — drive uses this helper
-        for every run kind to keep attribute wiring symmetric and
-        discoverable. Stage 2's attributes (filtered_task_tree,
-        filtered_task_tree_fetched_at, remediation_mode) are set here; Stage 1's,
-        including its own tree and read instant, by _configure_consolidator.
-        """
-        stage.filtered_task_tree = filtered_task_tree
-        stage.filtered_task_tree_fetched_at = filtered_task_tree_fetched_at
-        stage.remediation_mode = remediation_mode
 
     async def _fetch_filtered_task_tree(self, project_root: ProjectRoot) -> FilteredTaskTree:
         """Fetch the task tree once and return a filtered subset of active tasks.
@@ -3863,8 +3783,6 @@ class ReconciliationHarness:
                             cycle_start_time,
                         )
 
-                    self._wire_stage(stage, request, inputs, cycle_fence=cycle_start_time)
-
                     report = await stage.run(
                         events, watermark, reports, context.for_stage(stage.stage_id),
                     )
@@ -3951,41 +3869,6 @@ class ReconciliationHarness:
                 return await self._read_run_prologue(scope, run.id)
             case RunPreparation.scope_freshness:
                 return await self._read_remediation_prologue(request, run, scope)
-
-    def _wire_stage(
-        self,
-        stage: BaseStage,
-        request: RunRequest,
-        inputs: PipelineInputs,
-        *,
-        cycle_fence: datetime,
-    ) -> None:
-        """Hand *stage* its slot of *inputs* and the run's cycle fence."""
-        if isinstance(stage, MemoryConsolidator):
-            stage1 = inputs.stage1
-            self._configure_consolidator(
-                stage, request.tier,
-                prior_s3_findings=_listed(stage1.prior_s3_findings),
-                cycle_fence_time=cycle_fence,
-                assembled_payload=stage1.assembled_payload,
-                remediation_findings=_listed(stage1.remediation_findings),
-                filtered_task_tree=stage1.filtered_task_tree,
-                filtered_task_tree_fetched_at=stage1.filtered_task_tree_fetched_at,
-                task_count_verification=stage1.task_count_verification,
-                graphiti_queue_health=stage1.graphiti_queue_health,
-                index_health=stage1.index_health,
-                status_correction_reconciliation=stage1.status_correction_reconciliation,
-                overreach_flags=stage1.overreach_flags,
-            )
-        elif isinstance(stage, TaskKnowledgeSync):
-            self._configure_task_sync(
-                stage,
-                filtered_task_tree=inputs.stage2.filtered_task_tree,
-                filtered_task_tree_fetched_at=inputs.stage2.filtered_task_tree_fetched_at,
-                remediation_mode=inputs.stage2.remediation_mode,
-            )
-        elif isinstance(stage, IntegrityCheck):
-            stage.filtered_task_tree = inputs.stage3.filtered_task_tree
 
     async def _advance_watermark(self, run: ReconciliationRun, watermark: Watermark) -> None:
         """Move *run*'s project watermark past the run, which processed its events."""

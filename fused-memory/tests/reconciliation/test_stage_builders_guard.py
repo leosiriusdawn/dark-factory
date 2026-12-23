@@ -19,7 +19,8 @@ import pytest
 from _ast_guard import parse_python_module
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from reconciliation.stage_builders import PIPELINE_STAGES
+from fused_memory.reconciliation.run_context import STAGE_INPUTS_TYPES
+from reconciliation.stage_builders import stage_input_names
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -29,7 +30,7 @@ HELPER = 'reconciliation/stage_builders.py'
 
 STAGE_CLASSES = frozenset({'BaseStage', 'MemoryConsolidator', 'TaskKnowledgeSync', 'IntegrityCheck'})
 STAGE_INPUTS = frozenset().union(
-    *(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()),
+    *(stage_input_names(stage_id) for stage_id in STAGE_INPUTS_TYPES),
     {'known_projects'},
 )
 # Same-named attributes of TierConfig and ReconReportState, not of a stage.
@@ -216,7 +217,7 @@ def test_each_forbidden_shape_yields_its_rule(source, rule):
         'build_stage(MemoryConsolidator, deps, filtered_task_tree=tree)',
         "await run_stage(stage, [], watermark, [], run_id='r')",
         "await assemble(stage, [], watermark, [], run_id='r')",
-        'set_stage_inputs(stage, episode_limit=0)',
+        'rebuild_stage(stage, episode_limit=0)',
         'stage.memory.x = 1',
         'stage.scope = scope',
         '"""Never write ``stage.filtered_task_tree = x`` by hand."""',
@@ -252,5 +253,5 @@ def test_only_the_shared_helper_handles_a_stage():
     assert not offenders, (
         'These sites construct, configure or run a reconciliation stage directly:\n'
         + '\n'.join(f'  {site}' for site in offenders)
-        + '\nUse reconciliation.stage_builders: build_stage / set_stage_inputs / run_stage / assemble.'
+        + '\nUse reconciliation.stage_builders: build_stage / rebuild_stage / run_stage / assemble.'
     )

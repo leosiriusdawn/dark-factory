@@ -73,7 +73,7 @@ async def test_the_harness_warns_on_a_queue_holding_only_parked_rows(tmp_path, c
 
     async def fake_run(self, events, watermark, prior_reports, run):
         if isinstance(self, MemoryConsolidator):
-            stage1_queue_health.append(self.graphiti_queue_health)
+            stage1_queue_health.append(self.inputs.graphiti_queue_health)
         return _empty_report(self.stage_id)
 
     stub_stage_runs(monkeypatch, fake_run)

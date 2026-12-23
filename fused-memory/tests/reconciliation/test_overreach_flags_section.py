@@ -387,7 +387,7 @@ def stage_1_pages(monkeypatch):
 
     async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
         if isinstance(self, MemoryConsolidator):
-            pages.append(self.overreach_flags)
+            pages.append(self.inputs.overreach_flags)
         now = datetime.now(UTC)
         return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
