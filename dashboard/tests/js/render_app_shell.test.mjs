@@ -15,6 +15,7 @@ import {
   click,
   failureNotices,
   graphNode,
+  makeStale,
   mountInsideBoundary,
   noticeLines,
   openContainingWindow,
@@ -494,30 +495,6 @@ test('the measured read sets hold what was found by hand', () => {
 // assertDatum a bare number, as a tab handed one by its caller would.
 
 const PROBE = 'CostsTab probe';
-const HOUR_MS = 3_600_000;
-
-// Fails one of `paths`' endpoints through data.js's own refreshOne until its
-// streak reaches the staleness threshold, which publishes the genuine
-// DF_DATA.__stale record. Returns that endpoint's path.
-async function makeStale(window, paths) {
-  const loader = window.DF_DATA_LOADER;
-  const [path] = paths;
-  const [url, keySpecs] = Object.entries(loader.endpointsFor('24h')).find(([candidate]) => loader.pollKey(candidate) === path);
-  const state = loader.createPollState();
-  let now = Date.now();
-  const deps = {
-    fetchImpl: () => Promise.reject(new Error('down')),
-    now: () => now,
-    setTimeoutImpl: () => 0,
-    clearTimeoutImpl: () => {},
-  };
-  for (let attempt = 0; attempt < window.DF_ENDPOINT_STALENESS.STALE_FAILURE_THRESHOLD; attempt++) {
-    await loader.refreshOne(url, keySpecs, state, deps);
-    now += HOUR_MS;
-  }
-  return path;
-}
-
 test("app.jsx replaces a tab whose child throws with the tab's notice, and the stale banner and rail render on", async t => {
   const harness = openContainingWindow(t);
   const { window } = harness;

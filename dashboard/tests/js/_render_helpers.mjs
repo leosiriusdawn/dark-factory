@@ -19,7 +19,8 @@
 // seeded window; reading a colour back as the window's CSSOM serialises it;
 // mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
-// async act() run; answering on-demand fetches by url; checking that a script
+// async act() run; answering on-demand fetches by url; making an endpoint
+// stale through data.js's own refreshOne; checking that a script
 // loaded at build time refuses to load without a global it reads; recording
 // every render of named DF_CHARTS components from load; and listing the keys
 // in a window's storage, reading one stored value back, or filling storage to
@@ -75,6 +76,30 @@ export function stubFetch(window, answers) {
     return Promise.resolve(answers[url]);
   };
   return asked;
+}
+
+const HOUR_MS = 3_600_000;
+
+// Fails one of `paths`' endpoints through data.js's own refreshOne until its
+// streak reaches the staleness threshold, which publishes the genuine
+// DF_DATA.__stale record. Returns that endpoint's path.
+export async function makeStale(window, paths) {
+  const loader = window.DF_DATA_LOADER;
+  const [path] = paths;
+  const [url, keySpecs] = Object.entries(loader.endpointsFor('24h')).find(([candidate]) => loader.pollKey(candidate) === path);
+  const state = loader.createPollState();
+  let now = Date.now();
+  const deps = {
+    fetchImpl: () => Promise.reject(new Error('down')),
+    now: () => now,
+    setTimeoutImpl: () => 0,
+    clearTimeoutImpl: () => {},
+  };
+  for (let attempt = 0; attempt < window.DF_ENDPOINT_STALENESS.STALE_FAILURE_THRESHOLD; attempt++) {
+    await loader.refreshOne(url, keySpecs, state, deps);
+    now += HOUR_MS;
+  }
+  return path;
 }
 
 // React's development build reports every throw a boundary catches on

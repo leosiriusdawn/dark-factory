@@ -17,8 +17,11 @@ import {
   click,
   graphNode,
   group,
+  makeStale,
   moduleLocksSection,
   oneByTestId,
+  openContainingWindow,
+  openTab,
   openWindow,
   settle,
   stubFetch,
@@ -1201,3 +1204,152 @@ test("tab_tasks.jsx::TaskDetail leaves offline_projects to schedulerLocksDatum",
   assert.ok(!section.body.matches('.chip-empty'), 'the section read offline_projects itself and drew the em-dash');
   assert.ok(lockChipsIn(section.body).length > 0, 'the section draws the chips the helper said were known');
 });
+
+// ── Staleness: app.jsx's per-tab notices over the Tasks tab (task 7907) ──
+// Page cases run app.jsx through mountPage() and assert the window's reports in
+// the test body. A page lands one async App update outside act() after its
+// work, so exactly that React warning is tolerated, and nothing else.
+
+const STALE_PATH = '/api/v2/dashboard/invariants';
+const PAGE_ACT_WARNING = 'Warning: An update to %s inside a test was not wrapped in act(...)';
+
+function assertPageReports(consoleErrors) {
+  assert.deepEqual(consoleErrors.filter(entry => !entry.startsWith(PAGE_ACT_WARNING)), []);
+}
+
+function staleBanners(root) {
+  return [...root.querySelectorAll('.body [data-testid="endpoint-stale-banner"]')];
+}
+
+function loadingBanners(root) {
+  return [...root.querySelectorAll('.body [data-testid="endpoint-loading-banner"]')];
+}
+
+function dispatchRefresh(window) {
+  window.React.act(() => {
+    window.dispatchEvent(new window.Event('df-data-refresh'));
+  });
+}
+
+function staleNoticeText(window) {
+  const [notice] = window.DF_ENDPOINT_STALENESS.staleNoticesForTab({
+    paths: [STALE_PATH],
+    stale: window.DF_DATA.__stale,
+    now: Date.now(),
+  });
+  assert.ok(notice, `precondition: ${STALE_PATH} is stale`);
+  return notice.text;
+}
+
+// The Tasks tab's own body under the page's .body: its census view buttons.
+function tasksBodyRendered(window, root) {
+  const labels = [...root.querySelectorAll('.body button')].map(button => button.textContent);
+  return window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.every(v => labels.includes(v.label));
+}
+
+function assertTabPremises(window) {
+  const { TAB_ENDPOINTS } = window.DF_POLL_SCOPE;
+  assert.ok(TAB_ENDPOINTS.tasks.includes(STALE_PATH), 'precondition: the Tasks tab polls the stale path');
+  assert.ok(!TAB_ENDPOINTS.overview.includes(STALE_PATH), 'precondition: the Overview tab does not');
+}
+
+test('app.jsx draws one stale banner on the Tasks tab, which polls the path, and none on a tab that does not', async t => {
+  const harness = openContainingWindow(t);
+  const { window } = harness;
+  assertTabPremises(window);
+  await makeStale(window, [STALE_PATH]);
+  const page = { ...harness, root: harness.mountPage() };
+
+  openTab(page, 'Tasks');
+  const expected = staleNoticeText(window);
+  assert.deepEqual(staleBanners(page.root).map(banner => banner.textContent), [expected]);
+  assert.ok(tasksBodyRendered(window, page.root), 'the stale banner replaced the Tasks tab body');
+
+  openTab(page, 'Overview');
+  assert.deepEqual(staleBanners(page.root).filter(banner => banner.textContent === expected), [],
+    'a tab that does not poll the path reports it stale');
+  assertPageReports(page.consoleErrors);
+});
+
+test('app.jsx shows a path gone stale at the next df-data-refresh', async t => {
+  const harness = openContainingWindow(t);
+  const { window } = harness;
+  const page = { ...harness, root: harness.mountPage() };
+  openTab(page, 'Tasks');
+  await makeStale(window, [STALE_PATH]);
+  assert.deepEqual(staleBanners(page.root), [], 'no banner shows before the refresh signal');
+
+  dispatchRefresh(window);
+  assert.deepEqual(staleBanners(page.root).map(banner => banner.textContent), [staleNoticeText(window)]);
+  assertPageReports(page.consoleErrors);
+});
+
+test("app.jsx's clock tick re-renders no tab; a df-data-refresh re-renders the open one once", t => {
+  const harness = openContainingWindow(t);
+  const { window } = harness;
+  const intervals = [];
+  const realSetInterval = window.setInterval.bind(window);
+  window.setInterval = (callback, ms, ...rest) => {
+    intervals.push({ callback, ms });
+    return realSetInterval(callback, ms, ...rest);
+  };
+  const RealTasksTab = window.DF_TASKS.TasksTab;
+  let renders = 0;
+  window.DF_TASKS = {
+    TasksTab: props => {
+      renders += 1;
+      return window.React.createElement(RealTasksTab, props);
+    },
+  };
+  const page = { ...harness, root: harness.mountPage() };
+  openTab(page, 'Tasks');
+  assert.ok(renders > 0, 'precondition: the stand-in TasksTab rendered');
+
+  const ticks = intervals.filter(({ ms }) => ms === 1000);
+  assert.equal(ticks.length, 1, 'expected exactly one 1000 ms interval (the clock)');
+  const before = renders;
+  window.React.act(() => ticks[0].callback());
+  assert.equal(renders - before, 0, 'the clock tick re-rendered the Tasks tab');
+  dispatchRefresh(window);
+  assert.equal(renders - before, 1, 'a df-data-refresh re-renders the open tab once');
+  assertPageReports(page.consoleErrors);
+});
+
+test('app.jsx draws one loading notice for the Tasks tab, however many of its paths are pending, until they land', t => {
+  const harness = openContainingWindow(t);
+  const { window } = harness;
+  const page = { ...harness, root: harness.mountPage() };
+  openTab(page, 'Tasks');
+  const { TAB_ENDPOINTS } = window.DF_POLL_SCOPE;
+  const pending = TAB_ENDPOINTS.tasks.filter(path => !(window.DF_DATA.__receipt || {})[path]);
+  assert.ok(pending.length > 1, 'precondition: several Tasks paths are pending');
+
+  const loading = window.DF_ENDPOINT_STALENESS.loadingNoticeForTab({
+    paths: TAB_ENDPOINTS.tasks,
+    receipt: window.DF_DATA.__receipt || {},
+    stale: window.DF_DATA.__stale || {},
+  });
+  assert.ok(loading, 'precondition: the Tasks tab starts undelivered');
+  assert.deepEqual(loadingBanners(page.root).map(banner => banner.textContent), [loading.text]);
+
+  const receivedAt = Date.now();
+  for (const path of TAB_ENDPOINTS.tasks) {
+    window.DF_DATA.__receipt[path] = { servedAt: new Date(receivedAt).toISOString(), receivedAt };
+  }
+  dispatchRefresh(window);
+  assert.deepEqual(loadingBanners(page.root), [], 'a loading notice outlived the delivery of every Tasks path');
+  assertPageReports(page.consoleErrors);
+});
+
+for (const global of ['DF_ENDPOINT_STALENESS', 'DF_POLL_SCOPE']) {
+  test(`app.jsx refuses to load without window.${global}`, t => {
+    const harness = openContainingWindow(t);
+    delete harness.window[global];
+
+    assert.throws(
+      () => harness.mountPage(),
+      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
+      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
+    );
+  });
+}
