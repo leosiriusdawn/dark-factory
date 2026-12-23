@@ -21,10 +21,13 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
      every sandboxed role write access to every other tool cache there
   9. ``~/.claude/fleet/`` (alpha1 FINAL-WRITABLE-LIST — see
      ``plans/os-sandbox-claude-home-writer-audit.md``)
-  9b. the main checkout's markup-guard journal dir (task 12150), where the
-      plan-tools and verdict-tools markup fact journal lands. It is the only
-      grant under the main checkout's ``data/``; ``data/escalations`` is not
-      granted (``plans/toolcall-markup-containment-prd.md`` D14)
+  9b. the markup-guard journal dir (task 12150) under the worktree's store
+      root (``shared/src/shared/project_layout.py::worktree_store_root``),
+      where the plan-tools and verdict-tools markup fact journal lands. The
+      store root is the main checkout for a task worktree and the eval
+      worktree root for an eval cell (task 15046). It is the only grant under
+      either root's ``data/``; ``data/escalations`` is not granted
+      (``plans/toolcall-markup-containment-prd.md`` D14)
   9c. conditional, codex backend only: enumerated codex-home subpaths
       (``CodexHomeGrants``), never the codex home itself — see
       ``plans/os-sandbox-codex-home-writer-audit.md``. Codex's sqlite state
@@ -57,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from shared.backends import Backend
-from shared.project_layout import markup_guard_journal_dir
+from shared.project_layout import markup_guard_journal_dir, worktree_store_root
 
 from orchestrator.agents.codex_login import chatgpt_login_present, codex_home
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
@@ -346,7 +349,9 @@ def _derive_write_set(
         # parent, which would grant every other tool cache living there.
         tree_sitter_cache=(home / '.cache' / 'tree-sitter').resolve(),
         claude_fleet=(home / '.claude' / 'fleet').resolve(),
-        markup_guard_journal=markup_guard_journal_dir(main_git.parent).resolve(),
+        markup_guard_journal=markup_guard_journal_dir(
+            worktree_store_root(resolved_worktree, main_git.parent),
+        ).resolve(),
         tmp=Path('/tmp'),
         dev=Path('/dev'),
         docs_main_git=docs_main_git,
@@ -499,7 +504,7 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     and landlock skips any other path
     (``shared/src/shared/sandbox/landlock_exec.py::_add_path``). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
-    because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
+    because their parents ``~/.claude``, ``~/.cache`` and the store root's
     ``data/`` (for ``markup_guard_journal``) are read-only under both
     backends. So the orchestrator materializes them OUTSIDE the sandbox,
     once, before dispatch. Kept SEPARATE from the pure derivation but

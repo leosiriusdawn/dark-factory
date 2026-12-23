@@ -13,6 +13,7 @@ import pytest
 
 from shared.eval_lane import (
     eval_lane_provenance,
+    eval_worktree_root_of,
     is_eval_fixture_task_id,
     is_eval_worktree_path,
 )
@@ -23,6 +24,20 @@ SIBLING_EVAL_WORKTREE = (
 LEGACY_EVAL_WORKTREE = '/home/leo/src/dark-factory/.eval-worktrees/df_task_2339/run-ac3ab562'
 TASK_WORKTREE = '/home/leo/src/dark-factory/.worktrees/3096'
 MARKER_NAMED_PROJECT = '/home/leo/src/eval-worktree-tools'
+
+EVAL_WORKTREE_PATHS = [
+    SIBLING_EVAL_WORKTREE,
+    LEGACY_EVAL_WORKTREE,
+    '/home/leo/src/eval-worktree-tools-eval-worktrees/kl_task_543/run-1',
+]
+PRODUCTION_PATHS = [
+    '/home/leo/src/dark-factory',
+    TASK_WORKTREE,
+    MARKER_NAMED_PROJECT,
+    f'{MARKER_NAMED_PROJECT}/.worktrees/12',
+    '/home/leo/src/my-eval-worktree/.worktrees/5',
+    '/home/leo/src/eval-worktrees-archive/.worktrees/5',
+]
 
 
 class TestIsEvalFixtureTaskId:
@@ -104,29 +119,12 @@ class TestIsEvalFixtureTaskId:
 
 
 class TestIsEvalWorktreePath:
-    @pytest.mark.parametrize(
-        'path',
-        [
-            SIBLING_EVAL_WORKTREE,
-            LEGACY_EVAL_WORKTREE,
-            '/home/leo/src/eval-worktree-tools-eval-worktrees/kl_task_543/run-1',
-        ],
-    )
+    @pytest.mark.parametrize('path', EVAL_WORKTREE_PATHS)
     @pytest.mark.parametrize('as_type', [str, Path])
     def test_eval_worktree_layouts_are_recognised(self, path: str, as_type: type) -> None:
         assert is_eval_worktree_path(as_type(path)) is True
 
-    @pytest.mark.parametrize(
-        'path',
-        [
-            '/home/leo/src/dark-factory',
-            TASK_WORKTREE,
-            MARKER_NAMED_PROJECT,
-            f'{MARKER_NAMED_PROJECT}/.worktrees/12',
-            '/home/leo/src/my-eval-worktree/.worktrees/5',
-            '/home/leo/src/eval-worktrees-archive/.worktrees/5',
-        ],
-    )
+    @pytest.mark.parametrize('path', PRODUCTION_PATHS)
     @pytest.mark.parametrize('as_type', [str, Path])
     def test_production_paths_are_not_recognised(self, path: str, as_type: type) -> None:
         assert is_eval_worktree_path(as_type(path)) is False
@@ -134,6 +132,40 @@ class TestIsEvalWorktreePath:
     @pytest.mark.parametrize('path', [None, ''])
     def test_degenerate_inputs_are_not_recognised(self, path: str | None) -> None:
         assert is_eval_worktree_path(path) is False
+
+
+class TestEvalWorktreeRootOf:
+    @pytest.mark.parametrize(
+        'path, root',
+        [
+            ('/x/proj-eval-worktrees/df_task_1/run-1', '/x/proj-eval-worktrees'),
+            ('/x/proj/.eval-worktrees/df_task_1/run-1', '/x/proj/.eval-worktrees'),
+            ('/x/proj-eval-worktrees', '/x/proj-eval-worktrees'),
+            ('/x/proj/.eval-worktrees', '/x/proj/.eval-worktrees'),
+            ('/x/proj-eval-worktrees/shadow_1_abc', '/x/proj-eval-worktrees'),
+        ],
+    )
+    @pytest.mark.parametrize('as_type', [str, Path])
+    def test_an_eval_worktree_answers_its_root(
+        self, path: str, root: str, as_type: type
+    ) -> None:
+        assert eval_worktree_root_of(as_type(path)) == Path(root)
+
+    @pytest.mark.parametrize(
+        'path',
+        ['/x/proj/.worktrees/6479', '/x/proj', '/x/eval-worktree-tools/.worktrees/1'],
+    )
+    @pytest.mark.parametrize('as_type', [str, Path])
+    def test_a_production_path_answers_none(self, path: str, as_type: type) -> None:
+        assert eval_worktree_root_of(as_type(path)) is None
+
+    @pytest.mark.parametrize('path', [None, ''])
+    def test_degenerate_inputs_answer_none(self, path: str | None) -> None:
+        assert eval_worktree_root_of(path) is None
+
+    @pytest.mark.parametrize('path', [*EVAL_WORKTREE_PATHS, *PRODUCTION_PATHS, None, ''])
+    def test_recognition_and_root_never_disagree(self, path: str | None) -> None:
+        assert is_eval_worktree_path(path) == (eval_worktree_root_of(path) is not None)
 
 
 class TestEvalLaneProvenance:
