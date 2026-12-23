@@ -214,6 +214,8 @@ class TestExhaustedCreditsOnTheDurablePath:
     async def test_writes_retried_around_the_outage_still_park_and_drain(
         self, mock_config, build_memory_service, tmp_path,
     ):
+        """The scripted 429s get the transient attempt budget, so a load overrun cannot be what dead-letters them."""
+        mock_config.queue.max_attempts = mock_config.queue.transient_max_attempts
         clock = FakeClock(_QUEUE_CLOCK_START)
         async with _running_service(
             mock_config, build_memory_service, tmp_path, queue_clock=clock,
