@@ -6092,23 +6092,24 @@ class TestNormalizeTitle:
 
 
 # ─────────────────────────────────────────────────────────────────────
-# _CURATOR_CAP_WAIT_SANITY_SECS: minutes-scale override forwarded to
-# invoke_with_cap_retry (task 1365, AFK A1 step-11/12)
+# CURATION_CAP_WAIT_SANITY_SECS: minutes-scale override forwarded to
+# invoke_with_cap_retry (task 1365, AFK A1 step-11/12; home moved to
+# curation_deferral.py by task 14768)
 # ─────────────────────────────────────────────────────────────────────
 
 
 class TestCuratorCapWaitSanityBound:
-    """_CURATOR_CAP_WAIT_SANITY_SECS is minutes-scale and forwarded on both
+    """CURATION_CAP_WAIT_SANITY_SECS is minutes-scale and forwarded on both
     single and batch invoke_with_cap_retry calls; fast-fail/defer contract preserved."""
 
     def test_constant_importable_and_minutes_scale(self):
-        """(a) _CURATOR_CAP_WAIT_SANITY_SECS is importable, >0, <14d, <=600s."""
-        from fused_memory.middleware.task_curator import _CURATOR_CAP_WAIT_SANITY_SECS
+        """(a) CURATION_CAP_WAIT_SANITY_SECS is importable, >0, <14d, <=600s."""
+        from fused_memory.middleware.curation_deferral import CURATION_CAP_WAIT_SANITY_SECS
 
         _FOURTEEN_DAYS_SECS = 14 * 86400  # shared.DEFAULT_CAP_WAIT_SANITY_SECS value
-        assert _CURATOR_CAP_WAIT_SANITY_SECS > 0
-        assert _CURATOR_CAP_WAIT_SANITY_SECS < _FOURTEEN_DAYS_SECS  # < 14 days
-        assert _CURATOR_CAP_WAIT_SANITY_SECS <= 600.0  # minutes, not days
+        assert CURATION_CAP_WAIT_SANITY_SECS > 0
+        assert CURATION_CAP_WAIT_SANITY_SECS < _FOURTEEN_DAYS_SECS  # < 14 days
+        assert CURATION_CAP_WAIT_SANITY_SECS <= 600.0  # minutes, not days
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -6120,14 +6121,14 @@ class TestCuratorCapWaitSanityBound:
         ids=['single', 'batch'],
     )
     async def test_forwards_cap_wait_sanity_secs(self, titles, verdict):
-        """(b) Both call sizes forward cap_wait_sanity_secs=_CURATOR_CAP_WAIT_SANITY_SECS."""
-        from fused_memory.middleware.task_curator import _CURATOR_CAP_WAIT_SANITY_SECS
+        """(b) Both call sizes forward cap_wait_sanity_secs=CURATION_CAP_WAIT_SANITY_SECS."""
+        from fused_memory.middleware.curation_deferral import CURATION_CAP_WAIT_SANITY_SECS
 
         mock = AsyncMock(return_value=verdict)
         curator = TaskCurator(config=_make_config(), taskmaster=None, invoke=mock)
         await curator.curate_prepared([_bundle(title) for title in titles], 'p', '/x')
         _, kwargs = mock.call_args
-        assert kwargs['cap_wait_sanity_secs'] == _CURATOR_CAP_WAIT_SANITY_SECS
+        assert kwargs['cap_wait_sanity_secs'] == CURATION_CAP_WAIT_SANITY_SECS
 
 
 

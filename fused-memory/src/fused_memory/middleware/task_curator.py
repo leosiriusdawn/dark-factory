@@ -98,6 +98,7 @@ from fused_memory.middleware.cancelled_premise_blocklist import (
 )
 from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
+    CURATION_CAP_WAIT_SANITY_SECS,
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
     masked_prefix,
@@ -182,12 +183,6 @@ _STATUS_RANK = {
     'deferred': 3,
     'done': 4,
 }
-
-# Expiry of this bound raises AllAccountsCappedException, which the curator turns
-# into a defer decision for every LLM-bound candidate, so the ticket is parked and
-# retried later. The shared default of 14 days would instead hold the ticket worker
-# for up to 14 days, so a minutes-scale bound keeps the defer fast.
-_CURATOR_CAP_WAIT_SANITY_SECS = 120.0
 
 # Stem of a gated curator's per-process CLAUDE_CONFIG_DIR. The dead-PID sweep
 # builds its prefix from the same constant, so the two cannot drift apart.
@@ -3133,7 +3128,8 @@ class TaskCurator:
             output_schema=call.output_schema,
             permission_mode='bypassPermissions',
             timeout_seconds=call.timeout_seconds,
-            cap_wait_sanity_secs=_CURATOR_CAP_WAIT_SANITY_SECS,
+            # Patience and park opt-out: middleware/curation_deferral.py::CURATION_CAP_WAIT_SANITY_SECS
+            cap_wait_sanity_secs=CURATION_CAP_WAIT_SANITY_SECS,
             park_on_frozen_pool=False,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=call.project_id, role=call.ledger_role,
