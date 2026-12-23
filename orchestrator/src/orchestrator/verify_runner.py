@@ -104,6 +104,7 @@ from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_
 from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.remote_gate import (
     ENSURE_CLIENT_TIMEOUT_SECS,
     REAP_STAMP,
@@ -462,6 +463,10 @@ class MergeVerifySpec:
     verify_cache        : the dispatcher's registry view (A5), merge-deciding like
                           the task-2822 profile; set only by
                           RemoteRunner.run_merge_verify. None runs every unit.
+    narrow_gate         : the narrow decision a remote runs instead of the full
+                          gate (task 14033; narrow_gate_wire.py,
+                          docs/narrow-merge-gate.md); set only by
+                          merge_lane/post_merge_verify.py. None leaves the key out.
 
     Note
     ----
@@ -500,9 +505,11 @@ class MergeVerifySpec:
     # (plans/rotating-merge-test-schedule-prd.md §6.4). None leaves the key out of
     # the JSON, so a spec without one is byte-identical to a pre-12427 spec.
     test_selection: WireSelection | None = None
+    narrow_gate: NarrowGateWire | None = None
 
     def to_dict(self) -> dict:
         selection = {} if self.test_selection is None else {'test_selection': self.test_selection.to_dict()}
+        narrow = {} if self.narrow_gate is None else {'narrow_gate': self.narrow_gate.to_dict()}
         return {
             "verify_commands": [vc.to_dict() for vc in self.verify_commands],
             "unscoped_typecheck": self.unscoped_typecheck.to_dict(),
@@ -526,6 +533,7 @@ class MergeVerifySpec:
             ),
             "verify_cache": self.verify_cache.to_wire() if self.verify_cache is not None else None,
             **selection,
+            **narrow,
         }
 
     @classmethod
@@ -537,6 +545,7 @@ class MergeVerifySpec:
         _globs = d.get("merge_config_only_full_gate_globs")
         _view = d.get("verify_cache")
         _selection = d.get("test_selection")
+        _narrow = d.get("narrow_gate")
         return cls(
             verify_commands=tuple(VerifyCommand.from_dict(vc) for vc in d["verify_commands"]),
             unscoped_typecheck=UnscopedTypecheckSpec.from_dict(d["unscoped_typecheck"]),
@@ -557,6 +566,7 @@ class MergeVerifySpec:
             verify_cache=ShippedView.from_wire(_view) if _view is not None else None,
             # Back-compat: a pre-12427 dispatcher sends no selection.
             test_selection=WireSelection.from_dict(_selection) if _selection is not None else None,
+            narrow_gate=NarrowGateWire.from_dict(_narrow) if _narrow is not None else None,
         )
 
 
