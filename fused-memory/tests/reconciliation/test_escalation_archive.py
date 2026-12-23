@@ -19,16 +19,17 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from shared import escalation_layout
 
 from fused_memory.reconciliation.escalation_archive import (
     scan_recently_resolved_fingerprints,
 )
 
-escalation_archive_mod = pytest.importorskip('escalation.archive')
+pytest.importorskip('escalation.queue')
 from escalation.models import Escalation  # noqa: E402
 from escalation.queue import EscalationQueue  # noqa: E402
 
-ARCHIVE_SUBDIR = escalation_archive_mod.ARCHIVE_SUBDIR
+ARCHIVE_SUBDIR = escalation_layout.ARCHIVE_SUBDIR
 
 NOW = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
 WINDOW = timedelta(seconds=86400)  # _RESOLVED_RECURRENCE_WINDOW_SECONDS
