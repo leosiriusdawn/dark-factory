@@ -81,7 +81,9 @@ class FakeMcp:
     def url(self) -> str:
         return self._url
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {'mcpServers': {}}
 
 

@@ -26,6 +26,8 @@ from _codex_login_fixture import exported_codex_home, write_chatgpt_login
 from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from escalation.models import IDENTITY_HEADER
+from escalation.queue import EscalationQueue
 from shared.backends import Backend
 from shared.claude_argv import no_mcp_servers_config
 
@@ -48,6 +50,7 @@ from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, compose_invocation_mcp_config
 
@@ -228,7 +231,8 @@ class TestShippedRoleCapabilityDeclarations:
         role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
 
         config = compose_invocation_mcp_config(
-            role, mcp=None, escalation_url=None, cwd=tmp_path, task_root=tmp_path,
+            role, mcp=None, escalation_url=None, escalation_identity=None,
+            cwd=tmp_path, task_root=tmp_path,
             strict_mcp_config=role.strict_mcp_scope, sandboxed=False,
         )
 
@@ -394,7 +398,7 @@ def task_assignment() -> TaskAssignment:
     )
 
 
-async def _probe_workflow(config, git_ops, task_assignment, mcp=None):
+async def _probe_workflow(config, git_ops, task_assignment, mcp=None, escalation_queue=None):
     """Create the task's worktree and a TaskWorkflow over it; return (workflow, cwd)."""
     wt_info = await git_ops.create_worktree(task_assignment.task_id)
     workflow = TaskWorkflow(
@@ -404,15 +408,16 @@ async def _probe_workflow(config, git_ops, task_assignment, mcp=None):
         scheduler=FakeScheduler(),  # type: ignore[arg-type]
         briefing=FakeBriefing(),  # type: ignore[arg-type]
         mcp=mcp if mcp is not None else FakeMcp(),
+        escalation_queue=escalation_queue,
     )
     workflow.artifacts = None
     return workflow, wt_info.path
 
 
-async def _sandboxed_workflow(config, git_ops, task_assignment, mcp=None):
+async def _sandboxed_workflow(config, git_ops, task_assignment, mcp=None, escalation_queue=None):
     """A sandbox-enabled TaskWorkflow over a real linked worktree; returns (workflow, cwd)."""
     config.sandbox.enabled = True
-    return await _probe_workflow(config, git_ops, task_assignment, mcp)
+    return await _probe_workflow(config, git_ops, task_assignment, mcp, escalation_queue)
 
 
 async def _dispatch(workflow, role, cwd) -> None:
@@ -420,7 +425,7 @@ async def _dispatch(workflow, role, cwd) -> None:
     await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
 
 
-async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
+async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None, escalation_queue=None):
     """Build a TaskWorkflow, patch invoke_with_cap_retry, invoke workflow._invoke(role, ...).
 
     Returns (call_kwargs, workflow, cwd) — the kwargs invoke_with_cap_retry
@@ -430,9 +435,12 @@ async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     ``mcp`` defaults to a bare ``FakeMcp()`` (empty mcpServers); callers may
     pass a fake that pre-populates a server (e.g. ``_FakeMcpWithFusedMemory``)
     to distinguish "server added alongside an existing one" from "server is
-    the only one".
+    the only one". ``escalation_queue`` wires one, so the 'orchestrator'
+    family's escalation server is composed.
     """
-    workflow, cwd = await _sandboxed_workflow(config, git_ops, task_assignment, mcp)
+    workflow, cwd = await _sandboxed_workflow(
+        config, git_ops, task_assignment, mcp, escalation_queue,
+    )
 
     with patch(
         'orchestrator.workflow.invoke_with_cap_retry',
@@ -446,6 +454,38 @@ async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     return mock_cap_retry.await_args.kwargs, workflow, cwd
 
 
+@pytest.mark.asyncio
+class TestInvokeSendsTheDispatchedEscalationIdentity:
+    """_invoke names the dispatched agent to the escalation server, in its
+    escalation entry and in the env the ambient .mcp.json expands (task 9817,
+    S2 PRD mu, rows 26/26a)."""
+
+    async def test_orchestrator_family_role_entry_and_env_carry_its_id(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        role = ROLES['architect']
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            role, config, git_ops, task_assignment,
+            mcp=McpLifecycle(config), escalation_queue=EscalationQueue(tmp_path / 'esc'),
+        )
+
+        agent_id = f'claude-task-{task_assignment.task_id}-{role.name}'
+        escalation_entry = call_kwargs['mcp_config']['mcpServers']['escalation']
+        assert escalation_entry['headers'] == {IDENTITY_HEADER: agent_id}
+        assert call_kwargs['env_overrides'][ESCALATION_IDENTITY_ENV] == agent_id
+
+    async def test_role_without_the_family_still_names_itself_in_env(
+        self, config, git_ops, task_assignment,
+    ):
+        role = ROLES['judge']
+        config.role_env_overrides = {role.name: {'PROBE_KEY': 'probe'}}
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        env = call_kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == f'claude-task-{task_assignment.task_id}-{role.name}'
+        assert env['PROBE_KEY'] == 'probe'
+
+
 class _FakeMcpWithFusedMemory(FakeMcp):
     """FakeMcp variant that pre-populates an orchestrator-assembled server.
 
@@ -454,7 +494,9 @@ class _FakeMcpWithFusedMemory(FakeMcp):
     because FakeMcp.mcp_config_json is normally empty".
     """
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {'mcpServers': {'fused-memory': {'type': 'http', 'url': 'http://x/mcp'}}}
 
 

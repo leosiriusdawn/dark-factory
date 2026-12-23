@@ -262,8 +262,21 @@ class _FalsyMcpStub:
 
     url = 'http://127.0.0.1:1'
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {}
+
+
+def test_eval_mcp_lifecycle_composes_no_escalation_server(tmp_path: Path) -> None:
+    """D13: an eval cell stays escalation-less even when handed a URL and an identity (task 9817)."""
+    cfg = OrchestratorConfig(project_root=tmp_path)
+
+    out = runner.eval_mcp_lifecycle(cfg).mcp_config_json(
+        escalation_url='http://h:9999/mcp', escalation_identity='claude-task-9-architect',
+    )
+
+    assert 'escalation' not in out.get('mcpServers', {})
 
 
 _ORCH_ONLY = AgentRole(name='probe_orch_only', system_prompt='x', allowed_tools=[],
