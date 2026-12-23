@@ -9,6 +9,7 @@ write here that no producer makes. Imports no test file and no merge-lane module
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -19,13 +20,15 @@ from typing import Any
 import yaml
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_test_schedule_fit import model_fit
-from _scene_git import git
+from _scene_git import commit, git
 from shared.project_layout import runs_db
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import Mode, ModelFit
 from orchestrator.merge_test_schedule.plan import (
     FileState,
+    MergeTestSelection,
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
@@ -34,9 +37,14 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
 from orchestrator.merge_test_schedule.state import (
+    BoundCheck,
     ScheduleStore,
+    WouldLeakRow,
+    record_move,
     record_verdict,
+    record_would_leaks,
     schedule_db_path,
+    settle_would_leaks,
     write_model_fit,
 )
 from orchestrator.merge_test_schedule.wire import ScheduleReport
@@ -65,7 +73,7 @@ TEST_FILES = (A1, A2, B1, B2)
 
 FILES: Mapping[str, str] = {
     # data/ holds the project's stores, which a commit made with `git add -A` must not take.
-    '.gitignore': 'data/\n',
+    '.gitignore': 'data/\ndark-factory-orchestrator.yaml\n',
     'README.md': 'readout scene\n',
     'alpha/orchestrator.yaml': _module_yaml('alpha'),
     'beta/orchestrator.yaml': _module_yaml('beta'),
@@ -158,6 +166,51 @@ class ReadoutScene:
             data['schedule'] = dict(block)
         return self.emit(EventType.merge_verify, data, at=at, task_id=task_id)
 
+    def landing(self, request_id: str, *, state: str = 'done', at: datetime = RECENT) -> int:
+        """One merge_finalized row with the payload's request_id and state (types.py::merge_finalized_data)."""
+        data = {'request_id': request_id, 'branch': f'task/{request_id}', 'state': state, 'merge_sha': None}
+        return self.emit(EventType.merge_finalized, data, at=at)
+
+    def would_leaks(self, *rows: WouldLeakRow) -> None:
+        asyncio.run(record_would_leaks(self.store, rows))
+
+    def settle(self, run_key: str) -> int:
+        return asyncio.run(settle_would_leaks(self.store, run_key))
+
+    def move(
+        self,
+        run_key: str,
+        *,
+        at: datetime = RECENT,
+        members: int = 1,
+        selection: MergeTestSelection | None = None,
+        config: MergeTestScheduleConfig = CONFIG,
+    ) -> tuple[str, BoundCheck]:
+        """Commit on main, then record main's move to it through state.record_move; returns the tip and check."""
+        tip = commit(self.root, f'move {run_key}', {'README.md': f'moved by {run_key} at {at.isoformat()}\n'})
+        if selection is not None and selection.tip_commit != tip:
+            selection = dataclasses.replace(selection, tip_commit=tip)
+        check = asyncio.run(
+            record_move(
+                self.store, GitCli(self.root, 'main'), tip, members, run_key, Mode.LOG, selection, now=at,
+                config=config,
+            ),
+        )
+        return tip, check
+
+    def trip(self, tripped_at: datetime | None, reason: str | None, rearmed_at: datetime | None = None) -> None:
+        """The stop rule's mode_state row; no producer writes it before leaf B, so a plain sqlite insert does."""
+        assert self.store.path.exists(), 'write through a producer first, so the store has its schema'
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mode_state (id, tripped_at, trip_reason, rearmed_at) VALUES (1, ?, ?, ?)',
+                (
+                    None if tripped_at is None else tripped_at.isoformat(), reason,
+                    None if rearmed_at is None else rearmed_at.isoformat(),
+                ),
+            )
+        conn.close()
+
     def cover(self, run_key: str, paths: Iterable[str] = TEST_FILES, *, at: datetime = RECENT) -> None:
         """file_coverage rows for *paths* under *run_key*, through state.record_verdict."""
         asyncio.run(
@@ -244,6 +297,23 @@ def unavailable_block(
         planned=ScheduleUnavailable(reason, f'scene: {reason.value}'), tree=None,
     )
     return schedule_block(dispatch, _verdict(None), runner_is_local=True)
+
+
+def would_leak(
+    run_key: str,
+    file: str,
+    *,
+    observed_at: datetime,
+    cursor: int,
+    heat: int,
+    requests: Iterable[str] = (),
+    tasks: Iterable[str] = (),
+) -> WouldLeakRow:
+    """A would-leak as record.py writes one; record_would_leaks computes its join and leaves it unsettled."""
+    return WouldLeakRow(
+        run_key=run_key, file=file, cls='rest', cursor=cursor, heat_from_cursor=heat, settled=False, joined_to=None,
+        observed_at=observed_at, request_ids=frozenset(requests), task_ids=frozenset(tasks),
+    )
 
 
 def matched_report() -> ScheduleReport:

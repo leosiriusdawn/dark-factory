@@ -29,10 +29,12 @@ from _merge_test_schedule_readout_scene import (
     planned_block,
     snapshot_tree,
     unavailable_block,
+    would_leak,
 )
 from _scripts_loader import SCRIPTS_DIR, load_script
 
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailableReason
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig, StopRuleConfig
 
 pytestmark = pytest.mark.medium
 
@@ -406,3 +408,207 @@ class TestReadoutIsReadOnly:
 
         assert code == 0
         assert_read_only(before, snapshot_tree(scene.root))
+
+
+T0 = NOW - timedelta(hours=10)
+#: bound 3, so two lane moves make a file bound due; F 10 and g 0.5; a trailing stop window of 2 landings.
+LEAK_CONFIG = MergeTestScheduleConfig(
+    bound_main_moves=3, leak_price_full_runs=10, delay_price_full_runs_per_request=0.5,
+    stop=StopRuleConfig(window_landings=2),
+)
+LEAK_SCHEDULE = {
+    'bound_main_moves': 3, 'leak_price_full_runs': 10, 'delay_price_full_runs_per_request': 0.5,
+    'stop': {'window_landings': 2},
+}
+
+
+def _hours(n: float) -> datetime:
+    return T0 + timedelta(hours=n)
+
+
+def _landings(scene: ReadoutScene) -> None:
+    """Three landings in the window: req-1 twice, req-2, req-4; req-3 did not land and req-5 is stale."""
+    scene.landing('req-1', at=_hours(1))
+    scene.landing('req-1', at=_hours(2))
+    scene.landing('req-2', at=_hours(3))
+    scene.landing('req-3', state='failed', at=_hours(4))
+    scene.landing('req-4', at=_hours(5))
+    scene.landing('req-5', at=STALE)
+
+
+def _leak_scene(scene: ReadoutScene, *, blocks: bool = True, leaks: bool = True) -> list[dict]:
+    """Five log dispatches an hour apart from T0 (cursors 1 to 5), two lane moves, and five would-leaks.
+
+    W1 (rk0, A1) heats at cursor 2, reached by rk1: 1 verify, 1 hour. W2 (rk0, A2) heats at 5, but the
+    second move makes it bound due first, so rk2 runs it: 2 verifies, 2 hours. W4 joins W1. W3 (rk3, B1) and
+    W5 (rk-gone, whose block is not in the rows, B2) are not reached. rk0, rk3 are settled.
+    """
+    scene.write_config(**LEAK_SCHEDULE)
+    fit = scene.fit()
+    _landings(scene)
+    written = []
+    if blocks:
+        for n in range(5):
+            block = planned_block(
+                f'rk{n}', fit=fit, cursor=n + 1, config=LEAK_CONFIG, taken_at=_hours(n),
+                helper_changed=frozenset({'alpha'}) if n == 0 else frozenset(), root_input_changed=n == 3,
+            )
+            scene.verify_row(block, at=_hours(n))
+            written.append(block)
+    scene.move('mk1', at=_hours(0.5), config=LEAK_CONFIG)
+    scene.move('mk2', at=_hours(1.5), config=LEAK_CONFIG)
+    if leaks:
+        scene.would_leaks(
+            would_leak('rk0', A1, observed_at=T0, cursor=1, heat=2, requests=('req-a',)),
+            would_leak('rk0', A2, observed_at=T0, cursor=1, heat=5),
+            would_leak('rk1', A1, observed_at=_hours(1), cursor=2, heat=9, requests=('req-a',)),
+            would_leak('rk3', B1, observed_at=_hours(3), cursor=4, heat=99),
+            would_leak('rk-gone', B2, observed_at=_hours(3.5), cursor=4, heat=99),
+        )
+        scene.settle('rk0')
+        scene.settle('rk3')
+    return written
+
+
+class TestWouldLeaks:
+    def test_catches_per_100_landings_by_directory_with_their_delays(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        value = _readout_json(readout, capsys, scene)['would_leaks']
+
+        assert value['landings'] == 3
+        assert (value['catches'], value['catches_settled'], value['joined']) == (4, 3, 1)
+        assert value['per_100_landings'] == pytest.approx(400 / 3)
+        assert value['settled_per_100_landings'] == pytest.approx(100.0)
+        assert value['by_directory'] == {
+            'alpha/tests': {'all': 2, 'settled': 2},
+            'beta/tests': {'all': 2, 'settled': 1},
+        }
+        assert value['delays'] == [
+            {'run_key': 'rk0', 'file': A1, 'verifies': 1, 'hours': pytest.approx(1.0)},
+            {'run_key': 'rk0', 'file': A2, 'verifies': 2, 'hours': pytest.approx(2.0)},
+            {'run_key': 'rk3', 'file': B1, 'verifies': None, 'hours': None},
+            {'run_key': 'rk-gone', 'file': B2, 'verifies': None, 'hours': None},
+        ]
+        assert value['delay_median_verifies'] == pytest.approx(1.5)
+        assert value['delay_max_verifies'] == 2
+        assert value['pass_mark'] == 'at most 1.5 per 100 landings'
+        assert value['met'] is False
+
+    def test_the_text_prints_the_delays_the_bound_caveat_and_the_mark(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        _code, text = _readout_text(readout, capsys, scene)
+
+        body = _section(text, 'Would-leaks per 100 landings')
+        assert WINDOW in body
+        assert 'joined_to' in body
+        assert 'not reached' in body
+        assert 'upper bound' in body
+        assert 'pass mark: at most 1.5 per 100 landings: not met' in body
+
+    def test_planned_blocks_and_no_would_leak_measure_zero(self, readout, capsys, scene):
+        _leak_scene(scene, leaks=False)
+
+        value = _readout_json(readout, capsys, scene)['would_leaks']
+
+        assert (value['landings'], value['catches'], value['per_100_landings']) == (3, 0, 0.0)
+        assert value['met'] is True
+
+    def test_no_planned_log_block_is_no_producer_for_sections_2_3_and_4(self, readout, capsys, scene):
+        _leak_scene(scene, blocks=False)
+
+        document = _readout_json(readout, capsys, scene)
+        _code, text = _readout_text(readout, capsys, scene)
+
+        for key in ('would_leaks', 'helper_root_leaks', 'net_value'):
+            assert document[key] is None, key
+        for fragment in ('Would-leaks per 100 landings', 'changed a helper', 'Net value'):
+            assert NO_PRODUCER in _section(text, fragment)
+
+
+class TestScheduleLeaks:
+    def test_no_leak_row_is_no_producer(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        document = _readout_json(readout, capsys, scene)
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert document['schedule_leaks'] is None
+        assert NO_PRODUCER in _section(text, 'SCHEDULE leaks per 100 landings')
+
+
+class TestHelperAndRootInputLeaks:
+    def test_catches_by_the_block_of_their_dispatch(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        value = _readout_json(readout, capsys, scene)['helper_root_leaks']
+
+        assert value == {'catches': 4, 'helper_changed': {'alpha': 2}, 'root_input_changed': 1, 'block_missing': 1}
+
+
+class TestNetValue:
+    def test_saved_seconds_less_the_price_of_each_catch(self, readout, capsys, scene):
+        blocks = _leak_scene(scene)
+
+        value = _readout_json(readout, capsys, scene)['net_value']
+
+        saved = sum(200.0 - sum(entry['seconds'] for entry in block['by_reason'].values()) for block in blocks)
+        # W1: F*U = 10*200; W2: F*U + g*U*d(d-1)/2 = 2000 + 0.5*200*2*1/2; W3 not reached, d=1 so far.
+        cost = 2000.0 + 2100.0 + 2000.0
+        assert value['saved_seconds'] == pytest.approx(saved)
+        assert value['cost_seconds'] == pytest.approx(cost)
+        assert value['net_seconds'] == pytest.approx(saved - cost)
+        assert value['net_full_runs'] == pytest.approx((saved - cost) / 200.0)
+        assert (value['leak_price_full_runs'], value['delay_price_full_runs_per_request']) == (10, 0.5)
+        assert (value['priced_apart'], value['priced_at_a_lower_bound']) == (1, 1)
+
+    def test_the_text_carries_the_formula(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        _code, text = _readout_text(readout, capsys, scene)
+
+        body = _section(text, 'Net value')
+        assert 'F*U + g*U*d(d-1)/2' in body
+        assert 'full runs' in body
+
+
+class TestStopRule:
+    def test_never_tripped_prints_not_tripped_and_both_measures(self, readout, capsys, scene):
+        _leak_scene(scene)
+
+        value = _readout_json(readout, capsys, scene)['stop_rule']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert value['tripped'] is False
+        assert value['tripped_at'] is None
+        assert value['window_landings'] == 2
+        assert value['trailing_landings'] == 2
+        assert value['trailing_since'] == _hours(3).isoformat()
+        assert value['settled_catches'] == 1
+        assert value['schedule_leaks'] is None
+        body = _section(text, 'Stop rule')
+        assert 'not tripped' in body
+        assert NO_PRODUCER in body
+
+    def test_a_trip_prints_its_time_and_reason(self, readout, capsys, scene):
+        _leak_scene(scene)
+        scene.trip(_hours(6), 'rate')
+
+        value = _readout_json(readout, capsys, scene)['stop_rule']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert (value['tripped'], value['tripped_at'], value['trip_reason']) == (True, _hours(6).isoformat(), 'rate')
+        body = _section(text, 'Stop rule')
+        assert _hours(6).isoformat() in body
+        assert 'rate' in body
+
+    def test_a_rearmed_trip_prints_both_times(self, readout, capsys, scene):
+        _leak_scene(scene)
+        scene.trip(_hours(6), 'duration', rearmed_at=_hours(7))
+
+        value = _readout_json(readout, capsys, scene)['stop_rule']
+
+        assert value['tripped'] is False
+        assert (value['tripped_at'], value['rearmed_at']) == (_hours(6).isoformat(), _hours(7).isoformat())
+        assert value['trip_reason'] == 'duration'
