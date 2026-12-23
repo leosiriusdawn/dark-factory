@@ -88,7 +88,8 @@ test('the census of window.DF_CHARTS destructure bindings is not vacuous', () =>
 });
 
 // The two consumers as they stood before task 3681 deleted their dead
-// bindings, frozen verbatim from test_charts_consumer_bindings.py.
+// bindings (15889b4777^), frozen verbatim; carried over from the retired
+// Python check this file replaced.
 const PRE_FIX_TAB_OVERVIEW = `/* Overview tab — command-center grid */
 const { Sparkline, LineChart, StackedAreaChart, BarChart, HBarChart, Donut, StatTile, HistBar, PALETTE: P } = window.DF_CHARTS;
 const { Glyph, LiveFeed } = window.DF_SHELL;
