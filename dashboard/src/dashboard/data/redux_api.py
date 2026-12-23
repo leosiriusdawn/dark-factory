@@ -39,6 +39,7 @@ from dashboard.data.datum import (
 )
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
+from dashboard.data.memory import GRAPHITI_NODES, MEM0_MEMORIES, StoreCount
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
 from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
@@ -168,25 +169,35 @@ def _queue_block(
     }
 
 
+_STORE_TOTAL_KEYS: Mapping[StoreCount, str] = {
+    GRAPHITI_NODES: 'node_count',
+    MEM0_MEMORIES: 'memory_count',
+}
+"""The key each store's total is served under, in the block its ``store`` names."""
+
+
 def _store_block(
-    raw: object,
+    status: Mapping[str, Any],
+    count: StoreCount,
+    total: object,
     *,
-    store: str,
-    count_key: str,
-    count: object,
-    spark: Mapping[str, list],
+    sparks: Mapping[str, Mapping[str, list]],
     served_at: datetime,
 ) -> dict[str, Any]:
-    """One store's block: *raw* passed through, its total served as a Datum, its spark.
+    """The block of *count*'s store: get_status's block passed through, *total* served as a Datum, its spark.
 
-    A *raw* that is not an object is read as an empty block: that store's
-    connectivity went unreported.
+    A get_status block that is not an object is read as an empty one: that
+    store's connectivity went unreported. The spark is the series of
+    *count*'s per-project field.
     """
-    passed: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
+    served_block = status.get(count.store)
+    passed: dict[str, Any] = dict(served_block) if isinstance(served_block, Mapping) else {}
+    total_key = _STORE_TOTAL_KEYS[count]
+    spark = sparks.get(count.project_field) or _EMPTY_SERIES
     return {
         **passed,
         'connected': passed.get('connected'),
-        count_key: _wire_served(count, f'MEMORY_STATUS {store}.{count_key}', served_at),
+        total_key: _wire_served(total, f'MEMORY_STATUS {count.store}.{total_key}', served_at),
         'spark': {
             'labels': list(spark.get('labels') or []),
             'values': list(spark.get('values') or []),
@@ -198,8 +209,7 @@ def shape_memory(
     status: Mapping[str, Any],
     queue: Datum[dict[str, Any]],
     *,
-    node_count: Datum[int],
-    memory_count: Datum[int],
+    store_totals: Mapping[StoreCount, Datum[int]],
     plan_route: Datum[dict[str, Any]],
     served_at: datetime,
     sparks: Mapping[str, Mapping[str, list]] | None = None,
@@ -222,30 +232,27 @@ def shape_memory(
 
     graphiti/mem0 ``connected`` is served as ``get_status`` measured it, and
     null when unmeasured: an absent flag, or fused-memory itself unreachable.
-    ``node_count`` and ``memory_count`` are the store totals
-    (``memory.py::store_total_datum``), served as Datums under
-    ``graphiti.node_count`` and ``mem0.memory_count`` in both branches.
-    Nothing measures edges or episodes, so neither is served.
+    ``store_totals`` holds exactly one total per served store
+    (``memory.py::store_total_datum``), keyed by its ``StoreCount``; each is
+    served as a Datum in its store's block, under the key
+    ``_STORE_TOTAL_KEYS`` gives it, in both branches. Nothing measures edges
+    or episodes, so neither is served.
     """
+    if store_totals.keys() != _STORE_TOTAL_KEYS.keys():
+        raise ValueError(
+            'shape_memory serves one total per store: expected '
+            f'{sorted(count.store for count in _STORE_TOTAL_KEYS)}, '
+            f'got {sorted(count.store for count in store_totals)}'
+        )
     offline = bool(status.get('offline'))
     store_status: Mapping[str, Any] = {} if offline else status
     store_sparks: Mapping[str, Mapping[str, list]] = {} if offline else (sparks or {})
-    graphiti = _store_block(
-        store_status.get('graphiti'),
-        store='graphiti',
-        count_key='node_count',
-        count=node_count,
-        spark=store_sparks.get('graphiti_nodes') or _EMPTY_SERIES,
-        served_at=served_at,
-    )
-    mem0 = _store_block(
-        store_status.get('mem0'),
-        store='mem0',
-        count_key='memory_count',
-        count=memory_count,
-        spark=store_sparks.get('mem0_memories') or _EMPTY_SERIES,
-        served_at=served_at,
-    )
+    stores = {
+        count.store: _store_block(
+            store_status, count, store_totals[count], sparks=store_sparks, served_at=served_at,
+        )
+        for count in _STORE_TOTAL_KEYS
+    }
     delta_map = delta_24h or {}
     queue_block = _queue_block(queue, queue_spark, served_at)
     plan_route_block = _wire_served(plan_route, 'MEMORY_STATUS plan_route', served_at)
@@ -260,8 +267,7 @@ def shape_memory(
 
     if offline:
         return {'MEMORY_STATUS': {
-            'graphiti': graphiti,
-            'mem0': mem0,
+            **stores,
             'queue': queue_block,
             'plan_route': plan_route_block,
             'projects': {},
@@ -278,8 +284,7 @@ def shape_memory(
     wal_block = _shape_wal_status(wal)
 
     return {'MEMORY_STATUS': {
-        'graphiti': graphiti,
-        'mem0': mem0,
+        **stores,
         'queue': queue_block,
         'plan_route': plan_route_block,
         'projects': enriched_projects,

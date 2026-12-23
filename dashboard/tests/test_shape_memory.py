@@ -10,9 +10,10 @@ from dashboard.data import redux_api
 from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
 from dashboard.data.memory import (
     GRAPHITI_NODES,
-    MEM0_MEMORIES,
     MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     PLAN_ROUTE_FRESHNESS_BOUND_SECONDS,
+    STORE_COUNTS,
+    StoreCount,
     plan_route_datum,
     store_total_datum,
     write_queue_datum,
@@ -45,17 +46,19 @@ def _plan_route_reading(*, state='ok', measured_at=_MEMORY_SERVED_AT, **fields):
     )
 
 
-def _shape_memory(status, queue=None, **kwargs):
-    """shape_memory with each store total built from *status* by its real producer."""
-    totals = {
-        'node_count': store_total_datum(status, GRAPHITI_NODES, measured_at=_MEMORY_SERVED_AT),
-        'memory_count': store_total_datum(status, MEM0_MEMORIES, measured_at=_MEMORY_SERVED_AT),
-    }
+def _store_totals(status, counts=STORE_COUNTS):
+    """One total per store in *counts*, each built from *status* by its real producer."""
+    return {count: store_total_datum(status, count, measured_at=_MEMORY_SERVED_AT) for count in counts}
+
+
+def _shape_memory(status, queue=None, *, totals=None, **kwargs):
+    """shape_memory with every store total built from *status*, bar those *totals* replaces."""
     kwargs.setdefault('plan_route', _plan_route_reading())
     return redux_api.shape_memory(
         status,
         _queue_datum() if queue is None else queue,
-        **{**totals, **kwargs},
+        store_totals={**_store_totals(status), **(totals or {})},
+        **kwargs,
         served_at=_MEMORY_SERVED_AT,
     )
 
@@ -269,18 +272,44 @@ def test_shape_memory_a_failed_project_count_makes_the_total_a_lower_bound():
     assert 'bravo' in node_count['reason']
 
 
-@pytest.mark.parametrize('field', ['node_count', 'memory_count'])
-def test_shape_memory_refuses_store_totals_that_are_not_datums(field):
+@pytest.mark.parametrize('count', STORE_COUNTS, ids=lambda count: count.store)
+def test_shape_memory_refuses_store_totals_that_are_not_datums(count):
     with pytest.raises(DatumContractError) as raised:
-        _shape_memory(_ONLINE_STATUS, **{field: 11})
+        _shape_memory(_ONLINE_STATUS, totals={count: 11})
     assert raised.value.invariant is DatumInvariant.DATUM_REQUIRED
+
+
+@pytest.mark.parametrize('counts', [
+    pytest.param(STORE_COUNTS[:1], id='a-store-missing'),
+    pytest.param((*STORE_COUNTS, StoreCount('neo4j', 'neo4j_nodes')), id='a-store-it-does-not-serve'),
+])
+def test_shape_memory_refuses_anything_but_one_total_per_served_store(counts):
+    with pytest.raises(ValueError, match='one total per store'):
+        redux_api.shape_memory(
+            _ONLINE_STATUS,
+            _queue_datum(),
+            store_totals=_store_totals(_ONLINE_STATUS, counts),
+            plan_route=_plan_route_reading(),
+            served_at=_MEMORY_SERVED_AT,
+        )
+
+
+def test_shape_memory_serves_each_store_the_spark_of_its_own_count():
+    """metrics.py::get_memory_sparks keys each series by the per-project count it sums."""
+    sparks = {
+        'graphiti_nodes': {'labels': ['t0', 't1'], 'values': [10, 11]},
+        'mem0_memories': {'labels': ['t0', 't1'], 'values': [4, 5]},
+    }
+    ms = _shape_memory(_ONLINE_STATUS, sparks=sparks)['MEMORY_STATUS']
+    assert ms['graphiti']['spark'] == sparks['graphiti_nodes']
+    assert ms['mem0']['spark'] == sparks['mem0_memories']
 
 
 def test_shape_memory_ages_a_store_total_past_its_bound():
     measured_at = _MEMORY_SERVED_AT - timedelta(seconds=MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS + 30)
     status = {'graphiti': {'connected': True}, 'mem0': {'connected': True}, 'projects': {}}
     body = _shape_memory(
-        status, node_count=store_total_datum(status, GRAPHITI_NODES, measured_at=measured_at),
+        status, totals={GRAPHITI_NODES: store_total_datum(status, GRAPHITI_NODES, measured_at=measured_at)},
     )
     node_count = body['MEMORY_STATUS']['graphiti']['node_count']
     assert node_count['state'] == 'stale'

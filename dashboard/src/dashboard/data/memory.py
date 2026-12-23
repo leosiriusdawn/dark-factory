@@ -202,6 +202,8 @@ class StoreCount:
 
 GRAPHITI_NODES = StoreCount('graphiti', 'graphiti_nodes')
 MEM0_MEMORIES = StoreCount('mem0', 'mem0_memories')
+STORE_COUNTS: tuple[StoreCount, ...] = (GRAPHITI_NODES, MEM0_MEMORIES)
+"""Every backend whose total /memory serves."""
 
 
 def _is_measured_count(n: object) -> TypeGuard[int]:

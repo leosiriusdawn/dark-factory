@@ -69,12 +69,10 @@ async def api_memory(request: Request) -> JSONResponse:
         redux_api.shape_memory(
             status,
             memory_data.write_queue_datum(raw_queue, measured_at=render_at),
-            node_count=memory_data.store_total_datum(
-                status, memory_data.GRAPHITI_NODES, measured_at=render_at,
-            ),
-            memory_count=memory_data.store_total_datum(
-                status, memory_data.MEM0_MEMORIES, measured_at=render_at,
-            ),
+            store_totals={
+                count: memory_data.store_total_datum(status, count, measured_at=render_at)
+                for count in memory_data.STORE_COUNTS
+            },
             plan_route=memory_data.plan_route_datum(status, measured_at=render_at),
             served_at=served_at,
             sparks=sparks,
