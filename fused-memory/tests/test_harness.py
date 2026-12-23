@@ -48,6 +48,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
     ReconciliationRun,
+    RunError,
     RunStatus,
     RunType,
     StageId,
@@ -1196,8 +1197,7 @@ class TestStage1LedgerWriteMissingPredicate:
         assert _stage1_ledger_write_missing(report) is True
 
     def test_non_stagereport_object_returns_false(self):
-        """A plain dict — the shape run.stage_reports['_error'] entries use —
-        has no .stats attribute at all and must not raise."""
+        """A plain dict has no .stats attribute at all and must not raise."""
         from fused_memory.reconciliation.harness import _stage1_ledger_write_missing
 
         assert _stage1_ledger_write_missing({'error_type': 'RuntimeError'}) is False
@@ -1361,7 +1361,7 @@ class TestStage1CycleSummaryHarnessBackstop:
         )
         assert payload['stats'].get('stage1_cycle_summary_degraded_backstop') is True
 
-        assert recent[0].stage_reports['_error']['stage1_cycle_summary_backstop_written'] is True, (
+        assert recent[0].error.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
             'the harness must stamp the operator-facing breadcrumb onto the persisted '
             "run's _error record once the backstop ledger write succeeds, so the "
             'observability signal is pinned to actual behavior'
@@ -1390,9 +1390,9 @@ class TestStage1CycleSummaryHarnessBackstop:
         recent = await journal.get_recent_runs('test-project', limit=1)
         assert recent, 'expected the failed run to still be persisted by the journal'
 
-        err = recent[0].stage_reports.get('_error')
-        assert isinstance(err, dict)
-        assert err['stage1_cycle_summary_backstop_written'] is False, (
+        err = recent[0].error
+        assert err is not None
+        assert err.diagnostics['stage1_cycle_summary_backstop_written'] is False, (
             'with no recon_ledger wired, write_stage1_cycle_summary returns False; the '
             'breadcrumb must reflect that rather than assuming the write succeeded'
         )
@@ -1431,7 +1431,7 @@ class TestStage1CycleSummaryHarnessBackstop:
         payload = json.loads(record.payload_json)
         assert payload['stats'].get('stage1_cycle_summary_degraded_backstop') is True
 
-        assert recent[0].stage_reports['_error']['stage1_cycle_summary_backstop_written'] is True, (
+        assert recent[0].error.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
             'the breadcrumb must be stamped on this exit path too, not just the '
             'generic Exception branch'
         )
@@ -1473,9 +1473,9 @@ class TestStage1CycleSummaryHarnessBackstop:
         payload = json.loads(record.payload_json)
         assert payload['stats'].get('stage1_cycle_summary_degraded_backstop') is True
 
-        err = run.stage_reports.get('_error')
-        assert isinstance(err, dict)
-        assert err['stage1_cycle_summary_backstop_written'] is True, (
+        err = run.error
+        assert err is not None
+        assert err.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
             'the breadcrumb must be stamped on the deferral (return, not raise) '
             'exit path too'
         )
@@ -2042,7 +2042,7 @@ class TestStage1CycleSummaryRemediationBackstop:
             'synthesized datetime.now()'
         )
 
-        assert recent[0].stage_reports['_error']['stage1_cycle_summary_backstop_written'] is True, (
+        assert recent[0].error.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
             'the harness must stamp the operator-facing breadcrumb onto the persisted '
             "run's _error record once the backstop ledger write succeeds"
         )
@@ -2138,9 +2138,9 @@ class TestStage1CycleSummaryRemediationBackstop:
         payload = json.loads(record.payload_json)
         assert payload['stats'].get('stage1_cycle_summary_degraded_backstop') is True
 
-        err = recent[0].stage_reports.get('_error')
-        assert isinstance(err, dict)
-        assert err['stage1_cycle_summary_backstop_written'] is True, (
+        err = recent[0].error
+        assert err is not None
+        assert err.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
             'the breadcrumb must be stamped on the deferral (return, not raise) '
             'exit path too'
         )
@@ -2573,61 +2573,6 @@ class TestStage2CycleSummaryHarnessBackstop:
             'a run whose Stage 2 never ran must leave NO Stage 2 cycle_summary '
             'row — synthesizing one would fabricate a cycle that did not happen'
         )
-
-    # -- non-StageReport entry -----------------------------------------------
-    #
-    # No driver records a non-StageReport task_knowledge_sync entry: both
-    # run_full_cycle and _run_remediation_pass assign stage.run()'s
-    # StageReport under that key. The backstop must stay inert on any other
-    # shape rather than synthesize a row for it.
-
-    @staticmethod
-    def _run_with_stage2_entry(entry, **extra_reports) -> ReconciliationRun:
-        """A run carrying *entry* under the Stage 2 key.
-
-        The backstop reads only run.stage_reports and run.run_type and keys
-        its write on the run_id it is handed, so it is invoked directly here
-        rather than through a driver — no driver records a non-StageReport
-        entry, so the helper builds one by hand to pin that the method stays
-        inert on it.
-        """
-        run = ReconciliationRun(
-            id=str(uuid.uuid4()),
-            project_id='test-project',
-            run_type=RunType.full,
-            trigger_reason='test-trigger',
-            started_at=datetime.now(UTC),
-        )
-        run.stage_reports['task_knowledge_sync'] = entry
-        run.stage_reports.update(extra_reports)
-        return run
-
-    @pytest.mark.asyncio
-    async def test_non_stagereport_entry_synthesizes_nothing(
-        self, journal, event_buffer, mock_memory_service, ledger_store
-    ):
-        """Uses the REAL ledger store and the REAL writer (no patch), so the
-        absence of a persisted row is the assertion target."""
-        mock_memory_service.recon_ledger = ledger_store
-        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-
-        run = self._run_with_stage2_entry(
-            {'items_flagged': []}, _error={'error_type': 'RuntimeError'},
-        )
-        await harness._ensure_stage2_cycle_summary(run, run.id, 'test-project')
-
-        record = await ledger_store.get_by_identity(
-            'test-project', 'cycle_summary',
-            flag_type='task_knowledge_sync', run_id=run.id,
-        )
-        assert record is None, (
-            "the Stage 2 backstop only re-attempts a real StageReport's failed "
-            'write and never synthesizes a row'
-        )
-        err = run.stage_reports['_error']
-        assert isinstance(err, dict)
-        assert 'stage2_cycle_summary_backstop_written' not in err
 
 
 # ---------------------------------------------------------------------------
@@ -4917,8 +4862,9 @@ async def test_run_full_cycle_cancelled_marks_failed_and_restores_events(
 
     [run] = await journal.get_recent_runs('test-project', limit=5)
     assert run.status == RunStatus.failed
-    assert run.stage_reports['_error']['error_type'] == 'CancelledError'
-    assert run.stage_reports['_error']['failed_stage'] == 'task_knowledge_sync'
+    assert run.error is not None
+    assert run.error.error_type == 'CancelledError'
+    assert run.error.failed_stage is StageId.task_knowledge_sync
     restore_spy.assert_awaited()
     assert await event_buffer.get_drained_events('test-project', run.id) == []
     gc_mock.assert_called_once()
@@ -5230,11 +5176,10 @@ async def test_run_full_cycle_finally_persists_stage_reports_despite_a_second_ca
         'within the poll window — the finally never completed its write'
     )
 
-    assert persisted.stage_reports.get('_error', {}).get('error_type') == 'CancelledError', (
+    assert persisted.error is not None and persisted.error.error_type == 'CancelledError', (
         "the finally's update_run_stage_reports must be shielded so a second "
-        'cancellation cannot discard the _error breadcrumb the except '
-        'asyncio.CancelledError handler just stamped into run.stage_reports '
-        'before this finally ran'
+        'cancellation cannot discard the run.error record the except '
+        'asyncio.CancelledError handler just set before this finally ran'
     )
 
 
@@ -5325,9 +5270,9 @@ async def test_remediation_pass_finally_persists_stage_reports_despite_a_second_
         'markers either arm stamped", which is hollow while this write '
         'stays unshielded'
     )
-    assert persisted.stage_reports.get('_error', {}).get('error_type') == 'CancelledError', (
-        'the _error breadcrumb the except asyncio.CancelledError handler '
-        "stamped must survive the second cancellation through the finally's "
+    assert persisted.error is not None and persisted.error.error_type == 'CancelledError', (
+        'the run.error record the except asyncio.CancelledError handler '
+        "set must survive the second cancellation through the finally's "
         'shielded update_run_stage_reports'
     )
 
@@ -5481,20 +5426,22 @@ def _remediation_pass_under_test(harness):
 
 
 def _assert_run_failure_record(
-    err, *, error_type, failed_stage, message, errorname, errorcode, message_in_traceback=True,
+    err: RunError | None, *, error_type, failed_stage, message, errorname, errorcode,
+    message_in_traceback=True,
 ):
-    """Every key is read by indexing, so a missing sqlite key fails even when
+    """The sqlite keys are read by indexing, so a missing one fails even when
     the expected value is None. A driver that records its own message instead
     of the exception's passes message_in_traceback=False."""
-    assert err['error_type'] == error_type
-    assert err['error_message'] == message
-    assert err['failed_stage'] == failed_stage
-    assert err['traceback'], 'the failure record must carry the traceback'
-    assert error_type in err['traceback']
+    assert err is not None, 'the run must carry a failure record'
+    assert err.error_type == error_type
+    assert err.error_message == message
+    assert err.failed_stage is failed_stage
+    assert err.traceback, 'the failure record must carry the traceback'
+    assert error_type in err.traceback
     if message_in_traceback:
-        assert message in err['traceback']
-    assert err['sqlite_errorname'] == errorname
-    assert err['sqlite_errorcode'] == errorcode
+        assert message in err.traceback
+    assert err.sqlite['sqlite_errorname'] == errorname
+    assert err.sqlite['sqlite_errorcode'] == errorcode
 
 
 def _assert_one_classified_failure_line(
@@ -5535,8 +5482,8 @@ async def test_remediation_pass_failure_records_traceback_and_sqlite_classificat
     assert row.run_type == 'remediation'
     assert row.status == 'failed'
     _assert_run_failure_record(
-        row.stage_reports['_error'],
-        error_type=error_type, failed_stage='task_knowledge_sync', message=message,
+        row.error,
+        error_type=error_type, failed_stage=StageId.task_knowledge_sync, message=message,
         errorname=errorname, errorcode=errorcode,
     )
     _assert_one_classified_failure_line(
@@ -5569,8 +5516,8 @@ async def test_run_full_cycle_failure_records_traceback_and_sqlite_classificatio
     assert row.run_type == 'full'
     assert row.status == 'failed'
     _assert_run_failure_record(
-        row.stage_reports['_error'],
-        error_type=error_type, failed_stage='memory_consolidator', message=message,
+        row.error,
+        error_type=error_type, failed_stage=StageId.memory_consolidator, message=message,
         errorname=errorname, errorcode=errorcode,
     )
     _assert_one_classified_failure_line(
@@ -5636,8 +5583,8 @@ async def test_remediation_pass_cancellation_terminalises_row_as_failed(
     row = await _settled_remediation_row(journal)
     assert row.status == 'failed'
     _assert_run_failure_record(
-        row.stage_reports['_error'],
-        error_type='CancelledError', failed_stage='task_knowledge_sync',
+        row.error,
+        error_type='CancelledError', failed_stage=StageId.task_knowledge_sync,
         message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
         message_in_traceback=False, errorname=None, errorcode=None,
     )
@@ -5667,8 +5614,8 @@ async def test_run_full_cycle_cancellation_records_traceback_and_sqlite_classifi
     assert row.run_type == 'full'
     assert row.status == 'failed'
     _assert_run_failure_record(
-        row.stage_reports['_error'],
-        error_type='CancelledError', failed_stage='memory_consolidator',
+        row.error,
+        error_type='CancelledError', failed_stage=StageId.memory_consolidator,
         message='Run cancelled (timeout or external cancellation)',
         message_in_traceback=False, errorname=None, errorcode=None,
     )
@@ -5706,11 +5653,12 @@ async def test_all_accounts_capped_deferral_records_traceback_and_sqlite_classif
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.run_type == run_type
     assert row.status == 'failed'
-    err = row.stage_reports['_error']
-    assert err['deferred'] is True
+    err = row.error
+    assert err is not None
+    assert err.deferred is True
     _assert_run_failure_record(
         err,
-        error_type='AllAccountsCappedException', failed_stage='memory_consolidator',
+        error_type='AllAccountsCappedException', failed_stage=StageId.memory_consolidator,
         message='stage: all accounts capped after 3 retries (1.0s elapsed)',
         errorname=None, errorcode=None,
     )
@@ -5776,8 +5724,9 @@ async def test_remediation_pass_cancelled_during_freshness_precheck_terminalises
 
     row = await _settled_remediation_row(journal)
     assert row.status == 'failed'
-    assert row.stage_reports['_error']['error_type'] == 'CancelledError'
-    assert row.stage_reports['_error']['failed_stage'] is None
+    assert row.error is not None
+    assert row.error.error_type == 'CancelledError'
+    assert row.error.failed_stage is None
     assert stages_run == []
 
 
@@ -5817,11 +5766,12 @@ async def test_remediation_pass_short_circuit_write_failure_terminalises_row(
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.run_type == 'remediation'
     assert row.status == 'failed'
-    err = row.stage_reports['_error']
-    assert err['error_type'] == 'OperationalError'
-    assert err['failed_stage'] is None
-    assert err['sqlite_errorname'] == 'SQLITE_BUSY'
-    assert err['sqlite_errorcode'] == 5
+    err = row.error
+    assert err is not None
+    assert err.error_type == 'OperationalError'
+    assert err.failed_stage is None
+    assert err.sqlite['sqlite_errorname'] == 'SQLITE_BUSY'
+    assert err.sqlite['sqlite_errorcode'] == 5
     assert 'integrity_check' in row.stage_reports
 
 
@@ -5973,7 +5923,7 @@ async def test_run_full_cycle_post_completion_failure_keeps_run_completed(
     row = await journal.get_run(result.id)
     assert row is not None
     assert row.status == 'completed'
-    assert '_error' not in row.stage_reports
+    assert row.error is None
     assert (await journal.get_watermark('test-project')).last_full_run_id == result.id
     assert len(await event_buffer.get_drained_events('test-project', result.id)) == 1
     assert await event_buffer.count_buffered('test-project') == 0
@@ -6018,7 +5968,7 @@ async def test_run_full_cycle_post_completion_cancellation_keeps_run_completed(
 
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.status == 'completed'
-    assert '_error' not in row.stage_reports
+    assert row.error is None
     restore_spy.assert_not_awaited()
     assert len(await event_buffer.get_drained_events('test-project', row.id)) == 1
     assert _pending_recon_failures(esc_queue) == []
@@ -6058,7 +6008,7 @@ async def test_run_full_cycle_cancellation_after_the_completion_commit_keeps_run
 
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.status == 'completed'
-    assert '_error' not in row.stage_reports
+    assert row.error is None
     restore_spy.assert_not_awaited()
     assert len(await event_buffer.get_drained_events('test-project', row.id)) == 1
     assert (await journal.get_watermark('test-project')).last_full_run_id == row.id
@@ -6093,7 +6043,7 @@ async def test_run_full_cycle_exception_after_the_completion_commit_keeps_run_co
 
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.status == 'completed'
-    assert '_error' not in row.stage_reports
+    assert row.error is None
     restore_spy.assert_not_awaited()
     assert len(await event_buffer.get_drained_events('test-project', row.id)) == 1
 
@@ -6404,9 +6354,9 @@ async def test_run_full_cycle_capped_deferral_survives_failing_bookkeeping(
         result = await harness.run_full_cycle('test-project', 'buffer_size:1')
 
     assert result.status == RunStatus.failed
-    err = result.stage_reports['_error']
-    assert isinstance(err, dict)
-    assert err['deferred'] is True
+    err = result.error
+    assert err is not None
+    assert err.deferred is True
     [row] = await journal.get_recent_runs('test-project', limit=1)
     _assert_one_classified_failure_line(
         caplog, failed_write_prefix,
@@ -6463,7 +6413,8 @@ async def test_remediation_pass_failed_write_failure_still_reaches_escalate(
     assert 'category=recon_integrity_issue' in drops[0]
     assert f'run_id={run_id}' in drops[0]
     [row] = await journal.get_recent_runs('test-project', limit=1)
-    assert row.stage_reports['_error']['sqlite_errorname'] == 'SQLITE_BUSY'
+    assert row.error is not None
+    assert row.error.sqlite['sqlite_errorname'] == 'SQLITE_BUSY'
 
 
 @pytest.mark.asyncio
@@ -9005,7 +8956,7 @@ async def test_recover_stale_runs_skips_when_same_instance_holds_lock(
     assert after.status == RunStatus.running, (
         'Run owned by the same live instance must not be reaped'
     )
-    assert '_error' not in after.stage_reports
+    assert after.error is None
 
 
 @pytest.mark.asyncio
@@ -9048,9 +8999,9 @@ async def test_recover_stale_runs_recovers_when_different_instance_holds_lock(
     after = await journal.get_run('run-orphan-A')
     assert after is not None
     assert after.status == RunStatus.failed
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
 
     # Deferred write was replayed.
     mock_memory_service.add_memory.assert_awaited()
@@ -9090,9 +9041,9 @@ async def test_recover_stale_runs_recovers_pre_migration_run_with_null_instance(
     after = await journal.get_run('run-pre-migration')
     assert after is not None
     assert after.status == RunStatus.failed
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
 
 
 @pytest.mark.asyncio
@@ -9188,9 +9139,9 @@ async def test_recover_stale_runs_reaps_dead_owner_with_stale_heartbeat(
     assert after.status == RunStatus.failed, (
         'Dead-owner orphan (stale heartbeat) must be reaped'
     )
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
 
     # The dead owner's own lock must be released — not a live lock's.
     lock_holder = await event_buffer.get_lock_holder_instance_id(project_id)
@@ -9253,9 +9204,9 @@ async def test_recover_stale_runs_suppresses_escalation_for_dead_owner_shielded(
     assert after_a.status == RunStatus.failed, (
         'dead_owner_shielded orphan must still be reaped'
     )
-    err_a = after_a.stage_reports.get('_error')
-    assert isinstance(err_a, dict)
-    assert err_a.get('error_type') == 'StaleRunRecovery'
+    err_a = after_a.error
+    assert err_a is not None
+    assert err_a.error_type == 'StaleRunRecovery'
 
     # Escalation must NOT have been emitted for dead_owner_shielded
     for call in harness_a._escalate.call_args_list:
@@ -9363,9 +9314,9 @@ async def test_recover_stale_runs_emits_storm_escalation_for_dead_owner_shielded
     assert after.status == RunStatus.failed, (
         'dead_owner_shielded orphan must be reaped even when storm fires'
     )
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
 
     all_calls = harness._escalate.call_args_list
 
@@ -9474,9 +9425,9 @@ async def test_recover_stale_runs_no_storm_for_single_restart_multi_project_burs
         after = await journal.get_run(f'run-single-restart-{i:04d}')
         assert after is not None
         assert after.status == RunStatus.failed, f'{project_id} orphan must be reaped'
-        err = after.stage_reports.get('_error')
-        assert isinstance(err, dict)
-        assert err.get('error_type') == 'StaleRunRecovery'
+        err = after.error
+        assert err is not None
+        assert err.error_type == 'StaleRunRecovery'
 
 
 @pytest.mark.asyncio
@@ -9833,7 +9784,7 @@ async def test_recover_stale_runs_emits_diagnostics(
     """Reaper must emit rich diagnostics when it reaps a stale run.
 
     Contract:
-    (a) stage_reports['_error'] includes project_id, instance_id, age_seconds,
+    (a) run.error.diagnostics includes project_id, instance_id, age_seconds,
         disposition alongside existing error_type/error_message/failed_stage.
     (b) _escalate is called once with a non-empty detail string that contains
         the project_id and disposition.  The summary (for dedup) is unchanged.
@@ -9867,17 +9818,17 @@ async def test_recover_stale_runs_emits_diagnostics(
          caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.harness'):
         await harness._recover_stale_runs()
 
-    # (a) stage_reports['_error'] now carries diagnostic fields.
+    # (a) run.error now carries diagnostic fields.
     after = await journal.get_run('run-handed-off-diag')
     assert after is not None
     assert after.status == RunStatus.failed
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
-    assert err.get('project_id') == project_id
-    assert err.get('instance_id') == 'dead-instance-diag'
-    assert err.get('age_seconds') is not None
-    assert err.get('disposition') == 'handed_off'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
+    assert err.diagnostics.get('project_id') == project_id
+    assert err.diagnostics.get('instance_id') == 'dead-instance-diag'
+    assert err.diagnostics.get('age_seconds') is not None
+    assert err.diagnostics.get('disposition') == 'handed_off'
 
     # (b) _escalate called once; detail is non-empty and contains key info.
     mock_escalate.assert_called_once()
@@ -9968,9 +9919,9 @@ async def test_recover_stale_runs_restore_is_run_scoped_not_project_wide(
     after_x = await journal.get_run('run-orphan-X')
     assert after_x is not None
     assert after_x.status == RunStatus.failed
-    err = after_x.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'StaleRunRecovery'
+    err = after_x.error
+    assert err is not None
+    assert err.error_type == 'StaleRunRecovery'
 
     # X's drained events were restored to 'buffered'.
     db = event_buffer._require_access().connection
@@ -10103,7 +10054,7 @@ async def test_recover_stale_runs_does_not_clobber_a_run_its_own_coroutine_termi
     after = await journal.get_run(run.id)
     assert after is not None
     assert after.status == RunStatus.completed
-    assert '_error' not in after.stage_reports
+    assert after.error is None
     assert after.stage_reports == owners_run.stage_reports
     assert after.completed_at == owners_run.completed_at
 
@@ -10167,7 +10118,7 @@ async def test_recover_predecessor_runs_does_not_clobber_a_run_its_own_coroutine
     after = await journal.get_run(run.id)
     assert after is not None
     assert after.status == RunStatus.completed
-    assert '_error' not in after.stage_reports
+    assert after.error is None
     assert after.stage_reports == owners_run.stage_reports
     assert after.completed_at == owners_run.completed_at
 
@@ -10327,9 +10278,9 @@ async def test_recover_predecessor_runs_recovers_dead_predecessor_orphan(
     after = await journal.get_run('run-predecessor-orphan')
     assert after is not None
     assert after.status == RunStatus.failed
-    err = after.stage_reports.get('_error')
-    assert isinstance(err, dict)
-    assert err.get('error_type') == 'PredecessorRunRecovery'
+    err = after.error
+    assert err is not None
+    assert err.error_type == 'PredecessorRunRecovery'
 
     # Structured log emitted for the recovered predecessor orphan.
     recovered_records = [
@@ -10382,7 +10333,7 @@ async def test_recover_predecessor_runs_skips_own_instance_run(
     after = await journal.get_run('run-own-instance')
     assert after is not None
     assert after.status == RunStatus.running
-    assert '_error' not in after.stage_reports
+    assert after.error is None
     harness._escalate.assert_not_called()
 
 
@@ -20378,14 +20329,12 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
     assert len(recent) == 1, f'Expected exactly one persisted run, got {len(recent)}'
     run = recent[0]
     assert run.status == 'completed'
-    s3_report = run.stage_reports.get('integrity_check')
+    s3_report = run.stage_reports.get(StageId.integrity_check)
     assert s3_report is not None, (
         'Expected a synthetic integrity_check report stamped onto the '
         'short-circuited run, got none'
     )
-    items_flagged = (
-        s3_report.get('items_flagged') if isinstance(s3_report, dict) else s3_report.items_flagged
-    )
+    items_flagged = s3_report.items_flagged
     assert items_flagged == findings, (
         f'Expected the stamped integrity_check report to carry the skipped '
         f'findings {findings!r}, got {items_flagged!r}'
@@ -20398,6 +20347,83 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
         'Expected the short-circuited run to count toward '
         '_finding_persistence_count, got 0'
     )
+
+
+@pytest.mark.asyncio
+async def test_remediation_short_circuit_persists_a_not_launched_integrity_report(
+    journal, event_buffer, mock_memory_service,
+):
+    """Boundary row 6, report half: the all-fresh short-circuit records a real
+    integrity_check StageReport — no agent launched, the precheck's skipped
+    findings flagged, spanning the run — not a shape no stage produces.
+
+    The report ends at the run's own in-memory completion time, which the
+    owner's write carries; the row's completed_at is stamped by complete_run
+    afterwards, so the report cannot end after it."""
+    from fused_memory.models.reconciliation import StageAgentOutcome
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    owner_writes: list[ReconciliationRun] = []
+    real_update = journal.update_run_stage_reports
+
+    async def record_owner_write(run):
+        owner_writes.append(run)
+        return await real_update(run)
+
+    journal.update_run_stage_reports = record_owner_write
+
+    with _all_fresh_precheck():
+        await _remediation_pass_under_test(harness)
+
+    [row] = await journal.get_recent_runs('test-project', limit=1)
+    assert row.run_type == 'remediation'
+    assert row.status == 'completed'
+    assert row.error is None
+    report = row.stage_reports[StageId.integrity_check]
+    assert isinstance(report, StageReport)
+    assert report.stage is StageId.integrity_check
+    assert report.agent_outcome is StageAgentOutcome.not_launched
+    assert report.items_flagged == [_make_s3_findings()[0]]
+    assert report.started_at == row.started_at
+    [owner_run] = owner_writes
+    assert owner_run.completed_at is not None
+    assert report.completed_at == owner_run.completed_at
+    assert row.completed_at is not None
+    assert report.completed_at <= row.completed_at
+
+
+@pytest.mark.asyncio
+async def test_finding_persistence_count_counts_a_short_circuited_run(
+    journal, event_buffer, mock_memory_service,
+):
+    """A completed run whose integrity_check report is the short-circuit's
+    typed not_launched report counts once toward the finding's persistence."""
+    from fused_memory.models.reconciliation import StageAgentOutcome
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    finding = _make_s3_findings()[0]
+    started = datetime.now(UTC)
+    run = ReconciliationRun(
+        id=str(uuid.uuid4()),
+        project_id='test-project',
+        run_type=RunType.remediation,
+        trigger_reason='remediation',
+        started_at=started,
+        completed_at=started,
+        status=RunStatus.running,
+    )
+    await journal.start_run(run)
+    run.stage_reports[StageId.integrity_check] = StageReport(
+        stage=StageId.integrity_check,
+        started_at=started,
+        completed_at=started,
+        items_flagged=[finding],
+        agent_outcome=StageAgentOutcome.not_launched,
+    )
+    await journal.update_run_stage_reports(run)
+    await journal.complete_run(run.id, 'completed')
+
+    assert await harness._finding_persistence_count('test-project', finding, lookback=5) == 1
 
 
 @pytest.mark.asyncio
