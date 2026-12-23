@@ -22,6 +22,7 @@ import {
   assertSiblingRenders,
   click,
   failureNotices,
+  fillStorageToQuota,
   graphNode,
   listFlat,
   mountInsideBoundary,
@@ -33,6 +34,7 @@ import {
   orchTaskRow,
   panelTitled,
   statTile,
+  storedKeys,
   styledColor,
   taskDetailOf,
 } from './_render_helpers.mjs';
@@ -795,11 +797,6 @@ test("app.jsx leaves a full-page notice naming the error when App's own body thr
 
 const TASKS_PREFERENCE_KEYS = ['df.tasksOpen', 'df.tasksGroupByPrd', 'df.tasks.views'];
 
-function storedKeys(window) {
-  const { localStorage } = window;
-  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
-}
-
 function viewButton(window, container, key) {
   const { label } = window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.find(view => view.key === key);
   const buttons = [...container.querySelectorAll('.seg button')].filter(button => button.textContent === label);
@@ -814,26 +811,6 @@ function mountTasks(harness) {
   const handle = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
   assert.ok(graphNode(handle.container, task), 'the seeded task never reached the graph');
   return handle;
-}
-
-// Fills storage until jsdom's own quota refuses a single character more, and
-// returns the error that refusal threw.
-function fillStorageToQuota(storage) {
-  let refusal = null;
-  let written = 0;
-  for (let size = 1 << 20; size >= 1; size >>= 1) {
-    const chunk = 'x'.repeat(size);
-    for (;;) {
-      try {
-        storage.setItem(`fill.${written}`, chunk);
-        written += 1;
-      } catch (error) {
-        refusal = error;
-        break;
-      }
-    }
-  }
-  return refusal;
 }
 
 test('tab_tasks.jsx::TasksTab stores none of its preferences while each is at its default', t => {

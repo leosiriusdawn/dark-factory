@@ -4,7 +4,8 @@
 // jsx_render_task_built_on.test.mjs,
 // jsx_render_escalations.test.mjs, jsx_render_merge.test.mjs,
 // render_app_shell.test.mjs, render_asset_skew.test.mjs,
-// render_overview_orchestrators.test.mjs): opening a dashboard
+// render_overview_orchestrators.test.mjs, render_escalation_tabs.test.mjs,
+// render_persisted_state_consumers.test.mjs): opening a dashboard
 // window that must stay console.error-free, or one whose contained throws the
 // test checks itself; clicking, switching the page's tab from its rail, and
 // finding a task's graph node, its Orchestrators-table row and its Tasks-tab
@@ -12,8 +13,9 @@
 // StatTile with a label and the one panel with a title; reading a colour back
 // as the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
-// async act() run; answering on-demand fetches by url; and checking that a
-// script loaded at build time refuses to load without a global it reads.
+// async act() run; answering on-demand fetches by url; checking that a
+// script loaded at build time refuses to load without a global it reads; and
+// listing the keys in a window's storage, or filling it to its quota.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -228,4 +230,30 @@ export function mountInsideBoundary(harness, child) {
 
 export function assertSiblingRenders(container) {
   assert.equal(container.querySelector(`[data-testid="${SIBLING_TESTID}"]`)?.textContent, 'outside the boundary');
+}
+
+// Every key the window's localStorage holds.
+export function storedKeys(window) {
+  const { localStorage } = window;
+  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+}
+
+// Fills storage until jsdom's own quota refuses a single character more, and
+// returns the error that refusal threw.
+export function fillStorageToQuota(storage) {
+  let refusal = null;
+  let written = 0;
+  for (let size = 1 << 20; size >= 1; size >>= 1) {
+    const chunk = 'x'.repeat(size);
+    for (;;) {
+      try {
+        storage.setItem(`fill.${written}`, chunk);
+        written += 1;
+      } catch (error) {
+        refusal = error;
+        break;
+      }
+    }
+  }
+  return refusal;
 }
