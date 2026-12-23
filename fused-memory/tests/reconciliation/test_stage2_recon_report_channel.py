@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from reconciliation.stage_builders import assemble, build_stage
+from reconciliation.stage_builders import assemble_result, build_stage
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -374,12 +374,13 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel: suppressed, nothing here
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert '452' in payload
         assert 'live_workflow_recurrence_counter_needed' in payload
         assert 'recon_report_systemic' in payload
-        assert stage._recon_report_systemic_polled == 1
+        assert result.stats['stage2_recon_report_systemic_polled'] == 1
 
     @pytest.mark.asyncio
     async def test_standing_decision_id_survives_into_rendered_payload(
@@ -400,11 +401,12 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel suppressed
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert 'standing_decision_id' in payload
         assert 'ENT-UUID:structural_size_conflation' in payload
-        assert stage._recon_report_systemic_polled == 1
+        assert result.stats['stage2_recon_report_systemic_polled'] == 1
 
     @pytest.mark.asyncio
     async def test_a_superseded_finding_is_absent_from_the_rendered_payload(
@@ -430,7 +432,8 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel empty
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert 'the live replacement claim about task 452' in payload
         assert 'the retired claim about task 452' not in payload, (
@@ -458,10 +461,11 @@ class TestAssemblePayloadReconReportChannel:
             },
         ])
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
-        assert stage._recon_report_systemic_polled == 0
+        assert result.stats['stage2_recon_report_systemic_polled'] == 0
 
     @pytest.mark.asyncio
     async def test_systemic_finding_deduped_against_surviving_mem0_flag(
@@ -496,10 +500,11 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
-        assert stage._recon_report_systemic_polled == 0
+        assert result.stats['stage2_recon_report_systemic_polled'] == 0
 
     @pytest.mark.asyncio
     async def test_dual_path_divergence_task_id_none_deduped_by_content_fingerprint(
@@ -538,10 +543,11 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert payload.count(text) == 1
-        assert stage._recon_report_systemic_polled == 0
+        assert result.stats['stage2_recon_report_systemic_polled'] == 0
 
     @pytest.mark.asyncio
     async def test_dual_path_divergence_legacy_marker_missing_flag_type(
@@ -578,10 +584,11 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert payload.count(text) == 1
-        assert stage._recon_report_systemic_polled == 0
+        assert result.stats['stage2_recon_report_systemic_polled'] == 0
 
     @pytest.mark.asyncio
     async def test_distinct_finding_still_delivered_alongside_unrelated_mem0_flag(
@@ -616,7 +623,8 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
+        result = await assemble_result(stage, [], watermark, [stage1_report], run_id='test-run')
+        payload = result.text
 
         assert 'live workflow recurrence counter needed for task 452' in payload
-        assert stage._recon_report_systemic_polled == 1
+        assert result.stats['stage2_recon_report_systemic_polled'] == 1

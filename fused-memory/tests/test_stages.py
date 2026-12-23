@@ -36,6 +36,7 @@ from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
 from reconciliation.stage_builders import (
     assemble,
+    assemble_result,
     build_stage,
     finish_stage,
     run_stage,
@@ -12269,6 +12270,71 @@ class TestRescuedInWindowMarkersStat:
             f"got: {report.stats.get('rescued_in_window_markers')}"
         )
 
+    # -- Task 9796 (boundary row 9, Stage 2): the counts ride on the PayloadResult --
+
+    _MARKER_CREATED_AT = datetime(2026, 5, 15, 10, 0, 0, tzinfo=UTC)
+
+    def _stage_whose_run_started_at(self, mock_deps, started_at: datetime) -> TaskKnowledgeSync:
+        """A Stage 2 whose journal says its run began at *started_at*; one Stage-2 marker with no run_id."""
+        from types import SimpleNamespace
+
+        journal = AsyncMock()
+        journal.get_run = AsyncMock(return_value=MagicMock(started_at=started_at))
+        memory_service = AsyncMock()
+        memory_service.count_memories_by_metadata.return_value = 0
+        memory_service.delete_memory = AsyncMock(return_value=None)
+        memory_service.add_memory.return_value = {'memory_ids': []}
+        memory_service.search.return_value = [
+            SimpleNamespace(
+                id='no-run-id', content='a Stage-1 flag whose producer omitted run_id',
+                metadata={'flag_for_stage2': True, 'task_id': '2'},
+                created_at=self._MARKER_CREATED_AT.isoformat(),
+            ),
+        ]
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        return build_stage(
+            TaskKnowledgeSync,
+            {**mock_deps, 'journal': journal, 'memory_service': memory_service, 'taskmaster': taskmaster},
+            scope=_scope('reify', '/home/leo/src/reify'),
+        )
+
+    @pytest.mark.asyncio
+    async def test_two_instances_each_report_only_their_own_marker_counts(self, mock_deps):
+        in_window = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT - timedelta(seconds=1))
+        after_marker = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT + timedelta(hours=1))
+        watermark = Watermark(project_id='reify')
+        before = {id(stage): dict(vars(stage)) for stage in (in_window, after_marker)}
+
+        rescued = await assemble_result(in_window, [], watermark, [], run_id='run-a')
+        stale = await assemble_result(after_marker, [], watermark, [], run_id='run-b')
+
+        assert rescued.stats['rescued_in_window_markers'] == 1
+        assert rescued.stats['stale_missing_run_id_markers'] == 0
+        assert stale.stats['rescued_in_window_markers'] == 0
+        assert stale.stats['stale_missing_run_id_markers'] == 1
+        for result in (rescued, stale):
+            assert 'stage2_markers_carried_forward' in result.stats
+            assert 'stage2_recon_report_systemic_polled' in result.stats
+        for stage in (in_window, after_marker):
+            assert vars(stage) == before[id(stage)], 'assembly must write no attribute on the stage'
+
+    @pytest.mark.asyncio
+    async def test_the_carry_is_the_combined_flags_the_payload_rendered(self, mock_deps):
+        stage = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT - timedelta(seconds=1))
+        stage1_report = StageReport(
+            stage=StageId.memory_consolidator,
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+            items_flagged=[{'memory_id': 'stage1-flag', 'task_id': '5', 'flag_type': 'x', 'description': 'd'}],
+            stats={},
+        )
+
+        result = await assemble_result(stage, [], Watermark(project_id='reify'), [stage1_report], run_id='run-c')
+
+        assert isinstance(result.carry, tuple)
+        assert [flag['flag_id'] for flag in result.carry] == ['stage1-flag', 'no-run-id']
+
 
 class TestStage3PayloadIncludesProjectRoot:
     """IntegrityCheck.assemble_payload() must emit a Use project_root="..." directive.
@@ -16177,72 +16243,47 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         assert 'stage2_flag_markers_acknowledged' in report.stats
         assert report.stats['stage2_flag_markers_acknowledged'] == 0
 
-    @pytest.mark.asyncio
-    async def test_stale_combined_flags_reset_at_top_of_run_not_leaked_to_join(self, mock_deps):
-        """A PRIOR run's leftover self._stage2_combined_flags must never be
-        visible to a later run's flag_deleted_records join.
-
-        self._stage2_combined_flags is normally (re)populated by
-        assemble_payload() during super().run(); here BaseStage.run is mocked
-        wholesale (assemble_payload never runs), so this test simulates an
-        instance REUSED across runs where a skipped/early-return assembly path
-        left a stale value on the attribute from a previous run. Without an
-        explicit reset at the top of run(), the getattr(...) fallback in the
-        post-flight guard would see the STALE list (it is non-empty, so the
-        `or []` does not kick in) instead of the current run's — a stale-join
-        hazard, even though flag_ids being run-scoped usually yields a 0-match
-        join in practice (amendment round 2, reviewer finding: robustness).
-        """
-        from datetime import UTC, datetime
-        from unittest.mock import AsyncMock as AM
-        from unittest.mock import patch
-
-        from fused_memory.models.reconciliation import StageId, StageReport
-
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-
-        # Simulate a previous run's leftover combined_flags sitting on the
-        # instance BEFORE this run starts.
-        stage._stage2_combined_flags = [
-            {'flag_id': 'STALE', 'task_id': '999', 'flag_type': 'stale_ghost'}
-        ]
-
-        mock_deps['memory_service'].search.return_value = []
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-
-        flag_deleted_records = [{'action': 'flag_deleted', 'flag_id': 'F1'}]
-        base_report = StageReport(
+    @staticmethod
+    def _report_deleting(flag_id: str) -> StageReport:
+        return StageReport(
             stage=StageId.task_knowledge_sync,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
             items_flagged=[],
-            stats={'flag_deleted_records': flag_deleted_records},
+            stats={'flag_deleted_records': [{'action': 'flag_deleted', 'flag_id': flag_id}]},
             llm_calls=0,
             tokens_used=0,
         )
 
-        ack_mock = AM(return_value=0)
+    @pytest.mark.asyncio
+    async def test_marker_acknowledgment_joins_the_payload_carry(self, mock_deps, monkeypatch):
+        """The join reads the combined flags this run's payload carried (task 9796), nothing on self."""
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync'
-                '._acknowledge_resolved_stage1_markers',
-                new=ack_mock,
-            ),
-        ):
-            await finish_stage(
-                stage,
-                base_report,
-                run_id='test-run',
-            )
+        ack_writer = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_writer)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
+        payload = PayloadResult(text='', stats={}, carry=({'flag_id': 'F1', 'task_id': '7', 'flag_type': 'x'},))
 
-        ack_mock.assert_awaited_once()
-        assert ack_mock.await_args is not None
-        call_args = ack_mock.await_args.args
-        assert call_args[4] == [], (
-            'a previous run\'s leftover _stage2_combined_flags must not be '
-            f'visible to this run\'s join; got {call_args[4]!r}'
+        report = await finish_stage(stage, self._report_deleting('F1'), payload=payload, run_id='test-run')
+
+        assert report.stats['stage2_flag_markers_acknowledged'] == 1
+        ack_writer.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_no_carry_acknowledges_nothing(self, mock_deps, monkeypatch):
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
+
+        ack_writer = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_writer)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
+
+        report = await finish_stage(
+            stage, self._report_deleting('F1'), payload=PayloadResult(text='', stats={}), run_id='test-run',
         )
+
+        assert report.stats['stage2_flag_markers_acknowledged'] == 0
+        ack_writer.assert_not_awaited()
 
 
 class TestReconPoolMapImportOrder:
