@@ -121,6 +121,38 @@ async def test_run_lifecycle(journal):
 
 
 @pytest.mark.asyncio
+async def test_set_events_processed_rewrites_only_the_count(journal):
+    run = ReconciliationRun(
+        id=str(uuid.uuid4()),
+        project_id='test-project',
+        run_type=RunType.full,
+        trigger_reason='quiescence',
+        started_at=datetime.now(UTC),
+        events_processed=0,
+        status=RunStatus.running,
+    )
+    await journal.start_run(run)
+    before = await journal.get_run(run.id)
+    assert before is not None
+
+    await journal.set_events_processed(run.id, 7)
+
+    after = await journal.get_run(run.id)
+    assert after is not None
+    assert after.events_processed == 7
+    assert after.status == before.status
+    assert after.trigger_reason == before.trigger_reason
+    assert after.started_at == before.started_at
+    assert after.stage_reports == before.stage_reports
+
+
+@pytest.mark.asyncio
+async def test_set_events_processed_refuses_a_run_with_no_row(journal):
+    with pytest.raises(ValueError, match='run-without-a-row'):
+        await journal.set_events_processed('run-without-a-row', 3)
+
+
+@pytest.mark.asyncio
 async def test_fresh_schema_creates_exactly_this_table_set(journal):
     """The tables ReconciliationJournal.initialize() creates, read from the DB file.
 
