@@ -189,8 +189,9 @@ class TestRenderRequiredSections:
     @pytest.mark.asyncio
     async def test_renders_every_registry_header_when_all_sections_apply(self, monkeypatch):
         stage = self._make_live_stage(monkeypatch)
+        snapshot = await stage._build_live_workflow_snapshot()
 
-        rendered = await stage._render_required_sections()
+        rendered = await stage._render_required_sections(snapshot)
 
         for section in MemoryConsolidator.REQUIRED_SECTIONS:
             assert section.header in rendered, (
@@ -207,7 +208,7 @@ class TestRenderRequiredSections:
         Driven through a TWO-member STAND-IN registry of stub renderers rather
         than the real one. Against the real single-member registry "in order" is
         vacuous and "no separator" only incidentally covered, and the natural
-        expected value — ``''.join(getattr(stage, s.renderer)() for s in
+        expected value — ``''.join(getattr(stage, s.renderer)(snapshot) for s in
         REQUIRED_SECTIONS)`` — is the production line copied verbatim, so it
         would agree with any implementation written the same way and check
         nothing. Two distinguishable sentinels make the contract falsifiable:
@@ -220,12 +221,12 @@ class TestRenderRequiredSections:
         :meth:`test_renders_every_registry_header_when_all_sections_apply`.
         """
         stage = make_consolidator(project_root='/project')
-        # Instance attributes, so getattr(self, section.renderer)() dispatches to
-        # them exactly as it does to real bound methods.
-        async def _stub_alpha() -> str:
+        # Instance attributes, so getattr(self, section.renderer)(snapshot)
+        # dispatches to them exactly as it does to real bound methods.
+        async def _stub_alpha(_snapshot) -> str:
             return '\n### Alpha\nfirst\n'
 
-        async def _stub_beta() -> str:
+        async def _stub_beta(_snapshot) -> str:
             return '\n### Beta\nsecond\n'
 
         monkeypatch.setattr(stage, '_stub_alpha', _stub_alpha, raising=False)
@@ -239,7 +240,7 @@ class TestRenderRequiredSections:
             ),
         )
 
-        rendered = await stage._render_required_sections()
+        rendered = await stage._render_required_sections(None)
 
         expected = '\n### Alpha\nfirst\n\n### Beta\nsecond\n'
         assert rendered == expected, (
@@ -253,10 +254,10 @@ class TestRenderRequiredSections:
     @pytest.mark.asyncio
     async def test_returns_empty_string_when_no_section_applies(self):
         # filtered_task_tree left at the make_consolidator default (None), so
-        # every registry renderer's guard fails.
+        # there is no snapshot and every registry renderer's guard fails.
         stage = make_consolidator(project_root='/project')
 
-        rendered = await stage._render_required_sections()
+        rendered = await stage._render_required_sections(await stage._build_live_workflow_snapshot())
 
         assert rendered == '', (
             "_render_required_sections() must return '' when no section applies — "

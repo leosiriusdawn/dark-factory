@@ -2333,8 +2333,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.stage == StageId.memory_consolidator
         assert result.completed_at is not None
         assert result.items_flagged == []
+        # assemble_payload is faked here with empty stats, so the three keys a
+        # real Stage 1 assembly always carries (stage1_fetch_degraded,
+        # stage1_undatable_freshness_records, stage1_unfinished_graphiti_write_start)
+        # are absent: since task 9796 they ride on its PayloadResult, which
+        # BaseStage.run merges. test_stage1.py::TestPayloadResultCarriesTheRunsOwnFacts
+        # pins them on a real assembly.
         assert result.stats == {
-            'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
             # Always present (task-2029 amendment), even when nothing was flagged —
@@ -2399,18 +2404,8 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'curator_gate_resolution_scanned': 0,
             'curator_gate_resolution_flags_emitted': 0,
             'curator_gate_resolution_errors': 0,
-            # Always present (task 4574, mirrors stage1_fetch_degraded above): set
-            # before the remediation early-return so the key is unconditionally
-            # present. 0 here because this test's mock_deps stub out the LLM-driving
-            # super().run() call, so assemble_payload's episode/Mem0 freshness
-            # filters — the only place that increments this counter — never run,
-            # leaving it at its __init__/reset value of 0.
-            'stage1_undatable_freshness_records': 0,
             # Always present (task 5499): None because no backlog payload was assembled.
             'stage1_assembled_budget': None,
-            # Always present (task 4620); None because assemble_payload never ran
-            # here, so Stage 1 took no unfinished-Graphiti-write sample.
-            'stage1_unfinished_graphiti_write_start': None,
             # Always present (task 3052), zeroed in the same block as the
             # task-3084 curator-gate trio above and for the same reason: they
             # are set BEFORE the remediation early-return, so a caller reading
@@ -2544,8 +2539,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.stage == StageId.memory_consolidator
         assert result.completed_at is not None
         assert result.items_flagged == []
+        # assemble_payload is faked here with empty stats, so the three keys a
+        # real Stage 1 assembly always carries (stage1_fetch_degraded,
+        # stage1_undatable_freshness_records, stage1_unfinished_graphiti_write_start)
+        # are absent: since task 9796 they ride on its PayloadResult, which
+        # BaseStage.run merges. test_stage1.py::TestPayloadResultCarriesTheRunsOwnFacts
+        # pins them on a real assembly.
         assert result.stats == {
-            'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
             # Always present (task-2029 amendment), even when nothing was flagged —
@@ -2610,18 +2610,8 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'curator_gate_resolution_scanned': 0,
             'curator_gate_resolution_flags_emitted': 0,
             'curator_gate_resolution_errors': 0,
-            # Always present (task 4574, mirrors stage1_fetch_degraded above): set
-            # before the remediation early-return so the key is unconditionally
-            # present. 0 here because this test's mock_deps stub out the LLM-driving
-            # super().run() call, so assemble_payload's episode/Mem0 freshness
-            # filters — the only place that increments this counter — never run,
-            # leaving it at its __init__/reset value of 0.
-            'stage1_undatable_freshness_records': 0,
             # Always present (task 5499): None because no backlog payload was assembled.
             'stage1_assembled_budget': None,
-            # Always present (task 4620); None because assemble_payload never ran
-            # here, so Stage 1 took no unfinished-Graphiti-write sample.
-            'stage1_unfinished_graphiti_write_start': None,
             # Always present (task 3052), zeroed in the same block as the
             # task-3084 curator-gate trio above and for the same reason: they
             # are set BEFORE the remediation early-return, so a caller reading
@@ -4186,7 +4176,7 @@ class TestMemoryConsolidatorFilteredTaskTree:
             filtered_task_tree=self._make_active_tree(2),
         )
 
-        payload = await stage._format_assembled_payload(watermark)
+        payload = await assemble(stage, [], watermark, [])
 
         assert '### Active Task Tree' in payload
         assert 'Active task 1' in payload
