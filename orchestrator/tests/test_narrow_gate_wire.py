@@ -6,6 +6,7 @@ is the decision the dispatcher made, command for command.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -130,3 +131,29 @@ def test_a_global_form_decision_carries_no_modules() -> None:
 def test_a_full_gate_decision_has_no_wire_form() -> None:
     with pytest.raises(ValueError, match='full_gate'):
         NarrowGateWire.of(NarrowGateDecision.full(GateMiss(MissReason.CODE_CHANGED)), [])
+
+
+def test_the_wire_carries_every_field_of_a_plan_and_its_runs() -> None:
+    # PlannedRun and VerifyPlan are encoded field by field: a field added to either class must be
+    # carried, or the remote decodes its default and its plan hash no longer matches the one sent.
+    record = NarrowGateWire.of(
+        NarrowGateDecision(GateClassification(MergeGateResolution.COMMENTS), _every_shape_plan(), ('pkg/x.py',)), [],
+    ).to_dict()
+
+    assert set(record['plan']) == {field.name for field in dataclasses.fields(VerifyPlan)}
+    for run in record['plan']['runs']:
+        assert set(run) == {field.name for field in dataclasses.fields(PlannedRun)}
+
+
+@pytest.mark.parametrize('where', ['plan', 'run', 'cmd'])
+def test_a_wire_field_the_class_lacks_is_refused(where: str) -> None:
+    record = NarrowGateWire.of(
+        NarrowGateDecision(GateClassification(MergeGateResolution.COMMENTS), _every_shape_plan(), ('pkg/x.py',)), [],
+    ).to_dict()
+    target = {
+        'plan': record['plan'], 'run': record['plan']['runs'][0], 'cmd': record['plan']['runs'][0]['cmd'],
+    }[where]
+    target['from_the_future'] = 1
+
+    with pytest.raises(ValueError, match='from_the_future'):
+        NarrowGateWire.from_dict(record)

@@ -7,6 +7,8 @@ registry entries :attr:`NarrowGateWire.modules` names (docs/narrow-merge-gate.md
 ``VerifyPlan.to_dict`` is a record format and drops ``VerifyCmd.tool_version``, so it cannot be
 the transport. The codec here is lossless: its ``VerifyCmd`` half is driven by
 ``dataclasses.fields(VerifyCmd)``, so a field added there rides the wire without an edit here.
+The ``PlannedRun`` and ``VerifyPlan`` halves name their fields by hand; their decoders refuse a key
+the class lacks, and test_narrow_gate_wire.py pins that the encoders emit every field the class has.
 """
 from __future__ import annotations
 
@@ -81,6 +83,7 @@ class NarrowGateWire:
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> NarrowGateWire:
         plan = d['plan']
+        _refuse_unknown_fields(plan, VerifyPlan)
         return cls(
             resolution=MergeGateResolution(d['resolution']),
             plan=VerifyPlan(
@@ -107,6 +110,7 @@ def _run_to_wire(run: PlannedRun) -> dict[str, Any]:
 
 
 def _run_from_wire(d: Mapping[str, Any]) -> PlannedRun:
+    _refuse_unknown_fields(d, PlannedRun)
     cmd = d['cmd']
     return PlannedRun(
         module_prefix=d['module_prefix'],
@@ -134,10 +138,14 @@ def _value_to_wire(value: Any) -> Any:
     return value
 
 
-def _cmd_from_wire(d: Mapping[str, Any]) -> VerifyCmd:
-    unknown = sorted(set(d) - {field.name for field in dataclasses.fields(VerifyCmd)})
+def _refuse_unknown_fields(d: Mapping[str, Any], cls: type) -> None:
+    unknown = sorted(set(d) - {field.name for field in dataclasses.fields(cls)})
     if unknown:
-        raise ValueError(f'a wire VerifyCmd names fields VerifyCmd lacks: {unknown!r}')
+        raise ValueError(f'a wire {cls.__name__} names fields {cls.__name__} lacks: {unknown!r}')
+
+
+def _cmd_from_wire(d: Mapping[str, Any]) -> VerifyCmd:
+    _refuse_unknown_fields(d, VerifyCmd)
     enums = _enum_fields()
     decoded: dict[str, Any] = {
         name: enums[name](value) if name in enums and value is not None
