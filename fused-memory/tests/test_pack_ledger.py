@@ -205,7 +205,7 @@ def _proposal(
         title=f'pack of {member_ids}',
         description='one coherent task',
         details='do the members as one',
-        files_to_modify=sorted(f'fused-memory/src/fused_memory/m{i}.py' for i in member_ids),
+        files=sorted(f'fused-memory/src/fused_memory/m{i}.py' for i in member_ids),
         priority='low',
     )
     return PackProposal(

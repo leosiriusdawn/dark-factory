@@ -290,7 +290,7 @@ def combine_into(target_id: str, *, target_title: str, title: str, description: 
             title=title,
             description=description,
             details=DETAILS,
-            files_to_modify=['greeter.py'],
+            files=['greeter.py'],
             priority='high',
         ),
         justification=justification,

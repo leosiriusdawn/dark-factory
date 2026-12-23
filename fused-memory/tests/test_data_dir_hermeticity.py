@@ -63,7 +63,7 @@ async def _combine_once(taskmaster, event_buffer, ticket_store) -> dict:
             target_id='50',
             target_fingerprint='Target',
             rewritten_task=RewrittenTask(
-                title='Combined', description='d', details='', files_to_modify=[],
+                title='Combined', description='d', details='', files=[],
                 priority='medium',
             ),
             justification='same concern',

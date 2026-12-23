@@ -138,7 +138,7 @@ class TestRenderDeclaredScope:
 def _entry(**overrides: Any) -> PoolEntry:
     fields: dict[str, Any] = {
         'task_id': '7', 'title': 't', 'description': 'd', 'details': 'x',
-        'files_to_modify': ['pkg/a.py'], 'module_keys': [], 'status': 'pending',
+        'files': ['pkg/a.py'], 'module_keys': [], 'status': 'pending',
         'priority': 'medium', 'source': 'module', 'combine_eligible': True,
     }
     return PoolEntry(**{**fields, **overrides})
@@ -180,9 +180,9 @@ class TestIsCombineEligible:
 
 
 def test_a_candidate_carries_its_stamp_outside_the_payload_hash() -> None:
-    base = CandidateTask(title='t', description='d', files_to_modify=['pkg/a.py'])
+    base = CandidateTask(title='t', description='d', files=['pkg/a.py'])
     stamped = CandidateTask(
-        title='t', description='d', files_to_modify=['pkg/a.py'], declared_scope=_NARROW,
+        title='t', description='d', files=['pkg/a.py'], declared_scope=_NARROW,
     )
     assert stamped.declared_scope == _NARROW
     assert stamped.payload_hash() == base.payload_hash()

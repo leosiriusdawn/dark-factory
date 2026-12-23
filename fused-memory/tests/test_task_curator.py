@@ -323,7 +323,7 @@ class TestTrimPool:
             title='',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             module_keys=[],
             status='pending',
             priority='medium',
@@ -565,8 +565,8 @@ class TestFailedStreamCensusOnDecisions:
 
 class TestCandidateHash:
     def test_same_payload_same_hash(self):
-        a = CandidateTask(title='T', description='D', details='X', files_to_modify=['a'])
-        b = CandidateTask(title='T', description='D', details='X', files_to_modify=['a'])
+        a = CandidateTask(title='T', description='D', details='X', files=['a'])
+        b = CandidateTask(title='T', description='D', details='X', files=['a'])
         assert a.payload_hash() == b.payload_hash()
 
     def test_different_details_different_hash(self):
@@ -575,8 +575,8 @@ class TestCandidateHash:
         assert a.payload_hash() != b.payload_hash()
 
     def test_file_order_insensitive(self):
-        a = CandidateTask(title='T', files_to_modify=['a', 'b'])
-        b = CandidateTask(title='T', files_to_modify=['b', 'a'])
+        a = CandidateTask(title='T', files=['a', 'b'])
+        b = CandidateTask(title='T', files=['b', 'a'])
         assert a.payload_hash() == b.payload_hash()
 
     def test_spawned_from_affects_hash(self):
@@ -687,12 +687,12 @@ class TestHashShapeContract16:
 
     def test_payload_hash_is_16_chars(self):
         """CandidateTask.payload_hash() returns a 16-char hex string."""
-        c = CandidateTask(title='t', description='d', details='x', files_to_modify=['f'])
+        c = CandidateTask(title='t', description='d', details='x', files=['f'])
         assert len(c.payload_hash()) == 16
 
     def test_normalize_key_is_16_chars(self):
         """TaskCurator._normalize_key() returns a 16-char hex string."""
-        c = CandidateTask(title='t', files_to_modify=['f'])
+        c = CandidateTask(title='t', files=['f'])
         key = TaskCurator._normalize_key(c)
         assert key is not None
         assert len(key) == 16
@@ -706,24 +706,24 @@ class TestNormalizeKeyDelegatesToCandidateKey:
     """
 
     def test_delegates_for_plain_candidate(self):
-        c = CandidateTask(title='Fix parser', files_to_modify=['a.py', 'b.py'])
+        c = CandidateTask(title='Fix parser', files=['a.py', 'b.py'])
         assert TaskCurator._normalize_key(c) == compute_candidate_key(
-            c.title, c.files_to_modify,
+            c.title, c.files,
         )
 
     def test_delegates_for_internal_whitespace_title(self):
         """RED against the old .strip().lower() body — it doesn't collapse
         internal whitespace, so it disagrees with compute_candidate_key
         (which delegates to normalize_title) for this candidate."""
-        c = CandidateTask(title='Fix   the   bug', files_to_modify=['a.py', 'b.py'])
+        c = CandidateTask(title='Fix   the   bug', files=['a.py', 'b.py'])
         assert TaskCurator._normalize_key(c) == compute_candidate_key(
-            c.title, c.files_to_modify,
+            c.title, c.files,
         )
 
     def test_delegates_for_file_order_swap(self):
-        c = CandidateTask(title='Fix parser', files_to_modify=['b.py', 'a.py'])
+        c = CandidateTask(title='Fix parser', files=['b.py', 'a.py'])
         assert TaskCurator._normalize_key(c) == compute_candidate_key(
-            c.title, c.files_to_modify,
+            c.title, c.files,
         )
 
 
@@ -1613,7 +1613,7 @@ _GOLDEN_CANDIDATE = CandidateTask(
     title='Fix the parser',
     description='The parser drops trailing commas.',
     details='See parser.py::parse_list.',
-    files_to_modify=_GOLDEN_FILES,
+    files=_GOLDEN_FILES,
     priority='high',
     spawned_from='4242',
     spawn_context='review',
@@ -3088,7 +3088,7 @@ class TestPayloadFailureDegradedness:
         async def one_entry_corpus(*a, **k):
             return [PoolEntry(
                 task_id='1', title='Existing', description='d', details='',
-                files_to_modify=[], module_keys=[], status='pending',
+                files=[], module_keys=[], status='pending',
                 priority='medium', source='anchor', combine_eligible=True,
             )], {'anchor': 1, 'module': 0, 'embedding': 0, 'dependency': 0}, PoolWithheld()
 
@@ -3163,7 +3163,7 @@ class TestPayloadFailureDegradedness:
         async def one_entry_corpus(*a, **k):
             return [PoolEntry(
                 task_id='7', title='Existing', description='d', details='',
-                files_to_modify=[], module_keys=[], status='done',
+                files=[], module_keys=[], status='done',
                 priority='medium', source='anchor', combine_eligible=False,
             )], {'anchor': 1, 'module': 0, 'embedding': 0, 'dependency': 0}, PoolWithheld()
 
@@ -3206,7 +3206,7 @@ class TestParserDegradednessTable:
         def entry(task_id, status, combine_eligible):
             return PoolEntry(
                 task_id=task_id, title=f'T{task_id}', description='d', details='',
-                files_to_modify=[], module_keys=[], status=status,
+                files=[], module_keys=[], status=status,
                 priority='medium', source='anchor', combine_eligible=combine_eligible,
             )
         return [
@@ -3520,7 +3520,7 @@ class TestBuildCorpus:
 
         with patch.object(curator, '_ensure_collection', side_effect=fail_collection):
             pool, sizes, _withheld = await curator._build_corpus(
-                CandidateTask(title='New bug', files_to_modify=['src/parser.py']),
+                CandidateTask(title='New bug', files=['src/parser.py']),
                 project_id='p', project_root='/x',
             )
 
@@ -3551,7 +3551,7 @@ class TestBuildCorpus:
 
         with patch.object(curator, '_ensure_collection', side_effect=fail_collection):
             pool, sizes, _withheld = await curator._build_corpus(
-                CandidateTask(title='T', files_to_modify=['src/parser.py']),
+                CandidateTask(title='T', files=['src/parser.py']),
                 project_id='p', project_root='/x',
             )
         assert sizes['module'] == 0
@@ -3755,7 +3755,7 @@ class TestBuildCorpusWithheldCensus(_CorpusHarness):
             taskmaster=self._taskmaster([anchor, *modules, *deps, *neighbors]),
         )
         candidate = CandidateTask(
-            title='T', files_to_modify=[self.MODULE_FILE], spawned_from='100',
+            title='T', files=[self.MODULE_FILE], spawned_from='100',
         )
         return curator, candidate, neighbor_ids
 
@@ -3771,7 +3771,7 @@ class TestBuildCorpusWithheldCensus(_CorpusHarness):
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
 
         pool, sizes, withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
         )
 
         assert sizes['module'] == cap
@@ -3869,7 +3869,7 @@ class TestBuildCorpusWithheldCensus(_CorpusHarness):
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
 
         _pool, _sizes, withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
         )
 
         assert withheld.caps == {
@@ -3939,7 +3939,7 @@ class TestBuildCorpusWithheldCensus(_CorpusHarness):
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
 
         _pool, _sizes, withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
             neighbor_ids=[],
         )
 
@@ -3955,7 +3955,7 @@ class TestBuildCorpusWithheldCensus(_CorpusHarness):
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
 
         _pool, sizes, withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
         )
 
         assert withheld.total > 0
@@ -3992,7 +3992,7 @@ class TestWithheldCountsOnlyAbsentEntries(_CorpusHarness):
         """
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
         pool, _sizes, _withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
         )
         pooled = self._pooled_ids(pool)
         return [t['id'] for t in tasks if t['id'] not in pooled]
@@ -4008,7 +4008,7 @@ class TestWithheldCountsOnlyAbsentEntries(_CorpusHarness):
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
         pool, _sizes, withheld = await self._corpus(
             curator,
-            CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            CandidateTask(title='T', files=[self.MODULE_FILE]),
             neighbor_ids=overflow,
         )
 
@@ -4040,7 +4040,7 @@ class TestWithheldCountsOnlyAbsentEntries(_CorpusHarness):
         # the tail the break never visits.
         pool, _sizes, withheld = await self._corpus(
             curator,
-            CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            CandidateTask(title='T', files=[self.MODULE_FILE]),
             neighbor_ids=[*fresh_ids, *[t['id'] for t in modules]],
         )
 
@@ -4061,7 +4061,7 @@ class TestWithheldCountsOnlyAbsentEntries(_CorpusHarness):
 
         curator = TaskCurator(config=config, taskmaster=self._taskmaster(tasks))
         pool, _sizes, withheld = await self._corpus(
-            curator, CandidateTask(title='T', files_to_modify=[self.MODULE_FILE]),
+            curator, CandidateTask(title='T', files=[self.MODULE_FILE]),
         )
 
         pooled = self._pooled_ids(pool)
@@ -4321,7 +4321,7 @@ class TestParseDecisionDict:
             title='Mystery task',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             module_keys=[],
             status='unknown',
             priority='medium',
@@ -4846,7 +4846,7 @@ class TestPromptClipSymmetry:
             title='pool entry',
             description=description,
             details=details,
-            files_to_modify=[],
+            files=[],
             module_keys=[],
             status='pending',
             priority='medium',
@@ -5327,7 +5327,7 @@ class TestPrepareCandidate:
             title='Add tests for the bisect helper',
             description='Cover the right-half remap path',
             details='Drive the bisect path manually via a fake invoker.',
-            files_to_modify=['tests/test_task_curator.py'],
+            files=['tests/test_task_curator.py'],
         )
         # Empty corpus keeps the section deterministic.
         async def empty_corpus(*a, **k):
@@ -7487,7 +7487,7 @@ def _make_pool(n: int) -> list[PoolEntry]:
             title=f'Task {i}',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             module_keys=[],
             status='pending',
             priority='medium',
@@ -9709,7 +9709,7 @@ class TestPerProjectLockDepth:
 
         with patch.object(curator, '_ensure_collection', side_effect=fail_collection):
             pool, _sizes, _withheld = await curator._build_corpus(
-                CandidateTask(title='New bug', files_to_modify=files),
+                CandidateTask(title='New bug', files=files),
                 project_id='p', project_root=project_root,
             )
         return [e for e in pool if e.source == 'module']

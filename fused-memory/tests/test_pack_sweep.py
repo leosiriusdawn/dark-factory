@@ -215,7 +215,7 @@ class TestObserveTick:
             title=f'Pack of {list(pool.pack_a)}',
             description=f'One task for {list(pool.pack_a)}',
             details=f'Do {list(pool.pack_a)} as one change',
-            files_to_modify=['pa/k1.py', 'pa/k2.py', 'pa/k3.py', 'pa/k4.py', 'pa/shared_a.py'],
+            files=['pa/k1.py', 'pa/k2.py', 'pa/k3.py', 'pa/k4.py', 'pa/shared_a.py'],
             priority='low',
         )
         assert proposal.items == merge_items(await _items(world, survivor), await _items(world, other))
@@ -684,7 +684,7 @@ class TestDeclaredFiles:
         [row] = _proposals_with(world, one_path)
         assert sorted(_member_ids(row)) == sorted((one_path, listed))
         assert row.proposal.rewrite is not None
-        assert row.proposal.rewrite.files_to_modify == ['pf/cache.py', 'pf/log.py']
+        assert row.proposal.rewrite.files == ['pf/cache.py', 'pf/log.py']
 
     @pytest.mark.asyncio
     async def test_the_retired_files_to_modify_key_gives_a_member_no_files(self, world: SweepWorld) -> None:

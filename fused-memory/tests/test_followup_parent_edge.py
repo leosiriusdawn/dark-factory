@@ -514,7 +514,7 @@ async def test_a_followup_the_curator_combines_into_an_existing_task_is_not_reco
         action='combine', target_id=target, target_fingerprint=target_title,
         rewritten_task=RewrittenTask(
             title=target_title, description='Fold the retry follow-ups into one task.',
-            details='- retry timeout', files_to_modify=[_FILE], priority='medium',
+            details='- retry timeout', files=[_FILE], priority='medium',
         ),
         justification='the same retry loop',
     ))
