@@ -29,6 +29,7 @@ import {
   click,
   oneByTestId,
   openWindow,
+  own,
   panelTitled,
   spansDescribedBy,
   sparkLine,
@@ -38,12 +39,14 @@ import { seedDashboardData } from './dom_harness.mjs';
 import {
   memoryEvalCard,
   memoryEvalEscalation,
+  memoryEvalIssue,
   memoryEvalMetric,
   memoryEvalVerdict,
   memoryEvalsPayload,
   memoryOps,
   memoryStatus,
   receiptsFor,
+  servingEndpoint,
   wireDatum,
   writeQueueValue,
 } from './wire_fixtures.mjs';
@@ -452,4 +455,165 @@ test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disa
   assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
   const footers = [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
   assert.deepEqual(footers, ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
+});
+
+// ── The section's structure and data ─────────────────────────────────────
+
+const MEMORY_EVALS_PATH = '/api/v2/dashboard/memory-evals';
+const EMPTY_TESTID = 'memory-eval-empty';
+const ISSUES_TESTID = 'memory-eval-issues';
+
+function byTestId(root, testId) {
+  return [...root.querySelectorAll(`[data-testid="${testId}"]`)];
+}
+
+// The header's 'generated …' line.
+function generatedLines(container) {
+  return [...container.querySelectorAll('span')].map(span => span.textContent).filter(text => text.startsWith('generated'));
+}
+
+// Each eval card's panel, in rendered order.
+function cardPanels(container) {
+  return [...container.querySelectorAll('.panel')].filter(panel => panel.querySelector('table'));
+}
+
+function cardTitle(panel) {
+  return panel.querySelector('.panel-head > .title').textContent;
+}
+
+test('tab_memory_evals.jsx exports MemoryEvalsSection alone', t => {
+  const { window } = openWindow(t);
+  assert.deepEqual(own(Object.keys(window.DF_MEMORY_EVALS)), ['MemoryEvalsSection']);
+});
+
+for (const [script, global] of [
+  ['tab_memory_evals.jsx', 'DF_MEMORY_EVALS_FMT'],
+  ['tab_memory_evals.jsx', 'DF_CHARTS'],
+  ['tab_memory_evals.jsx', 'DF_PERSISTED_STATE'],
+  ['tabs.jsx', 'DF_MEMORY_EVALS'],
+]) {
+  test(`${script} refuses to load without ${global}`, () => {
+    assertRefusesToLoad(script, global);
+  });
+}
+
+test('data.js polls MEMORY_EVALS from the memory-evals endpoint, whose row lands MEMORY_EVALS alone', t => {
+  const { window } = openWindow(t);
+  const loader = window.DF_DATA_LOADER;
+  const rows = loader.endpointsFor('24h');
+
+  assert.equal(servingEndpoint(loader, 'MEMORY_EVALS').stateKey, loader.pollKey(MEMORY_EVALS_PATH));
+  assert.ok(Object.hasOwn(rows, MEMORY_EVALS_PATH), `data.js polls no ${MEMORY_EVALS_PATH} row`);
+  assert.deepEqual(own(Object.keys(rows[MEMORY_EVALS_PATH])), ['MEMORY_EVALS']);
+});
+
+test('before the first fetch the section renders the no-artifacts placeholder and nothing else of a payload', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const { container } = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, { onNavigate: () => {} });
+
+  assert.equal(byTestId(container, EMPTY_TESTID).length, 1, 'the pre-fetch section must say there are no artifacts yet');
+  assert.equal(container.querySelectorAll('table').length, 0, 'the pre-fetch section drew a card table');
+  assert.equal(byTestId(container, 'memory-eval-storm-banner').length, 0);
+  assert.equal(byTestId(container, ISSUES_TESTID).length, 0);
+  assert.deepEqual(generatedLines(container), [`generated ${window.DF_MEMORY_EVALS_FMT.dash(null)}`]);
+});
+
+test('an absent eval root and an empty one render two distinct empty states', t => {
+  const absent = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], root_present: false }));
+  const empty = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], root_present: true }));
+
+  const placeholder = oneByTestId(absent.container, EMPTY_TESTID).textContent;
+  assert.equal(byTestId(empty.container, EMPTY_TESTID).length, 0, 'an empty eval root reads as an absent one');
+  const notices = [...empty.container.querySelectorAll('.empty')].map(element => element.textContent);
+  assert.equal(notices.length, 1, 'an empty eval root must render its own empty state');
+  assert.ok(notices[0].trim().length > 0, 'the empty-root notice is blank');
+  assert.notEqual(notices[0], placeholder, 'the empty-root notice repeats the no-artifacts wording');
+});
+
+test("the header reads the payload's generated_at through dash", t => {
+  const generatedAt = '2026-10-14T09:58:00+00:00';
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], generated_at: generatedAt }));
+  assert.deepEqual(generatedLines(container), [`generated ${window.DF_MEMORY_EVALS_FMT.dash(generatedAt)}`]);
+});
+
+test('artifact issues render as an expanded notice that states the count and names every issue', t => {
+  const issues = [
+    memoryEvalIssue(),
+    memoryEvalIssue({ kind: 'unreadable_verdicts', eval_id: null, path: null, detail: 'Expecting value: line 1 column 1' }),
+  ];
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [], issues }));
+  const { dash } = window.DF_MEMORY_EVALS_FMT;
+
+  const notice = oneByTestId(container, ISSUES_TESTID);
+  assert.equal(notice.closest('details'), null, 'the issues notice is folded inside a <details>');
+  const [head, ...lines] = [...notice.children].map(child => child.textContent);
+  assert.match(head, new RegExp(`\\b${issues.length}\\b`), `the notice does not state the count: ${head}`);
+  assert.equal(lines.length, issues.length, 'one line per issue');
+  issues.forEach((issue, i) => {
+    for (const part of [issue.kind, dash(issue.eval_id), dash(issue.path), dash(issue.detail)]) {
+      assert.ok(lines[i].includes(part), `issue ${i} does not name ${part}: ${lines[i]}`);
+    }
+  });
+});
+
+test('a payload with no artifact issues renders no issues notice', t => {
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()])] }));
+  assert.equal(byTestId(container, ISSUES_TESTID).length, 0);
+});
+
+test("one card per eval in payload order, each with its run's stamp and age, a stale one hinted muted", t => {
+  const stale = { ...memoryEvalCard('e2-graph-integrity', [memoryEvalMetric()]), stale: true, latest_run_age_seconds: 200000 };
+  const fresh = { ...memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()]), latest_run_stamp: null, latest_run_age_seconds: null };
+  const evals = [stale, fresh];
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals }));
+  const { dash, ageText } = window.DF_MEMORY_EVALS_FMT;
+
+  const panels = cardPanels(container);
+  assert.deepEqual(panels.map(cardTitle), evals.map(ev => ev.eval_id));
+  panels.forEach((panel, i) => {
+    const ev = evals[i];
+    assert.equal(
+      panel.querySelector('.panel-head > .meta').textContent,
+      `${dash(ev.latest_run_stamp)} · ${ageText(ev.latest_run_age_seconds)}`,
+    );
+  });
+  const [staleBadges, freshBadges] = panels.map(panel => [...panel.querySelector('.panel-head').querySelectorAll('.badge')]);
+  assert.equal(staleBadges.length, 1, 'a stale card must carry one hint badge');
+  assert.ok(staleBadges[0].classList.contains('muted'), staleBadges[0].className);
+  assert.ok(!staleBadges[0].classList.contains('bad'), 'staleness is a hint, never an alarm');
+  assert.equal(freshBadges.length, 0, 'a fresh card carries a staleness badge');
+});
+
+test('a truncated card names both its shown and on-disk run counts on one line; an untruncated card names none', t => {
+  const truncated = { ...memoryEvalCard('e2-graph-integrity', [memoryEvalMetric()]), truncated: true, run_count: 2, runs_on_disk: 7 };
+  const whole = memoryEvalCard(MEMORY_EVAL_ID, [memoryEvalMetric()]);
+  const { container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [truncated, whole] }));
+
+  const countLines = (panel, ev) => [...panel.querySelector('.panel-body').children].filter(
+    child => child.tagName === 'DIV' && new RegExp(`\\b${ev.run_count}\\b\\D+\\b${ev.runs_on_disk}\\b`).test(child.textContent),
+  );
+  const [truncatedPanel, wholePanel] = cardPanels(container);
+  assert.equal(countLines(truncatedPanel, truncated).length, 1, 'the truncation must be disclosed with both counts');
+  assert.equal(countLines(wholePanel, whole).length, 0, 'an untruncated card disclosed a truncation');
+});
+
+test("absent scalars read as dash's em-dash, zeros as 0, and the Kind cell shows kind and rule_kind", t => {
+  const absent = memoryEvalMetric({
+    metric_id: 'absent', value: null, current_value: null, n: null, denominator: null, direction: null,
+  });
+  const zero = memoryEvalMetric({
+    metric_id: 'zero', kind: 'count', rule_kind: 'count-ceiling', value: 0, current_value: 0, n: 0, denominator: 0,
+  });
+  const metrics = [absent, zero];
+  const { window, container } = mountMemoryEvals(t, memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] }));
+  const { dash } = window.DF_MEMORY_EVALS_FMT;
+
+  const [absentRow, zeroRow] = metricRowElements(container, metrics).map(row => [...row.tr.children]);
+  // Judged, Artifact, n, Denom, Direction.
+  assert.deepEqual(absentRow.slice(3, 8).map(td => td.textContent), Array(5).fill(dash(null)));
+  assert.deepEqual(zeroRow.slice(3, 7).map(td => td.textContent), ['0', '0', '0', '0']);
+  const kind = zeroRow[1];
+  assert.equal(kind.firstChild.textContent, zero.kind);
+  assert.equal(kind.querySelector('div').textContent, zero.rule_kind);
 });

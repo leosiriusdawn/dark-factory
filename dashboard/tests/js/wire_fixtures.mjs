@@ -642,19 +642,60 @@ export function memoryEvalCard(evalId, metrics, runStamps = MEMORY_EVAL_RUN_STAM
   };
 }
 
+// One per-eval limits provenance block, as data/memory_evals.py::_read_limits
+// emits it: each of _LIMITS_PROVENANCE_KEYS read off the artifact (here the
+// committed e1-retrieval-health exemplar's values, stamped at the latest run
+// of MEMORY_EVAL_RUN_STAMPS), plus stale_for_latest_run.
+export function memoryEvalLimits(overrides = {}) {
+  return {
+    alpha: 0.002777777777777778,
+    false_alarm_budget: 1.0,
+    runs_per_quarter: 90,
+    min_samples: 10,
+    baseline_window: 3,
+    baseline_run_stamps: ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'],
+    grandfather_set_hash: 'f8c46981970a2cc2265806d08e9705ecceb66889e30476dcba0921a45a05dec5',
+    run_stamp: MEMORY_EVAL_RUN_STAMPS.at(-1),
+    generator: 'shared.memory_eval_limits',
+    stale_for_latest_run: false,
+    ...overrides,
+  };
+}
+
+// One artifact issue, as data/memory_evals.py::_issue records it: its kind,
+// the eval and path it locates, and its detail.
+export function memoryEvalIssue(overrides = {}) {
+  return {
+    kind: 'missing_limits',
+    eval_id: 'e1-retrieval-health',
+    path: '/memory-evals/e1-retrieval-health/limits-current.json',
+    detail: 'e1-retrieval-health has metrics runs but no limits artifact',
+    ...overrides,
+  };
+}
+
+// One unmatched_escalations entry, as
+// data/memory_evals.py::_unmatched_projection emits it: the escalation's
+// projection plus the reason no metric row links it.
+export function memoryEvalUnmatched(id, reason) {
+  return { ...memoryEvalEscalation(id), reason };
+}
+
 // The MEMORY_EVALS payload, as data/redux_api.py::shape_memory_evals serves it,
-// with no artifact issues. Each card carries the run-scoped storm_escape, as
+// with no artifact issues unless `issues` lists some (issue_count counts
+// them). Each card carries the run-scoped storm_escape, as
 // data/memory_evals.py::_build_payload hands every card the top-level block.
 export function memoryEvalsPayload({
   evals, storm_escape = null, unmatched_escalations = [], escalation_queue = 'reconciliation',
+  root_present = true, issues = [], generated_at = WIRE_AS_OF,
 }) {
   return {
-    generated_at: WIRE_AS_OF,
-    root_present: true,
+    generated_at,
+    root_present,
     storm_escape,
     evals: evals.map(card => ({ ...card, storm_escape })),
-    issues: [],
-    issue_count: 0,
+    issues,
+    issue_count: issues.length,
     unmatched_escalations,
     escalation_queue,
   };
