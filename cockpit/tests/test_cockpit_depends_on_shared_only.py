@@ -11,7 +11,11 @@ orchestrator.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import pkgutil
+import re
+import subprocess
+import sys
 import tomllib
 from collections import deque
 from pathlib import Path
@@ -20,15 +24,37 @@ import pytest
 
 import cockpit
 
-_UV_LOCK = Path(__file__).resolve().parents[2] / 'uv.lock'
+_COCKPIT_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_UV_LOCK = REPO_ROOT / 'uv.lock'
+
+_THIS_TEST = 'test_a_root_bound_pytest_run_of_this_file_passes'
+_VERBOSE_OUTCOME = re.compile(r'::(?P<name>\w+)(?:\[[^\]]*\])? (?P<outcome>[A-Z]+)\b')
 
 
+def _is_cockpit_rooted(pytestconfig: pytest.Config) -> bool:
+    return pytestconfig.rootpath.resolve() == _COCKPIT_DIR
+
+
+@pytest.fixture
+def cockpit_rooted(pytestconfig: pytest.Config) -> None:
+    """Skip outside a cockpit-rooted session; computed here, independently of the conftest's guard."""
+    if not _is_cockpit_rooted(pytestconfig):
+        pytest.skip(
+            f'root-bound session (rootdir {pytestconfig.rootpath}): the repo-root conftest imports '
+            'orchestrator for the other subprojects, so B8 is proven only in a cockpit-rooted run '
+            '(cd cockpit && uv run pytest tests/)'
+        )
+
+
+@pytest.mark.usefixtures('cockpit_rooted')
 @pytest.mark.parametrize('module', ['orchestrator', 'orchestrator.session_registry'])
 def test_importing_orchestrator_raises_naming_the_contract(module: str) -> None:
     with pytest.raises(ImportError, match='cockpit depends on shared only'):
         importlib.import_module(module)
 
 
+@pytest.mark.usefixtures('cockpit_rooted')
 def test_every_cockpit_module_imports_without_orchestrator() -> None:
     names = [info.name for info in pkgutil.walk_packages(cockpit.__path__, 'cockpit.')]
     assert names
@@ -52,3 +78,45 @@ def test_the_locked_install_closure_of_cockpit_holds_no_orchestrator() -> None:
     closure = _locked_closure('cockpit')
     assert 'dark-factory-shared' in closure
     assert 'orchestrator' not in closure
+
+
+def test_a_root_bound_session_leaves_orchestrator_importable(pytestconfig: pytest.Config) -> None:
+    if _is_cockpit_rooted(pytestconfig):
+        pytest.skip('a cockpit-rooted session blocks orchestrator by design')
+    # A never-existing submodule is never in sys.modules, so the lookup walks
+    # sys.meta_path: a blocker there raises, and without one PathFinder answers None.
+    assert importlib.util.find_spec('orchestrator.b8_root_bound_probe') is None
+
+
+def _outcomes_by_test(stdout: str) -> dict[str, list[str]]:
+    outcomes: dict[str, list[str]] = {}
+    for match in _VERBOSE_OUTCOME.finditer(stdout):
+        outcomes.setdefault(match['name'], []).append(match['outcome'])
+    return outcomes
+
+
+@pytest.mark.large
+@pytest.mark.defect('review:9779:f736ba73fd3f')
+def test_a_root_bound_pytest_run_of_this_file_passes() -> None:
+    """A repo-root-bound run loads this conftest without aborting, and skips only the live-blocker cases."""
+    result = subprocess.run(
+        [
+            sys.executable, '-m', 'pytest',
+            '-c', str(REPO_ROOT / 'pyproject.toml'),
+            '-p', 'no:cacheprovider',
+            '-v', '-rs',
+            str(Path(__file__)),
+            '-k', f'not {_THIS_TEST}',
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    output = f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
+    assert result.returncode == pytest.ExitCode.OK, output
+    outcomes = _outcomes_by_test(result.stdout)
+    assert outcomes.get('test_the_locked_install_closure_of_cockpit_holds_no_orchestrator') == ['PASSED'], output
+    assert outcomes.get('test_a_root_bound_session_leaves_orchestrator_importable') == ['PASSED'], output
+    assert outcomes.get('test_importing_orchestrator_raises_naming_the_contract') == ['SKIPPED', 'SKIPPED'], output
+    assert outcomes.get('test_every_cockpit_module_imports_without_orchestrator') == ['SKIPPED'], output
