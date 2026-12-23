@@ -15,8 +15,8 @@ from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
-from escalation import archive
 from escalation.queue import EscalationQueue
+from shared import escalation_layout
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
@@ -2933,7 +2933,7 @@ class TestPatchResolutionMetadataDefect2:
         assert not (queue.queue_dir / 'esc-42-7.json').exists(), (
             'queue root must be empty after resolve() archives the file'
         )
-        archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(archive_files) == 1, 'exactly one archive copy must exist after resolve()'
         archived_data = json.loads(archive_files[0].read_text())
         assert archived_data['resolved_by'] is None, (
@@ -2950,7 +2950,7 @@ class TestPatchResolutionMetadataDefect2:
             'into the queue root (should have updated the archive copy in place)'
         )
         # Post-condition (b): archive still has exactly one copy (no duplication).
-        post_archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        post_archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(post_archive_files) == 1, 'archive must still have exactly one copy'
         # Post-condition (c): archive copy carries the patched fields.
         patched = json.loads(post_archive_files[0].read_text())

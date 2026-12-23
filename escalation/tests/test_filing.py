@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.escalation_layout import archive_dir_for_date
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
-from escalation.archive import archive_dir_for_date
 from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
 from escalation.dedupe import DedupeConfig
 from escalation.filing import (

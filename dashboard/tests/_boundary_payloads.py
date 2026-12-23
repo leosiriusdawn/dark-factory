@@ -50,11 +50,11 @@ from _quality_rows import (
 )
 from _quality_snapshots import snapshot_doc, write_snapshot
 from _served_reads import forget_escalation_corpus, forget_served_reads
-from escalation.archive import archive_dir_for_date
 from escalation.models import DeliveredCheckOwner, Escalation
 from escalation.queue import EscalationQueue
 from fastapi.testclient import TestClient
 from shared.capability_manifest import sidecar_path
+from shared.escalation_layout import archive_dir_for_date
 from shared.locking import files_to_modules
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
