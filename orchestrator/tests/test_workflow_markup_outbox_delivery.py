@@ -22,6 +22,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _held_worker import install_held_worker
 from _invoke_probe_fixtures import TASK_ID
 from _invoke_probe_fixtures import git_ops as git_ops
 from _invoke_probe_fixtures import git_repo as git_repo
@@ -125,6 +126,47 @@ class TestTheInvocationDeliversItsOutbox:
         ), pytest.raises(asyncio.CancelledError):
             await invoke_simple_task(workflow, cwd)
 
+        assert len(queued_residue(git_repo)) == 1
+        assert outbox_entries(workflow) == []
+
+    async def test_a_cancellation_while_the_delivery_is_queued_does_not_skip_it(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        """The ``asyncio.shield``: a cancellation that reaches a still-queued delivery leaves it to run.
+
+        A delivery already running finishes regardless, so the row holds the
+        loop's only worker until the delivery is queued behind it, then
+        cancels the invocation.
+        """
+        worker = install_held_worker()
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        has_outbox = workflow._has_markup_outbox
+
+        def _hold_then_answer() -> bool:
+            worker.hold()
+            return has_outbox()
+
+        try:
+            with patch.object(
+                workflow, '_has_markup_outbox', side_effect=_hold_then_answer,
+            ), patch(
+                'orchestrator.workflow.invoke_with_cap_retry',
+                new_callable=AsyncMock,
+                side_effect=spools_then(
+                    workflow, cwd, lambda: AgentResult(success=True, output=''),
+                ),
+            ):
+                invocation = asyncio.create_task(invoke_simple_task(workflow, cwd))
+                await worker.job_queued.wait()
+                invocation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await invocation
+        finally:
+            worker.release()
+
+        assert worker.queued is not None
+        assert not worker.queued.cancelled(), 'the cancellation dropped the queued delivery'
+        await asyncio.wrap_future(worker.queued)
         assert len(queued_residue(git_repo)) == 1
         assert outbox_entries(workflow) == []
 
