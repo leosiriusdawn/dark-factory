@@ -9,14 +9,14 @@ when nothing wraps it (plans/os-sandbox-codex-home-writer-audit.md
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
+from _var_tmp_scratch import var_tmp_scratch_dir
 from shared.cli_result import SubprocessResult
 from shared.sandbox import landlock
 from shared.testing_sandbox import fake_sandbox_probes
@@ -65,9 +65,6 @@ class TestCodexSandboxEnv:
 
         assert not set(_SQLITE_VARS) & env.keys()
 
-
-# Read once at import, before any test patches the probe.
-_REAL_LANDLOCK = landlock.is_landlock_available()
 
 _BYPASS = '--dangerously-bypass-approvals-and-sandbox'
 
@@ -158,30 +155,40 @@ class TestCodexConfinementInACell:
         assert str(lane.root / 'shared') not in _writable(argv)
         assert _writable(argv) == [str(lane.root / '.task'), str(lane.meta), '/tmp']
 
+    async def test_one_dispatch_resolves_the_backend_once_for_the_argv_and_the_wrap(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """A second resolution could disagree with the first and leave a read-only role bypassed with no wrap."""
+        probe_calls: list[bool] = []
 
-def _scratch_base() -> Path:
-    """A scratch dir outside /tmp and /dev, both of which every landlock cell grants writable.
+        def landlock_once() -> bool:
+            probe_calls.append(not probe_calls)
+            return probe_calls[-1]
 
-    Skips when landlock or a writable /var/tmp is missing, and fails instead
-    under DF_REQUIRE_SANDBOX_TESTS=1, as test_sandbox_enforcement_matrix.py does.
-    """
-    reason = None
-    if not _REAL_LANDLOCK:
-        reason = 'landlock not supported on this kernel'
-    else:
-        try:
-            return Path(tempfile.mkdtemp(prefix='codex-cell-15129-', dir='/var/tmp')).resolve()
-        except OSError:
-            reason = '/var/tmp not writable in this sandbox'
-    if os.environ.get('DF_REQUIRE_SANDBOX_TESTS') == '1':
-        pytest.fail(f'DF_REQUIRE_SANDBOX_TESTS=1 but {reason}', pytrace=False)
-    pytest.skip(reason)
+        fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+        monkeypatch.setattr(landlock, 'is_landlock_available', landlock_once)
+        sandbox_dispatch.set_backend('landlock')
+        lane = _Lane(tmp_path)
+
+        argv = await _spawned_argv(lane, ARCHITECT, [])
+
+        assert probe_calls == [True]
+        assert argv[0] != 'codex'
+        assert argv[argv.index('--') + 1] == 'codex'
+        assert _BYPASS in argv
+        assert _writable(argv) == [str(lane.root / '.task'), str(lane.meta), '/tmp']
 
 
 @pytest.fixture
 def real_lane():
-    """A real repo plus a `git worktree add` lane under /var/tmp, removed afterwards."""
-    base = _scratch_base()
+    """A real repo plus a `git worktree add` lane under /var/tmp, removed afterwards.
+
+    Skips without landlock or a writable /var/tmp, and fails instead under
+    DF_REQUIRE_SANDBOX_TESTS=1.
+    """
+    if skip_without_landlock():
+        pytest.skip(LANDLOCK_SKIP_REASON)
+    base = var_tmp_scratch_dir('codex-cell-15129-')
     try:
         repo = base / 'repo'
         lane = base / 'lane'
