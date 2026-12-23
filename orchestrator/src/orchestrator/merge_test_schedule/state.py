@@ -1002,6 +1002,62 @@ async def read_model_fit(store: ScheduleStore) -> ModelFit | ScheduleUnavailable
     return await asyncio.to_thread(_read_model_fit_sync, store)
 
 
+def _read_model_fits_sync(store: ScheduleStore, fit_ids: frozenset[int]) -> Mapping[int, ModelFit] | ScheduleUnavailable:
+    try:
+        with _reading(store) as conn:
+            rows = [] if conn is None or not fit_ids else conn.execute(
+                f'SELECT fit_id, fitted_at, payload FROM model_fit WHERE fit_id {_AMONG} ORDER BY fit_id',
+                (json.dumps(sorted(fit_ids)),),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: model_fit: {exc}')
+    fits: dict[int, ModelFit] = {}
+    for row in rows:
+        try:
+            fits[row[0]] = _fit_from_row(*row)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return _unavailable(
+                ScheduleUnavailableReason.STATE_UNREADABLE, f'model fit {row[0]} in {store.path} does not decode: {exc!r}',
+            )
+    return fits
+
+
+async def read_model_fits(store: ScheduleStore, fit_ids: Iterable[int]) -> Mapping[int, ModelFit] | ScheduleUnavailable:
+    """The stored fits among *fit_ids*, by id; an id not stored is absent, and a missing store reads as none."""
+    return await asyncio.to_thread(_read_model_fits_sync, store, frozenset(fit_ids))
+
+
+@dataclass(frozen=True)
+class LeakRow:
+    """One row of the leak table (§6.3); leaf B4 is its producer."""
+
+    episode_id: str
+    file: str | None
+    leak_class: str | None
+    cause_sha: str | None
+    cause_task_id: str | None
+    detected_by: str | None
+    move_seq: int | None
+    members_exposed: int | None
+
+
+def _read_leaks_sync(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:
+    try:
+        with _reading(store) as conn:
+            rows = [] if conn is None else conn.execute(
+                'SELECT episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+                'members_exposed FROM leak ORDER BY rowid'
+            ).fetchall()
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: leak: {exc}')
+    return tuple(LeakRow(*row) for row in rows)
+
+
+async def read_leaks(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:
+    """Every leak row in write order; none when the store does not exist, which is never created."""
+    return await asyncio.to_thread(_read_leaks_sync, store)
+
+
 @dataclass(frozen=True)
 class ModeState:
     tripped_at: datetime | None

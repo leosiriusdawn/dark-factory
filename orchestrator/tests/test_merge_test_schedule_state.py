@@ -35,6 +35,7 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
+    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
@@ -44,8 +45,10 @@ from orchestrator.merge_test_schedule.state import (
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    read_leaks,
     read_mode_state,
     read_model_fit,
+    read_model_fits,
     read_newest_moves,
     read_snapshot,
     read_would_leaks,
@@ -1038,3 +1041,101 @@ class TestReadNewestMoves:
                 seq=1, tip_commit='c' * 40, moved_at=NOW.replace(tzinfo=None), members=1, run_key=None,
                 mode=Mode.LOG, enumeration_digest=None, excluded_bits=None,
             )
+
+
+@pytest.mark.asyncio
+class TestReadModelFits:
+    """The fits named by id (task 12430), seeded only through write_model_fit."""
+
+    async def test_the_asked_ids_come_back_decoded_as_read_model_fit_decodes(self, store):
+        first = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        second = await write_model_fit(
+            store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=1), flake_rate={F: 0.5}), source_counts={},
+        )
+        third = await write_model_fit(store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=2)), source_counts={})
+
+        fits = await read_model_fits(store, {first.fit_id, second.fit_id})
+
+        assert fits == {first.fit_id: first, second.fit_id: second}
+        assert await read_model_fit(store) == third
+
+    async def test_an_id_not_stored_is_absent(self, store):
+        stored = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+
+        fits = await read_model_fits(store, {stored.fit_id, stored.fit_id + 100})
+
+        assert fits == {stored.fit_id: stored}
+
+    async def test_no_ids_is_an_empty_mapping(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        assert await read_model_fits(store, set()) == {}
+
+    async def test_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await read_model_fits(store, {1, 2}) == {}
+        assert await read_model_fits(store, set()) == {}
+        assert not store.path.exists()
+
+    async def test_a_payload_that_does_not_decode_is_state_unreadable_naming_the_fit(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        with sqlite3.connect(store.path) as conn:
+            bad = conn.execute(
+                "INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, 'not json', '{}')",
+                (NOW.isoformat(),),
+            ).lastrowid
+        assert bad is not None
+
+        result = await read_model_fits(store, {bad})
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert f'model fit {bad}' in result.detail
+
+
+def _insert_leak(store: ScheduleStore, *row) -> None:
+    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            row,
+        )
+
+
+@pytest.mark.asyncio
+class TestReadLeaks:
+    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+
+    async def test_rows_come_back_in_write_order_with_every_column(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
+        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+
+        leaks = await read_leaks(store)
+
+        assert leaks == (
+            LeakRow(
+                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
+                detected_by='probe', move_seq=4, members_exposed=2,
+            ),
+            LeakRow(
+                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
+                detected_by='lane', move_seq=None, members_exposed=None,
+            ),
+        )
+
+    async def test_a_leak_row_is_frozen(self):
+        row = LeakRow(
+            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
+            move_seq=None, members_exposed=None,
+        )
+        field = 'file'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(row, field, G)
+
+    async def test_an_empty_table_is_no_rows(self, repo, git, store):
+        await _move(store, git, repo.head(), 'k1')
+        assert await read_leaks(store) == ()
+
+    async def test_a_store_that_does_not_exist_is_no_rows_and_never_created(self, store):
+        assert await read_leaks(store) == ()
+        assert not store.path.exists()
