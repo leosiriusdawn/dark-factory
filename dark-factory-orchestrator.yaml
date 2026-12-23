@@ -2189,8 +2189,14 @@ narrow_merge_gate:
     - "skills/**/*.md"
 
 # First live shadow-eval campaign (Leo's ruling at dark_factory gate 5393, esc-5393-1,
-# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). Step 1: the implementer shape
-# on a 5% sample of tasks, five arms, Opus as the control. daily_budget_usd is set high
+# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). It samples 5% of tasks, and a
+# shape runs only the arms of its own role
+# (orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits). The implementer
+# shape runs the implementer arms, with Opus as the control. The architect shape runs
+# architect-codex-gpt6.3-astra (Leo's 2026-12-23 ruling on gate 14742, PRD decision 12)
+# and has no architect control: its cells are paired against production's own plan. The
+# architect-consequence shape is left out: its leg 2 spends the capped Claude pool and
+# needs its own ruling. daily_budget_usd is set high
 # by hand while the budget still counts list dollars on this host (no private price
 # sheet yet, dark_factory task 14285). A tripped guard pauses the campaign and files one
 # shadow_eval_storm L1; resolving that escalation with action='resume' lifts the pause
