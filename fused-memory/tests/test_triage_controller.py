@@ -1253,3 +1253,39 @@ class TestProducerBeatFreshness:
         await wait_until(producer_refreshed)
         assert not transport.released.is_set()
         assert WatchFinding.PRODUCER_ABSENT not in _finding_kinds(await controller.status())
+
+
+# ---------------------------------------------------------------------------
+# A watch incident is reminded by the controller's delivery, never resolved by it.
+# ---------------------------------------------------------------------------
+
+
+@_needs_escalation
+class TestWatchAlertDeliveryByTheController:
+    @pytest.mark.asyncio
+    async def test_a_standing_watch_alert_is_reminded_not_resolved_at_its_first_reminder(self, rig):
+        """``watch`` owns a watch incident's end; the controller, ticking first, only reminds it.
+
+        Resolving it at the reminder made the next ``watch`` open generation
+        ``#1`` of a finding that never ended, a new escalation record each day.
+        """
+        epoch = await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        key = f'watch:{epoch.epoch_id}:{WatchFinding.EXPIRED_HOLDS.value}:-#0'
+        assert await controller.control.enqueue_alert(
+            key, AlertKind.WATCH, epoch.epoch_id, None, at=rig.clock.now,
+            facts={'reason': WatchFinding.EXPIRED_HOLDS.value},
+        )
+
+        await controller.run_tick()
+        delivered = next(alert for alert in await controller.control.alerts(limit=64) if alert.dedup_key == key)
+        assert delivered.delivered_at is not None and delivered.escalation_id
+
+        rig.clock.advance(timedelta(hours=rig.rollout.alert_reminder_hours + 1))
+        await controller.run_tick()
+
+        reminded = next(alert for alert in await controller.control.alerts(limit=64) if alert.dedup_key == key)
+        assert reminded.resolved_at is None
+        assert reminded.reminded_at == rig.clock.now
+        mine = [record for record in _filed(rig.operator_root) if record['id'] == delivered.escalation_id]
+        assert len(mine) == 1

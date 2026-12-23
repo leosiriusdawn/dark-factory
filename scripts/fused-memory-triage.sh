@@ -23,7 +23,7 @@ verb="${1:-}"
 case "$verb" in
   audit) script="triage_audit.py"; shift; set -- run ;;
   watch) script="triage_rollout.py"; shift; set -- watch "$@" ;;
-  *) echo "${0##*/}: usage: ${0##*/} audit | watch [--renderer UNIT=VERDICT ...]" >&2; exit 64 ;;
+  *) echo "${0##*/}: usage: ${0##*/} audit | watch [--renderer UNIT=VERSION|absent|unrefreshed|malformed ...]" >&2; exit 64 ;;
 esac
 
 REPO="${REPO:-/home/leo/src/dark-factory}"

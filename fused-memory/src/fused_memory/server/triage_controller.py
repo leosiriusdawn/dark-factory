@@ -84,6 +84,7 @@ from fused_memory.server.triage_alerts import (
     emit_triage_startup_fault_escalation,
     escalation_emitter,
     fault_alert_key,
+    incident_standing,
 )
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY_DIGEST,
@@ -534,7 +535,7 @@ class TriageController:
         stop = await self.control.stop_flag()
         await deliver_due_alerts(
             self.control, escalation_emitter(self._operator_root), now, self._rollout,
-            standing=lambda alert: stop is not None and stop.epoch_id == alert.epoch_id,
+            standing=lambda alert: incident_standing(alert, stop=stop, watch_prefixes=None),
         )
 
     def start(self) -> None:

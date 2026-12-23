@@ -83,7 +83,9 @@ from fused_memory.server.triage_alerts import (
     deliver_due_alerts,
     escalation_emitter,
     fault_alert_key,
+    incident_standing,
     stop_alert_key,
+    watch_incident_prefix,
 )
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_controller import current_freeze, epoch_scope
@@ -357,13 +359,9 @@ def _incident_prefix(anchor: str, finding: Finding) -> str:
     return f'watch:{anchor}:{finding.finding.value}:{finding.subject or "-"}'
 
 
-def _prefix_of(dedup_key: str) -> str:
-    return dedup_key.rpartition('#')[0]
-
-
 def _incident_key(prefix: str, existing: tuple[AlertRecord, ...]) -> str:
     """The open incident's key under *prefix*, or the next generation's: a recurrence is a new incident."""
-    mine = [alert for alert in existing if _prefix_of(alert.dedup_key) == prefix]
+    mine = [alert for alert in existing if watch_incident_prefix(alert.dedup_key) == prefix]
     standing = next((alert for alert in mine if alert.resolved_at is None), None)
     return standing.dedup_key if standing is not None else f'{prefix}#{len(mine)}'
 
@@ -404,7 +402,7 @@ async def _raise_alerts(control: TriageControlStore, reading: RolloutStatus, now
     if reading.unavailable:
         return raised
     for alert in existing:
-        if alert.kind is AlertKind.WATCH and alert.resolved_at is None and _prefix_of(alert.dedup_key) not in prefixes:
+        if alert.kind is AlertKind.WATCH and alert.resolved_at is None and watch_incident_prefix(alert.dedup_key) not in prefixes:
             await control.resolve_alert(alert.dedup_key, at=now)
             raised.resolved += 1
     return raised
@@ -437,11 +435,11 @@ async def watch(deps: CommandDeps, args: argparse.Namespace) -> tuple[int, dict[
     with contextlib.suppress(TriageControlUnavailable):
         raised = await _raise_alerts(deps.control, reading, now)
     stop_flag = reading.stop
+    # A reading a store could not answer cannot show a watch incident ended, as _raise_alerts holds.
+    prefixes = None if reading.unavailable else raised.prefixes
 
     def standing(alert: AlertRecord) -> bool:
-        if alert.kind is AlertKind.WATCH:
-            return _prefix_of(alert.dedup_key) in raised.prefixes
-        return stop_flag is not None and stop_flag.epoch_id == alert.epoch_id
+        return incident_standing(alert, stop=stop_flag, watch_prefixes=prefixes)
 
     delivery = await deliver_due_alerts(deps.control, deps.emit, now, deps.config.triage_rollout, standing=standing)
     epoch = reading.epoch

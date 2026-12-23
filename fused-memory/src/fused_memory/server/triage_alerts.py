@@ -3,8 +3,9 @@
 One escalation per incident, filed through
 ``middleware/_folded_escalation.py::file_folded_escalation``, the route
 ``server/write_triage.py::emit_triage_fail_open_storm_escalation`` takes, under
-an anchor of its own per (alert kind, epoch). The durable dedup key is the
-control store's outbox key (``services/triage_control_store.py``); the record
+an anchor derived from the alert's outbox key (:func:`alert_anchor`). The durable
+dedup key is the control store's outbox key
+(``services/triage_control_store.py``); the record
 carries the report handle, observed vs required values and the affected-op
 count, never an op id or note text. The ids stay in the owner-only control
 store, behind ``triage_rollout.py remediation <report_id>``.
@@ -12,7 +13,9 @@ store, behind ``triage_rollout.py remediation <report_id>``.
 :func:`deliver_due_alerts` is the one home of the delivery policy: filing off
 the loop under a timeout, exponential back-off from :data:`RETRY_FLOOR_SECONDS`
 capped at ``triage_rollout.alert_retry_max_seconds``, and one reminder per
-``alert_reminder_hours`` while the incident stands.
+``alert_reminder_hours`` while the incident stands. :func:`incident_standing` is
+the one home of "the incident still stands", which every delivery pass (the
+controller's and ``watch``'s) passes to it.
 
 :func:`emit_triage_startup_fault_escalation` is the controller's failed open:
 no store may be readable then, so it files directly, under one fixed anchor
@@ -42,7 +45,7 @@ from fused_memory.services.triage_control_store import (
     TriageControlStore,
     TriageControlUnavailable,
 )
-from fused_memory.services.triage_controls import AlertRecord, ControlFault
+from fused_memory.services.triage_controls import AlertKind, AlertRecord, ControlFault, StopFlag
 from fused_memory.services.triage_store import STORE_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -126,6 +129,32 @@ def stop_alert_key(epoch_id: str, report_id: str) -> str:
 def fault_alert_key(epoch_id: str, fault: ControlFault) -> str:
     """The outbox dedup key of *fault* latched for *epoch_id*: the controller and ``watch`` share it."""
     return f'fault:{epoch_id}:{fault.value}'
+
+
+def watch_incident_prefix(dedup_key: str) -> str:
+    """The incident prefix of a watch alert's outbox key ``<prefix>#<generation>``."""
+    return dedup_key.rpartition('#')[0]
+
+
+def incident_standing(
+    alert: AlertRecord, *, stop: StopFlag | None, watch_prefixes: frozenset[str] | None,
+) -> bool:
+    """Whether *alert*'s incident still stands: the one rule every delivery pass reminds or resolves by.
+
+    A stop or fault alert stands while the stop flag names its epoch. A watch
+    alert's incident is owned by ``watch``, the only reader of the findings that
+    raise and end it. *watch_prefixes* is the set of incident prefixes the
+    current findings raised, which only ``watch`` has: a watch alert stands
+    while its prefix is among them. A caller without findings (the controller)
+    passes ``None``, and every watch alert then stands, so a delivered watch
+    incident is reminded until ``watch`` sees its finding end. The controller
+    ticks more often than ``watch`` runs, so resolving there would end a
+    persisting finding's incident at its first reminder and make ``watch`` open
+    a new generation (and a new escalation record) for it every day.
+    """
+    if alert.kind is AlertKind.WATCH:
+        return watch_prefixes is None or watch_incident_prefix(alert.dedup_key) in watch_prefixes
+    return stop is not None and stop.epoch_id == alert.epoch_id
 
 
 def _values(values: Mapping[str, Any]) -> str:
