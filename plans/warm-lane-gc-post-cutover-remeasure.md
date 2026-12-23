@@ -571,3 +571,110 @@ SIGTERM, and each coincides with an orchestrator-reify stop:
   `SIGTERM received — cancelling main task`.
 
 In each case the main-probe seed was killed by the shutdown.
+
+## Reuse-route warmth: own target vs GC clone
+
+Script: `reuse_warmth.py.txt`. This sizes A+ (delete instead of reseed, plus
+seed-if-absent in `GitOps._reuse_warm_lane`).
+
+### Step 1: routes [m]
+
+| route | PRE total, /day | POST total, /day | OCT [r] (Round 4, syslog, total over its window) |
+|---|---|---|---|
+| recycle (seeds) | 334, 47.7 | 241, 34.4 | 65 |
+| reuse | 135, 19.3 | 173, 24.7 | 30 |
+| reset_in_place_reattach | 38, 5.4 | 32, 4.6 | 54 |
+| disk_backstop_reuse | 0 | 2, 0.3 | – |
+| `_reuse_warm_lane: reused` lines | 173 | 207 | – |
+
+No `create_once_*` route occurred in either window. The seeding routes are
+recycle and create_once_* (`orchestrator/src/orchestrator/lane_lifecycle.py::AcquireRoute`).
+The non-seeding reuses total 173 in PRE and 207 in POST, matching the
+`reused` lines.
+
+### Step 2: what `target/` each reuse found [m]
+
+For each non-seeding reuse, take the first ledger verify by the same task in
+the same lane after it, before another task acquires the lane. Its seed is
+classed as:
+
+- **OWN_TARGET**: the same `seed_id` as the task's previous verify in that
+  lane.
+- **OWN_ACQUIRE_SEED**: seeded by this task's own earlier seeding acquire.
+  The route line is logged when the acquire returns, after its seed, so the
+  match spans the seed's interval ±15 min. The lane was preserved across the
+  task's phases, which is the record gate working as meant.
+- **ACQUIRE_SEED**: seeded by another task's seeding acquire, for example a
+  reattach onto a lane another task had recycled.
+- **GC_CLONE**: not an acquire seed, and started inside a GC pass or run that
+  reset at least one lane.
+- **UNATTRIBUTED**: none of the above.
+- **UNKNOWN**: no such ledger row exists.
+
+| class | PRE | POST |
+|---|---:|---:|
+| OWN_TARGET | 1 | 3 |
+| OWN_ACQUIRE_SEED | 5 | 21 |
+| ACQUIRE_SEED | 3 | 7 |
+| **GC_CLONE** | **36 (5.1/day)** | **5 (0.71/day)** |
+| UNATTRIBUTED | 0 | 6 |
+| UNKNOWN (no ledger row) | 128 | 165 |
+
+- The PRE GC_CLONE attribution is loose. Resetting passes of the two arms
+  together covered 307.7 pass-hours in the 168-hour window, so almost any
+  seed starts inside one. The rule still holds: these seeds came from no
+  acquire, and the GC was the only other seeder. In POST, resetting passes
+  covered 17.1 h, so the attribution is tight.
+- Most reuses (128 PRE, 165 POST) have no later ledger row in that lane. The
+  task's next verify ran elsewhere, on the remote runner or in another lane,
+  or never ran.
+
+### Step 3: warmth per class [m]
+
+Every row with a first build has `basis` `verify-step-end`, and there are no
+`fingerprint-mtime` rows. The agent cargo shim is off while agent CPU
+governance is off (reify `docs/notes/verify-instrumentation-ledger.md`), so
+nothing is pooled across bases.
+
+| class | PRE n, seed→first-build p50 / p90 (s), units written p50 | POST n, s→fb p50 / p90 (s), units p50 |
+|---|---|---|
+| OWN_TARGET | 1, 7,207, 1,703 | 3, 401,693, 5,215 |
+| OWN_ACQUIRE_SEED | 5, 12,349 / 27,362, 888 | 21, 82,067 / 150,123, 905 |
+| ACQUIRE_SEED | 3, 18,545, 2,491 | 6, 248,210 / 302,269, 1,557 |
+| GC_CLONE | 36, 14,906 / 26,349, **890** | 5, 36,960 / 65,232, 1,977 |
+| reference: first verify after a seeding acquire | 58, 12,761 / 24,590, **844** | 37, 29,027 / 118,625, 904 |
+
+- **seed_to_first_build_secs** under `verify-step-end` runs from the seed's
+  exit to the end of the first verify cargo step. That is mostly agent time
+  and idle time between the seed and the verify, hours to days, so it does
+  not measure warmth. It is longer in POST for every class because preserved
+  lanes keep their seeds across phases.
+- **units_written_since_seed** is the closer warmth proxy. It counts every
+  build since the seed, so it grows with work done, not only with coldness.
+  In PRE a GC clone (890, n=36) is no different from a task's own acquire
+  seed (888, n=5) or a fresh acquire seed (844, n=58). In POST, n=5 GC clones
+  read 1,977 against 905 for own acquire seeds. That n is too small to tell
+  apart.
+- **What a GC clone is worth over no target at all** cannot be measured from
+  these rows. No reuse in either window found an empty `target/`, so there
+  is no cold arm to compare.
+
+### Step 4: A+ inputs
+
+- **GC-clone reuses** [m]: 0.71/day in POST (5 in the week), against 5.1/day
+  in PRE. These are what would become seed-if-absent acquires under A+.
+  Scaled to the 165 unclassified POST reuses at the classified share (5 of
+  42), the figure is about 2.8/day [i]. So 0.7–2.8/day.
+- **Acquire-path whole-seed p50 for task lanes** [m]: 854 s (p99 2,502 s,
+  n=43, `_lane-N`, POST; see Seed cost). PRE was 289 s.
+- **Gate 7867's assumption**, "about 15 seeds/day at about 167 s", is wrong
+  on both counts:
+  - GC-clone reuses are 0.7–2.8/day, not about 15;
+  - the task-lane seed p50 is 854 s in POST, not 167.
+  - The seeding acquires already on task critical paths run 34.4/day in POST,
+    all recycle.
+- **Warmth difference, own target vs GC clone** [m]: none detectable. PRE
+  has 890 vs 888 units written. POST's n is 5. Under A+, a GC-clone reuse
+  would get a fresh acquire seed instead, and a fresh acquire seed wrote the
+  same units (844 PRE, 904 POST). The cost of A+ is the seed time it adds to
+  the critical path. On this proxy, warmth is no reason against it.
