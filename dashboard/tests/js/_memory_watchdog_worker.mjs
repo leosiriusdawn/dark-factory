@@ -23,11 +23,14 @@ setInterval(() => {
   const held = heldKib();
   if (held <= ceilingKib) return;
   // The main thread may be blocked, and this worker's process.stderr is
-  // forwarded through it, so write straight to fd 2.
-  fs.writeSync(
-    2,
+  // forwarded through it, so write straight to fd 2. The kill sits in
+  // `finally`, so a write that throws (EPIPE, EAGAIN, EBADF) cannot skip it.
+  const line =
     `memory watchdog: pid ${process.pid} holds ${mib(held)} MiB (RSS + swap), past its ${mib(ceilingKib)} MiB ` +
-      `ceiling (${envName}); SIGKILLing it. ${hint}\n`,
-  );
-  process.kill(process.pid, 'SIGKILL');
+    `ceiling (${envName}); SIGKILLing it. ${hint}\n`;
+  try {
+    fs.writeSync(2, line);
+  } finally {
+    process.kill(process.pid, 'SIGKILL');
+  }
 }, pollMs);
