@@ -70,6 +70,8 @@ from escalation.agent_tool_descriptions import (
 )
 from escalation.authority import (
     PROMOTE_SENTINEL_BOUND_ROLES,
+    Attribution,
+    resolve_attribution,
 )
 from escalation.canonical import canonical_root_cause
 from escalation.categories import (
@@ -153,6 +155,7 @@ from escalation.policy_gate import (
     perform_claim,
     queue_kind_of,
     read_class_states,
+    with_identity_warning,
 )
 from escalation.project_root_guard import ProjectRootGuard, project_root_mismatch
 from escalation.queue import (
@@ -1488,9 +1491,13 @@ def _mcp_draft(
     *, task_id: str, agent_role: str, severity: str, category: str, summary: str,
     detail: str, suggested_action: str, worktree: str | None, workflow_state: str | None,
     evidence: list[dict[str, Any]] | None, hypothesis: str | None,
-    failure_signature: str | None, note_to_file: bool = False,
+    failure_signature: str | None, filed_via: CallerChannel, note_to_file: bool = False,
 ) -> EscalationDraft:
-    """The draft an ``escalate_*`` call files; raises ValueError for an input the draft refuses."""
+    """The draft an ``escalate_*`` call files; raises ValueError for an input the draft refuses.
+
+    *filed_via* is the request's channel (S2 PRD ε, C6). A filing is never refused
+    for a capability header and never warned.
+    """
     return EscalationDraft(
         subject=subject_for(task_id),
         agent_role=agent_role,
@@ -1505,6 +1512,7 @@ def _mcp_draft(
         hypothesis=hypothesis,
         failure_signature=failure_signature,
         note_to_file=note_to_file,
+        filed_via=filed_via,
     )
 
 
@@ -2172,7 +2180,7 @@ def create_server(
                 summary=summary, detail=detail, suggested_action=suggested_action,
                 worktree=worktree, workflow_state=workflow_state, evidence=evidence,
                 hypothesis=hypothesis, failure_signature=failure_signature,
-                note_to_file=note_to_file,
+                filed_via=_request_channel(), note_to_file=note_to_file,
             )
         except ValueError as exc:
             return {'error': str(exc)}
@@ -2361,6 +2369,7 @@ def create_server(
                 summary=summary, detail=detail, suggested_action=suggested_action,
                 worktree=worktree, workflow_state=workflow_state, evidence=evidence,
                 hypothesis=hypothesis, failure_signature=failure_signature,
+                filed_via=_request_channel(),
             )
         except ValueError as exc:
             return {'error': str(exc)}
@@ -2488,14 +2497,15 @@ def create_server(
         effect: TaskEffect,
         escalation_id: str,
         *,
-        resolved_by: str | None,
+        attribution: Attribution,
         resolution_turns: int | None,
         granted_files: list[str] | None,
     ) -> dict[str, Any]:
         """Park the record: ``queue.park`` keeps it open at L2 and fires the teardown callback."""
         esc = queue.park(
             escalation_id, ctx.resolution,
-            resolved_by=resolved_by, resolution_turns=resolution_turns,
+            resolved_by=attribution.resolved_by, resolution_turns=resolution_turns,
+            resolved_via=ctx.caller.channel, resolver_detail=attribution.resolver_detail,
         )
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found'}
@@ -2512,7 +2522,7 @@ def create_server(
         escalation_id: str,
         *,
         dismiss: bool,
-        resolved_by: str | None,
+        attribution: Attribution,
         resolution_turns: int | None,
         granted_files: list[str] | None,
         escalate_model: bool,
@@ -2530,7 +2540,8 @@ def create_server(
         try:
             esc = queue.resolve(
                 escalation_id, ctx.resolution, dismiss=dismiss,
-                resolved_by=resolved_by, resolution_turns=resolution_turns,
+                resolved_by=attribution.resolved_by, resolution_turns=resolution_turns,
+                resolved_via=ctx.caller.channel, resolver_detail=attribution.resolver_detail,
                 resolution_class=ctx.resolution_class,
                 granted_files=granted_files,
                 resolution_action=ctx.action,
@@ -2658,6 +2669,13 @@ def create_server(
         naming the five replacement actions.
 
         ``resolved_by`` attributes the resolver (e.g. ``"steward"``, ``"interactive"``).
+        D11 (``escalation/src/escalation/authority.py::resolve_attribution``): an
+        X-Escalation-Identity header overrides it, and for a human identity
+        (``authority.HUMAN_IDENTITIES``) a differing argument is kept as the
+        record's ``resolver_detail``. The record's ``resolved_via`` stamps the
+        caller's channel. A success answered to an UNIDENTIFIED (header-less HTTP)
+        connection also carries ``identity_warning``, the text that explains how
+        to add the header (S2 PRD ε, warn only until ο).
         ``resolution_turns`` records how many conversation turns resolution took.
 
         ``granted_files`` (task 2505): an optional structured scope-expansion
@@ -2939,25 +2957,28 @@ def create_server(
                 'resolve_issue', gate_refusal, identity=ctx.identity, escalation_id=escalation_id,
                 subject=escalation_id,
             )
-        if ctx.identity is not None:
-            # A connection that asserts an identity cannot spoof resolved_by.
-            resolved_by = ctx.identity
+        # D11: a connection that asserts an identity cannot spoof resolved_by; a
+        # human identity keeps its differing argument as resolver_detail.
+        attribution = resolve_attribution(ctx.caller, resolved_by)
         effect = _admitted_effect(ctx)
         match effect.record_disposition:
             case RecordDisposition.KEEP_OPEN_AT_L2:
-                return _park_issue(
-                    ctx, effect, escalation_id, resolved_by=resolved_by,
+                answer = _park_issue(
+                    ctx, effect, escalation_id, attribution=attribution,
                     resolution_turns=resolution_turns, granted_files=granted_files,
                 )
             case RecordDisposition.ARCHIVE_RESOLVED | RecordDisposition.ARCHIVE_DISMISSED:
-                return _archive_issue(
+                answer = _archive_issue(
                     ctx, effect, escalation_id,
                     dismiss=effect.record_disposition.dismisses,
-                    resolved_by=resolved_by, resolution_turns=resolution_turns,
+                    attribution=attribution, resolution_turns=resolution_turns,
                     granted_files=granted_files, escalate_model=escalate_model, recut=recut,
                 )
             case unhandled:
                 assert_never(unhandled)
+        return with_identity_warning(
+            answer, ctx.caller, tool='resolve_issue', action=action, level=ctx.rec.level,
+        )
 
     @mcp.tool()
     async def get_pending_escalations(
@@ -3330,15 +3351,10 @@ def create_server(
         only (root-only load; never resurrects an archived/resolved record).
         Does not change ``status``, ``level``, or ``updated_at``.
 
-        *triaged_by* attribution: when the connection sends an
-        X-Escalation-Identity header, that identity overrides the *triaged_by*
-        arg — mirroring ``resolve_issue``'s non-spoofable ``resolved_by``
-        override (server.py's identity gate). An empty identity header counts
-        as none (``escalation.models.parse_caller_identity``). This is
-        attribution ONLY, never a level denial, so the tool stays ungated:
-        reading the identity header must never turn an annotation into one. A
-        malformed capability header is refused ``bad_capability_header``, as
-        by every tool that reads the headers.
+        *triaged_by* attribution: a non-empty X-Escalation-Identity header
+        overrides the arg, as it does ``resolve_issue``'s ``resolved_by``.
+        Attribution only, never a level denial. A malformed capability header
+        is refused ``bad_capability_header``.
 
         Returns the updated record as a full dict on success, or
         ``{'error': ...}`` when *escalation_id* is not found or not pending.
@@ -3351,7 +3367,9 @@ def create_server(
         esc = queue.stamp_triage(escalation_id, triaged_by=triaged_by, triage_note=triage_note)
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found or not pending'}
-        return esc.to_dict()
+        return with_identity_warning(
+            esc.to_dict(), caller, tool='stamp_triage', action=None, level=esc.level,
+        )
 
     @mcp.tool()
     def claim_policy_class(
@@ -3389,7 +3407,7 @@ def create_server(
         if not isinstance(caller, CallerIdentity):
             return caller
         identity = caller.identity
-        return _level_forbidden_audit.observe(
+        answer = _level_forbidden_audit.observe(
             perform_claim(
                 queue,
                 identity=identity,
@@ -3400,6 +3418,9 @@ def create_server(
                 now=datetime.now(UTC),
             ),
             tool='claim_policy_class', identity=identity, escalation_id=escalation_id,
+        )
+        return with_identity_warning(
+            answer, caller, tool='claim_policy_class', action=None, level=answer.get('level'),
         )
 
     @mcp.tool()
@@ -3470,9 +3491,8 @@ def create_server(
         - ``{'error': ...}`` — the record is not in the queue root, is
           unparseable, or is not pending.
 
-        A malformed capability header is refused first with
-        ``{'error': ..., 'code': 'bad_capability_header'}``, as by every tool
-        that reads the headers, and nothing is stamped.
+        A malformed capability header is refused first,
+        ``bad_capability_header``, and nothing is stamped.
         """
         caller = _caller_or_refusal()
         if not isinstance(caller, CallerIdentity):
@@ -3516,7 +3536,9 @@ def create_server(
                     'pin_declared_reason': existing.pin_declared_reason,
                 }
             return {'error': f'Escalation {escalation_id} not found or not pending'}
-        return esc.to_dict()
+        return with_identity_warning(
+            esc.to_dict(), caller, tool='declare_pin', action=None, level=esc.level,
+        )
 
     @mcp.tool()
     async def amend_escalation(
@@ -3585,13 +3607,21 @@ def create_server(
                 # under-report exactly the cap pressure it exists to detect.
                 if result['dropped'] > 0:
                     await _report_amendment_truncation_storm(escalation_id)
-                return {**result['escalation'].to_dict(), 'amendment_recorded': True}
+                return with_identity_warning(
+                    {**result['escalation'].to_dict(), 'amendment_recorded': True},
+                    caller, tool='amend_escalation', action=None,
+                    level=result['escalation'].level,
+                )
             case 'repeat_framing':
-                return {
-                    **result['escalation'].to_dict(),
-                    'amendment_recorded': False,
-                    'no_op_reason': 'repeat_framing',
-                }
+                return with_identity_warning(
+                    {
+                        **result['escalation'].to_dict(),
+                        'amendment_recorded': False,
+                        'no_op_reason': 'repeat_framing',
+                    },
+                    caller, tool='amend_escalation', action=None,
+                    level=result['escalation'].level,
+                )
             case 'not_pending':
                 return _amend_not_pending_refusal(escalation_id, result['escalation'].status)
             case 'no_framing':
@@ -3616,7 +3646,7 @@ def create_server(
     # --- L2 promotion tool ---
 
     async def _fold_into_l2(
-        fold_target: str, ctx: PromoteGateInput, framing: _L2Framing,
+        fold_target: str, ctx: PromoteGateInput, framing: _L2Framing, channel: CallerChannel,
     ) -> dict[str, Any] | None:
         """Fold the joining members into the pending L2 *fold_target*; None when it left the queue.
 
@@ -3639,6 +3669,7 @@ def create_server(
             summary=framing.summary,
             agent_role=framing.agent_role,
             outcome=outcome,
+            resolved_via=channel,
         )
         if updated is None:
             return None
@@ -3661,7 +3692,9 @@ def create_server(
             **_already_clustered_fact(ctx),
         }
 
-    async def _create_l2(ctx: PromoteGateInput, framing: _L2Framing) -> dict[str, Any]:
+    async def _create_l2(
+        ctx: PromoteGateInput, framing: _L2Framing, channel: CallerChannel,
+    ) -> dict[str, Any]:
         """Mint a fresh L2 over the joining members, through the filing door's promotion policy.
 
         A create must land on some severity, so an underivable set fails safe UP to
@@ -3686,6 +3719,8 @@ def create_server(
                 members=tuple(ctx.joining),
                 root_cause=framing.root_cause.strip(),
                 options=framing.options,
+                filed_via=channel,
+                resolved_via=channel,
             )
         except ValueError as exc:
             return {'error': str(exc)}
@@ -3711,7 +3746,7 @@ def create_server(
                     'severity': str(draft.severity),
                     **_already_clustered_fact(ctx),
                 }
-            if (folded := await _fold_into_l2(outcome.open_id, ctx, framing)) is not None:
+            if (folded := await _fold_into_l2(outcome.open_id, ctx, framing, channel)) is not None:
                 return folded
             logger.warning(
                 'promote_to_l2: pending L2 %s for root_cause=%r left the queue before '
@@ -3726,6 +3761,43 @@ def create_server(
                 'fold into them; nothing was written. Re-issue the promote.'
             ),
         }
+
+    async def _promote_locked(
+        caller: CallerIdentity, framing: _L2Framing, *, task_id: str, member_ids: list[str],
+        severity: str | None, subject: str,
+    ) -> dict[str, Any]:
+        """``promote_to_l2``'s read, PROMOTE_GATES and write, under the promote lock.
+
+        The FIND and the WRITE it decides between must not interleave with another
+        promote on this loop. The storm reports inside take no lock of their own.
+        """
+        async with _promote_lock:
+            ctx = await asyncio.to_thread(
+                _read_promote_input, queue, task_id=task_id, member_ids=member_ids,
+                root_cause=framing.root_cause, severity=severity,
+            )
+            if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
+                return _refused(
+                    'promote_to_l2', refusal, identity=caller.identity, escalation_id=None,
+                    subject=subject,
+                )
+            if ctx.fold_target is not None:
+                if (folded := await _fold_into_l2(
+                    ctx.fold_target, ctx, framing, caller.channel,
+                )) is not None:
+                    return folded
+                logger.warning(
+                    'promote_to_l2: pending L2 %s disappeared during member-update (race); '
+                    'creating a new L2 for root_cause=%r',
+                    ctx.fold_target, framing.root_cause,
+                )
+                ctx = replace(ctx, fold_target=None)
+                if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
+                    return _refused(
+                        'promote_to_l2', refusal, identity=caller.identity, escalation_id=None,
+                        subject=subject,
+                    )
+            return await _create_l2(ctx, framing, caller.channel)
 
     @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
     async def promote_to_l2(
@@ -3807,8 +3879,11 @@ def create_server(
         'level_forbidden'}``, no L2 minted). With no identity, a levels header
         whose ceiling lacks level 2 (such as ``'0,1'``) is ``level_forbidden``.
         A header-less connection is admitted and warned (S2 ε) until ο
-        refuses it. A malformed capability header is refused
-        ``bad_capability_header`` before any gate.
+        refuses it: its ``'created'`` / ``'updated'`` answer carries
+        ``identity_warning``, the text that explains how to add the header.
+        The L2 a promote writes is stamped ``resolved_via`` (and, when minted,
+        ``filed_via``) with the caller's channel. A malformed capability header
+        is refused ``bad_capability_header`` before any gate.
 
         **Refusal precedence**: the caller gates
         ``escalation/src/escalation/ladder_gates.py::PROMOTE_CALLER_GATES``
@@ -4013,36 +4088,17 @@ def create_server(
             member_ids=member_ids, root_cause=root_cause, severity=severity, category=category,
         )) is not None:
             return error
-        # The FIND and the WRITE it decides between must not interleave with another
-        # promote on this loop. The storm reports inside take no lock of their own.
-        async with _promote_lock:
-            ctx = await asyncio.to_thread(
-                _read_promote_input, queue, task_id=task_id, member_ids=member_ids,
-                root_cause=root_cause, severity=severity,
-            )
-            if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
-                return _refused(
-                    'promote_to_l2', refusal, identity=identity, escalation_id=None, subject=subject,
-                )
-            framing = _L2Framing(
-                agent_role=agent_role, root_cause=root_cause, evidence=evidence,
-                options=tuple(options), summary=summary, category=category,
-            )
-            if ctx.fold_target is not None:
-                if (folded := await _fold_into_l2(ctx.fold_target, ctx, framing)) is not None:
-                    return folded
-                logger.warning(
-                    'promote_to_l2: pending L2 %s disappeared during member-update (race); '
-                    'creating a new L2 for root_cause=%r',
-                    ctx.fold_target, root_cause,
-                )
-                ctx = replace(ctx, fold_target=None)
-                if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
-                    return _refused(
-                        'promote_to_l2', refusal, identity=identity, escalation_id=None,
-                        subject=subject,
-                    )
-            return await _create_l2(ctx, framing)
+        framing = _L2Framing(
+            agent_role=agent_role, root_cause=root_cause, evidence=evidence,
+            options=tuple(options), summary=summary, category=category,
+        )
+        return with_identity_warning(
+            await _promote_locked(
+                caller, framing, task_id=task_id, member_ids=member_ids, severity=severity,
+                subject=subject,
+            ),
+            caller, tool='promote_to_l2', action=None, level=2,
+        )
 
     # --- Merge queue tools ---
 

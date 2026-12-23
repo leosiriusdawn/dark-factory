@@ -12,10 +12,16 @@ the residue verdict of :func:`~escalation.authority.residue_close_blockers` (tas
 :func:`perform_claim` is the one function here that writes: it stamps the
 claim through ``EscalationQueue.claim_policy_class``. The rest read the state
 file at most.
+
+This module also shapes the identity warning (S2 PRD ε, row 18a):
+:func:`with_identity_warning` adds ``identity_warning`` to a successful
+authority-bearing answer given to an UNIDENTIFIED connection and logs one
+WARNING line, until ο turns the same text into a refusal.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,12 +39,15 @@ from escalation.authority import (
     coordinator_denied,
     executor_refusal,
     halt_close_blockers,
+    identity_required_refusal,
     residue_close_blockers,
 )
-from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation
+from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, CallerIdentity, Escalation
 from escalation.policy_state import PolicyStateUnreadable, load_class_states
 from escalation.queue import EscalationQueue
 from escalation.store_identity import QueueKind, StoreIdentity
+
+logger = logging.getLogger(__name__)
 
 RESIDUE_CLOSE_REFUSED_CODE = 'cancel_children_residue_requires_late_disposition'
 MERGE_HALT_CLOSE_REFUSED_CODE = 'merge_halt_record_requires_human'
@@ -55,6 +64,34 @@ def _state_unreadable(exc: PolicyStateUnreadable) -> dict[str, Any]:
 
 def _level_forbidden(detail: str) -> dict[str, Any]:
     return {'error': detail, 'code': 'level_forbidden'}
+
+
+def with_identity_warning(
+    payload: dict[str, Any],
+    caller: CallerIdentity,
+    *,
+    tool: str,
+    action: str | None,
+    level: int | None,
+) -> dict[str, Any]:
+    """*payload*, plus ``identity_warning`` when it answers an UNIDENTIFIED authority-bearing success.
+
+    A refusal (``'error'`` or ``'code'`` in *payload*) carries its own message and
+    is returned unchanged, as is any answer
+    :func:`~escalation.authority.identity_required_refusal` does not cover. A
+    warned answer logs one WARNING line naming *tool*, *action* and *level*.
+    """
+    if 'error' in payload or 'code' in payload:
+        return payload
+    refusal = identity_required_refusal(caller, tool=tool, action=action, level=level)
+    if refusal is None:
+        return payload
+    logger.warning(
+        '%s(action=%r, level=%r) by an unidentified connection: warned until the '
+        'identity denial lands',
+        tool, action, level,
+    )
+    return {**payload, 'identity_warning': refusal.message()}
 
 
 def read_class_states(queue_dir: Path) -> Mapping[str, ClassSwitch] | PolicyStateUnreadable:
