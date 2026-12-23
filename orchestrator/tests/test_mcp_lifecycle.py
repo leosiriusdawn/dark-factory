@@ -3,6 +3,9 @@
 TestMcpConfigServerSet — mcp_config_json() assembles exactly fused-memory,
 plus escalation when a URL is given, and no other server.
 
+TestMcpConfigEscalationIdentity — every escalation block carries an identity
+header; a URL without one is refused (task 9817, S2 PRD mu, C6).
+
 TestManagedRuntimeDataDirs — managed_runtime_data_dirs() pure helper: XDG
 override, home fallback, and not-under-project-root (task 2439 step-1/step-2).
 
@@ -30,6 +33,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import shared.mcp_envelope
 from _orch_helpers import pydantic_spec
+from escalation.authority import watcher_connection_headers
+from escalation.models import IDENTITY_HEADER
 
 import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
@@ -61,84 +66,104 @@ class TestMcpConfigServerSet:
 
         mock_orch_config.fused_memory.url = 'http://localhost:8000'
         lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
+        out = lifecycle.mcp_config_json(
+            escalation_url='http://h:9999/mcp', escalation_identity='claude-task-9-steward',
+        )
 
         assert set(out['mcpServers']) == {'fused-memory', 'escalation'}
 
 
 # ---------------------------------------------------------------------------
-# Step-1/Step-2 (task 2042): mcp_config_json escalation_headers
+# mcp_config_json escalation identity (task 9817, S2 PRD mu, C6, row 26)
 # ---------------------------------------------------------------------------
 
+_ESC_URL = 'http://h:9999/mcp'
 
-class TestMcpConfigEscalationHeaders:
-    """mcp_config_json() attaches escalation_headers to the escalation block
-    only when BOTH escalation_url and escalation_headers are supplied; the
-    default (no headers) output stays byte-for-byte unchanged so every other
-    caller (steward, review-checkpoint, workflow, dry-run-unblock) keeps
-    full-authority, header-less connections."""
 
-    def test_headers_and_url_both_present_in_escalation_block(self, mock_orch_config):
-        """escalation_headers + escalation_url -> escalation block carries both url and the exact headers dict."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
+def _lifecycle(mock_orch_config):
+    from orchestrator.mcp_lifecycle import McpLifecycle
 
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {
-            'X-Escalation-Levels': '0,1',
-            'X-Escalation-Identity': 'orchestrator-escalation-watcher-auto',
+    mock_orch_config.fused_memory.url = 'http://localhost:8000'
+    return McpLifecycle(mock_orch_config)
+
+
+class TestMcpConfigEscalationIdentity:
+    """Every escalation block mcp_config_json() builds carries an identity,
+    taken from escalation_identity or escalation_headers; a URL without one
+    is refused."""
+
+    def test_identity_kwarg_becomes_the_identity_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation'] == {
+            'type': 'http',
+            'url': _ESC_URL,
+            'headers': {IDENTITY_HEADER: 'claude-task-9-steward'},
         }
-        out = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
+
+    @pytest.mark.parametrize('identity', [None, '', '   '])
+    def test_url_without_identity_is_refused(self, mock_orch_config, identity):
+        with pytest.raises(ValueError, match='escalation_identity'):
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
+            )
+
+    def test_identity_from_headers_alone_is_accepted(self, mock_orch_config):
+        headers = watcher_connection_headers()
+
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_headers=headers,
         )
 
-        escalation = out['mcpServers']['escalation']
-        assert escalation['url'] == 'http://h:9999/mcp'
-        assert escalation['headers'] == headers
+        assert out['mcpServers']['escalation']['headers'] == dict(headers)
 
-    def test_no_headers_kwarg_leaves_escalation_block_byte_for_byte(self, mock_orch_config):
-        """escalation_url alone (no escalation_headers) -> escalation block has NO 'headers' key."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
+    def test_conflicting_identities_are_refused_naming_both(self, mock_orch_config):
+        with pytest.raises(ValueError) as excinfo:
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL,
+                escalation_headers={IDENTITY_HEADER: 'orchestrator-escalation-watcher-auto'},
+                escalation_identity='claude-task-9-steward',
+            )
 
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
+        assert 'orchestrator-escalation-watcher-auto' in str(excinfo.value)
+        assert 'claude-task-9-steward' in str(excinfo.value)
 
-        escalation = out['mcpServers']['escalation']
-        assert escalation == {'type': 'http', 'url': 'http://h:9999/mcp'}
-        assert 'headers' not in escalation
-
-    def test_headers_without_url_ignored_no_escalation_block(self, mock_orch_config):
-        """No escalation_url -> no 'escalation' key at all, even if escalation_headers is passed (no crash)."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-
-        out_bare = lifecycle.mcp_config_json()
-        assert 'escalation' not in out_bare['mcpServers']
-
-        out_headers_only = lifecycle.mcp_config_json(
-            escalation_headers={'X-Escalation-Levels': '0,1'}
-        )
-        assert 'escalation' not in out_headers_only['mcpServers']
-
-    def test_headers_do_not_alter_other_server_blocks(self, mock_orch_config):
-        """escalation_headers only touches the escalation block; the fused-memory block is unaffected."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {'X-Escalation-Levels': '0,1'}
-
-        baseline = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
-        with_headers = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
+    def test_same_identity_in_both_is_one_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1', IDENTITY_HEADER: 'claude-task-9-steward'},
+            escalation_identity='claude-task-9-steward',
         )
 
-        assert with_headers['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    def test_no_url_builds_no_escalation_server(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        assert 'escalation' not in lifecycle.mcp_config_json()['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+        )['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_identity='claude-task-9-steward',
+        )['mcpServers']
+
+    def test_identity_does_not_alter_the_fused_memory_block(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        baseline = lifecycle.mcp_config_json()
+        with_identity = lifecycle.mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert with_identity['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
 
 
 # ---------------------------------------------------------------------------
