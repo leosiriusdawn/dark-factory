@@ -404,9 +404,17 @@ export function schedulerModule({
   };
 }
 
-// One ORCHESTRATORS row, as /orchestrators serves it.
-export function orchestratorRow({ pid, project, running }) {
-  return { pid, project, running };
+// One ORCHESTRATORS row, as data/redux_api.py::shape_orchestrators serves it.
+// offline, degraded, error, started and last_update are emitted only when
+// given, so a caller that names none builds the bare three-key row.
+export function orchestratorRow({ pid, project, running, offline, degraded, error, started, lastUpdate }) {
+  const optional = { offline, degraded, error, started, last_update: lastUpdate };
+  return {
+    pid,
+    project,
+    running,
+    ...Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)),
+  };
 }
 
 // One PROJECTS row, as /orchestrators serves it.
@@ -426,6 +434,101 @@ export function performanceEntry({ cards, labels = [], p50, p95, onePass, escala
     time_centiles_history: { p50: series(p50), p95: series(p95) },
     one_pass_history: { values: series(onePass) },
     escalation_history: { values: series(escalation) },
+  };
+}
+
+// The MEMORY_OPS block, as data/redux_api.py::shape_memory_graphs serves it:
+// the hourly reads/writes/other series on `labels`, their per-hour `total`,
+// `byOperation` ([label, count] pairs) as by_operation rows, and the two
+// readings that function derives: `totals`, the window's sums, and
+// `newest_hour_total`, the newest hour's total. With `unmeasured` (the reason
+// the window could not be read) every series is empty and both readings are
+// the unknown triad, as an unread write journal serves them.
+export function memoryOps({ labels = [], reads = [], writes = [], other = [], byOperation = [], unmeasured } = {}) {
+  if (unmeasured !== undefined) {
+    return {
+      labels: [], reads: [], writes: [], other: [], total: [], by_operation: [],
+      totals: unreadWireDatum(unmeasured),
+      newest_hour_total: unreadWireDatum(unmeasured),
+    };
+  }
+  const total = reads.map((read, i) => read + writes[i] + other[i]);
+  const sum = values => values.reduce((n, value) => n + value, 0);
+  const totals = { reads: sum(reads), writes: sum(writes), other: sum(other) };
+  return {
+    labels,
+    reads,
+    writes,
+    other,
+    total,
+    by_operation: byOperation.map(([label, value]) => ({ label, value })),
+    totals: wireDatum({ ...totals, total: totals.reads + totals.writes + totals.other }),
+    newest_hour_total: wireDatum(total.length > 0 ? total.at(-1) : null),
+  };
+}
+
+// The COSTS payload, as data/redux_api.py::shape_costs serves it: a summary
+// carrying `today`, `runs` and `deltaPct` (total is `trend`'s sum; no tokens,
+// p95 or delta hint), the per-group lists empty, `trend` (one value per day)
+// on day labels ending at WIRE_AS_OF's day, and an empty model x role rollup.
+export function costsPayload({ today = 0, runs = 0, deltaPct = null, trend = [] } = {}) {
+  return {
+    summary: {
+      total: trend.reduce((n, value) => n + value, 0),
+      runs,
+      today,
+      tokens: null,
+      p95_run_cost: null,
+      delta_pct: deltaPct,
+      delta_hint: null,
+    },
+    by_project: [],
+    by_account: [],
+    by_role: [],
+    trend: { labels: sampleLabels(trend.length, 24 * 60).map(label => label.slice(0, 10)), values: trend },
+    events: [],
+    by_model_role: { rows: [], turn_cap_saturation: {} },
+  };
+}
+
+// memoryStatus below is not yet checked by boundary_wire_fixtures.test.mjs: no
+// boundary payload serves MEMORY_STATUS.
+
+// The value memory.py::write_queue_datum serves for a reachable queue: the
+// claimable and dead counts, the rows waiting on an operator, the oldest
+// pending row's age, and the network paths that failed before one answered.
+export function writeQueueValue({
+  pending = 0, retry = 0, parked = 0, dead = 0, awaitingOperator = 0, oldestPendingAgeSeconds = null,
+} = {}) {
+  return {
+    pending, retry, parked, dead,
+    awaiting_operator: awaitingOperator,
+    oldest_pending_age_seconds: oldestPendingAgeSeconds,
+    failed_paths: [],
+  };
+}
+
+// The MEMORY_STATUS block, as data/redux_api.py::shape_memory serves it.
+// `graphiti` and `mem0` override their store's fields, an `error` among them
+// only when given. `queue` is the queue.stats Datum (by default a fresh
+// writeQueueValue()), `wal` the _shape_wal_status block (by default ok over
+// no rows). offline and error are emitted only when given; the route's
+// offline branch also serves both stores unmeasured and no uptime, which a
+// caller passes in itself.
+export function memoryStatus({
+  graphiti = {}, mem0 = {}, queue, wal, uptimeSeconds = null, startedAt = null, offline, error,
+} = {}) {
+  const series = () => ({ labels: [], values: [] });
+  return {
+    graphiti: { connected: null, node_count: 0, edge_count: 0, episode_count: 0, spark: series(), ...graphiti },
+    mem0: { connected: null, memory_count: 0, spark: series(), ...mem0 },
+    queue: { stats: queue ?? wireDatum(writeQueueValue()), spark: series() },
+    projects: {},
+    wal: wal ?? { status: 'ok', reason: null, rows: [] },
+    uptime_seconds: uptimeSeconds,
+    started_at: startedAt,
+    ...(offline === undefined ? {} : { offline }),
+    ...(error === undefined ? {} : { error }),
   };
 }
 

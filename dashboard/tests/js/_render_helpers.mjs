@@ -3,12 +3,14 @@
 // jsx_render_overview.test.mjs, jsx_render_task_deps.test.mjs,
 // jsx_render_task_built_on.test.mjs,
 // jsx_render_escalations.test.mjs, jsx_render_merge.test.mjs,
-// render_app_shell.test.mjs, render_asset_skew.test.mjs): opening a dashboard
+// render_app_shell.test.mjs, render_asset_skew.test.mjs,
+// render_overview_orchestrators.test.mjs): opening a dashboard
 // window that must stay console.error-free, or one whose contained throws the
 // test checks itself; clicking, switching the page's tab from its rail, and
 // finding a task's graph node, its Orchestrators-table row and its Tasks-tab
 // detail pane; finding the one element carrying a data-testid, the one
-// StatTile with a label and the one panel with a title; mounting a child inside a
+// StatTile with a label and the one panel with a title; reading a colour back
+// as the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; and answering on-demand fetches by url.
 import assert from 'node:assert/strict';
@@ -109,6 +111,14 @@ export function panelTitled(container, prefix) {
   const titles = [...container.querySelectorAll('.panel-head > .title')].filter(title => title.textContent.startsWith(prefix));
   assert.equal(titles.length, 1, `expected exactly one panel titled "${prefix}…"`);
   return titles[0].closest('.panel');
+}
+
+// A colour as the window's CSSOM serialises a style value: oklch(0.80 ...)
+// reads back as oklch(0.8 ...).
+export function styledColor(window, color) {
+  const probe = window.document.createElement('span');
+  probe.style.background = color;
+  return probe.style.background;
 }
 
 export const NOTICE_SELECTOR = '[data-testid$="-render-failure-banner"]';

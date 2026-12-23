@@ -33,6 +33,7 @@ import {
   orchTaskRow,
   panelTitled,
   statTile,
+  styledColor,
   taskDetailOf,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
@@ -203,14 +204,6 @@ function mountBurnView(harness, show) {
   const { container } = harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS);
   show(harness.window, container);
   return statusMixPanel(container);
-}
-
-// A colour as the window's CSSOM serialises a style value: oklch(0.80 ...)
-// reads back as oklch(0.8 ...).
-function styledColor(window, color) {
-  const probe = window.document.createElement('span');
-  probe.style.background = color;
-  return probe.style.background;
 }
 
 function filledPathColors(panel) {
