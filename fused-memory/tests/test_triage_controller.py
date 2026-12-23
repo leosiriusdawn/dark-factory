@@ -24,6 +24,8 @@ import asyncio
 import dataclasses
 import json
 import math
+import os
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -59,13 +61,15 @@ from _triage_observer_fixtures import (
     sequential_id,
     store_at,
 )
+from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.maintenance.triage_audit_ledger import ledger_path
+from fused_memory.maintenance.triage_audit_ledger import AuditLedgerUnavailable, ledger_path
 from fused_memory.maintenance.triage_cohort import Arm, RolloutInputs
 from fused_memory.maintenance.triage_rollout_status import RENDERER_CURRENT, RENDERER_UNITS
+from fused_memory.middleware import _folded_escalation
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
 from fused_memory.server.main import start_triage_controller
@@ -81,7 +85,11 @@ from fused_memory.server.triage_controller import (
 from fused_memory.server.triage_evaluation import AppliedAction, Hold, arm_of
 from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.server.write_triage import PARENT_ID_KEY
-from fused_memory.services.triage_control_store import CONTROL_FILENAME, TriageControlStore
+from fused_memory.services.triage_control_store import (
+    CONTROL_FILENAME,
+    TriageControlStore,
+    TriageControlUnavailable,
+)
 from fused_memory.services.triage_controls import (
     AlertKind,
     ControlFault,
@@ -1032,3 +1040,127 @@ class TestServingWiring:
 
         with pytest.raises(TriageStoreUnavailable):
             await controller.store.current_epoch()
+
+
+# ---------------------------------------------------------------------------
+# A failed open degrades the server to baseline and escalates once.
+# ---------------------------------------------------------------------------
+
+_needs_escalation = pytest.mark.skipif(
+    not _folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
+)
+
+#: Each store the controller opens, the file it opens under a data dir, and the class its refusal raises.
+_DAMAGEABLE: tuple[tuple[str, Callable[[Path], Path], type[Exception]], ...] = (
+    ('evidence', lambda data_dir: data_dir / STORE_FILENAME, TriageStoreUnavailable),
+    ('control', lambda data_dir: data_dir / CONTROL_FILENAME, TriageControlUnavailable),
+    ('audit_ledger', ledger_path, AuditLedgerUnavailable),
+)
+
+
+def _filed(root: Path) -> list[dict]:
+    return [json.loads(path.read_text()) for path in sorted(escalation_queue_dir(root).glob('esc-*.json'))]
+
+
+def _write_foreign_schema(path: Path) -> None:
+    """An owner-only sqlite file at *path* whose ``user_version`` no store of ours writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute('PRAGMA user_version = 999')
+        conn.commit()
+    finally:
+        conn.close()
+    os.chmod(path, 0o600)
+
+
+def _wal_sidecars(data_dir: Path) -> list[Path]:
+    """The ``-wal`` files beside the three trial stores; SQLite deletes one when its last connection closes."""
+    stores = (data_dir / STORE_FILENAME, data_dir / CONTROL_FILENAME, ledger_path(data_dir))
+    return [wal for wal in (store.with_name(store.name + '-wal') for store in stores) if wal.exists()]
+
+
+class _UnreadableConfigService:
+    """A memory service whose ``config`` raises, so resolving the candidate client fails after the stores open."""
+
+    @property
+    def config(self) -> Any:
+        raise RuntimeError('config unreadable')
+
+
+def _assert_one_startup_fault(rig: Rig, fault_class: str) -> dict:
+    filed = _filed(rig.operator_root)
+    assert len(filed) == 1, filed
+    record = filed[0]
+    assert record['category'] == 'write_triage_rollout_stop'
+    assert record['agent_role'] == 'fused-memory/write-triage-rollout'
+    assert record['level'] == 1
+    assert fault_class in record['detail']
+    assert PARENT_TEXT not in json.dumps(record)
+    return record
+
+
+@_needs_escalation
+class TestFailedOpen:
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14601:e212c731d774')
+    @pytest.mark.parametrize(
+        ('path_of', 'refusal'), [(path_of, refusal) for _name, path_of, refusal in _DAMAGEABLE],
+        ids=[name for name, _path_of, _refusal in _DAMAGEABLE],
+    )
+    async def test_a_store_with_a_foreign_schema_serves_baseline_and_files_one_escalation(
+        self, rig, path_of, refusal,
+    ):
+        rig.mem0.put('mem-parent-f', PARENT_TEXT, category='procedural_knowledge')
+        rig.data_dir = resolve_data_dir(rig.config)
+        assert rig.tmp_path in rig.data_dir.parents
+        _write_foreign_schema(path_of(rig.data_dir))
+        rig.config.triage_rollout = TriageRolloutConfig(enabled=True)
+
+        controller = await start_triage_controller(
+            rig.config, memory_service=rig.service, journal=rig.journal, operator_root=rig.operator_root,
+        )
+
+        assert controller is None
+        record = _assert_one_startup_fault(rig, refusal.__name__)
+        assert 'schema_mismatch' in record['detail']
+        assert _wal_sidecars(rig.data_dir) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14601:e212c731d774')
+    async def test_a_restart_over_the_same_damage_folds_into_the_open_record(self, rig):
+        rig.data_dir = resolve_data_dir(rig.config)
+        _write_foreign_schema(rig.data_dir / CONTROL_FILENAME)
+        rig.config.triage_rollout = TriageRolloutConfig(enabled=True)
+
+        for _restart in range(2):
+            controller = await start_triage_controller(
+                rig.config, memory_service=rig.service, journal=rig.journal, operator_root=rig.operator_root,
+            )
+            assert controller is None
+
+        _assert_one_startup_fault(rig, TriageControlUnavailable.__name__)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14601:e212c731d774')
+    async def test_a_failure_after_the_stores_opened_closes_them(self, rig):
+        rig.data_dir = resolve_data_dir(rig.config)
+        rig.config.triage_rollout = TriageRolloutConfig(enabled=True)
+        service = _UnreadableConfigService()
+
+        with pytest.raises(RuntimeError):
+            await TriageController.from_config(
+                rig.config, data_dir=rig.data_dir, memory_service=service, journal=rig.journal,
+                operator_root=rig.operator_root, clock=rig.clock, model_call=None,
+            )
+
+        assert (rig.data_dir / STORE_FILENAME).exists()
+        assert _wal_sidecars(rig.data_dir) == []
+
+        controller = await start_triage_controller(
+            rig.config, memory_service=service, journal=rig.journal, operator_root=rig.operator_root,
+        )
+
+        assert controller is None
+        _assert_one_startup_fault(rig, RuntimeError.__name__)
+        assert _wal_sidecars(rig.data_dir) == []
