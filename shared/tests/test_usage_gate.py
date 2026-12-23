@@ -83,6 +83,7 @@ def make_gate(
     cost_store=None,
     wait_for_reset: bool = False,
     session_budget_usd: float | None = None,
+    scratch_root: Path | None = None,
 ) -> UsageGate:
     """Create a UsageGate with the given account names and auto-generated env vars.
 
@@ -103,7 +104,7 @@ def make_gate(
     )
 
     with patch.dict(os.environ, env_vars):
-        gate = UsageGate(config, cost_store=cost_store)
+        gate = UsageGate(config, cost_store=cost_store, scratch_root=scratch_root)
 
     return gate
 
@@ -832,6 +833,30 @@ class TestProbeConfigDirLeakSweep:
             for r in caplog.records
         )
         assert sweep.call_count == 1, 'a raising sweep must not re-run on every subsequent gate'
+
+    def test_b15_the_scratch_root_is_honoured(self, tmp_path, private_tempdir):
+        """B15: a gate keeps and sweeps its probe dirs under the root it is given.
+
+        Under this suite, private_tempdir is the tempdir a gate with no
+        scratch_root would use, so its ghost surviving shows the given root
+        replaced the default rather than adding to it.
+        """
+        scratch = tmp_path / 'scratch'
+        scratch.mkdir()
+        default_ghost = plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
+        scratch_ghost = plant(scratch, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
+
+        gate = make_gate(['work', 'personal'], scratch_root=scratch)
+
+        for name in gate.account_names:
+            assert _probe_dir(name, base=scratch).is_dir()
+            assert not _probe_dir(name).exists()
+        assert not scratch_ghost.exists()
+        assert default_ghost.exists()
+
+        assert Path(tempfile.gettempdir()) == private_tempdir
+        make_gate(['other'])
+        assert _probe_dir('other', base=private_tempdir).is_dir()
 
     # -- clean-exit half: the construction site opts into atexit teardown --
 
