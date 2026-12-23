@@ -757,6 +757,15 @@ class TestStackedOnLandedEntries:
         assert check.breaches == ()
         assert selection.excluded == frozenset({G})
 
+    async def test_members_already_on_main_are_not_new_members(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 4 + 1
+        assert states[F].uncovered_members == 5 + 6
+
     async def test_a_stacked_tree_whose_main_cannot_be_read_is_tip_unresolved(self, repo, git, store):
         stack = await _stacked_on_landed_entries(repo, git, store)
         blind = _SeamGit(git, failing=frozenset({'main_head'}))
