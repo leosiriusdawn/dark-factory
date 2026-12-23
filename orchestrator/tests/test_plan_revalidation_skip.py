@@ -24,6 +24,8 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import TaskTextDrift, task_text_fingerprint
@@ -116,6 +118,7 @@ def _make(
     git_head: bool = False,
     plan_base_commit: str | None = None,
     plan_confirmed: bool = True,
+    escalation_queue: EscalationQueue | None = None,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -248,6 +251,7 @@ def _make(
     wf.artifacts = artifacts
     wf.worktree = worktree
     wf._old_plan_base = old_main_sha
+    wf.escalation_queue = escalation_queue
 
     invoke_called: list[bool] = []
 
@@ -1639,3 +1643,113 @@ async def test_the_done_step_integrity_remedy_pass_carries_the_retired_review_ro
     assert first_pass.kwargs.get('integrity_refusal') is None
     assert remedy_pass.kwargs.get('integrity_refusal') is not None
     assert _carried_by(remedy_pass) == [_CARRIED['description']]
+
+
+# ---------------------------------------------------------------------------
+# Task 7708: a ruling resolved since the plan's confirmation declines the skip,
+# and a replan ruling retires the plan for a fresh architect.
+# ---------------------------------------------------------------------------
+
+def _make_with_rulings(tmp_path: Path) -> tuple[_Fixture, EscalationQueue]:
+    queue = EscalationQueue(tmp_path / 'esc')
+    return _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', escalation_queue=queue), queue
+
+
+def _resolve_a_ruling(queue: EscalationQueue, *, replan: bool = False) -> str:
+    ruling = Escalation(
+        id=queue.make_id('101'), task_id='101', agent_role='implementer',
+        severity='blocking', category='design_concern', level=2,
+        summary='keep or drop the solver wrap?',
+    )
+    queue.submit(ruling)
+    queue.resolve(
+        ruling.id, 'DROP the solver wrap', resolved_by='interactive',
+        resolution_class='actionable',
+        resolution_action='restart' if replan else None, replan=replan,
+    )
+    return ruling.id
+
+
+def _set_plan_confirmed_at(f: _Fixture, confirmed: datetime) -> None:
+    plan_path = f.artifacts.artifact_path('plan.json')
+    plan = json.loads(plan_path.read_text())
+    plan['_finalized_at'] = confirmed.isoformat()
+    plan_path.write_text(json.dumps(plan))
+
+
+def _ruling_after_confirmation(f: _Fixture, queue: EscalationQueue, *, replan: bool = False) -> str:
+    _set_plan_confirmed_at(f, datetime.now(UTC) - timedelta(minutes=30))
+    return _resolve_a_ruling(queue, replan=replan)
+
+
+def _ruling_before_confirmation(f: _Fixture, queue: EscalationQueue, *, replan: bool = False) -> str:
+    ruling_id = _resolve_a_ruling(queue, replan=replan)
+    _set_plan_confirmed_at(f, datetime.now(UTC))
+    return ruling_id
+
+
+def _superseded_archive(f: _Fixture) -> Path:
+    return f.artifacts.task_root / 'superseded-plans'
+
+
+@pytest.mark.asyncio
+async def test_a_ruling_resolved_since_confirmation_declines_the_skip_and_reaches_revalidation(
+    tmp_path: Path,
+):
+    f, queue = _make_with_rulings(tmp_path)
+    ruling_id = _ruling_after_confirmation(f, queue)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+    briefed = f.build_revalidation_prompt.call_args.kwargs['rulings']
+    assert [ruling.escalation_id for ruling in briefed] == [ruling_id]
+    assert _events(f, EventType.phase_skipped) == []
+    assert f.artifacts.artifact_path('plan.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_a_ruling_resolved_before_confirmation_still_skips(tmp_path: Path):
+    f, queue = _make_with_rulings(tmp_path)
+    _ruling_before_confirmation(f, queue)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+
+
+@pytest.mark.asyncio
+async def test_a_replan_ruling_since_confirmation_archives_the_plan_and_plans_fresh(tmp_path: Path):
+    f, queue = _make_with_rulings(tmp_path)
+    ruling_id = _ruling_after_confirmation(f, queue, replan=True)
+    plan_path = f.artifacts.artifact_path('plan.json')
+    before = plan_path.read_bytes()
+
+    await _plan_falls_through_to_architect(f)
+
+    archived = sorted(_superseded_archive(f).iterdir())
+    assert len(archived) == 1
+    assert ruling_id in archived[0].name
+    assert archived[0].read_bytes() == before
+    f.build_revalidation_prompt.assert_not_awaited()
+    f.build_architect_prompt.assert_awaited_once()
+    kwargs = f.build_architect_prompt.call_args.kwargs
+    assert kwargs['superseded_plan'].ruling.escalation_id == ruling_id
+    assert kwargs['superseded_plan'].archived_as == archived[0]
+    assert kwargs['include_prior_proposals'] is True
+    assert [
+        (data['escalation_id'], Path(data['archived_as']).name, data['plan_session_id'])
+        for data in _events(f, EventType.plan_superseded)
+    ] == [(ruling_id, archived[0].name, 'prior-session-aaa')]
+
+
+@pytest.mark.asyncio
+async def test_a_replan_ruling_resolved_before_confirmation_archives_nothing_and_skips(
+    tmp_path: Path,
+):
+    f, queue = _make_with_rulings(tmp_path)
+    _ruling_before_confirmation(f, queue, replan=True)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+    assert not _superseded_archive(f).exists()
+    assert f.artifacts.artifact_path('plan.json').exists()
