@@ -45,11 +45,11 @@ def _module(prefix: str) -> str:
 
 
 def _shows_worker_death(result: verify.VerifyResult) -> bool:
-    return verify._shows_xdist_worker_death(result.test_output)  # noqa: SLF001 -- verify.py's one detector
+    return verify._shows_xdist_worker_death(result.test_output)
 
 
 def _truncated(result: verify.VerifyResult) -> bool:
-    return verify._is_worker_death_truncated_session(result.test_output)  # noqa: SLF001 -- verify.py's one detector
+    return verify._is_worker_death_truncated_session(result.test_output)
 
 
 def _red_units_refusal(result: verify.VerifyResult) -> SubtractionRefusal | None:
