@@ -327,8 +327,8 @@ async def refuse_a_verdict(
     return json.loads(str(excinfo.value))
 
 
-async def refuse_a_decision(artifacts: TaskArtifacts) -> dict[str, Any]:
-    server = plan_tools.create_server(artifacts)
+async def refuse_a_decision(artifacts: TaskArtifacts, channels: MarkupChannels) -> dict[str, Any]:
+    server = plan_tools.create_server(artifacts, channels=channels)
     async with Client(server) as client:
         with pytest.raises(ToolError) as excinfo:
             await client.call_tool('add_design_decision', {
@@ -382,7 +382,7 @@ class TestPlanToolsJournalsItsLosses:
         artifacts = task_artifacts(checkout)
         block_the_queue(root)
 
-        payload = await refuse_a_decision(artifacts)
+        payload = await refuse_a_decision(artifacts, MarkupChannels.production())
 
         assert payload['escalation_id'] is None
         (fact,) = lines_of(root, 'plan-tools', FACT_MARKUP_DETECTED)
@@ -397,11 +397,12 @@ class TestPlanToolsJournalsItsLosses:
         assert fact['subject_task_id'] == loss['subject_task_id'] == SUBJECT
 
     @pytest.mark.asyncio
-    async def test_the_fact_journal_is_the_loss_sink(self, monkeypatch, tmp_path):
+    async def test_the_fact_journal_is_the_loss_sink(self, tmp_path):
         artifacts = task_artifacts(tmp_path)
-        monkeypatch.setattr(plan_tools, '_markup_project_root', succeeds_once(tmp_path))
 
-        await refuse_a_decision(artifacts)
+        await refuse_a_decision(artifacts, dataclasses.replace(
+            MarkupChannels.production(), resolve_project_root=succeeds_once(tmp_path),
+        ))
 
         (loss,) = loss_lines(tmp_path, 'plan-tools')
         assert loss['cause'] == 'project_root_unresolved'

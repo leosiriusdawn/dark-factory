@@ -43,6 +43,7 @@ from orchestrator.mcp import (
     plan_tools,
     verdict_tools,
 )
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 pytestmark = pytest.mark.medium
 
@@ -115,7 +116,7 @@ class TestTheDirectChannelsStayInTheEvalRoot:
     @pytest.mark.asyncio
     async def test_a_refusal_journals_under_the_eval_root_and_touches_no_production_data(self, cell):
         payload = await refuse(
-            plan_tools.create_server(cell.artifacts),
+            plan_tools.create_server(cell.artifacts, channels=MarkupChannels.production()),
             'add_design_decision', {'decision': UNREPAIRABLE_DECISION},
         )
 

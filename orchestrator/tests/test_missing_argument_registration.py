@@ -46,7 +46,7 @@ async def refusal(server: FastMCP, tool: str, arguments: dict[str, Any]) -> dict
 @pytest.mark.asyncio
 async def test_create_plan_without_analysis_is_refused_structurally(artifacts):
     payload = await refusal(
-        plan_tools.create_server(artifacts),
+        plan_tools.create_server(artifacts, channels=MarkupChannels.production()),
         'create_plan',
         {'task_id': 'test-1', 'title': 'T', 'files': ['x.py']},
     )
@@ -59,7 +59,8 @@ async def test_create_plan_without_analysis_is_refused_structurally(artifacts):
 
 @pytest.mark.asyncio
 async def test_create_plan_without_files_keeps_its_in_body_answer(artifacts):
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         result = await client.call_tool(
             'create_plan', {'task_id': 'test-1', 'title': 'T', 'analysis': 'A'}
         )

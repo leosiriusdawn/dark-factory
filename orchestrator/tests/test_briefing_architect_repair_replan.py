@@ -39,6 +39,7 @@ from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 _TASK = {
     'id': '5356',
@@ -218,7 +219,7 @@ class TestArchitectPassToolContract:
     ):
         artifacts = TaskArtifacts(tmp_path / 'wt')
         artifacts.init('5356', 'T', 'd')
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         registry = {tool.name for tool in await server.list_tools()}
 
         prompt = await build(briefing)
