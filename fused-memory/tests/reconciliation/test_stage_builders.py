@@ -21,6 +21,7 @@ from reconciliation.stage_builders import (
     build_stage,
     finish_stage,
     mock_stage_deps,
+    run_context,
     run_stage,
     set_stage_inputs,
 )
@@ -247,3 +248,16 @@ async def test_assemble_without_a_run_id_assembles_under_the_test_run_id():
     await assemble(stage, [], Watermark(project_id='test_project'), [])
 
     deps['journal'].get_run.assert_awaited_with('test-run')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('helper', [assemble, assemble_result])
+async def test_assembly_refuses_both_a_run_id_and_a_run(helper):
+    """The assembly half of the seam refuses what run_stage refuses: a run_id it would ignore."""
+    stage = build_stage(TaskKnowledgeSync, _assembly_deps())
+
+    with pytest.raises(TypeError, match='exactly one of run_id= or run='):
+        await helper(
+            stage, [], Watermark(project_id='test_project'), [],
+            run_id='asked-for', run=run_context(stage, run_id='given'),
+        )

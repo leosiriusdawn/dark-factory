@@ -229,6 +229,19 @@ class _Stage1Fetches:
         }
 
 
+@dataclass(frozen=True)
+class Stage1SectionInputs:
+    """The per-assembly inputs every ``REQUIRED_SECTIONS`` renderer receives.
+
+    One value, so a section that needs a new per-assembly input adds a field
+    here and every other renderer's signature stays as it is. A renderer reads
+    only the fields it needs. *live_workflow* is the assembly's one
+    live-workflow snapshot, which is also the payload's carry.
+    """
+
+    live_workflow: LiveWorkflowSnapshot | None
+
+
 class MemoryConsolidator(BaseStage):
     """Stage 1: Review and consolidate memories across Graphiti and Mem0."""
 
@@ -245,6 +258,9 @@ class MemoryConsolidator(BaseStage):
     # via _render_required_sections() — adding a section is ONE edit here, not
     # one edit per builder. Enforced by
     # tests/reconciliation/test_stage1_payload_section_parity.py.
+    # Every renderer takes the assembly's Stage1SectionInputs, so a section that
+    # needs a new per-assembly input adds a field there, not a parameter to
+    # every other renderer.
     #
     # Replaces the drift mechanism behind three hand-fixed instances of the same
     # defect — tasks 2150, 2552 and 3839 each wired ONE section into ONE missed
@@ -324,7 +340,7 @@ class MemoryConsolidator(BaseStage):
     async def after_report(
         self,
         report: StageReport,
-        payload: PayloadResult[Any],
+        payload: PayloadResult[LiveWorkflowSnapshot],
         run: RunContext,
         *,
         events: Sequence[ReconciliationEvent],
@@ -482,7 +498,7 @@ class MemoryConsolidator(BaseStage):
     async def _append_curator_gate_sweep_flags(self, report: StageReport, run_id: str) -> None:
         """Flag open curator gates whose ruling is already in Mem0, for Stage 2 to close (task 3084).
 
-        These flags skip the citation verification inside ``super().run()``, but
+        These flags skip the citation verification in ``BaseStage.run``'s agent turn, but
         their ids resolve by construction: they come from a same-cycle Qdrant
         scroll, and the sweep emits no flag unless that scroll returned a row.
         """
@@ -930,7 +946,7 @@ class MemoryConsolidator(BaseStage):
         watermark: Watermark,
         prior_reports: list[StageReport],
         run: RunContext,
-    ) -> PayloadResult[Any]:
+    ) -> PayloadResult[LiveWorkflowSnapshot]:
         # This call's fetch facts; they leave only on the returned PayloadResult.
         fetches = _Stage1Fetches()
         # Token-budget assembled payload — skip generic fetch
@@ -1099,7 +1115,7 @@ class MemoryConsolidator(BaseStage):
 
 ### Previous Reconciliation
 {format_watermark(watermark, include_freshness_cutoffs=True)}
-{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(live_workflow)}
+{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 ## Your Task
 Review the above data and perform memory consolidation:
 1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
@@ -1200,7 +1216,7 @@ Review the above data and perform memory consolidation:
 
 ### Previous Reconciliation
 {format_watermark(watermark)}
-{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(live_workflow)}
+{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 ## Your Task
 Review the above data and perform memory consolidation:
 1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
@@ -1210,7 +1226,7 @@ Review the above data and perform memory consolidation:
 
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
 
-    async def _render_required_sections(self, live_workflow: LiveWorkflowSnapshot | None) -> str:
+    async def _render_required_sections(self, inputs: Stage1SectionInputs) -> str:
         """Render every inference-bearing payload section, in registry order.
 
         Every Stage-1 payload builder MUST interpolate this — enforced
@@ -1232,10 +1248,10 @@ Review the above data and perform memory consolidation:
 
         Every registered renderer is a coroutine method (task 3778: the
         live-workflow renderer's git probes were async), awaited in registry
-        order with this assembly's *live_workflow* snapshot.
+        order with this assembly's *inputs*.
         """
         return ''.join(
-            [await getattr(self, section.renderer)(live_workflow) for section in self.REQUIRED_SECTIONS]
+            [await getattr(self, section.renderer)(inputs) for section in self.REQUIRED_SECTIONS]
         )
 
     def _build_project_root_directive(self) -> str:
@@ -1297,12 +1313,14 @@ Review the above data and perform memory consolidation:
             max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
 
-    async def _build_live_workflow_section(self, snapshot: LiveWorkflowSnapshot | None) -> str:
+    async def _build_live_workflow_section(self, inputs: Stage1SectionInputs) -> str:
         """Return the Live-Workflow Signals prompt section, or empty string if inapplicable.
 
-        Returns '' when there is no *snapshot* or it lists no active task —
-        keeps the payload tight, matching _build_task_tree_section's pattern.
+        Returns '' when *inputs* carries no live-workflow snapshot or it lists
+        no active task — keeps the payload tight, matching
+        _build_task_tree_section's pattern.
         """
+        snapshot = inputs.live_workflow
         section = snapshot.render() if snapshot is not None else ''
         return '\n' + section if section else ''
 
@@ -1344,7 +1362,7 @@ Review the above data and perform memory consolidation:
 ## Project: {self.project_id}
 
 ### Actionable Findings to Remediate ({len(findings)})
-{format_findings(findings)}{await self._render_required_sections(live_workflow)}
+{format_findings(findings)}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 
 ## Your Task
 This is a focused remediation run. Address ONLY the specific findings listed above:

@@ -216,12 +216,17 @@ async def assemble_result(
     watermark: Watermark,
     prior_reports: list[StageReport],
     *,
-    run_id: str = 'test-run',
+    run_id: str | None = None,
     run: RunContext | None = None,
 ) -> PayloadResult[Any]:
-    """Assemble *stage*'s payload under *run*, or a context built from *run_id*."""
+    """Assemble *stage*'s payload under *run*, or a context built from *run_id* ('test-run' when neither is given).
+
+    Passing both is refused, as :func:`run_stage` refuses it.
+    """
+    if run_id is None and run is None:
+        run_id = 'test-run'
     return await stage.assemble_payload(
-        events, watermark, prior_reports, run if run is not None else run_context(stage, run_id=run_id),
+        events, watermark, prior_reports, _context_for(stage, run_id, None, run),
     )
 
 
@@ -231,8 +236,8 @@ async def assemble(
     watermark: Watermark,
     prior_reports: list[StageReport],
     *,
-    run_id: str = 'test-run',
+    run_id: str | None = None,
     run: RunContext | None = None,
 ) -> str:
-    """Assemble *stage*'s payload text under *run*, or a context built from *run_id*."""
+    """Assemble *stage*'s payload text; *run_id* and *run* as for :func:`assemble_result`."""
     return (await assemble_result(stage, events, watermark, prior_reports, run_id=run_id, run=run)).text

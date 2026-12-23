@@ -27,6 +27,7 @@ from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, St
 from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.stage_builders import (
     assemble_result,
     build_stage,
@@ -170,6 +171,31 @@ async def test_a_context_for_another_project_is_refused(tmp_path):
     runner.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'wrong',
+    [
+        pytest.param({'stage_id': StageId.memory_consolidator}, id='another-stage'),
+        pytest.param({'scope': ProjectScope(ProjectId('other'), ProjectRoot('/tmp/other'))}, id='another-project'),
+    ],
+)
+async def test_task_knowledge_sync_refuses_a_wrong_context_before_its_briefing_refresh(wrong):
+    """Stage 2's pre-agent hook queues tasks, so a refused context must stop the run before it."""
+    stage = build_stage(TaskKnowledgeSync, mock_stage_deps())
+    refresh = AsyncMock()
+    runner = _runner()
+
+    with (
+        patch('fused_memory.reconciliation.stages.task_knowledge_sync.run_briefing_refresh', new=refresh),
+        patch(RUNNER, new=runner),
+        pytest.raises(ValueError, match='runs only under its own context'),
+    ):
+        await run_stage(stage, [], _watermark(), [], run=run_context(stage, **wrong))
+
+    refresh.assert_not_awaited()
+    runner.assert_not_awaited()
+
+
 # --- the payload / hook contract ---------------------------------------------
 
 
@@ -210,6 +236,23 @@ async def test_payload_stats_are_merged_before_after_report_sees_the_report(tmp_
     assert hooked_run is ctx
     assert (list(hooked_events), list(hooked_prior)) == (events, prior)
     assert stats_then['probe_stat'] == 7
+
+
+@pytest.mark.asyncio
+async def test_a_payload_stat_overwrites_the_agents_stat_of_the_same_name(tmp_path):
+    """The merge order: the agent's stats first, the payload's stats over them, then after_report."""
+    stage = _stage(tmp_path)
+    runner = AsyncMock(
+        return_value=StageResult(
+            success=True, report={'summary': 'ok', 'stats': {'probe_stat': 1}, 'flagged_items': []},
+        ),
+    )
+
+    with patch(RUNNER, new=runner):
+        report = await run_stage(stage, [], _watermark(), [], run_id='r-precedence')
+
+    assert report.stats['probe_stat'] == 7
+    assert stage.hooked[0][-1]['probe_stat'] == 7
 
 
 @pytest.mark.asyncio

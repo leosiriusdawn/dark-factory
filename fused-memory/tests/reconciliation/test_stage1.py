@@ -5609,12 +5609,27 @@ class TestPayloadResultCarriesTheRunsOwnFacts:
 
     @pytest.mark.asyncio
     async def test_the_carry_is_the_live_workflow_snapshot_the_payload_rendered(self, tmp_path, monkeypatch):
-        _stub_live_workflow_probes(monkeypatch)
+        import fused_memory.reconciliation.stages.memory_consolidator as consolidator_module
+
+        _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
+        built: list[LiveWorkflowSnapshot] = []
+        real_build = consolidator_module.build_live_workflow_snapshot
+
+        async def counting_build(*args, **kwargs) -> LiveWorkflowSnapshot:
+            snapshot = await real_build(*args, **kwargs)
+            built.append(snapshot)
+            return snapshot
+
+        monkeypatch.setattr(consolidator_module, 'build_live_workflow_snapshot', counting_build)
         stage = make_consolidator(project_root=str(tmp_path), filtered_task_tree=_active_tree(5891))
 
         result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
 
-        assert isinstance(result.carry, LiveWorkflowSnapshot)
+        assert len(built) == 1, 'one assembly probes the live-workflow signals once'
+        assert result.carry is built[0]
+        rendered = built[0].render()
+        assert rendered, 'a live task renders a non-empty section'
+        assert rendered in result.text, 'the carry is the snapshot the payload text rendered'
 
     @pytest.mark.asyncio
     async def test_no_task_tree_carries_no_snapshot(self, tmp_path):

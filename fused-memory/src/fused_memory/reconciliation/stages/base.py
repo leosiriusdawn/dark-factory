@@ -170,6 +170,20 @@ class BaseStage:
         run: RunContext,
     ) -> StageReport:
         """Execute this stage via Claude CLI with MCP tools, under *run*'s context."""
+        self._check_run_inputs(watermark, run)
+        payload = await self.assemble_payload(events, watermark, prior_reports, run)
+        report = await self._run_agent(payload.text, run.run_id, run.model)
+        report.stats.update(payload.stats)
+        await self.after_report(report, payload, run, events=events, prior_reports=prior_reports)
+        return report
+
+    def _check_run_inputs(self, watermark: Watermark, run: RunContext) -> None:
+        """Refuse a run this stage must not start: no work happens before this passes.
+
+        A subclass ``run()`` that does work before delegating to
+        :meth:`run` (TaskKnowledgeSync's briefing refresh) calls this first,
+        so a wrong context or watermark is refused before that work too.
+        """
         require_project_id(self.project_id)
         require_run_id(run.run_id)
         self._require_own_context(run)
@@ -190,12 +204,6 @@ class BaseStage:
                 'Watermark has no project_id — skipping mismatch check (stage project_id=%r)',
                 self.project_id,
             )
-
-        payload = await self.assemble_payload(events, watermark, prior_reports, run)
-        report = await self._run_agent(payload.text, run.run_id, run.model)
-        report.stats.update(payload.stats)
-        await self.after_report(report, payload, run, events=events, prior_reports=prior_reports)
-        return report
 
     async def _run_agent(self, payload: str, run_id: str, model: str | None) -> StageReport:
         """Run the stage's agent on *payload* and build its report; both exits return here."""

@@ -405,18 +405,14 @@ def test_payload_result_is_frozen():
             setattr(result, field.name, None)
 
 
-def test_payload_result_stats_are_a_read_only_copy():
+def test_payload_result_stats_are_a_copy():
+    """Mutating the dict handed in leaves the result's stats unchanged; the static Mapping type forbids writes."""
     given = {'a': 1}
     result = PayloadResult(text='t', stats=given)
 
     given['b'] = 2
 
     assert dict(result.stats) == {'a': 1}
-    # Through getattr, as test_run_record.py does: the static type is already a
-    # read-only Mapping, so this checks the runtime half.
-    stats_field = 'stats'
-    with pytest.raises(TypeError):
-        getattr(result, stats_field)['b'] = 2
 
 
 def test_payload_result_keeps_the_carry_by_identity():

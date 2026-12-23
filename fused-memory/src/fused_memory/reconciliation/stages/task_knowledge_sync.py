@@ -190,7 +190,7 @@ async def _acknowledge_resolved_stage1_markers(
     project_id: str,
     run_id: str,
     flag_deleted_records: object,
-    rendered_flags: object,
+    rendered_flags: Sequence[dict],
 ) -> int:
     """Best-effort: tag Channel-1 ``stage1_flag_marker``(s) for flags Stage 2 resolved.
 
@@ -209,9 +209,9 @@ async def _acknowledge_resolved_stage1_markers(
     (no ``rendered_flags`` entry with that ``flag_id``, or a match missing
     ``task_id``/``flag_type``) are skipped.
 
-    Best-effort and non-raising: a malformed/absent *flag_deleted_records* or
-    *rendered_flags* (not a non-empty list) short-circuits to ``0`` with no
-    I/O; any exception raised while acknowledging is caught and logged at
+    Best-effort and non-raising: a malformed/absent *flag_deleted_records*
+    (not a non-empty list) or an empty *rendered_flags* short-circuits to
+    ``0`` with no I/O; any exception raised while acknowledging is caught and logged at
     WARNING, returning ``0``.
 
     Args:
@@ -220,14 +220,16 @@ async def _acknowledge_resolved_stage1_markers(
         run_id: Current reconciliation run identifier.
         flag_deleted_records: ``report.stats['flag_deleted_records']`` from
             this Stage 2 run.
-        rendered_flags: The ``combined_flags`` Stage 2 rendered this run.
+        rendered_flags: The ``combined_flags`` Stage 2 rendered this run, as
+            any sequence (the payload carry is a tuple); entries that are not
+            dicts carrying a ``flag_id`` are skipped.
 
     Returns:
         Count of Channel-1 markers acknowledged (0 on no-op/failure).
     """
     if not isinstance(flag_deleted_records, list) or not flag_deleted_records:
         return 0
-    if not isinstance(rendered_flags, list) or not rendered_flags:
+    if not rendered_flags:
         return 0
 
     by_flag_id = {
@@ -2600,7 +2602,12 @@ class TaskKnowledgeSync(BaseStage):
         prior_reports: list[StageReport],
         run: RunContext,
     ) -> StageReport:
-        """Run the pre-agent briefing-refresh hook, then delegate to BaseStage.run()."""
+        """Run the pre-agent briefing-refresh hook, then delegate to BaseStage.run().
+
+        The run inputs are checked first, so a wrong context or watermark is
+        refused before the hook queues any task.
+        """
+        self._check_run_inputs(watermark, run)
         await run_briefing_refresh(
             self.taskmaster,
             self.scope,
@@ -2612,7 +2619,7 @@ class TaskKnowledgeSync(BaseStage):
     async def after_report(
         self,
         report: StageReport,
-        payload: PayloadResult[Any],
+        payload: PayloadResult[tuple[dict[str, Any], ...]],
         run: RunContext,
         *,
         events: Sequence[ReconciliationEvent],
@@ -2881,9 +2888,12 @@ class TaskKnowledgeSync(BaseStage):
         a counter UPWARD only.
 
         Args:
-            report: The ``StageReport`` returned by ``super().run()``.
-                Mutated in place.
+            report: The ``StageReport`` from BaseStage.run's agent turn, with
+                the payload stats already merged in. Mutated in place.
             run_id: Current reconciliation run identifier.
+            rendered_flags: The combined flags this run's assemble_payload
+                rendered, i.e. its ``PayloadResult.carry``. The acknowledgment
+                joins resolved flags against them.
         """
         # ── Stage-1 flag-marker acknowledgment (task-2029 scenario b) ──────────
         # flag_deleted_records names the flags Stage 2 resolved via FIX C
@@ -2899,8 +2909,7 @@ class TaskKnowledgeSync(BaseStage):
             self.project_id,
             run_id,
             report.stats.get('flag_deleted_records', []),
-            # A list, not the carry's tuple: the helper short-circuits on anything else.
-            list(rendered_flags),
+            rendered_flags,
         )
 
         report.stats.setdefault('stage1_analytical_findings_processed', 0)
@@ -2947,7 +2956,7 @@ class TaskKnowledgeSync(BaseStage):
         watermark: Watermark,
         prior_reports: list[StageReport],
         run: RunContext,
-    ) -> PayloadResult[Any]:
+    ) -> PayloadResult[tuple[dict[str, Any], ...]]:
         stage1_report = prior_reports[0] if prior_reports else None
 
         filtered, tree_read_at = await self._resolve_task_tree(run.run_id)

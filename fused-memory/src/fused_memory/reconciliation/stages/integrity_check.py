@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Any
 
 from fused_memory.models.reconciliation import (
     ReconciliationEvent,
@@ -59,7 +58,7 @@ class IntegrityCheck(BaseStage):
     async def after_report(
         self,
         report: StageReport,
-        payload: PayloadResult[Any],
+        payload: PayloadResult[None],
         run: RunContext,
         *,
         events: Sequence[ReconciliationEvent],
@@ -183,7 +182,7 @@ class IntegrityCheck(BaseStage):
         watermark: Watermark,
         prior_reports: list[StageReport],
         run: RunContext,
-    ) -> PayloadResult[Any]:
+    ) -> PayloadResult[None]:
         stage1_report = prior_reports[0] if len(prior_reports) > 0 else None
         stage2_report = prior_reports[1] if len(prior_reports) > 1 else None
 

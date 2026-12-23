@@ -11751,7 +11751,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
 
 
 class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
-    """TaskKnowledgeSync.run() sets report.stats['stale_missing_run_id_markers'] after super().run()."""
+    """Stage 2's report carries stats['stale_missing_run_id_markers']: assemble_payload counts it on its PayloadResult.stats, and BaseStage.run merges those into the report after the agent turn."""
 
     @pytest.fixture
     def mock_deps(self):
@@ -11770,7 +11770,7 @@ class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
 
     @pytest.mark.asyncio
     async def test_missing_run_id_markers_stat_set_after_run(self, mock_deps):
-        """run() injects stale_missing_run_id_markers into report.stats after super().run()."""
+        """The run's report carries stale_missing_run_id_markers, merged from the payload stats by BaseStage.run."""
         from types import SimpleNamespace
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -12099,7 +12099,8 @@ class TestAssemblePayloadRunWindowStart:
 
 
 class TestRescuedInWindowMarkersStat:
-    """TaskKnowledgeSync.run() sets report.stats['rescued_in_window_markers'] (task-1369 amendment).
+    """Stage 2's report carries stats['rescued_in_window_markers'] (task-1369 amendment): assemble_payload
+    counts it on its PayloadResult.stats, and BaseStage.run merges those into the report after the agent turn.
 
     Non-zero when the run-window guard rescues same-cycle Stage-1 markers whose
     run_id was omitted or mis-stamped.  Surfaced alongside stale_missing_run_id_markers
@@ -16120,6 +16121,27 @@ class TestAcknowledgeResolvedStage1Markers:
 
         ack_mock.assert_not_called()
 
+    async def test_the_payload_carry_tuple_is_joined_like_a_list(self, monkeypatch):
+        """rendered_flags arrives as the PayloadResult carry, a tuple; it joins exactly as a list does."""
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
+        from fused_memory.reconciliation.stages.task_knowledge_sync import (
+            _acknowledge_resolved_stage1_markers,
+        )
+
+        ack_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_mock)
+
+        result = await _acknowledge_resolved_stage1_markers(
+            AsyncMock(), 'p', 'r1',
+            [{'action': 'flag_deleted', 'flag_id': 'F1'}],
+            ({'flag_id': 'F1', 'task_id': '7', 'flag_type': 'x'},),
+        )
+
+        assert result == 1
+        ack_mock.assert_awaited_once()
+        assert ack_mock.await_args is not None
+        assert [(f['task_id'], f['flag_type']) for f in ack_mock.await_args.args[3]] == [('7', 'x')]
+
 
 class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
     """TaskKnowledgeSync.after_report sets report.stats['stage2_flag_markers_acknowledged']
@@ -16127,7 +16149,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
 
     Monkeypatches the module-level _acknowledge_resolved_stage1_markers helper
     (step-9A covers its own join/delegate behavior exhaustively) — these tests
-    verify only that run() calls it and threads its count into report.stats.
+    verify only that after_report calls it and threads its count into report.stats.
     Mirrors TestTaskKnowledgeSyncStaleFlagMarkersGcSweptStat.
     """
 
@@ -16151,7 +16173,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         """after_report calls _acknowledge_resolved_stage1_markers(self.memory,
         self.project_id, run_id, flag_deleted_records, rendered_flags) and
         injects its return value into report.stats. finish_stage hands it an
-        empty payload, whose carry is None, so rendered_flags is [] — this
+        empty payload, whose carry is None, so rendered_flags is empty — this
         test asserts that wiring, not the join logic.
         """
         from datetime import UTC, datetime
@@ -16199,7 +16221,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         assert call_args[1] == 'reify'
         assert call_args[2] == 'test-run'
         assert call_args[3] == flag_deleted_records
-        assert call_args[4] == []
+        assert list(call_args[4]) == []
 
     @pytest.mark.asyncio
     async def test_stage2_flag_markers_acknowledged_stat_explicit_zero(self, mock_deps):
