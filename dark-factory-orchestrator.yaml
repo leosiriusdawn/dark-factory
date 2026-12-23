@@ -1763,10 +1763,10 @@ merge_verify_max_concurrent_modules: 1
 # plans/verify-oversubscription-control-prd.md §10.
 deferred_main_probe_max_concurrent: 1
 
-# Known-red path in log mode: every red merge verify the known-red arm would take
-# starts a detached control on its root commit and writes a control_run row with
-# its seconds; nothing is armed, covered or released and no verify host is held.
-# Measures a control's real time before any control holds a host. 'on' is leaf B6.
+# Known-red path in log mode, so a root control's real time is measured before any
+# control holds a host (D8). 'on' is leaf B6.
+# Mode semantics: orchestrator/src/orchestrator/merge_known_red_config.py::KnownRedMode.
+# Which starts write a control_run row: orchestrator/src/orchestrator/merge_lane/known_red_arm.py::MAX_RUNNING_CONTROLS.
 # plans/rotating-merge-test-schedule-prd.md §6.7, §6.11, D8.
 merge_known_red:
   mode: log
