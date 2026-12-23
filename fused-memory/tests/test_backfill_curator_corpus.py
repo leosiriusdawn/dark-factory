@@ -655,8 +655,9 @@ class TestBackfillPointIdConsistency:
         assert record_task_point_id == backfill_point_id
 
     @pytest.mark.asyncio
-    async def test_record_task_normalizes_none_fields(self):
-        """record_task() with priority=None stores the default tier and files=[] in payload."""
+    async def test_record_task_defaults_a_none_priority_and_writes_the_files_key(self):
+        """record_task() stores the default tier for priority=None, and writes the curator's
+        files under the ``files`` payload key (never the pre-9307 one)."""
         from fused_memory.middleware.curator_types import CandidateTask
 
         project_id = 'proj'
