@@ -311,7 +311,7 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "def read_caller_headers"
+          pattern: "^def parse_caller_identity\\("
           paths: ["escalation/src/escalation/models.py"]
           expect: present
       - name: "private-header-constants-deleted"

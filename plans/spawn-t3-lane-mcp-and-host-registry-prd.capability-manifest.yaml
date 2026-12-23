@@ -80,16 +80,16 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "sessions-by-t3-thread"
-          paths: ["orchestrator/src/orchestrator/"]
+          pattern: "^T3_THREAD_POINTERS_DIRNAME[[:space:]]*=[[:space:]]*['\"]sessions-by-t3-thread['\"]"
+          paths: ["shared/src/shared/session/records.py"]
           expect: present
       - name: "display-carries-t3-environment-id"
         binding: "field population: stamped by β's launch from the unauthenticated descriptor (environmentHttp.ts descriptor) on the production path; field added by γ; absent on main"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "t3_environment_id"
-          paths: ["orchestrator/src/orchestrator/session_registry.py"]
+          pattern: "^[[:space:]]+t3_environment_id:[[:space:]]*str"
+          paths: ["shared/src/shared/session/records.py"]
           expect: present
       - name: "hook-binds-via-thread-pointer-under-adopt-or-fork"
         binding: "substrate present: T3CODE_THREAD_ID set per launch/resume (PortScanner.ts::AGENT_THREAD_ENV, ClaudeAdapterV2.ts); session_hooks.py::_pointer_resolution rules (present); proven by B6/B7"

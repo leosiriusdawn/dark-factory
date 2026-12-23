@@ -35,17 +35,15 @@ tasks:
       expect: present
   - name: deferral-submodel-registered
     binding: capability→producer — α registers the stored record under metadata key
-      `deferral` with register_metadata_submodel(…, cardinality='dict'), following
-      shared/src/shared/deploy_state.py and shared/src/shared/capability_manifest.py.
-      The registry API is shared/src/shared/task_metadata.py::register_metadata_submodel.
-      The pattern accepts both the one-line call and the wrapped call whose key sits
-      on the next line.
+      `deferral` as a dict slice. The registry is now the static SLICES table in
+      shared/src/shared/task_metadata.py, which lists `SliceSpec('deferral',
+      DeferralRecord, 'dict')`.
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: register_metadata_submodel\([[:space:]]*(['"]deferral['"]|$)
+      pattern: ^[[:space:]]*SliceSpec\([[:space:]]*['"]deferral['"][[:space:]]*,[[:space:]]*DeferralRecord
       paths:
-      - shared/src/shared/task_deferral.py
+      - shared/src/shared/task_metadata.py
       expect: present
   - name: process-identity-type
     binding: capability→producer — α introduces the frozen `ProcessIdentity` (pid,
