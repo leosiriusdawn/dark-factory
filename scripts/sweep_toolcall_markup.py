@@ -101,6 +101,7 @@ import os
 import stat
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -151,14 +152,17 @@ __all__ = [
     'RESIDUE_LEAK',
     'RESIDUE_QUOTED_ONLY',
     'TERMINAL_STATUSES',
+    'FileVerdict',
     'LoadedDocument',
     'Outcome',
     'Refusal',
     'Repair',
     'ResolvedTarget',
+    'Rewrite',
     'Summary',
     'Target',
     'WriteFailure',
+    'classify_file',
     'dedupe_by_realpath',
     'detect',
     'discover_targets',
@@ -1269,6 +1273,143 @@ _LEAK_SIGNATURE_NEEDLES = (INVOKE_CLOSER, CANONICAL_OPENER_PREFIX)
 def has_leak_signature(value: str) -> bool:
     """True if *value* carries the section-2 leak signature."""
     return any(needle in value for needle in _LEAK_SIGNATURE_NEEDLES)
+
+
+# ---------------------------------------------------------------------------
+# Classifying one target — pure: it reads and resolves, and never writes.
+# ---------------------------------------------------------------------------
+
+
+class Rewrite(NamedTuple):
+    """A repair the sweep is cleared to land on one file."""
+
+    target: ResolvedTarget
+    #: The bytes the repair was computed from — what :func:`write_repaired`
+    #: checks the file still holds before it swaps.
+    raw: str
+    new_obj: Any
+
+    def diff(self) -> str:
+        """The unified diff this rewrite would make, in the file's own format."""
+        payload = serialize_like(self.raw, self.new_obj)
+        return ''.join(difflib.unified_diff(
+            self.raw.splitlines(keepends=True),
+            payload.splitlines(keepends=True),
+            fromfile=str(self.target.path),
+            tofile=str(self.target.path) + ' (repaired)',
+        ))
+
+
+@dataclass(frozen=True)
+class FileVerdict:
+    """What one target contributes to a run, decided before anything is written.
+
+    Consumed once, by :meth:`Summary.with_file`.
+    """
+
+    #: The gate that refused the file, at load or at write; ``None`` when the
+    #: sweep may write it.
+    refusal_reason: str | None
+    strings_detected: int = 0
+    leak_unrepaired: int = 0
+    quoted_only: int = 0
+    repairs: int = 0
+    stalls: int = 0
+    #: Present exactly when the file is writable AND has repairs. Whatever this
+    #: holds is what gets written, so a refused verdict must never carry one.
+    rewrite: Rewrite | None = None
+
+    def __post_init__(self) -> None:
+        if (self.rewrite is not None) != (
+            self.refusal_reason is None and self.repairs > 0
+        ):
+            raise ValueError(
+                'FileVerdict invariant violated: a rewrite is present if and only '
+                'if refusal_reason is None and repairs > 0; got '
+                f'refusal_reason={self.refusal_reason!r}, repairs={self.repairs!r}, '
+                f'rewrite={"present" if self.rewrite is not None else "None"}'
+            )
+
+    def diff(self) -> str:
+        """The rewrite's unified diff, or ``''`` when there is nothing to land."""
+        return self.rewrite.diff() if self.rewrite is not None else ''
+
+
+class _OutcomeCounts(NamedTuple):
+    """One document's outcomes, tallied into the :class:`FileVerdict` counts."""
+
+    strings_detected: int
+    leak_unrepaired: int
+    quoted_only: int
+    repairs: int
+    stalls: int
+
+
+def _count_outcomes(outcomes: list[Outcome]) -> _OutcomeCounts:
+    """Tally *outcomes*: one flagged string per REPAIRED or REFUSED outcome."""
+    detected = leaks = quotes = repairs = stalls = 0
+    for outcome in outcomes:
+        if outcome.action == ACTION_REPAIRED:
+            detected += 1
+            repairs += 1
+        elif outcome.action == ACTION_REFUSED:
+            detected += 1
+            if outcome.residue == RESIDUE_LEAK:
+                leaks += 1
+            else:
+                quotes += 1
+        elif outcome.action == ACTION_DID_NOT_CONVERGE:
+            # Deliberately NOT counted into strings_detected: it is a
+            # loop-bound event, not a flagged string, and folding it in would
+            # corrupt the one-outcome-per-string arithmetic the residue
+            # counters rest on.
+            stalls += 1
+    return _OutcomeCounts(
+        strings_detected=detected,
+        leak_unrepaired=leaks,
+        quoted_only=quotes,
+        repairs=repairs,
+        stalls=stalls,
+    )
+
+
+def _write_gate(
+    target: Target, root: Path | str, loaded: LoadedDocument
+) -> ResolvedTarget | Refusal:
+    """Both write gates as one: the write-target resolution, then round-trip."""
+    resolved = resolve_write_target(target, root)
+    if isinstance(resolved, Refusal):
+        return resolved
+    if not round_trips(loaded.raw, loaded.obj):
+        return Refusal(
+            path=target.path, lane=target.lane, reason=REASON_FORMAT_NOT_REPRODUCIBLE
+        )
+    return resolved
+
+
+def classify_file(target: Target, root: Path | str) -> FileVerdict:
+    """Decide what *target* contributes to a run. Reads and resolves; never writes.
+
+    Order: LOAD, then SCAN, then the write gates. A load refusal is never
+    scanned (nothing can be scanned that cannot be loaded), so its verdict
+    carries zero counts. Every LOADED file is scanned, including one a write
+    gate then refuses, so the report sees corruption under a live lane (task
+    5283). Scanning first is safe because :func:`repair_document` is
+    non-mutating: it changes what is counted and never what is written.
+    """
+    loaded = load_target(target)
+    if isinstance(loaded, Refusal):
+        return FileVerdict(refusal_reason=loaded.reason)
+
+    new_obj, outcomes = repair_document(loaded.obj)
+    counts = _count_outcomes(outcomes)
+
+    gate = _write_gate(target, root, loaded)
+    if isinstance(gate, Refusal):
+        return FileVerdict(refusal_reason=gate.reason, **counts._asdict())
+
+    rewrite = Rewrite(gate, loaded.raw, new_obj) if counts.repairs else None
+    return FileVerdict(refusal_reason=None, rewrite=rewrite, **counts._asdict())
 
 
 # ---------------------------------------------------------------------------
