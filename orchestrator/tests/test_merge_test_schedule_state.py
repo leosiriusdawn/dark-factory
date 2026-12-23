@@ -1082,6 +1082,7 @@ class TestReadModelFits:
                 "INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, 'not json', '{}')",
                 (NOW.isoformat(),),
             ).lastrowid
+        assert bad is not None
 
         result = await read_model_fits(store, {bad})
 
