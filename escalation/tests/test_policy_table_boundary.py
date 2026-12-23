@@ -10,6 +10,7 @@ read-back goes through ``queue.get``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from _escalation_seed import seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
 from escalation.classify import classify_resolver_tier
+from escalation.ladder_gates import RESOLVE_GATES, Refusal, ResolveGateInput
 from escalation.models import Escalation
 from escalation.policy_state import policy_state_path, set_class_state
 from escalation.queue import EscalationQueue
@@ -374,6 +376,90 @@ class TestClaimRelease:
 
         assert released.get('code') == 'level_forbidden', released
         assert _claim_of(queue, record.id) == (_LANDING, claim['claimed_at'], EXECUTOR_IDENTITY)
+
+
+class _Race:
+    """What the trailing test gate lands, set by the test before it resolves."""
+
+    land: Callable[[EscalationQueue, Escalation], None] | None = None
+
+
+@pytest.fixture
+def racing(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue, _Race]:
+    """A served queue whose RESOLVE_GATES end in a gate that lands ``race.land``, then admits."""
+    queue_dir = tmp_path / 'escalations'
+    race = _Race()
+
+    def trailing(ctx: ResolveGateInput) -> Refusal | None:
+        if race.land is not None:
+            race.land(EscalationQueue(queue_dir), ctx.rec)
+        return None
+
+    base_url, _port, queue = serve_escalation_mcp(queue_dir, resolve_gates=(*RESOLVE_GATES, trailing))
+    return base_url, queue, race
+
+
+class TestIdentityGateHoldsUnderTheLock:
+    """The identity gate is judged again inside ``queue.resolve``, under the record's lock (task 8477).
+
+    A trailing gate, appended through ``create_server(resolve_gates=...)`` (row 17's
+    injection seam), runs after the server judged its snapshot and before
+    ``queue.resolve`` takes the lock. It lands a write through a second queue over
+    the same directory, then admits.
+    """
+
+    async def test_a_claim_landing_after_the_snapshot_refuses_the_coordinator(self, racing):
+        base_url, queue, race = racing
+
+        def land_claim(second: EscalationQueue, rec: Escalation) -> None:
+            claimed = second.claim_policy_class(
+                rec.id, policy_class=_LANDING, claimed_by=EXECUTOR_IDENTITY, refuse=lambda _r: None,
+            )
+            assert claimed.record is not None
+
+        race.land = land_claim
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
+        record = _landing_record(queue)
+
+        result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+
+        assert result.get('code') == 'claimed_by_executor', result
+        assert result.get('gate') == 'identity_policy'
+        assert result.get('policy_class') == _LANDING
+        assert _status(queue, record.id) == 'pending'
+
+    async def test_a_class_leaving_live_after_the_snapshot_refuses_the_executor(self, racing):
+        base_url, queue, race = racing
+
+        def flip_to_shadow(second: EscalationQueue, _rec: Escalation) -> None:
+            set_class_state(second.queue_dir, _LANDING, ClassSwitch.SHADOW)
+
+        race.land = flip_to_shadow
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
+        record = _landing_record(queue, **_executor_claim(timedelta(minutes=10)))
+
+        result = await _resolve(base_url, record.id, identity=EXECUTOR_IDENTITY)
+
+        assert result.get('code') == 'level_forbidden', result
+        assert result.get('policy_refusal') == 'class_not_live'
+        assert _status(queue, record.id) == 'pending'
+
+    async def test_a_release_landing_after_the_snapshot_refuses_the_executor(self, racing):
+        base_url, queue, race = racing
+
+        def land_release(second: EscalationQueue, rec: Escalation) -> None:
+            released = second.release_policy_class(rec.id, refuse=lambda _r: None)
+            assert released.record is not None
+
+        race.land = land_release
+        set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
+        record = _landing_record(queue, **_executor_claim(timedelta(minutes=10)))
+
+        result = await _resolve(base_url, record.id, identity=EXECUTOR_IDENTITY)
+
+        assert result.get('code') == 'level_forbidden', result
+        assert result.get('policy_refusal') == 'no_fresh_claim'
+        assert _status(queue, record.id) == 'pending'
 
 
 class TestStateFileAndPromotion:

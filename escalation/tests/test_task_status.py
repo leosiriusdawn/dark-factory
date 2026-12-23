@@ -17,6 +17,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from escalation.task_status import (
     TERMINAL_TASK_STATUSES,
+    RecordedReads,
     TaskStatusUnavailable,
     blocking_task_status,
     read_task_status,
@@ -137,6 +138,57 @@ class TestWithinBudget:
         read = within_budget(self._recording(asked), budget_s=20.0, clock=clock)
 
         assert read('7') == 'done'
+
+
+class TestRecordedReads:
+    """One call's task-store reads, replayable later without touching the store (task 8477)."""
+
+    @staticmethod
+    def _answers(answers: dict[str, str | None], asked: list[str]):
+        def read(task_id: str) -> str | None:
+            asked.append(task_id)
+            return answers[task_id]
+
+        return read
+
+    def test_read_asks_the_lookup_once_per_id_and_returns_its_answer(self) -> None:
+        asked: list[str] = []
+        reads = RecordedReads(self._answers({'7': 'done', '8': None}, asked))
+
+        assert reads.read('7') == 'done'
+        assert reads.read('8') is None
+        assert reads.read('7') == 'done'
+        assert reads.read('8') is None
+        assert asked == ['7', '8']
+
+    def test_replay_answers_a_read_id_without_calling_the_lookup(self) -> None:
+        asked: list[str] = []
+        reads = RecordedReads(self._answers({'7': 'done', '8': None}, asked))
+        reads.read('7')
+        reads.read('8')
+
+        assert reads.replay('7') == 'done'
+        assert reads.replay('8') is None
+        assert asked == ['7', '8']
+
+    def test_replay_of_an_id_never_read_raises(self) -> None:
+        asked: list[str] = []
+        reads = RecordedReads(self._answers({'7': 'done'}, asked))
+
+        with pytest.raises(TaskStatusUnavailable, match="'9'"):
+            reads.replay('9')
+        assert asked == []
+
+    def test_a_failed_read_propagates_and_is_not_recorded(self) -> None:
+        def broken(task_id: str) -> str | None:
+            raise TimeoutError(f'store did not answer for {task_id!r}')
+
+        reads = RecordedReads(broken)
+
+        with pytest.raises(TimeoutError):
+            reads.read('7')
+        with pytest.raises(TaskStatusUnavailable, match="'7'"):
+            reads.replay('7')
 
 
 def test_terminal_task_statuses_are_done_and_cancelled() -> None:
