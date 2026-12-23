@@ -1083,6 +1083,8 @@ _RETIRED_LINEAGES_KEY = 'retired_lineages'
 #: Every task-lifetime allowance counter in review_state.json; a fresh allowance zeroes them all.
 _LIFETIME_COUNTER_KEYS = ('amendment_rounds_total', 'review_cycles_total', 'defect_plan_repairs_total')
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
+#: Where a replan ruling's superseded plan.json is archived (orchestrator/superseded_plan.py).
+SUPERSEDED_PLANS_DIR = 'superseded-plans'
 
 
 class ZeroOutputEvidencePhase(StrEnum):
@@ -1120,6 +1122,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'reconcile_state.json': ArtifactRoot.TASK,
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
+    SUPERSEDED_PLANS_DIR: ArtifactRoot.TASK,
     _ZERO_OUTPUT_EVIDENCE_FAMILY: ArtifactRoot.TASK,
     MARKUP_OUTBOX: ArtifactRoot.TASK,
 })
