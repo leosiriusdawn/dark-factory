@@ -696,12 +696,14 @@ class KnownRedBook:
                 if row.entry.check.file in reported_files
                 and (not row.entry.collects or row.entry.check not in still_failing)
             ]
-            cleared: list[KnownRed] = []
-            for reason, absent in ((ClearReason.ABSENT_AT_LANDING, True), (ClearReason.PASSED_AT_LANDING, False)):
-                rows = [row for row in targets if (row.entry.check.file in absent_files) is absent]
-                if rows:
-                    cleared.extend(await self._clear_rows(rows, reason=reason, by=LANE, note=None, moved_sha=moved_sha))
-            return tuple(cleared)
+            gone = [row for row in targets if row.entry.check.file in absent_files]
+            passed = [row for row in targets if row.entry.check.file not in absent_files]
+            absent = await self._clear_rows(
+                gone, reason=ClearReason.ABSENT_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            )
+            return absent + await self._clear_rows(
+                passed, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            )
 
     async def clear(self, check: FileCheck, *, reason: ClearReason, by: str, note: str | None = None) -> None:
         """Clear *check*'s open entry; an operator clear needs a reason text."""
