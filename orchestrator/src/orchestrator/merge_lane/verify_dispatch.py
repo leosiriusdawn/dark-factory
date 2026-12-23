@@ -18,7 +18,7 @@ import functools
 import logging
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, overload
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -46,6 +46,8 @@ from orchestrator.merge_lane.inflight_verify import (
     InflightVerifyRun,
     PlannedChainBuild,
 )
+from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
@@ -359,14 +361,29 @@ class VerifyDispatcher:
         )
         return await InflightVerifyRun(self._inflight_lane, call).run()
 
+    @overload
     def post_merge_verify(
-        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **per_call: Any,
-    ) -> Coroutine[Any, Any, MergeOutcome | None]:
-        """The single place that decides which lane handles a single-branch merge verify inherits."""
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *, known_red: None = None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | None]: ...
+
+    @overload
+    def post_merge_verify(
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        known_red: KnownRedHandles | None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | MainRedRelease | None]: ...
+
+    def post_merge_verify(
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        known_red: KnownRedHandles | None = None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | MainRedRelease | None]:
+        """The single place that decides which lane handles a single-branch merge verify inherits.
+
+        Only a call carrying *known_red* can end in a ``MainRedRelease`` (task 12439).
+        """
         context = self._lane_context
         budgets = context.retry_budgets()
         return run_post_merge_verify(
-            git_ops, req, merge_wt,
+            git_ops, req, merge_wt, known_red=known_red,
             max_narrowed=budgets.max_narrowed,
             narrowed_retries=budgets.narrowed_retries,
             event_store=context.event_store(),
@@ -394,15 +411,16 @@ class VerifyDispatcher:
         release to finalize, and the check re-runs on local. Every other
         inline leg runs on local, unleased, whatever host the head holds.
         """
-        local = functools.partial(
-            self.post_merge_verify, git_ops, req, merge_wt, decided_gate=decided_gate,
-            dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
-        )
+        def local() -> Coroutine[Any, Any, MergeOutcome | None]:
+            return self.post_merge_verify(
+                git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate,
+                dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
+            )
         if decided_gate is None or lease is None or lease.is_local:
             return await local()
         try:
             return await self.post_merge_verify(
-                git_ops, req, merge_wt, decided_gate=decided_gate, runner=lease.runner,
+                git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate, runner=lease.runner,
                 dispatch_facts=with_chain_members(_GATE_ON_HEAD_HOST_FACTS, req, None), **gate_kwargs,
             )
         except RunnerUnavailable as exc:

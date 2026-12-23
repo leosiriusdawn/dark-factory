@@ -13430,7 +13430,7 @@ class SpeculativeMergeWorker:
                             # is freed on a skip path below, or stays with the
                             # parked item, or moves to its replacement's claim
                             # (plans/merge-lane-policy-prd.md D1).
-                            if _entry_status == InflightStatus.REQUEUED:
+                            if _entry_status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
                                 await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 continue
@@ -15495,7 +15495,9 @@ class SpeculativeMergeWorker:
             # REQUEUED -> idempotent bounce to QUEUED, guarded on a non-vacated
             # entry and on VERIFYING so a merger-loop-raced requeue already past
             # QUEUED, or a re-dispatched incarnation, is left alone.
-            if vr is not None and vr.status in (InflightStatus.DROPPED, InflightStatus.REQUEUED):
+            if vr is not None and vr.status in (
+                InflightStatus.DROPPED, InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE,
+            ):
                 _cancel_release = True
                 # abandon / operator-halt / deep-tip non-adoption → chain stale.
                 #
@@ -16500,7 +16502,7 @@ class SpeculativeMergeWorker:
         self, entry: InflightEntry, main_sha: str,
     ) -> SpeculativeItem | None:
         status = await self._tear_down_inflight_entry(entry, VerifyCancelCause.GATE_REANCHOR)
-        if entry.vacated or status == InflightStatus.REQUEUED:
+        if entry.vacated or status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None

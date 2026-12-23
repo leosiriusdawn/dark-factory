@@ -156,9 +156,8 @@ class TestScenario22:
         assert batch_rows(scene, 'alone') == []
         assert batch_rows(scene, 'blocked') == []
         assert outcomes == dict.fromkeys(names, 'done')
-        owner = _releases(scene)[0]['task_id']
-        assert chain_items(scene, owner)[-1] == 3
-        assert verifies(scene, owner)[-1]['over_known_red']['checks'] == [T_LISTED]
+        rows = event_rows(scene, EventType.merge_verify)
+        assert [(row['chain_items'], row['over_known_red']['checks']) for row in rows] == [(3, []), (3, [T_LISTED])]
 
 
 @pytest.mark.asyncio

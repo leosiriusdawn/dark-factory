@@ -1906,8 +1906,10 @@ class InflightStatus(StrEnum):
     PREDISPATCH members, or DROPPED / REQUEUED once a verify has vacated the
     entry (see :attr:`InflightEntry.vacated`), or VERIFIED_PENDING_LANDING,
     which the verify stamps on its own entry when its lease is released at
-    the verdict (task 8526); ``InflightVerifyResult.status`` carries only the
-    first three (DROPPED / REQUEUED / RUNNER_UNAVAILABLE).
+    the verdict (task 8526); ``InflightVerifyResult.status`` carries only
+    DROPPED / REQUEUED / RUNNER_UNAVAILABLE / MAIN_RED_RELEASE. MAIN_RED_RELEASE
+    (task 12439) is a red every failing check of which fails on main: the owner
+    is re-queued unblamed, and finalize disposes of it as REQUEUED.
     Members are ``str`` instances (mirrors ``event_store.EventType`` /
     ``verify_runner.DriftVerdict``), so every existing ``==`` / ``in``
     comparison against the raw sentinel strings keeps working unchanged.
@@ -1915,6 +1917,7 @@ class InflightStatus(StrEnum):
 
     DROPPED = 'DROPPED'
     REQUEUED = 'REQUEUED'
+    MAIN_RED_RELEASE = 'MAIN_RED_RELEASE'
     RUNNER_UNAVAILABLE = 'RUNNER_UNAVAILABLE'
     ABANDONED_PREDISPATCH = 'ABANDONED_PREDISPATCH'
     REQUEUED_PREDISPATCH = 'REQUEUED_PREDISPATCH'
@@ -2919,6 +2922,9 @@ class InflightVerifyResult:
                   special cases (see __post_init__ for the enforced subset):
                   InflightStatus.DROPPED             — sole-waiter abandoned; merge_wt cleaned
                   InflightStatus.REQUEUED             — operator halt; req re-queued on _queue
+                  InflightStatus.MAIN_RED_RELEASE     — every failing check fails on main
+                                        (merge_lane/known_red_arm.py::Release); req re-queued
+                                        unblamed on _queue, disposed of as REQUEUED (task 12439)
                   InflightStatus.RUNNER_UNAVAILABLE — remote runner raised RunnerUnavailable;
                                         merge_wt NOT cleaned at the raise site — it is carried
                                         to _finalize_inflight, which disposes of it via
@@ -2944,7 +2950,7 @@ class InflightVerifyResult:
     outcome: MergeOutcome | None
     merge_wt: Path | None
     warm_results: dict[str, str] = dataclasses.field(default_factory=dict)
-    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE
+    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE | MAIN_RED_RELEASE
     reason: str | None = None  # str(RunnerUnavailable exc) when status=RUNNER_UNAVAILABLE
     spec_warm: bool = False   # True when merge_wt is a warm _spec- lane (not an ephemeral wt)
     kind: RunnerUnavailableKind = 'transport'
@@ -2954,8 +2960,8 @@ class InflightVerifyResult:
     schedule_dispatch: ScheduledDispatch | None = None
 
     def __post_init__(self) -> None:
-        """Enforce status is restricted to the 3 verify-result sentinels (task
-        1990 review parity with SpeculativeItem / InflightEntry).
+        """Enforce status is restricted to the 4 verify-result sentinels (task
+        1990 review parity with SpeculativeItem / InflightEntry; MAIN_RED_RELEASE, task 12439).
 
         InflightVerifyResult is a verify-outcome message; ABANDONED_PREDISPATCH
         and REQUEUED_PREDISPATCH are InflightEntry-only predispatch sentinels
@@ -2967,11 +2973,12 @@ class InflightVerifyResult:
             InflightStatus.DROPPED,
             InflightStatus.REQUEUED,
             InflightStatus.RUNNER_UNAVAILABLE,
+            InflightStatus.MAIN_RED_RELEASE,
         ):
             raise ValueError(
                 'InflightVerifyResult.status must be one of None, '
-                'InflightStatus.DROPPED, InflightStatus.REQUEUED, or '
-                'InflightStatus.RUNNER_UNAVAILABLE (ABANDONED_PREDISPATCH / '
+                'InflightStatus.DROPPED, InflightStatus.REQUEUED, '
+                'InflightStatus.RUNNER_UNAVAILABLE, or InflightStatus.MAIN_RED_RELEASE (ABANDONED_PREDISPATCH / '
                 f'REQUEUED_PREDISPATCH are InflightEntry-only); got {self.status!r}',
             )
 
