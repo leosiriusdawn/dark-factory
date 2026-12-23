@@ -4264,6 +4264,71 @@ async def test_on_task_done_unblocks_blocked_dependent_when_last_dep_completes(
     )
 
 
+@pytest.mark.asyncio
+async def test_on_task_done_unblocks_dependents_before_the_verify_returns(
+    wired_reconciler, mock_taskmaster, journal, tmp_path,
+):
+    """Task 14768: the dependent-unblock sweep does not wait behind the verify.
+
+    The sparse-knowledge verify now waits out a usage cap with
+    invoke_with_cap_retry's default (14-day) patience, so a dependent whose
+    last dependency just went done must be unblocked while that verify is
+    still pending, not after it returns.
+    """
+    import asyncio
+
+    project_root = str(tmp_path)
+    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
+        {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
+    ))
+    verify_may_return = asyncio.Event()
+    verify_started = asyncio.Event()
+    unblocked = asyncio.Event()
+
+    async def _held_verify(**_kwargs):
+        verify_started.set()
+        await verify_may_return.wait()
+        return VerificationResult(
+            verdict=VerificationVerdict.confirmed,
+            confidence=0.9,
+            evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+            summary='Confirmed via test.py',
+        )
+
+    wired_reconciler.verifier.verify = AsyncMock(side_effect=_held_verify)
+    interceptor = wired_reconciler.task_interceptor
+    applied_reply = interceptor.set_task_status.return_value
+
+    async def _unblock_write(**_kwargs):
+        unblocked.set()
+        return applied_reply
+
+    interceptor.set_task_status = AsyncMock(side_effect=_unblock_write)
+
+    run = asyncio.create_task(wired_reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=project_root,
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    ))
+    try:
+        # The run's steps are sequential awaits, so once the verify has parked
+        # nothing after it in _on_task_done can run until it returns: the
+        # unblock write must already have happened by then.
+        await asyncio.wait_for(verify_started.wait(), timeout=30)
+        assert unblocked.is_set(), (
+            'the dependent was not unblocked while the verify was still pending'
+        )
+        assert not run.done()
+    finally:
+        verify_may_return.set()
+        result = await asyncio.wait_for(run, timeout=30)
+
+    applied = [a for a in result['actions'] if a['type'] == 'dependent_unblock_applied']
+    assert [a['task_id'] for a in applied] == ['2']
+    assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
+    assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
+
+
 # The full vocabulary this sweep emits, keyed off the dependent's own
 # task_id -- used by the guard table below to isolate "our" actions from
 # the rest of a done-transition's unrelated actions (fast-path echo, search,
