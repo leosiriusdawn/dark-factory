@@ -290,7 +290,10 @@ async def run_post_merge_verify(
             pool — the recovery paths stay on the trust anchor and out of slot
             accounting.  A remote runner verifies on ``VerifyRunnerPool([runner])``
             with NO LocalRunner, so a ``RunnerUnavailable`` propagates to the
-            caller, which owns the bench-and-redispatch decision.
+            caller, which owns the bench-and-redispatch decision.  A narrow
+            gate runs there too, its plan on ``MergeVerifySpec.narrow_gate``;
+            a remote verdict lacking its evidence raises ``RunnerUnavailable``
+            (task 14033).
         escalation_queue: Live escalation queue or ``None`` (default).  Files
             the born-at-L2 flock-worktree-contention escalation (task 2307 β),
             the cross-check divergence escalation and the flake recorder's
