@@ -35,6 +35,7 @@ from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from shared.escalation_layout import archive_dir_for_date
 from shared.project_layout import escalation_queue_dir
 from shared.testing_fake_clock import FakeClock
+from shared.write_queue_statuses import WriteQueueStatus
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import SourceStore
@@ -106,6 +107,33 @@ async def _counts(svc: MemoryService) -> dict:
     return (await svc.durable_queue.get_stats())['counts']
 
 
+async def _settled_counts(
+    svc: MemoryService, clock: FakeClock, settled: Callable[[dict], bool], *, message: str,
+) -> dict:
+    """Wait until the queue counts are *settled*, failing at once if a write dead-letters.
+
+    On the frozen queue clock only a park holds still, so a retried row is given the time it waits for.
+    """
+    async def _poll() -> dict | None:
+        counts = await _counts(svc)
+        assert not counts.get(WriteQueueStatus.DEAD), f'{message}: a write dead-lettered; counts={counts}'
+        if settled(counts):
+            return counts
+        if counts.get(WriteQueueStatus.RETRY):
+            clock.advance(svc.config.queue.retry_max_delay_seconds)
+        return None
+
+    return await poll_until(_poll, timeout=None, message=message)
+
+
+def _both_parked(counts: dict) -> bool:
+    return counts.get(WriteQueueStatus.PARKED, 0) >= 2
+
+
+def _drained(counts: dict) -> bool:
+    return counts.get(WriteQueueStatus.COMPLETED, 0) >= 2 and not counts.get(WriteQueueStatus.PARKED)
+
+
 async def _add_episode(svc: MemoryService, content: str):
     return await svc.add_episode(content=content, project_id='main')
 
@@ -170,18 +198,12 @@ class TestExhaustedCreditsOnTheDurablePath:
             )
             await _add_episode(svc, 'first')
             await _add_episode(svc, 'second')
-            await poll_until(
-                lambda: _parked_counts(svc, at_least=2), timeout=None, message='nothing parked',
-            )
+            await _settled_counts(svc, clock, _both_parked, message='nothing parked')
 
             injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
             clock.advance(svc.config.queue.retry_max_delay_seconds)
 
-            async def _drained():
-                counts = await _counts(svc)
-                return counts if counts.get('completed', 0) >= 2 and not counts.get('parked') else None
-
-            await poll_until(_drained, timeout=None, message='the parked writes never drained')
+            await _settled_counts(svc, clock, _drained, message='the parked writes never drained')
             root = _primary_root(svc)
             await poll_until(
                 lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
@@ -202,20 +224,14 @@ class TestExhaustedCreditsOnTheDurablePath:
             )
             await _add_episode(svc, 'first')
             await _add_episode(svc, 'second')
-            await poll_until(
-                lambda: _parked_counts(svc, at_least=2), timeout=None, message='nothing parked',
-            )
+            await _settled_counts(svc, clock, _both_parked, message='nothing parked')
 
             injected_backends(svc).graphiti.add_episode = _add_episode_double(
                 first=wrap_like_graphiti(make_transient_rate_limit_error()), then=None,
             )
             clock.advance(svc.config.queue.retry_max_delay_seconds)
 
-            async def _drained():
-                counts = await _counts(svc)
-                return counts if counts.get('completed', 0) >= 2 and not counts.get('parked') else None
-
-            await poll_until(_drained, timeout=None, message='the parked writes never drained')
+            await _settled_counts(svc, clock, _drained, message='the parked writes never drained')
             root = _primary_root(svc)
             await poll_until(
                 lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
