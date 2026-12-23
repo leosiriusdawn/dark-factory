@@ -1056,6 +1056,14 @@ class EventType(StrEnum):
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
     plan_text_drift = 'plan_text_drift'
+    # Task 7708 — a replan ruling resolved after the plan's confirmation moved plan.json into
+    #   the superseded-plans archive; the architect plans fresh, keeping the branch.
+    #   data: {escalation_id, archived_as, plan_session_id}
+    plan_superseded = 'plan_superseded'
+    # Task 7708 — a confirmed crash-recovered plan was not adopted, because rulings were
+    #   resolved after its confirmation; _plan() takes it instead.
+    #   data: {escalation_ids}
+    recovered_plan_demoted = 'recovered_plan_demoted'
     # Task 4032 — a revalidated plan dropped a done step without a descope record or newly
     #   shared a done commit, and one remedy architect pass did not fix it; the prior plan is
     #   restored and the task takes the no-plan hold.
