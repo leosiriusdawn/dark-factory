@@ -17,6 +17,7 @@ from _triage_controller_fixtures import (
     SETTLE_GRACE,
     HangingTransport,
     WorkerRig,
+    held_write_lock,
     refused,
     worker_rig,
 )
@@ -253,6 +254,35 @@ class TestStoreLoss:
             assert ControlFault.STORE_LOST in report.faults
             assert report.beat_detail['pending_count'] is None
             _text_free(report)
+
+    @pytest.mark.asyncio
+    async def test_a_busy_store_latches_store_lost_only_after_failure_latch_consecutive_ticks(
+        self, tmp_path: Path,
+    ):
+        async with worker_rig(tmp_path, busy_timeout_ms=50) as rig:
+            passes = _passes(rig, CandidateTransport(), config=TriageRolloutConfig(failure_latch=3))
+
+            with held_write_lock(rig.store.db_path):
+                reports = [await passes.run_tick(rig.clock()) for _ in range(3)]
+
+            for early in reports[:2]:
+                assert ControlFault.STORE_LOST not in early.faults
+                assert 'busy' in early.beat_detail['pass_errors'].values()
+            assert ControlFault.STORE_LOST in reports[2].faults
+
+    @pytest.mark.asyncio
+    async def test_a_tick_the_store_answers_resets_the_busy_streak(self, tmp_path: Path):
+        async with worker_rig(tmp_path, busy_timeout_ms=50) as rig:
+            passes = _passes(rig, CandidateTransport(), config=TriageRolloutConfig(failure_latch=3))
+
+            with held_write_lock(rig.store.db_path):
+                reports = [await passes.run_tick(rig.clock()) for _ in range(2)]
+            answered = await passes.run_tick(rig.clock())
+            with held_write_lock(rig.store.db_path):
+                reports += [await passes.run_tick(rig.clock()) for _ in range(2)]
+
+            assert answered.beat_detail['pass_errors'] == {}
+            assert not any(ControlFault.STORE_LOST in report.faults for report in [*reports, answered])
 
 
 class TestPassDeadline:
