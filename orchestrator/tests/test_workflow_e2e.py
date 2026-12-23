@@ -37,6 +37,7 @@ from _workflow_helpers import (
 )
 from escalation.queue import EscalationQueue
 from shared.account_state import SessionBudgetExhausted
+from shared.invocation_outcome import Failure, classify_invocation
 from shared.session import records as session_records
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
@@ -943,6 +944,13 @@ class TestFailedInvocationsAreRecorded:
         self, config, git_ops, task_assignment, monkeypatch
     ):
         stub = _RefusedDebuggerStub()
+        assert isinstance(
+            classify_invocation(stub.refusal, strict_confirm=True, backend='zcode'),
+            Failure,
+        ), (
+            'the refusal must be a non-cap Failure: a cap is waited out, never '
+            'returned (task 14766), so only a non-cap refusal reaches failed_invocations'
+        )
         # Not the default, so the record must come from the backend _invoke resolved.
         monkeypatch.setattr(config.backends, 'debugger', 'zcode')
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
