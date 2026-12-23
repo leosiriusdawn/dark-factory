@@ -30,6 +30,21 @@ FALLBACK, reported:
   through ``task_verify_lane_alarm.py::DegradedLaneAlarm``: site
   ``task_verify_lane``, with the remote verify host as the record's host.
 
+NOT REPORTED, though a fallback:
+
+- A SEED_FAILED whose seed exited -15 (SIGTERM) while this process is
+  stopping, at any of the seed sites above: the ``stopping`` probe that
+  :meth:`ColdFallbackReporter.bind` takes, to which the harness passes
+  ``harness.py::Harness.draining``. It is logged at INFO and neither emitted
+  nor filed (task 14536). The probe turns True only after this process has
+  handled its own SIGTERM, so a seed signalled before this process can still
+  be reported. Under systemd's ``KillMode=control-group`` the orchestrator is
+  signalled before any seed: systemd signals a unit's processes in ``cgroup.procs``
+  order, which is the order they joined the cgroup. A fleet drain (``fleet_drain.py::DrainParticipant``)
+  does not count as stopping. It only halts merge admission, kills no seed
+  and can be abandoned, so a -15 during it came from another killer and is
+  reported.
+
 DELIBERATE, never reported:
 
 - ``cli.py::_verify_task_body`` with ``task_verify_lanes == 0``, and a lane run
