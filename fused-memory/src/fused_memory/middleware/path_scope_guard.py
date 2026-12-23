@@ -188,9 +188,9 @@ def _build_pattern(prefixes: tuple[str, ...]) -> re.Pattern[str]:
     DECLARED foreign file and is untouched by this change.
 
     That backstop is specific to that path, and the guarantee is NOT blanket:
-    :func:`check_candidate_for_scope` folds ``files_to_modify`` into this same
+    :func:`check_candidate_for_scope` folds ``files`` into this same
     prose scan with no certain-check fallback, so a declared *directory* entry
-    (``files_to_modify=['fused-memory/src']``) now goes undetected there —
+    (``files=['fused-memory/src']``) now goes undetected there —
     measured: that call returns ``ok`` where :func:`check_files_for_scope`
     returns ``rejection``.  Harmless today because that function has no
     production caller (the interceptor imports only ``check_files_for_scope``
@@ -534,10 +534,10 @@ def check_candidate_for_scope(
     """Reject *candidate* when it cites paths owned by another project.
 
     Scans ``title``, ``description``, ``details``, and
-    ``files_to_modify``.  Returns ``ok`` when the registry is empty, when
+    ``files``.  Returns ``ok`` when the registry is empty, when
     no prefixes match, or when every match is owned by ``project_id``.
 
-    CAVEAT (task 3120): ``files_to_modify`` entries are folded into the same
+    CAVEAT (task 3120): ``files`` entries are folded into the same
     heuristic prose scan as the free text, so they inherit :func:`find_paths`'
     right-boundary requirement — a declared *directory* entry such as
     ``['fused-memory/src']`` is NOT detected here, and unlike the

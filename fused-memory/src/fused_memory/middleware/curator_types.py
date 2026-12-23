@@ -40,12 +40,16 @@ from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
 
-CURATOR_FILES_FIELD: Final = 'files_to_modify'
-"""The curator's own files field: its LLM schema, ``CandidateTask``/``RewrittenTask``, vector payloads and ``search_tasks`` hits.
+CURATOR_FILES_FIELD: Final = 'files'
+"""The curator's own wire name for a candidate's declared files: its LLM schema, vector payloads and ``search_tasks``/``similar_tasks`` hits.
 
-It is the curator's internal wire name, not task metadata: a task declares its
-files in ``metadata.files`` (:func:`shared.declared_files.declared_files`),
-and the metadata key of the same name is retired.
+The values come from task metadata (``metadata.files``, read through
+:func:`shared.declared_files.declared_files`), but this name is the curator's
+own contract and is kept apart from
+:data:`shared.declared_files.DECLARED_FILES_KEY`. Corpus payloads written
+before the rename (task 9307) carry the old key and read as no files until
+re-indexed by
+``fused_memory/maintenance/backfill_curator_corpus.py::main``.
 """
 
 
@@ -618,7 +622,7 @@ class PoolEntry:
             f'  title: {self.title}\n'
             f'  description: {desc}\n'
             f'  details: {det}\n'
-            f'  files_to_modify: {files}\n'
+            f'  files: {files}\n'
             f'  declared_scope: {render_declared_scope(self.declared_scope)}'
         )
 

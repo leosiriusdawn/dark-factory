@@ -11210,7 +11210,7 @@ def create_mcp_server(
         no longer exists.
 
         Each result carries: ``task_id``, ``title``, ``description``,
-        ``files_to_modify``, ``priority``, ``updated_at``, ``score`` (cosine
+        ``files``, ``priority``, ``updated_at``, ``score`` (cosine
         similarity, higher = more similar), and ``status``.
 
         When the task corpus cannot be searched (an embedder or Qdrant

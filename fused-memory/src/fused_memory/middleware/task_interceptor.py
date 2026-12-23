@@ -4432,7 +4432,7 @@ class TaskInterceptor:
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
-        # files_to_modify list is encoded into details (no dedicated
+        # rewrite's files list is encoded into details (no dedicated
         # column; readers parse it back from the FILES_TO_MODIFY marker —
         # kept for compatibility with existing parsers).
         files_block = '\n'.join(f'  - {f}' for f in rt.files)

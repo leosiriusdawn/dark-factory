@@ -505,11 +505,11 @@ _CURATOR_HEURISTICS = """\
 
 1. Coherence. The rewritten task can be described in one sentence without the word \
    "and also". If you need "plus unrelated X", it's not one task.
-2. Narrow lock. The union of files_to_modify must stay within the same 1–2 \
+2. Narrow lock. The union of files must stay within the same 1–2 \
    module-lock keys the target already touches. If combining adds a new module \
    to the lock set, refuse and "create" instead.
 3. Planning budget. The rewritten task can be planned by one architect in one \
-   session: ≤ 15 files_to_modify, ≤ 5 distinct concerns at bullet level, combined \
+   session: ≤ 15 files, ≤ 5 distinct concerns at bullet level, combined \
    details under ~8000 chars. Each follow-up item a task carries (its \
    followup_items count, or its listed items) is one concern toward that ≤ 5.
 4. No critical-path drag. If the target is high-priority and on a milestone critical \
@@ -538,7 +538,7 @@ When you combine, the rewritten task must be a single coherent rewrite:
 - PRESERVE every concrete code reference from both tasks VERBATIM: file paths, \
   line numbers, test names, function/class/symbol names. Do not paraphrase specifics \
   away — the implementer needs them.
-- Union files_to_modify (verbatim, deduplicated).
+- Union files (verbatim, deduplicated).
 - Carry the higher priority of the two.
 
 If you cannot produce a coherent rewrite that satisfies the hard constraints above, \
@@ -758,7 +758,7 @@ def _render_candidate_section(
     if candidate.details:
         lines.append(f'  details: {clip_for_prompt(candidate.details, details_cap)}')
     if candidate.files:
-        lines.append('  files_to_modify: ' + ', '.join(candidate.files))
+        lines.append('  files: ' + ', '.join(candidate.files))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
     if candidate.defects:
@@ -1074,7 +1074,7 @@ class TaskCurator:
 
     @staticmethod
     def _normalize_key(candidate: CandidateTask) -> str | None:
-        """Stable 16-char hash over normalised (title, files_to_modify).
+        """Stable 16-char hash over normalised (title, files).
 
         Case + whitespace insensitive on the title, file-order insensitive.
         Designed to catch "two reviewers raced with the same suggestion"
@@ -2152,7 +2152,7 @@ class TaskCurator:
             score_threshold: Drop hits below this cosine score server-side.
 
         Returns:
-            List of dicts ``{task_id, title, description, files_to_modify,
+            List of dicts ``{task_id, title, description, files,
             priority, updated_at, score}``. ``[]`` means the corpus was
             searched with no hit, or its collection does not exist (nothing
             was ever filed).

@@ -90,7 +90,7 @@ code reference (file paths, test names, symbol names) verbatim.
 ## Derived server-side
 
 Never emit survivor ids, follow-up items, files or priority: the server derives them from the \
-members. The guidance's lines on unioning files_to_modify and carrying the higher priority do \
+members. The guidance's lines on unioning files and carrying the higher priority do \
 not apply to a pack.
 
 ## Output format
