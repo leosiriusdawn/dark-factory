@@ -4,9 +4,12 @@ const { Glyph: GL, ProjectGroup, Pip, DatumReading, Segmented, ChipGroup } = win
 const DF = window.DF_DATA;
 const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
 // Unguarded, like the DF_* destructures above: index.html loads
-// tab_memory_evals.jsx BEFORE this file (guarded by render_memory_tabs.test.mjs's
-// "tabs.jsx refuses to load without DF_MEMORY_EVALS"),
-// which is the contract — the tab_scheduler.jsx:15 / DF_SCHED_HEATMAP idiom.
+// tab_memory_evals.jsx BEFORE this file, which is the contract — the idiom of
+// tab_scheduler.jsx's DF_SCHED_HEATMAP destructure. That order is held by every
+// jsdom render build (dom_harness.mjs::buildDashboardWindow loads index.html's
+// tags in order and fails when this file throws at load); the read staying
+// unguarded is render_memory_tabs.test.mjs's "tabs.jsx refuses to load without
+// DF_MEMORY_EVALS".
 const { MemoryEvalsSection } = window.DF_MEMORY_EVALS;
 // Unguarded, as DF_MEMORY_EVALS is: index.html loads merge_chains.jsx BEFORE
 // this file (pinned by test_index_html.py::_MODULE_EDGES).
