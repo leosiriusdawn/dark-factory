@@ -89,7 +89,7 @@ ESCALATION_TOOLS: tuple[str, ...] = (
     'get_task_escalation_history', 'get_task_escalations', 'get_task_runtime_state',
     'get_warm_lane_status', 'halt_merge_queue', 'halt_scheduler', 'merge_cancel',
     'merge_relane', 'merge_request', 'merge_status', 'promote_to_l2',
-    'release_warm_worktree', 'release_workflow', 'reload_config',
+    'release_policy_class', 'release_warm_worktree', 'release_workflow', 'reload_config',
     'resolve_escalation_shas', 'resolve_issue', 'resume_scheduler', 'stamp_triage',
     'unhalt_merge_queue',
 )
@@ -107,6 +107,10 @@ _WORKFLOW_ONLY = (
 _UNCALLED = (
     'fewer than 5 sessions of any dispatched role called it in 2026-12-01..12-15'
     ' (plans/tool-surface-slimming-prd.md D2)'
+)
+_EXECUTOR_ONLY = (
+    'executor-only: refused to every identity but the escalation executor, whose'
+    ' rotation has no dispatched role surface yet (task 8423)'
 )
 
 
@@ -159,9 +163,10 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'get_task_facts', 'remove_dependency', 'remove_task',
     )),
     **_reasons(_ESC, _UNCALLED, (
-        'amend_escalation', 'claim_policy_class', 'get_merge_halt_status',
-        'get_task_runtime_state', 'resolve_escalation_shas',
+        'amend_escalation', 'get_merge_halt_status', 'get_task_runtime_state',
+        'resolve_escalation_shas',
     )),
+    **_reasons(_ESC, _EXECUTOR_ONLY, ('claim_policy_class', 'release_policy_class')),
 })
 
 

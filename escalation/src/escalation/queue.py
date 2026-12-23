@@ -422,11 +422,11 @@ _Payload = TypeVar('_Payload')
 
 @dataclass(frozen=True)
 class ClaimResult(Generic[R]):
-    """What ONE :meth:`EscalationQueue.claim_policy_class` call did.
+    """What ONE :meth:`EscalationQueue.claim_policy_class` or :meth:`EscalationQueue.release_policy_class` call did.
 
-    ``record`` is the claimed record, or ``refusal`` is what the caller's
-    refuse callback returned; never both. Both ``None`` means the id was not
-    found in the queue root, failed to parse, or is not pending.
+    ``record`` is the claimed (or released) record, or ``refusal`` is what the
+    caller's refuse callback returned; never both. Both ``None`` means the id
+    was not found in the queue root, failed to parse, or is not pending.
     """
 
     record: Escalation | None
@@ -1212,6 +1212,7 @@ class EscalationQueue:
         duplicate_of: str | None = None,
         resolved_via: CallerChannel | None = None,
         resolver_detail: str | None = None,
+        guard: Callable[[Escalation], None] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1293,6 +1294,15 @@ class EscalationQueue:
         flag: a captured late resolution records the assertion on its
         ``late_resolutions`` entry, and an uncaptured call discards it with
         its text.
+
+        ``guard`` (task 8477): called on the pending record as read under
+        ``escalation_id_lock``, before anything is written; any exception it
+        raises propagates, as ``ResolutionClassRequired`` does, leaving the
+        record and *outcome* untouched. It is never called on the
+        already-terminal path and not propagated through the member cascade.
+        It is opt-in, and its one caller is ``escalation/server.py::resolve_issue``,
+        which re-judges its identity gate there. The "Declared pins" argument
+        against raising below is about callers that never pass a guard.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1400,6 +1410,8 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
+            if guard is not None:
+                guard(esc)
             esc.cascade_parent_id = cascade_parent.id if cascade_parent is not None else None
             stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
@@ -2256,8 +2268,9 @@ class EscalationQueue:
     ) -> ClaimResult[R]:
         """Stamp a policy-class claim on a pending escalation (task 8422).
 
-        The sole writer of ``policy_class`` / ``claimed_at`` / ``claimed_by``.
-        A pending-tier mutation (:meth:`_mutate_pending`), like
+        One of the two writers of ``policy_class`` / ``claimed_at`` /
+        ``claimed_by``: this method sets them, and :meth:`release_policy_class`
+        clears them. A pending-tier mutation (:meth:`_mutate_pending`), like
         :meth:`stamp_triage`, and it leaves ``updated_at`` alone because a
         claim is not a content change.
 
@@ -2287,6 +2300,38 @@ class EscalationQueue:
         logger.info(
             'claim_policy_class: %s claimed %s as %s', claimed_by, escalation_id, policy_class,
         )
+        return ClaimResult(record=result.record, refusal=None)
+
+    def release_policy_class(
+        self, escalation_id: str, *, refuse: Callable[[Escalation], R | None],
+    ) -> ClaimResult[R]:
+        """Clear the policy-class claim on a pending escalation (task 8477).
+
+        Sets ``policy_class``, ``claimed_at`` and ``claimed_by`` back to ``None``,
+        so the record is claimable again. A pending-tier mutation
+        (:meth:`_mutate_pending`) in :meth:`claim_policy_class`'s shape: *refuse*
+        is evaluated on the record as read under the lock, a non-``None`` return
+        is handed back as the refusal with nothing written, and ``updated_at`` is
+        left alone, as a claim leaves it.
+        """
+        refusal: R | None = None
+
+        def release(esc: Escalation) -> bool:
+            nonlocal refusal
+            refusal = refuse(esc)
+            if refusal is not None:
+                return False
+            esc.policy_class = None
+            esc.claimed_at = None
+            esc.claimed_by = None
+            return True
+
+        result = self._mutate_pending(escalation_id, release)
+        if refusal is not None:
+            return ClaimResult(record=None, refusal=refusal)
+        if result.outcome != 'mutated':
+            return ClaimResult(record=None, refusal=None)
+        logger.info('release_policy_class: released the claim on %s', escalation_id)
         return ClaimResult(record=result.record, refusal=None)
 
     def release_merge_halt(self, escalation_id: str, *, note: str) -> Escalation | None:
