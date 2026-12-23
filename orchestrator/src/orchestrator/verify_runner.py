@@ -875,6 +875,17 @@ async def run_merge_verify_on_worktree(
     )
 
 
+def _merge_spec_commands(spec: MergeVerifySpec) -> tuple[VerifyCommand | None, ...]:
+    """The commands a remote merge verify of *spec* can run, which its cache view and the
+    dispatcher's never-cache refusal describe: a narrow spec's wire modules first (the remote
+    installs them as its registry, task 14033), then the spec's own, one per prefix."""
+    narrow = () if spec.narrow_gate is None else spec.narrow_gate.modules
+    by_prefix: dict[str, VerifyCommand] = {}
+    for command in (*narrow, *spec.verify_commands):
+        by_prefix.setdefault(command.prefix, command)
+    return (*by_prefix.values(), spec.global_verify_command)
+
+
 def _narrow_evidence_absent(miss: str) -> VerifyResult:
     """The verdict of a narrow spec whose checkout lacks the plan's evidence: nothing ran, and it
     carries no narrow gate, so the dispatcher's plan-identity check refuses it (task 14033)."""
@@ -2359,7 +2370,7 @@ class RemoteRunner:
             _RemoteArchiveTarget(archive_root, task_id, _MERGE_ARCHIVE_ATTEMPT_ID, 'merge', archive_subdir)
             if archive_root is not None and task_id is not None else None
         )
-        commands = (*spec.verify_commands, spec.global_verify_command)
+        commands = _merge_spec_commands(spec)
         view = await self._shipped_view(
             verify_cache, 'merge', commands,
             lambda shipped: self._verify_command(
@@ -2434,7 +2445,7 @@ class RemoteRunner:
             if archive_root is not None else None
         )
         request_id = self._id_factory()
-        commands = (*spec.verify_commands, spec.global_verify_command)
+        commands = _merge_spec_commands(spec)
         view = await self._shipped_view(
             verify_cache, 'task', commands,
             lambda shipped: self._verify_command(
