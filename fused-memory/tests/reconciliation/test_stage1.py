@@ -5558,9 +5558,8 @@ class TestPayloadResultCarriesTheRunsOwnFacts:
     @pytest.mark.asyncio
     async def test_two_instances_each_report_only_their_own_fetch_facts(self):
         degraded = make_consolidator()
-        degraded_memory = degraded.memory
-        degraded_memory.get_episodes.side_effect = RuntimeError('episodes down')
-        degraded_memory.get_status.side_effect = RuntimeError('status down')
+        degraded.memory.get_episodes = AsyncMock(side_effect=RuntimeError('episodes down'))
+        degraded.memory.get_status = AsyncMock(side_effect=RuntimeError('status down'))
         clean = make_consolidator()
         watermark = Watermark(project_id='test_project')
         before = {id(stage): dict(vars(stage)) for stage in (degraded, clean)}
@@ -5579,11 +5578,11 @@ class TestPayloadResultCarriesTheRunsOwnFacts:
     @pytest.mark.asyncio
     async def test_undatable_records_are_counted_on_the_payload(self):
         stage = make_consolidator()
-        stage.memory.get_episodes.return_value = [
+        stage.memory.get_episodes = AsyncMock(return_value=[
             {'uuid': 'ep-none', 'created_at': None, 'content': 'x'},
             {'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'},
             {'uuid': 'ep-new', 'created_at': '2026-06-02T00:00:00+00:00', 'content': 'x'},
-        ]
+        ])
         watermark = Watermark(
             project_id='test_project', last_episode_timestamp=datetime(2026, 6, 1, tzinfo=UTC),
         )

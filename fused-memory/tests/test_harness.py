@@ -3281,7 +3281,7 @@ async def test_remediation_payload_assembly():
         prior_s3_findings=None,
     )
 
-    payload = await stage._assemble_remediation_payload()
+    payload = await stage._assemble_remediation_payload(None)
     assert 'Remediation Run' in payload
     assert 'Targeted Memory Fixes' in payload
     assert 'Stale edge' in payload
