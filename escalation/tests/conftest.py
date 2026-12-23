@@ -48,8 +48,8 @@ if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
@@ -163,7 +163,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 
 
 def pytest_configure(config):
-    """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
+    """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences and the private per-test tempdir."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
@@ -171,9 +171,7 @@ def pytest_configure(config):
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
 
 
 @pytest.fixture(autouse=True)

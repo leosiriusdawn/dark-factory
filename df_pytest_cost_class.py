@@ -1091,7 +1091,7 @@ def arm_cost_class_enforcement(config: pytest.Config) -> None:
     # The temp root is read here, when the session arms, and kept by this
     # session's plugin: whatever pytest_configure selected before arming is
     # what the classifier uses, a test re-basing tempfile.tempdir later
-    # (scripts/tests/conftest.py::private_tempdir) still leaves its own
+    # (df_pytest_isolation.py::private_tempdir) still leaves its own
     # tmp_path inside, and an in-process inner session's re-arm never
     # re-points this one.
     config.pluginmanager.register(_CostClassPlugin(mode, _temp_root_now()), _PLUGIN_NAME)

@@ -922,27 +922,21 @@ class TestProbeConfigDirLeakSweep:
 
     # -- end to end: the plateau cannot rebuild --
 
-    def test_gate_construction_reclaims_real_ghost_dirs(
-        self, tmp_path, caplog, real_probe_dir_sweep,
-    ):
-        """The whole fix, exercised against a real (redirected) tmp dir.
+    def test_gate_construction_reclaims_real_ghost_dirs(self, private_tempdir, caplog):
+        """The whole fix, exercised against a real dir: the suite-wide private tempdir.
 
-        Requests `real_probe_dir_sweep` to opt out of the suite-wide
-        confinement, df_pytest_isolation.py::arm_usage_gate_sweep_confinement.
-        Patching shared.config_dir.tempfile.gettempdir then
-        redirects BOTH TaskConfigDir and the sweep's default base to tmp_path,
-        so this never touches the real /tmp.
+        df_pytest_isolation.py::private_tempdir re-points the tempdir that BOTH
+        TaskConfigDir and the sweep default to, so this never touches the real /tmp.
         """
         dead = find_dead_pid()
         ghosts = [
-            plant(tmp_path, f'{PROBE_DIR_PREFIX}ghost-{dead}'),
-            plant(tmp_path, f'{PROBE_DIR_PREFIX}{dead}'),
+            plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{dead}'),
+            plant(private_tempdir, f'{PROBE_DIR_PREFIX}{dead}'),
         ]
-        live_sibling = plant(tmp_path, f'{PROBE_DIR_PREFIX}alive-{os.getpid()}')
-        unrelated = plant(tmp_path, f'{CONFIG_DIR_PREFIX}3086')
+        live_sibling = plant(private_tempdir, f'{PROBE_DIR_PREFIX}alive-{os.getpid()}')
+        unrelated = plant(private_tempdir, f'{CONFIG_DIR_PREFIX}3086')
 
-        with caplog.at_level(logging.INFO, logger='shared.usage_gate'), \
-                patch('shared.config_dir.tempfile.gettempdir', return_value=str(tmp_path)):
+        with caplog.at_level(logging.INFO, logger='shared.usage_gate'):
             gate = make_gate(['work', 'personal'])
 
         # Dead-PID leftovers reclaimed.
@@ -954,7 +948,7 @@ class TestProbeConfigDirLeakSweep:
         assert unrelated.exists()
         # This process's own fresh dirs are never sweep candidates.
         for name in gate.account_names:
-            assert _probe_dir(name, base=tmp_path).is_dir()
+            assert _probe_dir(name, base=private_tempdir).is_dir()
 
         # Operator-visible: the drain must show up in fleet logs rather than
         # being silent housekeeping.

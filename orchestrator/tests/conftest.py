@@ -50,8 +50,8 @@ from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_scratch_temp import arm_scratch_temp_root
@@ -712,9 +712,7 @@ def pytest_configure(config: pytest.Config) -> None:
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
     config.pluginmanager.import_plugin('_orch_suite_fixtures')
     config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(

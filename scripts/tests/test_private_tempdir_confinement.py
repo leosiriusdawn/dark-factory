@@ -1,5 +1,8 @@
-"""Pins scripts/tests' directory-wide tempdir confinement (task 11128, esc-5296-7):
-decision D15's mechanism in plans/review-all-s20-cli-invocation-and-usage-gate-prd.md.
+"""Pins scripts/tests' arming of the suite-wide private tempdir (tasks 11128, 9882; esc-5296-7).
+
+It is ``df_pytest_isolation.py::private_tempdir``, armed by
+``df_pytest_isolation.py::arm_private_tempdir``: decision D15's mechanism in
+plans/review-all-s20-cli-invocation-and-usage-gate-prd.md.
 """
 from __future__ import annotations
 
