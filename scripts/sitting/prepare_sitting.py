@@ -69,6 +69,7 @@ from sitting.preparation import (
     Standing,
     TaskStatusIs,
 )
+from sitting.queue_reads import read_indexed
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -402,8 +403,7 @@ def _load_preparations(path: Path) -> tuple[PreparationStore, Shortfall | None]:
 
 
 def _read_in_queue(found: Inventory, queue_dir: str, esc_id: str) -> Escalation | None:
-    path = found.escalation_index.get(queue_dir, {}).get(esc_id)
-    return inventory.read_escalation(path)[0] if path is not None else None
+    return read_indexed(found.escalation_index.get(queue_dir, {}), esc_id)
 
 
 def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome, ...], Fact]:
@@ -415,6 +415,7 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         member = _read_in_queue(found, item.queue_dir, member_id)
         if member is None:
             unreadable.append(member_id)
+            outcomes.append(gates.MemberOutcome(member_id, 'unreadable', 'unknown'))
         else:
             parent = (_read_in_queue(found, item.queue_dir, member.cascade_parent_id)
                       if member.cascade_parent_id else None)

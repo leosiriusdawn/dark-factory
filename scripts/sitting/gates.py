@@ -215,6 +215,6 @@ def _gate_sideways_check_ran(facts: CarveoutFacts) -> GateResult:
     if unknown:
         return _result(
             6, False, facts.sideways.evidence,
-            f'cascade parent unreadable for {unknown}; cannot tell a ruling from a dedup',
+            f'member or its cascade parent unreadable for {unknown}; cannot tell a ruling from a dedup',
         )
     return _result(6, facts.sideways.held is True, facts.sideways.evidence)

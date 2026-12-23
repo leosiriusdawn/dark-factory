@@ -32,6 +32,7 @@ from sitting.inventory import (
 )
 from sitting.ownership import ProbeResult
 from sitting.preparation import Manual, Standing
+from sitting_escalation_records import write_escalation
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -94,18 +95,9 @@ class Env:
 
 
 def _esc(queue: Path, *, subdir: str = '', **fields) -> Escalation:
-    fields.setdefault('task_id', fields['id'].split('-')[1])
-    fields.setdefault('agent_role', 'escalation-watcher-auto')
-    fields.setdefault('severity', 'blocking')
-    fields.setdefault('category', 'design_concern')
-    fields.setdefault('summary', f"summary of {fields['id']}")
     fields.setdefault('level', 2)
     fields.setdefault('options', ['close it', 'hold it'])
-    esc = Escalation(**fields)
-    target = queue / subdir if subdir else queue
-    target.mkdir(parents=True, exist_ok=True)
-    (target / f'{esc.id}.json').write_text(esc.to_json())
-    return esc
+    return write_escalation(queue, fields.pop('id'), subdir=subdir, **fields)
 
 
 def _options() -> list[dict]:
@@ -916,6 +908,31 @@ class TestMemberChainReadsDuplicateOf:
         facts = _facts_for(env, 'esc-810-1')
 
         assert facts.members == (MemberOutcome('esc-810-0', 'dismissed', 'ruled'),)
+
+    def test_a_member_whose_cascade_parent_is_missing_keeps_the_item_live(self, env, capsys):
+        _esc(env.queue, id='esc-820-1', members=['esc-820-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-820-0', level=1, status='dismissed',
+             cascade_parent_id='esc-820-9', resolution='closed by a cascade')
+        _esc(env.queue, id='esc-821-1', members=['esc-821-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-821-0', level=1, status='resolved',
+             resolution='ruled')
+
+        data = _classify(capsys, env)
+
+        assert 'esc-820-1' in _rows(data, 'live')
+        assert 'esc-821-1' in _rows(data, 'report_only')
+
+    def test_an_unreadable_member_is_an_unknown_outcome(self, env):
+        _esc(env.queue, id='esc-830-1', members=['esc-830-0'])
+        archive = env.queue / 'archive/2026-09-11'
+        archive.mkdir(parents=True, exist_ok=True)
+        (archive / 'esc-830-0.json').write_text('{not json')
+
+        facts = _facts_for(env, 'esc-830-1')
+
+        assert facts.members == (MemberOutcome('esc-830-0', 'unreadable', 'unknown'),)
+        assert facts.sideways.held is None
+        assert 'sideways_check_ran' in evaluate_carveout(facts, recommend_only=True).missed_gates
 
 
 class TestPinReadsPinDeclaredByOnly:

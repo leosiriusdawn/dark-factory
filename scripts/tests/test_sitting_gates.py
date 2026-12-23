@@ -4,20 +4,10 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from escalation.models import Escalation
 from sitting import gates as mod
+from sitting_escalation_records import escalation_record
 
 RULING = 'Leo 2026-09-01: esc-3881-3 option C — retarget task 3881 to the safe-A shape'
-
-
-def _record(esc_id: str, **fields) -> Escalation:
-    fields.setdefault('task_id', esc_id.split('-')[1])
-    fields.setdefault('agent_role', 'escalation-watcher-auto')
-    fields.setdefault('severity', 'blocking')
-    fields.setdefault('category', 'design_concern')
-    fields.setdefault('summary', f'summary of {esc_id}')
-    fields.setdefault('level', 1)
-    return Escalation(id=esc_id, **fields)
 
 
 def _closeable_facts(**overrides) -> mod.CarveoutFacts:
@@ -187,7 +177,7 @@ class TestMemberClassificationReadsRecordFields:
     """B10: a dedup survivor is told by duplicate_of, on the member or on its cascade parent, never by prose."""
 
     def test_own_duplicate_of_without_any_marker_text_is_a_dedup_survivor(self):
-        member = _record('esc-9-2', status='dismissed', resolution='folded', duplicate_of='esc-9-1')
+        member = escalation_record('esc-9-2', status='dismissed', resolution='folded', duplicate_of='esc-9-1')
 
         assert mod.classify_member(member, None) == 'dedup_survivor'
 
@@ -196,24 +186,24 @@ class TestMemberClassificationReadsRecordFields:
         'DUPLICATE of esc-9-1 (survivor, stays open)',
     ])
     def test_marker_text_without_the_field_is_a_ruling(self, resolution):
-        member = _record('esc-9-2', status='dismissed', resolution=resolution)
+        member = escalation_record('esc-9-2', status='dismissed', resolution=resolution)
 
         assert mod.classify_member(member, None) == 'ruled'
 
     def test_cascade_parent_carrying_duplicate_of_makes_a_dedup_survivor(self):
-        member = _record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
-        parent = _record('esc-9-4', level=2, status='dismissed', duplicate_of='esc-9-1')
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+        parent = escalation_record('esc-9-4', level=2, status='dismissed', duplicate_of='esc-9-1')
 
         assert mod.classify_member(member, parent) == 'dedup_survivor'
 
     def test_cascade_parent_without_duplicate_of_is_a_ruling(self):
-        member = _record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
-        parent = _record('esc-9-4', level=2, status='resolved', resolution='Leo ruled B')
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+        parent = escalation_record('esc-9-4', level=2, status='resolved', resolution='Leo ruled B')
 
         assert mod.classify_member(member, parent) == 'ruled'
 
     def test_an_unreadable_cascade_parent_is_unknown(self):
-        member = _record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
 
         assert mod.classify_member(member, None) == 'unknown'
 
@@ -223,11 +213,11 @@ class TestMemberClassificationReadsRecordFields:
         ('dismissed', 'ruled'),
     ])
     def test_status_without_field_or_parent(self, status, expected):
-        assert mod.classify_member(_record('esc-9-2', status=status, resolution='Leo ruled B'), None) == expected
+        assert mod.classify_member(escalation_record('esc-9-2', status=status, resolution='Leo ruled B'), None) == expected
 
     def test_a_parent_that_is_not_the_named_cascade_parent_is_refused(self):
-        member = _record('esc-9-2', status='dismissed', cascade_parent_id='esc-9-4')
-        stranger = _record('esc-9-5', level=2, status='dismissed', duplicate_of='esc-9-1')
+        member = escalation_record('esc-9-2', status='dismissed', cascade_parent_id='esc-9-4')
+        stranger = escalation_record('esc-9-5', level=2, status='dismissed', duplicate_of='esc-9-1')
 
         with pytest.raises(ValueError) as raised:
             mod.classify_member(member, stranger)
@@ -236,14 +226,14 @@ class TestMemberClassificationReadsRecordFields:
         assert 'esc-9-5' in str(raised.value)
 
     def test_member_outcome_carries_id_status_and_class(self):
-        member = _record('esc-9-2', status='dismissed', duplicate_of='esc-9-1')
+        member = escalation_record('esc-9-2', status='dismissed', duplicate_of='esc-9-1')
 
         assert mod.member_outcome(member, None) == mod.MemberOutcome('esc-9-2', 'dismissed', 'dedup_survivor')
 
 
 class TestGateSixReadsMemberClass:
     def test_dedup_survivor_member_does_not_satisfy_the_sideways_check(self):
-        member = _record('esc-3881-2', status='dismissed', resolution='folded', duplicate_of='esc-3881-7')
+        member = escalation_record('esc-3881-2', status='dismissed', resolution='folded', duplicate_of='esc-3881-7')
         members = (mod.member_outcome(member, None),)
 
         verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)
@@ -252,7 +242,7 @@ class TestGateSixReadsMemberClass:
         assert 'esc-3881-2' in verdict.gate('sideways_check_ran').note
 
     def test_unknown_member_fails_the_sideways_check_closed(self):
-        member = _record('esc-3881-2', status='dismissed', cascade_parent_id='esc-3881-8')
+        member = escalation_record('esc-3881-2', status='dismissed', cascade_parent_id='esc-3881-8')
         members = (mod.member_outcome(member, None),)
 
         verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)
@@ -261,7 +251,7 @@ class TestGateSixReadsMemberClass:
         assert 'esc-3881-2' in verdict.gate('sideways_check_ran').note
 
     def test_ruled_member_satisfies_it(self):
-        member = _record('esc-3881-2', status='dismissed', resolution='Leo: option C, retarget 3881')
+        member = escalation_record('esc-3881-2', status='dismissed', resolution='Leo: option C, retarget 3881')
         members = (mod.member_outcome(member, None),)
 
         verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)

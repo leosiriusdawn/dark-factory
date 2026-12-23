@@ -23,8 +23,9 @@ rule is scripts/sitting/gates.py::classify_member:
 - DEDUP-SURVIVOR -- `duplicate_of` is set: the OPPOSITE -- a dedup pass
                     deliberately kept this record live; the question may
                     be genuinely open.
-- UNKNOWN        -- the member's cascade parent is not readable in this
-                    queue, so a ruling cannot be told from a dedup.
+- UNKNOWN        -- the member, or its cascade parent, is not readable in
+                    this queue, so a ruling cannot be told from a dedup.
+                    An unreadable member is listed whatever its status.
 
 REPORT-ONLY, strictly read-only. Never close anything off this output:
 a record can be a deliberately-preserved PIN whose value is its existence
@@ -64,9 +65,12 @@ from shared.project_layout import (
     reconciliation_escalation_queue_dir,
 )
 from sitting import gates
-from sitting.inventory import index_queue, read_escalation
+from sitting.inventory import index_queue
+from sitting.queue_reads import read_indexed
 
-LABELS = {'ruled': 'RULED', 'dedup_survivor': 'DEDUP-SURVIVOR', 'unknown': 'UNKNOWN'}
+LABELS: Mapping[gates.MemberClass, str] = {
+    'ruled': 'RULED', 'dedup_survivor': 'DEDUP-SURVIVOR', 'open': 'OPEN', 'unknown': 'UNKNOWN',
+}
 
 
 def _load(path: str) -> dict | None:
@@ -76,11 +80,6 @@ def _load(path: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
-
-
-def _read(index: Mapping[str, Path], esc_id: str):
-    path = index.get(esc_id)
-    return read_escalation(path)[0] if path is not None else None
 
 
 def sweep_queue(queue_dir: str) -> int:
@@ -102,10 +101,13 @@ def sweep_queue(queue_dir: str) -> int:
     for path, record in pending:
         hits: list[str] = []
         for member_id in record['members']:
-            member = _read(index, member_id)
-            if member is None or member.status not in gates.TERMINAL_STATUSES:
+            member = read_indexed(index, member_id)
+            if member is None:
+                hits.append(f'     member {member_id} [{LABELS["unknown"]}] not readable in this queue')
                 continue
-            parent = _read(index, member.cascade_parent_id) if member.cascade_parent_id else None
+            if member.status not in gates.TERMINAL_STATUSES:
+                continue
+            parent = read_indexed(index, member.cascade_parent_id) if member.cascade_parent_id else None
             kind = LABELS[gates.classify_member(member, parent)]
             excerpt = ' '.join((member.resolution or '').split())[:140]
             hits.append(f'     member {member_id} status={member.status} [{kind}] {excerpt}')
