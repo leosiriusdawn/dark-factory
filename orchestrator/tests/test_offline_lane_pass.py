@@ -482,6 +482,21 @@ async def test_a_generic_detect_exiting_the_no_verdict_status_gives_no_verdict(t
     assert line.startswith(f'offline-lane: {COMMAND} sub-run head={HEAD1[:12]} status=NO_VERDICT ended_by=exit')
 
 
+@pytest.mark.asyncio
+async def test_an_injected_generic_detect_seam_exiting_the_no_verdict_status_gives_no_verdict(tmp_path):
+    """A seam that wrote no record is judged by its exit code alone, as a green one is."""
+    lane = Pass(tmp_path)
+    hook = RecordingHook(lane.log)
+
+    green = await lane.run(_injected(NO_VERDICT_EXIT_STATUS), confirm=FakeConfirm(lane.store, lane.log), hooks=(hook,))
+
+    observation = lane.observed()
+    assert green is False
+    assert lane.log == ['observe']
+    assert (observation.detect, observation.outcome, observation.confirm) == (None, None, None)
+    assert lane.pass_blocks() == (None, EFFECT.to_json())
+
+
 def _cut_off_no_verdict(record: RunRecord) -> RunRecord:
     return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS, ended_by='timeout')
 

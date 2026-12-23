@@ -28,7 +28,7 @@ from _merge_test_schedule_replay_scene import (
     build_scene,
 )
 from _pytest_ignore_fixtures import T0, StepClock
-from shared.lane_probe import NO_VERDICT_EXIT_STATUS, NO_VERDICT_VARIABLE
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS, NO_VERDICT_READ, NO_VERDICT_VARIABLE
 from shared.project_layout import runs_db
 
 from orchestrator.merge_test_schedule import replay
@@ -293,12 +293,16 @@ def _write_records_today(scene: ReplayScene, count: int, *, tip: str = 'c' * 40)
 @pytest.mark.asyncio
 class TestScenario17:
     @pytest.mark.large
-    async def test_scenario_17_replays_the_row_on_its_commit_with_the_files_really_out(self, scene, capsys):
+    @pytest.mark.parametrize('lane_reads_no_verdict', [False, True])
+    async def test_scenario_17_replays_the_row_on_its_commit_with_the_files_really_out(
+        self, scene, capsys, lane_reads_no_verdict,
+    ):
+        """A red replay exits 1 whether or not the lane reads the no-verdict status (task 15015)."""
         clock = StepClock(timedelta(seconds=3))
 
-        rc, lines = await _replay(scene, capsys, clock=clock)
+        rc, lines = await _replay(scene, capsys, clock=clock, lane_reads_no_verdict=lane_reads_no_verdict)
 
-        assert rc != 0
+        assert rc == 1
         assert any(line.startswith(f'FAILED {SUBSET_ONLY}') for line in lines), lines
         assert not scene.recorded() & {'alpha/tests/test_b.py::test_b', 'beta/tests/test_d.py::test_d'}
         assert {'alpha/tests/test_a.py::test_a', 'beta/tests/test_e.py::test_e'} <= scene.recorded()
@@ -321,10 +325,14 @@ class TestScenario17:
         assert record.failing_overflow == 0
 
     @pytest.mark.large
-    async def test_scenario_17_green_subset_exits_0_with_the_summary_line(self, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize('lane_reads_no_verdict', [False, True])
+    async def test_scenario_17_green_subset_exits_0_with_the_summary_line(
+        self, tmp_path, monkeypatch, capsys, lane_reads_no_verdict,
+    ):
+        """A green replay that ran tests exits 0 whether or not the lane reads the no-verdict status (task 15015)."""
         scene = await build_scene(tmp_path, monkeypatch, left_out=GREEN_LEFT_OUT)
 
-        rc, lines = await _replay(scene, capsys)
+        rc, lines = await _replay(scene, capsys, lane_reads_no_verdict=lane_reads_no_verdict)
 
         assert rc == 0, lines
         assert any(line.startswith('== 0 failed, 0 errors in ') for line in lines), lines
@@ -502,6 +510,21 @@ class TestScenario17NoVerdict:
         assert rc == NO_VERDICT_EXIT_STATUS
         assert len(_did_not_run(lines)) == 1, lines
         assert replay_records(scene.main) == records_before
+        assert scene.recorded() == set()
+
+    @pytest.mark.parametrize(('lane_reads_no_verdict', 'exit_status'), [(True, NO_VERDICT_EXIT_STATUS), (False, 0)])
+    async def test_scenario_17_a_config_with_no_full_breadth_plan_gives_the_lane_no_verdict(
+        self, scene, capsys, lane_reads_no_verdict, exit_status,
+    ):
+        config = scene.config().model_copy(update={'merge_verify_breadth': 'scoped'})
+        capsys.readouterr()
+
+        rc = await run_replay(config, (), clock=StepClock(), lane_reads_no_verdict=lane_reads_no_verdict)
+
+        assert rc == exit_status
+        (line,) = _did_not_run(capsys.readouterr().out.splitlines())
+        assert 'merge_verify_breadth' in line
+        assert replay_records(scene.main) == ()
         assert scene.recorded() == set()
 
     async def test_scenario_17_a_replay_that_could_not_run_still_exits_1_under_the_handshake(self, scene, capsys):
@@ -684,7 +707,7 @@ class TestReplayCli:
 
         scene = asyncio.run(build_scene(tmp_path, monkeypatch))
         monkeypatch.delenv('PROJECT_ROOT', raising=False)
-        monkeypatch.setenv(NO_VERDICT_VARIABLE, '1')
+        monkeypatch.setenv(NO_VERDICT_VARIABLE, NO_VERDICT_READ)
 
         result = CliRunner().invoke(
             main, ['merge-test-schedule', 'replay', '--config', str(scene.write_config(mode='off'))],
