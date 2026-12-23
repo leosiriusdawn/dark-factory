@@ -718,3 +718,97 @@ async def test_a_remediation_requests_scope_wins_over_the_registry(
 
     assert run.status == RunStatus.completed
     assert roots == [PROJECT_ROOT] * len(StageId)
+
+
+# --- Row 17 / invariant 11 (task 9762) --------------------------------------
+
+
+async def _remediation_rows(harness: ReconciliationHarness) -> list[ReconciliationRun]:
+    runs = await harness.journal.get_recent_runs(PROJECT_ID, limit=10)
+    return [r for r in runs if r.run_type == RunType.remediation]
+
+
+def _orchestration_failures(escalation_queue: EscalationQueue) -> list:
+    return [
+        e for e in _pending_in(escalation_queue, 'recon_integrity_issue')
+        if e.summary.startswith('Remediation orchestration failed')
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_pass_is_filed_once_and_reaches_the_parents_tail_log(
+    harness, escalation_queue, monkeypatch, caplog,
+):
+    request, _ = await request_for(RunKind.FULL, harness)
+    stage_1_calls: list[str] = []
+
+    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+        if self.stage_id is StageId.memory_consolidator:
+            stage_1_calls.append(run_id)
+            if len(stage_1_calls) == 2:
+                raise RuntimeError('remediation stage 1 broke')
+        if self.stage_id is StageId.integrity_check:
+            now = datetime.now(UTC)
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now,
+                items_flagged=[finding_citing(CITED_TASK_ID)],
+            )
+        return _report(self.stage_id)
+
+    stub_stage_runs(monkeypatch, fake_run)
+
+    with caplog.at_level(logging.WARNING):
+        run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    parent = await harness.journal.get_run(request.run_id)
+    assert parent is not None
+    assert parent.status == RunStatus.completed
+    (remediation,) = await _remediation_rows(harness)
+    assert remediation.status == RunStatus.failed
+    assert remediation.triggered_by == request.run_id
+    assert stage_1_calls == [request.run_id, remediation.id]
+    (issue,) = _pending_in(escalation_queue, 'recon_integrity_issue')
+    assert issue.task_id == f'recon-{remediation.id[:8]}'
+    assert _orchestration_failures(escalation_queue) == []
+    tail_failures = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
+    ]
+    assert len(tail_failures) == 1
+    assert f'run_id={request.run_id}' in tail_failures[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_orchestration_files_once_for_the_parent(
+    tmp_path, escalation_queue, monkeypatch,
+):
+    async with _open_driver_harness(
+        tmp_path, escalation_queue, max_backlog_remediation_deferrals=1,
+    ) as harness:
+        request, _ = await request_for(RunKind.FULL, harness)
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            now = datetime.now(UTC)
+            flagged = (
+                [finding_citing(CITED_TASK_ID)]
+                if self.stage_id is StageId.integrity_check else []
+            )
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now, items_flagged=flagged,
+            )
+
+        stub_stage_runs(monkeypatch, fake_run)
+        monkeypatch.setattr(
+            harness.buffer, 'get_buffer_stats',
+            AsyncMock(side_effect=RuntimeError('buffer stats unreadable')),
+        )
+
+        run = await harness.drive(request)
+
+        assert run.status == RunStatus.completed
+        assert await _remediation_rows(harness) == []
+    (issue,) = _orchestration_failures(escalation_queue)
+    assert issue.task_id == f'recon-{request.run_id[:8]}'
+    assert _pending_in(escalation_queue, 'recon_integrity_issue') == [issue]

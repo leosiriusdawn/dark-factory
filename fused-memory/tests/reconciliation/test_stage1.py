@@ -644,7 +644,7 @@ class TestReconEscalationDedup:
             f'got {len(files)}'
         )
 
-    # ── Step 7: call-site threading in _maybe_remediate / _run_remediation_pass ─
+    # ── Step 7: call-site threading in _maybe_remediate / the remediation pass ─
 
     @pytest.mark.asyncio
     async def test_maybe_remediate_passes_finding_to_escalate(self, tmp_path):
@@ -890,7 +890,7 @@ class TestReconEscalationDedup:
 
     @pytest.mark.asyncio
     async def test_remediation_residue_passes_finding_to_escalate(self, tmp_path):
-        """_run_remediation_pass residue loop uses finding-based fingerprint.
+        """A remediation pass's residue loop uses finding-based fingerprint.
 
         When an actionable residue finding persists after remediation (persistence
         count >= threshold), _escalate is called with finding= so the fingerprint
@@ -902,7 +902,7 @@ class TestReconEscalationDedup:
         from escalation.dedupe import compute_content_fingerprint
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.run_context import TierConfig
+        from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 
         harness, queue_dir = _make_dedup_harness(tmp_path)
         # Override journal with AsyncMock so start_run/complete_run/etc. are awaitable
@@ -920,7 +920,7 @@ class TestReconEscalationDedup:
         }
         now = datetime.now(UTC)
 
-        # Use real stage instances (to pass isinstance checks in _run_remediation_pass)
+        # Use real stage instances (to pass the drive's isinstance wiring checks)
         # with their run() methods patched to return quickly.
         stages = harness._make_stages(make_scope('test_project', '/tmp/x'))
         stages[0].run = AM(return_value=StageReport(
@@ -940,16 +940,17 @@ class TestReconEscalationDedup:
         with patch.object(
             harness, '_finding_persistence_count', new=AM(return_value=4),
         ):
-            await harness._run_remediation_pass(
-                'test_project', 'parent-run-id',
+            await harness.drive(RunRequest.remediation(
+                make_scope('test_project', '/tmp/x'),
+                parent_run_id='parent-run-id',
                 findings=[{
                     'category': 'missing_knowledge', 'affected_ids': ['t1'],
                     'description': 'trigger finding', 'actionable': True,
                 }],
                 tier=TierConfig(),
-                scope=make_scope('test_project', '/tmp/x'),
-                filtered_task_tree=MagicMock(),  # pre-supply to skip _fetch_filtered_task_tree
-            )
+                # pre-supply to skip _fetch_filtered_task_tree
+                tree=TreeSnapshot(tree=MagicMock(), read_at=datetime.now(UTC)),
+            ))
 
         files = list(queue_dir.glob('esc-*.json'))
         assert len(files) == 1, f'Expected 1 residue escalation, got {len(files)}'

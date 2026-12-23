@@ -69,6 +69,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
+from fused_memory.reconciliation.run_context import RunRequest, TreeSnapshot
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -1827,13 +1828,12 @@ class TestStage1CycleSummaryHarnessBackstop:
             'fused_memory.reconciliation.harness.write_stage1_cycle_summary',
             AsyncMock(),
         ) as mock_write:
-            await harness._run_remediation_pass(
-                'test-project',
-                'parent-run-id',
-                [_make_s3_findings()[0]],
-                TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-                scope=_scope('test-project', '/tmp/test-project'),
-            )
+            await harness.drive(RunRequest.remediation(
+                _scope('test-project', '/tmp/test-project'),
+                parent_run_id='parent-run-id',
+                findings=[_make_s3_findings()[0]],
+                tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+            ))
 
         mock_write.assert_not_called()
 
@@ -1951,10 +1951,10 @@ class TestStage1CycleSummaryHarnessBackstop:
 
 
 class TestStage1CycleSummaryRemediationBackstop:
-    """_run_remediation_pass's finally block guarantees a Stage 1 cycle_summary
+    """drive's finally guarantees a remediation pass a Stage 1 cycle_summary
     ledger row on every exit path, even when the Stage 1 turn raises during a
-    remediation-mode pass (task 2626 — the run_full_cycle-only gap task 2440
-    left uncovered on this second, independent S1→S2→S3 driver)."""
+    remediation-mode pass (task 2626, which closed the gap task 2440 left on
+    what was then a second, independent S1→S2→S3 driver)."""
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
@@ -1976,34 +1976,40 @@ class TestStage1CycleSummaryRemediationBackstop:
 
     @staticmethod
     async def _invoke_remediation(harness):
-        """Call _run_remediation_pass with the standard args shared by every
-        test in this class, so the five-argument invocation can't drift out of
-        sync across cases."""
+        """Drive a remediation request with the standard args shared by every
+        test in this class, so the invocation can't drift out of sync across
+        cases."""
         from fused_memory.reconciliation.run_context import TierConfig
 
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+        ))
 
     @pytest.mark.asyncio
     async def test_remediation_stage1_raise_triggers_degraded_backstop_ledger_write(
         self, journal, event_buffer, mock_memory_service, ledger_store
     ):
         """Stage 1's run() raising during a remediation pass must still leave a
-        degraded cycle_summary ledger row, anchored at the remediation run's own
-        started_at (task 2626)."""
+        degraded cycle_summary ledger row (task 2626), anchored at the stage
+        loop's start, which bounds Stage 1's unrecoverable real start from above."""
         import json
 
         harness = self._build_harness(journal, event_buffer, mock_memory_service, ledger_store)
-        harness.stages[0].run = AsyncMock(side_effect=RuntimeError('stage1 exploded'))
+        raised_at: list[datetime] = []
 
-        # Remediation swallows the Stage-1 exception (parent run already
-        # completed) — this must complete without raising.
-        await self._invoke_remediation(harness)
+        async def _stage1_raises(*_args, **_kwargs):
+            raised_at.append(datetime.now(UTC))
+            raise RuntimeError('stage1 exploded')
+
+        harness.stages[0].run = _stage1_raises
+
+        # The one driver re-raises a stage failure (D2/D3); the parent's
+        # post-completion tail is what absorbs it in production.
+        with pytest.raises(RuntimeError, match='stage1 exploded'):
+            await self._invoke_remediation(harness)
 
         recent = await journal.get_recent_runs('test-project', limit=1)
         assert recent and recent[0].run_type == 'remediation', (
@@ -2023,9 +2029,11 @@ class TestStage1CycleSummaryRemediationBackstop:
         assert payload['llm_calls'] == 0, (
             'degraded synthesis cannot know the real llm_calls count once Stage 1 raised'
         )
-        assert datetime.fromisoformat(payload['started_at']) == recent[0].started_at, (
-            "the anchor must be the remediation run's own started_at, not a "
-            'synthesized datetime.now()'
+        anchor = datetime.fromisoformat(payload['started_at'])
+        (stage1_raised_at,) = raised_at
+        assert recent[0].started_at <= anchor <= stage1_raised_at, (
+            "the anchor must be the stage loop's start, between the run's "
+            'start and the moment Stage 1 raised'
         )
 
         assert recent[0].error.diagnostics['stage1_cycle_summary_backstop_written'] is True, (
@@ -2071,7 +2079,7 @@ class TestStage1CycleSummaryRemediationBackstop:
         with patch(
             'fused_memory.reconciliation.harness.write_stage1_cycle_summary',
             AsyncMock(),
-        ) as mock_write:
+        ) as mock_write, pytest.raises(RuntimeError, match='stage2 exploded'):
             await self._invoke_remediation(harness)
 
         mock_write.assert_not_called()
@@ -2089,9 +2097,9 @@ class TestStage1CycleSummaryRemediationBackstop:
         """AllAccountsCappedException takes the deferral branch (`except
         AllAccountsCappedException`), which does not re-raise — the same
         untested-until-now control-flow shape as
-        TestStage1CycleSummaryHarnessBackstop's sibling test, but on the
-        remediation driver. The finally-block backstop must still fire and
-        stamp the breadcrumb even though _run_remediation_pass completes
+        TestStage1CycleSummaryHarnessBackstop's sibling test, but on a
+        remediation pass. The finally-block backstop must still fire and
+        stamp the breadcrumb even though drive returns
         normally instead of raising, and even though this except branch
         writes the deferral variant of the `_error` record (`'deferred': True`)."""
         import json
@@ -2119,7 +2127,7 @@ class TestStage1CycleSummaryRemediationBackstop:
         assert record is not None, (
             'the remediation-pass finally block must write a cycle_summary ledger row '
             'when Stage 1 defers via AllAccountsCappedException, even though '
-            '_run_remediation_pass returns normally instead of raising'
+            'drive returns normally instead of raising'
         )
         payload = json.loads(record.payload_json)
         assert payload['stats'].get('stage1_cycle_summary_degraded_backstop') is True
@@ -2862,13 +2870,12 @@ class TestStage2CycleSummaryRemediationBackstop:
     async def _invoke_remediation(harness):
         from fused_memory.reconciliation.run_context import TierConfig
 
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+        ))
 
     @staticmethod
     def _stage2_report(**stats) -> StageReport:
@@ -5219,13 +5226,12 @@ async def test_remediation_pass_finally_persists_stage_reports_despite_a_second_
 
     _outer_task, injection_fired = await _drive_cancelling_first_stage_report_write(
         harness, journal, stage_entered,
-        lambda: harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-        ),
+        lambda: harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+        )),
     )
 
     assert injection_fired, (
@@ -5326,13 +5332,12 @@ async def test_remediation_pass_finally_gcs_config_dir_despite_a_second_cancella
 
     outer_task, injection_fired = await _drive_cancelling_first_stage_report_write(
         harness, journal, stage_entered,
-        lambda: harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-        ),
+        lambda: harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+        )),
     )
 
     assert injection_fired, (
@@ -5404,13 +5409,12 @@ def _remediation_pass_under_test(harness):
     """The coroutine for one remediation pass over a single actionable finding."""
     from fused_memory.reconciliation.run_context import TierConfig
 
-    return harness._run_remediation_pass(
-        'test-project',
-        'parent-run-id',
-        [_make_s3_findings()[0]],
-        TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-        scope=_scope('test-project', '/tmp/test-project'),
-    )
+    return harness.drive(RunRequest.remediation(
+        _scope('test-project', '/tmp/test-project'),
+        parent_run_id='parent-run-id',
+        findings=[_make_s3_findings()[0]],
+        tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+    ))
 
 
 def _assert_run_failure_record(
@@ -5456,14 +5460,14 @@ async def test_remediation_pass_failure_records_traceback_and_sqlite_classificat
 ):
     """A remediation pass ended by an exception records the same evidence as a
     full cycle: the traceback, plus the SQLite classification (None for a
-    non-sqlite error), and names both in its ERROR line so syslog alone can
-    classify the failure."""
+    non-sqlite error), and names both in the driver's one ERROR line so syslog
+    alone can classify the failure. Like a full cycle, it re-raises."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     _mock_stage_run(harness.stages[0])
     harness.stages[1].run = _raising_stage_run(make_error)
     _mock_stage_run(harness.stages[2])
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.ERROR), pytest.raises(type(make_error())):
         await _remediation_pass_under_test(harness)
 
     [row] = await journal.get_recent_runs('test-project', limit=1)
@@ -5475,7 +5479,7 @@ async def test_remediation_pass_failure_records_traceback_and_sqlite_classificat
         errorname=errorname, errorcode=errorcode,
     )
     _assert_one_classified_failure_line(
-        caplog, 'Remediation pass failed:',
+        caplog, 'Reconciliation failed:',
         run_id=row.id, errorname=errorname, errorcode=errorcode,
     )
 
@@ -5573,7 +5577,7 @@ async def test_remediation_pass_cancellation_terminalises_row_as_failed(
     _assert_run_failure_record(
         row.error,
         error_type='CancelledError', failed_stage=StageId.task_knowledge_sync,
-        message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
+        message='Run cancelled (timeout or external cancellation)',
         message_in_traceback=False, errorname=None, errorcode=None,
     )
     assert 'memory_consolidator' in row.stage_reports
@@ -5657,8 +5661,8 @@ async def test_remediation_pass_cancellation_cleanup_failure_still_propagates_ca
     journal, event_buffer, mock_memory_service, caplog,
 ):
     """A journal write that fails while terminalising a cancelled pass is
-    logged with its SQLite classification, and never replaces the
-    CancelledError the caller must see."""
+    logged, by the driver's best-effort complete_run(failed), with its SQLite
+    classification, and never replaces the CancelledError the caller must see."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     stage_entered = asyncio.Event()
     _mock_stage_run(harness.stages[0])
@@ -5675,7 +5679,7 @@ async def test_remediation_pass_cancellation_cleanup_failure_still_propagates_ca
     [(run_id, status)] = complete_run_calls
     assert status == 'failed'
     _assert_one_classified_failure_line(
-        caplog, 'complete_run(failed) failed after remediation cancellation',
+        caplog, 'complete_run(failed) failed:',
         run_id=run_id, errorname='SQLITE_BUSY', errorcode=5,
     )
 
@@ -5740,18 +5744,23 @@ def _all_fresh_precheck():
 
 @pytest.mark.asyncio
 async def test_remediation_pass_short_circuit_write_failure_terminalises_row(
-    journal, event_buffer, mock_memory_service,
+    journal, event_buffer, mock_memory_service, tmp_path,
 ):
     """A lock error on the all-fresh short-circuit's own complete_run is
-    handled like any other remediation failure: the row ends 'failed' with the
-    SQLite classification, and the error does not escape the pass."""
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    handled like any other run failure: the row ends 'failed' with the SQLite
+    classification, one recon_integrity_issue is filed, and the error
+    re-raises."""
+    harness, esc_queue = _make_queued_test_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
     _lock_complete_run(journal, 'completed')
 
-    with _all_fresh_precheck():
+    with _all_fresh_precheck(), pytest.raises(sqlite3.OperationalError):
         await _remediation_pass_under_test(harness)
 
     [row] = await journal.get_recent_runs('test-project', limit=1)
+    [issue] = [e for e in esc_queue.get_pending() if e.category == 'recon_integrity_issue']
+    assert issue.task_id == f'recon-{row.id[:8]}'
     assert row.run_type == 'remediation'
     assert row.status == 'failed'
     err = row.error
@@ -6381,25 +6390,36 @@ async def test_remediation_pass_failed_write_failure_still_reaches_escalate(
 ):
     """When the failure handler's own complete_run('failed') hits the same lock
     as the write that failed the pass, it is logged with its SQLite
-    classification, _escalate is still reached, and the error does not escape
-    the pass. The fixture harness has no escalation queue, so reaching
+    classification, _escalate is reached before it, and the error then
+    re-raises. The fixture harness has no escalation queue, so reaching
     _escalate shows up as its escalation_dropped WARNING."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
     complete_run_calls = _lock_complete_run(journal, 'completed', 'failed')
 
-    with _all_fresh_precheck(), caplog.at_level(logging.WARNING):
+    with (
+        _all_fresh_precheck(),
+        caplog.at_level(logging.WARNING),
+        pytest.raises(sqlite3.OperationalError),
+    ):
         await _remediation_pass_under_test(harness)
 
     assert [status for _, status in complete_run_calls] == ['completed', 'failed']
     run_id = complete_run_calls[0][0]
     _assert_one_classified_failure_line(
-        caplog, 'complete_run(failed) failed after remediation failure',
+        caplog, 'complete_run(failed) failed:',
         run_id=run_id, errorname='SQLITE_BUSY', errorcode=5,
     )
     drops = _escalation_drop_warnings(caplog)
     assert len(drops) == 1, f'expected exactly one escalation_dropped WARNING, got {drops!r}'
     assert 'category=recon_integrity_issue' in drops[0]
     assert f'run_id={run_id}' in drops[0]
+    messages = [r.getMessage() for r in caplog.records]
+    drop_at = next(i for i, m in enumerate(messages) if m.startswith('reconciliation.escalation_dropped'))
+    write_failure_at = next(
+        i for i, m in enumerate(messages) if m.startswith('complete_run(failed) failed:')
+    )
+    assert drop_at < write_failure_at, 'the escalation is filed before the bookkeeping write'
+
     [row] = await journal.get_recent_runs('test-project', limit=1)
     assert row.error is not None
     assert row.error.sqlite['sqlite_errorname'] == 'SQLITE_BUSY'
@@ -6878,13 +6898,12 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     findings = [_make_s3_findings()[0]]  # one actionable finding
     tier = TierConfig(model='sonnet', episode_limit=125, memory_limit=250)
 
-    await harness._run_remediation_pass(
-        'test-project',
-        'parent-run-id',
-        findings,
-        tier,
-        scope=_scope('test-project', '/tmp/test-project'),
-    )
+    await harness.drive(RunRequest.remediation(
+        _scope('test-project', '/tmp/test-project'),
+        parent_run_id='parent-run-id',
+        findings=findings,
+        tier=tier,
+    ))
 
     assert captured.get('episode_limit') == 125, (
         f'Expected episode_limit=125, got {captured.get("episode_limit")}'
@@ -6926,13 +6945,12 @@ async def test_remediation_sets_project_id_and_root_on_all_stages(
     findings = [_make_s3_findings()[0]]
     tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
-    await harness._run_remediation_pass(
-        'my-project',
-        'parent-run-id',
-        findings,
-        tier,
-        scope=_scope('my-project', '/srv/my-project'),
-    )
+    await harness.drive(RunRequest.remediation(
+        _scope('my-project', '/srv/my-project'),
+        parent_run_id='parent-run-id',
+        findings=findings,
+        tier=tier,
+    ))
 
     for name, attrs in stage_attrs.items():
         assert attrs['project_id'] == 'my-project', (
@@ -6972,13 +6990,12 @@ async def test_remediation_sets_remediation_mode_on_task_knowledge_sync(
     findings = [_make_s3_findings()[0]]
     tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
-    await harness._run_remediation_pass(
-        'test-project',
-        'parent-run-id',
-        findings,
-        tier,
-        scope=_scope('test-project', '/tmp/test-project'),
-    )
+    await harness.drive(RunRequest.remediation(
+        _scope('test-project', '/tmp/test-project'),
+        parent_run_id='parent-run-id',
+        findings=findings,
+        tier=tier,
+    ))
 
     assert captured.get('remediation_mode') is True
 
@@ -7007,13 +7024,12 @@ async def test_remediation_forwards_tier_model_to_stage_run(
     findings = [_make_s3_findings()[0]]
     tier = TierConfig(model='opus', episode_limit=500, memory_limit=1000)
 
-    await harness._run_remediation_pass(
-        'test-project',
-        'parent-run-id',
-        findings,
-        tier,
-        scope=_scope('test-project', '/tmp/test-project'),
-    )
+    await harness.drive(RunRequest.remediation(
+        _scope('test-project', '/tmp/test-project'),
+        parent_run_id='parent-run-id',
+        findings=findings,
+        tier=tier,
+    ))
 
     for name, call_args in models_seen.items():
         assert call_args.get('model') == 'opus', (
@@ -7974,13 +7990,12 @@ class TestHarnessFilteredTaskTreeWiring:
         findings = [_make_s3_findings()[0]]
         tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('test-project', '/tmp/test-project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
         assert captured.get('filtered_task_tree') is expected_tree, (
             f'Expected MemoryConsolidator.filtered_task_tree to be the fetched tree in remediation, '
@@ -8023,13 +8038,12 @@ class TestHarnessFilteredTaskTreeWiring:
         findings = [_make_s3_findings()[0]]
         tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('test-project', '/tmp/test-project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
         assert captured.get('filtered_task_tree') is expected_tree, (
             f'Expected TaskKnowledgeSync.filtered_task_tree to be the fetched tree in remediation, '
@@ -8148,13 +8162,12 @@ class TestHarnessFilteredTaskTreeWiring:
 
             findings = [_make_s3_findings()[0]]
             tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
-            await harness._run_remediation_pass(
-                'test-project',
-                'parent-run-id',
-                findings,
-                tier,
-                scope=_scope('test-project', '/tmp/test-project'),
-            )
+            await harness.drive(RunRequest.remediation(
+                _scope('test-project', '/tmp/test-project'),
+                parent_run_id='parent-run-id',
+                findings=findings,
+                tier=tier,
+            ))
         finally:
             ReconciliationHarness._configure_task_sync = staticmethod(real_helper)  # type: ignore[method-assign]
 
@@ -8202,14 +8215,13 @@ class TestHarnessFilteredTaskTreeWiring:
 
         findings = [_make_s3_findings()[0]]
         tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('test-project', '/tmp/test-project'),
-            filtered_task_tree=prefetched_tree,
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+            tree=TreeSnapshot(tree=prefetched_tree, read_at=datetime.now(UTC)),
+        ))
 
         harness._fetch_filtered_task_tree.assert_not_called()  # type: ignore[attr-defined]
         assert captured.get('s1_tree') is prefetched_tree
@@ -8274,13 +8286,12 @@ class TestHarnessFilteredTaskTreeWiring:
         # No filtered_task_tree kwarg — method must fall back to _fetch_filtered_task_tree.
         # scope='/my/project' is threaded explicitly (injected above as the registry value,
         # but now passed directly as the threaded kwarg rather than re-resolved at call time).
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('test-project', '/my/project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/my/project'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
         # _fetch_filtered_task_tree must be called with the threaded project_root value.
         harness._fetch_filtered_task_tree.assert_called_once_with('/my/project')  # type: ignore[attr-defined]
@@ -8294,7 +8305,7 @@ class TestHarnessFilteredTaskTreeWiring:
     ):
         """run_full_cycle must capture the tree-read instant BEFORE the
         S1->S2->S3 stage loop and thread it into _run_remediation_pass as
-        filtered_task_tree_fetched_at (task 4115).
+        the TreeSnapshot's read_at (task 4115).
 
         The stage loop is minutes of LLM work in production and the
         live-workflow gate's heartbeat TTL is only 10 minutes (see
@@ -8303,7 +8314,7 @@ class TestHarnessFilteredTaskTreeWiring:
         fresh now() at remediation time — rather than reusing the instant the
         tree was actually read at — reintroduces the bug this task exists to
         fix. run_full_cycle computes its own instant and it cannot be
-        injected from the outside the way _run_remediation_pass's can, so
+        injected from the outside the way a remediation request's can, so
         this test instead proves the ORDERING invariant that distinguishes a
         correct implementation from a buggy one: the threaded instant must be
         >= the moment the fetch returned and strictly < a timestamp recorded
@@ -8352,15 +8363,16 @@ class TestHarnessFilteredTaskTreeWiring:
         )
         kwargs = harness._run_remediation_pass.await_args.kwargs  # type: ignore[union-attr]
 
-        assert kwargs['filtered_task_tree'] is tree, (
-            f"Expected filtered_task_tree threaded through to be the fetched "
-            f"tree; got {kwargs['filtered_task_tree']!r}"
+        snapshot = kwargs['tree']
+        assert isinstance(snapshot, TreeSnapshot), (
+            f'Expected run_full_cycle to thread a TreeSnapshot into '
+            f'_run_remediation_pass; got {snapshot!r}'
         )
-        fetched_at = kwargs['filtered_task_tree_fetched_at']
-        assert fetched_at is not None, (
-            'Expected run_full_cycle to thread a non-None '
-            'filtered_task_tree_fetched_at into _run_remediation_pass'
+        assert snapshot.tree is tree, (
+            f"Expected the threaded snapshot's tree to be the fetched tree; "
+            f'got {snapshot.tree!r}'
         )
+        fetched_at = snapshot.read_at
         assert fetched_at >= fetch_state['fetched_returned_at'], (
             f"Expected the threaded instant ({fetched_at!r}) to be taken at or "
             f"after _fetch_filtered_task_tree returned "
@@ -8444,15 +8456,13 @@ class TestHarnessFilteredTaskTreeWiring:
         _mock_stage_run(stages[2])
 
         instant = datetime.now(UTC) - timedelta(minutes=3)
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-            filtered_task_tree=self._make_tree(),
-            filtered_task_tree_fetched_at=instant,
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+            tree=TreeSnapshot(tree=self._make_tree(), read_at=instant),
+        ))
 
         assert captured.get('fetched_at') == instant
 
@@ -8523,15 +8533,13 @@ class TestHarnessFilteredTaskTreeWiring:
         _mock_stage_run(stages[2])
 
         instant = datetime.now(UTC) - timedelta(minutes=3)
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-            filtered_task_tree=self._make_tree(),
-            filtered_task_tree_fetched_at=instant,
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+            tree=TreeSnapshot(tree=self._make_tree(), read_at=instant),
+        ))
 
         assert captured.get('fetched_at') == instant
 
@@ -12328,13 +12336,12 @@ async def test_remediation_pass_uses_threaded_project_root_over_registry(
     findings = [_make_s3_findings()[0]]  # one actionable finding
     tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
 
-    await harness._run_remediation_pass(
-        project_id='reify',
+    await harness.drive(RunRequest.remediation(
+        _scope('reify', '/path/A'),
         parent_run_id='test-parent-run',
         findings=findings,
         tier=tier,
-        scope=_scope('reify', '/path/A'),  # threaded caller value — must win over registry '/path/B'
-    )
+    ))
 
     assert len(captured_roots) == 3, (
         f"Expected 3 stage captures, got {len(captured_roots)}: {list(captured_roots)}"
@@ -13848,10 +13855,7 @@ async def test_maybe_remediate_partial_suppression_remediates_only_uncovered(
     # Spy on _run_remediation_pass — stub it out so we can inspect call args.
     remediation_calls: list[list[dict]] = []
 
-    async def spy_remediate(
-        project_id, parent_run_id, findings_arg, tier,
-        *, scope, filtered_task_tree=None, filtered_task_tree_fetched_at=None,
-    ):
+    async def spy_remediate(parent_run_id, findings_arg, tier, *, scope, tree=None):
         remediation_calls.append(list(findings_arg))
 
     harness._run_remediation_pass = spy_remediate  # type: ignore[method-assign]
@@ -13913,10 +13917,7 @@ async def test_maybe_remediate_fail_open_when_queue_raises(
     # Spy on _run_remediation_pass to confirm it is still called (fail-open).
     remediation_calls: list[list[dict]] = []
 
-    async def spy_remediate(
-        project_id, parent_run_id, findings_arg, tier,
-        *, scope, filtered_task_tree=None, filtered_task_tree_fetched_at=None,
-    ):
+    async def spy_remediate(parent_run_id, findings_arg, tier, *, scope, tree=None):
         remediation_calls.append(list(findings_arg))
 
     harness._run_remediation_pass = spy_remediate  # type: ignore[method-assign]
@@ -14629,7 +14630,7 @@ async def test_maybe_remediate_parent_report_still_forwards_a_live_finding(
 
     assert remediation.await_count == 1
     assert remediation.await_args is not None
-    forwarded = remediation.await_args.args[2]
+    forwarded = remediation.await_args.args[1]
     assert [f['description'] for f in forwarded] == [live['description']]
 
 
@@ -14662,13 +14663,12 @@ async def test_run_remediation_pass_never_gates_a_superseded_finding(
     _mock_stage_run(harness.stages[2], items_flagged=[superseded, live])
 
     with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.harness'):
-        await harness._run_remediation_pass(
-            'test-project',
-            'parent-run-id',
-            [_make_s3_findings()[0]],
-            TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-            scope=_scope('test-project', '/tmp/test-project'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('test-project', '/tmp/test-project'),
+            parent_run_id='parent-run-id',
+            findings=[_make_s3_findings()[0]],
+            tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+        ))
 
     gated = [c.args[1].get('description') for c in persistence_spy.await_args_list]
     assert gated == [live['description']], (
@@ -16494,23 +16494,14 @@ class TestIntegrityGateIsAsyncAndNonBlocking:
             and r.levelno >= logging.WARNING
             and 'worktree_index_unavailable' in r.getMessage()
         ], 'an unknown hoist must be loud, not swallowed'
-# Private sentinel for TestRemediationSnapshotClockPinnedToTreeRead._run_gate_direct:
-# distinguishes "caller omitted filtered_task_tree_fetched_at entirely" (fallback
-# case) from "caller explicitly passed None" — a plain `None` default cannot
-# express that distinction.  Defined at module scope (mirrors the `_MISSING =
-# object()` local-sentinel convention used elsewhere in this file) because
-# default parameter values are evaluated once at `def` time.
-_REMEDIATION_SNAPSHOT_INSTANT_NOT_GIVEN = object()
-
-
 class TestRemediationSnapshotClockPinnedToTreeRead:
     """The persistence-gated live-workflow gate (task 1655/2964) must age a
     cited task's heartbeat against the instant its snapshot was actually
     READ, not a fresh clock reading taken minutes later at gate time.
 
-    _run_remediation_pass short-circuits its own tree fetch with a
-    caller-supplied `filtered_task_tree` — the production path, threaded from
-    run_full_cycle's PRE-stage-loop fetch — but pre-task-4115 it always
+    A remediation pass short-circuits its own tree fetch with the request's
+    `tree` — the production path, threaded from the parent run's
+    PRE-stage-loop fetch — but pre-task-4115 it always
     stamped `_tasks_snapshot_at` with a fresh `datetime.now(UTC)` taken AFTER
     the S1->S2->S3 stage loop that follows, which is minutes of LLM work away
     from the actual tree read. Since the gate compares a cited task's
@@ -16523,43 +16514,42 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
     only for the self-fetch path, never the (in production, always-taken)
     caller-supplied-tree path.
 
-    These tests drive `_run_remediation_pass` DIRECTLY — rather than
+    These tests drive a remediation request DIRECTLY — rather than
     `run_full_cycle`, which stamps its own instant and cannot be controlled
-    from the outside — to inject a `filtered_task_tree_fetched_at` and pin
+    from the outside — to inject the TreeSnapshot's `read_at` and pin
     the CONSUMPTION half of the fix. The WIRING half (does run_full_cycle
     actually capture the pre-stage-loop instant and thread it down?) is
     covered separately by
     TestHarnessFilteredTaskTreeWiring.test_run_full_cycle_threads_the_pre_stage_tree_read_instant_into_remediation.
 
-    All five cases sit 9 minutes clear of the 10-minute TTL boundary in
+    All three cases sit 9 minutes clear of the 10-minute TTL boundary in
     either direction, so no realistic clock drift during the test can flip a
-    verdict. (The fifth, a naive-datetime instant, falls back to the same
-    fresh-now() path as the no-instant-supplied case — see
-    test_supplied_naive_instant_falls_back_to_now_with_warning.)
+    verdict. A tree without its instant, or with a naive one, cannot cross
+    into a remediation request: TreeSnapshot refuses a naive read_at
+    (tests/reconciliation/test_run_context.py).
     """
 
     @staticmethod
     async def _run_gate_direct(
         *, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
         caplog, cited_task,
-        filtered_task_tree,
-        filtered_task_tree_fetched_at=_REMEDIATION_SNAPSHOT_INSTANT_NOT_GIVEN,
+        tree: TreeSnapshot | None,
         taskmaster_tasks=None,
     ) -> tuple[list, list, list]:
-        """Drive _run_remediation_pass's persistence-gated live-workflow gate directly.
+        """Drive a remediation pass's persistence-gated live-workflow gate directly.
 
         Verbatim reuse of the setup
         TestIntegrityGateInputParityWithRenderer._run_gate uses —
         _make_queued_test_harness, the
         read_scheduler_state_strict/orchestrator_started_at empty-form stubs (so
         neither of the other two corroboration signals can fire), and the
-        recurrence-threshold journal seeding loop — but calls
-        `_run_remediation_pass` directly instead of `run_full_cycle`, so the
-        caller can inject `filtered_task_tree_fetched_at` (unreachable through
-        run_full_cycle, which stamps its own instant).
+        recurrence-threshold journal seeding loop — but drives a remediation
+        request directly instead of `run_full_cycle`, so the caller can inject
+        the tree's read instant (unreachable through run_full_cycle, which
+        stamps its own instant).
 
         `taskmaster_tasks`, when given, seeds `harness.taskmaster.get_tasks`
-        for the self-fetch case (filtered_task_tree=None).
+        for the self-fetch case (tree=None).
 
         Returns (stranded_escalations, suppression_records, received).
         `received` records the `corroborated` kwarg forwarded to
@@ -16619,18 +16609,15 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         _mock_stage_run(harness.stages[2], items_flagged=[finding])
 
         tier = TierConfig(model='sonnet', episode_limit=100, memory_limit=200)
-        call_kwargs: dict = {
-            'scope': _scope('test-project', '/tmp/test-project'),
-            'filtered_task_tree': filtered_task_tree,
-        }
-        if filtered_task_tree_fetched_at is not _REMEDIATION_SNAPSHOT_INSTANT_NOT_GIVEN:
-            call_kwargs['filtered_task_tree_fetched_at'] = filtered_task_tree_fetched_at
 
         with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.harness'):
-            await harness._run_remediation_pass(
-                'test-project', 'parent-run-id', [finding], tier,
-                **call_kwargs,
-            )
+            await harness.drive(RunRequest.remediation(
+                _scope('test-project', '/tmp/test-project'),
+                parent_run_id='parent-run-id',
+                findings=[finding],
+                tier=tier,
+                tree=tree,
+            ))
 
         stranded = [
             e for e in esc_queue.get_pending()
@@ -16653,10 +16640,8 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         fetched_at = now-21min (the tree's read instant), heartbeat_at =
         now-22min (1 minute old at that read). Pinning the gate's clock to
         fetched_at reads the heartbeat as 1 minute old (well inside the
-        10-minute TTL) => corroborated => suppressed. A pre-fix
-        `_run_remediation_pass` cannot even accept this call (no
-        `filtered_task_tree_fetched_at` parameter) => TypeError. An
-        implementation that merely accepts-and-ignores the kwarg still stamps
+        10-minute TTL) => corroborated => suppressed. An implementation that
+        ignores the snapshot's read_at still stamps
         `_tasks_snapshot_at` from a fresh `now()` taken at gate time (close to
         this test's own `now`) => the heartbeat reads as ~22 minutes old =>
         uncorroborated => escalates, still failing this test. This is also the
@@ -16683,8 +16668,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
             mock_memory_service=mock_memory_service, tmp_path=tmp_path,
             monkeypatch=monkeypatch, caplog=caplog,
             cited_task=cited_task,
-            filtered_task_tree=tree,
-            filtered_task_tree_fetched_at=fetched_at,
+            tree=TreeSnapshot(tree=tree, read_at=fetched_at),
         )
 
         assert received == [True], (
@@ -16728,8 +16712,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
             mock_memory_service=mock_memory_service, tmp_path=tmp_path,
             monkeypatch=monkeypatch, caplog=caplog,
             cited_task=cited_task,
-            filtered_task_tree=tree,
-            filtered_task_tree_fetched_at=fetched_at,
+            tree=TreeSnapshot(tree=tree, read_at=fetched_at),
         )
 
         assert received == [False], (
@@ -16746,23 +16729,17 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         )
 
     @pytest.mark.asyncio
-    async def test_self_fetch_path_ignores_a_caller_supplied_instant(
+    async def test_self_fetch_path_stamps_its_own_read(
         self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
     ):
-        """The self-fetch path (filtered_task_tree=None) must stamp its OWN
-        fresh now() and must NOT inherit an instant meant for a tree it did
-        not read — a nonsensical pairing a caller should never send, but the
-        binding must be structurally impossible to mix up regardless.
+        """The self-fetch path (a request with no tree) must stamp its OWN
+        fresh now() at its own read. A caller cannot hand it an instant for a
+        tree it did not read: the instant travels only inside a TreeSnapshot.
 
-        filtered_task_tree_fetched_at=now-21min is supplied anyway; the tree
-        is fetched fresh via taskmaster.get_tasks, so the heartbeat
+        The tree is fetched fresh via taskmaster.get_tasks, so the heartbeat
         (now-22min) is genuinely ~22 minutes old at gate time => escalates.
-        An implementation that honours the supplied instant regardless of
-        which tree it describes would read the heartbeat as only 1 minute
-        old and wrongly suppress, failing this test.
         """
         now = datetime.now(UTC)
-        fetched_at = now - timedelta(minutes=21)
         cited_task = {
             'id': 599,
             'title': 'In-progress task',
@@ -16778,15 +16755,13 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
             mock_memory_service=mock_memory_service, tmp_path=tmp_path,
             monkeypatch=monkeypatch, caplog=caplog,
             cited_task=cited_task,
-            filtered_task_tree=None,
-            filtered_task_tree_fetched_at=fetched_at,
+            tree=None,
             taskmaster_tasks=[cited_task],
         )
 
         assert received == [False], (
-            f'Expected corroborated=False — the self-fetch path must ignore '
-            f'the caller-supplied instant and use its own fresh read; got '
-            f'{received!r}'
+            f'Expected corroborated=False — the self-fetch path must use its '
+            f'own fresh read; got {received!r}'
         )
         assert len(stranded) >= 1, (
             'Expected a stranded-work escalation: the self-fetched tree is '
@@ -16795,129 +16770,6 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         assert suppressed == [], (
             f'Expected NO suppression log; got affected_ids: '
             f'{[r.__dict__.get("affected_ids") for r in suppressed]}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_supplied_tree_without_an_instant_falls_back_to_now(
-        self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
-    ):
-        """BACK-COMPAT — a caller that supplies filtered_task_tree without its
-        read instant (the ~30 existing direct _run_remediation_pass callers)
-        must keep the exact pre-4115 behaviour: fall back to a fresh now()
-        rather than raising or treating the tree as arbitrarily fresh.
-
-        heartbeat_at=now-22min, no filtered_task_tree_fetched_at kwarg at all
-        => ages against a fresh now() => ~22 minutes old => escalates.
-        """
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
-
-        now = datetime.now(UTC)
-        cited_task = {
-            'id': 599,
-            'title': 'In-progress task',
-            'status': 'in-progress',
-            'claimant_run_id': 'run-dbfa3df8',
-            'heartbeat_at': (now - timedelta(minutes=22)).isoformat(),
-            'metadata': {'task_kind': 'normal'},
-            'dependencies': [],
-        }
-        tree = FilteredTaskTree(active_tasks=[cited_task], total_count=1)
-
-        stranded, suppressed, received = await self._run_gate_direct(
-            journal=journal, event_buffer=event_buffer,
-            mock_memory_service=mock_memory_service, tmp_path=tmp_path,
-            monkeypatch=monkeypatch, caplog=caplog,
-            cited_task=cited_task,
-            filtered_task_tree=tree,
-            # filtered_task_tree_fetched_at intentionally omitted.
-        )
-
-        assert received == [False], (
-            f'Expected corroborated=False — a supplied tree without its read '
-            f'instant must fall back to a fresh now(); got {received!r}'
-        )
-        assert len(stranded) >= 1, (
-            'Expected a stranded-work escalation under the no-instant fallback'
-        )
-        assert suppressed == [], (
-            f'Expected NO suppression log; got affected_ids: '
-            f'{[r.__dict__.get("affected_ids") for r in suppressed]}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_supplied_naive_instant_falls_back_to_now_with_warning(
-        self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
-    ):
-        """ROBUSTNESS — a naive (tzinfo-less) filtered_task_tree_fetched_at must be
-        treated the same as a missing one, never handed to corroboration_for_task
-        as-is.
-
-        has_live_claimant compares the instant against timezone-aware
-        heartbeats; a naive datetime raises TypeError there, which is caught
-        and swallowed several frames up, leaving corroborated=None and
-        silently SUPPRESSING every stranded-work escalation in the pass — the
-        opposite of the fail-safe direction this gate is meant to take.
-        Falling back to a fresh now() — logged at WARNING with
-        reason='naive_datetime' — keeps the gate loud and evaluable instead
-        of silently swallowing the malformed input.
-
-        heartbeat_at=now-22min, naive fetched_at supplied => falls back to a
-        fresh now() => heartbeat reads as ~22 minutes old => escalates, same
-        outcome as the no-instant-at-all case, but via the naive-datetime leg
-        of the fallback.
-        """
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
-
-        now = datetime.now(UTC)
-        naive_fetched_at = (now - timedelta(minutes=21)).replace(tzinfo=None)
-        cited_task = {
-            'id': 599,
-            'title': 'In-progress task',
-            'status': 'in-progress',
-            'claimant_run_id': 'run-dbfa3df8',
-            'heartbeat_at': (now - timedelta(minutes=22)).isoformat(),
-            'metadata': {'task_kind': 'normal'},
-            'dependencies': [],
-        }
-        tree = FilteredTaskTree(active_tasks=[cited_task], total_count=1)
-
-        stranded, suppressed, received = await self._run_gate_direct(
-            journal=journal, event_buffer=event_buffer,
-            mock_memory_service=mock_memory_service, tmp_path=tmp_path,
-            monkeypatch=monkeypatch, caplog=caplog,
-            cited_task=cited_task,
-            filtered_task_tree=tree,
-            filtered_task_tree_fetched_at=naive_fetched_at,
-        )
-
-        assert received == [False], (
-            f'Expected corroborated=False — a naive instant must fall back to '
-            f'a fresh now() rather than reach corroboration_for_task as-is; '
-            f'got {received!r}'
-        )
-        assert len(stranded) >= 1, (
-            'Expected a stranded-work escalation under the naive-instant fallback'
-        )
-        assert suppressed == [], (
-            f'Expected NO suppression log; got affected_ids: '
-            f'{[r.__dict__.get("affected_ids") for r in suppressed]}'
-        )
-
-        fallback_warnings = [
-            r for r in caplog.records
-            if r.getMessage() == 'reconciliation.remediation_tree_read_instant_missing'
-        ]
-        assert len(fallback_warnings) == 1, (
-            f'Expected exactly one fallback log record; got records: '
-            f'{[(r.levelno, r.getMessage()) for r in caplog.records]}'
-        )
-        assert fallback_warnings[0].levelno == logging.WARNING, (
-            f'Expected the fallback log at WARNING; got level '
-            f'{fallback_warnings[0].levelno}'
-        )
-        assert fallback_warnings[0].__dict__.get('reason') == 'naive_datetime', (
-            f"Expected reason='naive_datetime'; got "
-            f"{fallback_warnings[0].__dict__.get('reason')!r}"
         )
 
 
@@ -19853,13 +19705,12 @@ async def test_remediation_pass_wires_scope_freshness_precheck(
         'fused_memory.reconciliation.harness.precheck_scope_correction_freshness',
         new=mock_precheck,
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     mock_precheck.assert_awaited_once()
     assert mock_precheck.await_args is not None
@@ -19971,13 +19822,12 @@ async def test_remediation_pass_short_circuits_when_all_fresh(
         ),
         caplog.at_level(logging.INFO),
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     for mock in stage_run_mocks:
         mock.assert_not_awaited()
@@ -20035,13 +19885,12 @@ async def test_remediation_pass_runs_stages_when_findings_remain_after_precheck(
         'fused_memory.reconciliation.harness.precheck_scope_correction_freshness',
         new=mock_precheck,
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     for mock in stage_run_mocks:
         mock.assert_awaited_once()
@@ -20091,13 +19940,12 @@ async def test_remediation_pass_precheck_exception_falls_back_to_unfiltered_find
         ),
         caplog.at_level(logging.WARNING),
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     # Every stage still ran — no short-circuit — fed the ORIGINAL findings.
     for mock in stage_run_mocks:
@@ -20167,13 +20015,12 @@ async def test_remediation_pass_logs_skipped_task_refs(
         ),
         caplog.at_level(logging.INFO),
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     precheck_logs = [
         r for r in caplog.records
@@ -20237,13 +20084,12 @@ async def test_remediation_short_circuit_stamps_integrity_check_for_persistence(
         'fused_memory.reconciliation.harness.precheck_scope_correction_freshness',
         new=mock_precheck,
     ):
-        await harness._run_remediation_pass(
-            'autopilot_video',
-            'parent-run-id',
-            findings,
-            tier,
-            scope=_scope('autopilot_video', '/r/av'),
-        )
+        await harness.drive(RunRequest.remediation(
+            _scope('autopilot_video', '/r/av'),
+            parent_run_id='parent-run-id',
+            findings=findings,
+            tier=tier,
+        ))
 
     # Still no stage launched — the stamp must not defeat the short-circuit.
     for mock in stage_run_mocks:
@@ -20383,13 +20229,12 @@ async def test_perpetually_fresh_thread_escalates_within_bounded_cycles(
         new=mock_precheck,
     ):
         for _ in range(_INTEGRITY_FINDING_RECURRENCE_THRESHOLD):
-            await harness._run_remediation_pass(
-                'test-project',
-                'parent-run-id',
-                [finding],
-                tier,
-                scope=_scope('test-project', '/tmp/test-project'),
-            )
+            await harness.drive(RunRequest.remediation(
+                _scope('test-project', '/tmp/test-project'),
+                parent_run_id='parent-run-id',
+                findings=[finding],
+                tier=tier,
+            ))
 
     pending = esc_queue.get_pending()
     stranded_escalations = [
@@ -20593,13 +20438,12 @@ class TestPerRunConfigDirGC:
         with patch(
             'fused_memory.reconciliation.harness.gc_run_config_dir',
         ) as gc_spy:
-            await harness._run_remediation_pass(
-                'test-project',
-                'parent-run-id',
-                [_make_s3_findings()[0]],
-                TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
-                scope=_scope('test-project', '/tmp/test-project'),
-            )
+            await harness.drive(RunRequest.remediation(
+                _scope('test-project', '/tmp/test-project'),
+                parent_run_id='parent-run-id',
+                findings=[_make_s3_findings()[0]],
+                tier=TierConfig(model='sonnet', episode_limit=100, memory_limit=200),
+            ))
 
         expected = recon_archive_root(harness.config)
         assert expected is not None
