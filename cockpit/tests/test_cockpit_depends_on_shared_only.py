@@ -15,7 +15,6 @@ import importlib
 import importlib.util
 import pkgutil
 import re
-import subprocess
 import sys
 import tomllib
 from collections import deque
@@ -23,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from _cockpit_orchestrator_block import OrchestratorBlocker, must_block_orchestrator
+from shared.testing_own_time import run_on_own_time
 
 import cockpit
 
@@ -31,6 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _UV_LOCK = REPO_ROOT / 'uv.lock'
 
 _THIS_TEST = 'test_a_root_bound_pytest_run_of_this_file_passes'
+# Own-time budget for the nested pytest run: it collects one file, so this much of
+# its own time is generous; a crowded host extends only the wall-clock backstop.
+_ROOT_BOUND_RUN_OWN_TIME_BUDGET_SECS = 120.0
 _VERBOSE_OUTCOME = re.compile(r'::(?P<name>\w+)(?:\[[^\]]*\])? (?P<outcome>[A-Z]+)\b')
 
 
@@ -127,7 +130,7 @@ def _outcomes_by_test(stdout: str) -> dict[str, list[str]]:
 @pytest.mark.defect('review:9779:f736ba73fd3f')
 def test_a_root_bound_pytest_run_of_this_file_passes() -> None:
     """A repo-root-bound run loads this conftest without aborting, and skips only the live-blocker cases."""
-    result = subprocess.run(
+    result = run_on_own_time(
         [
             sys.executable, '-m', 'pytest',
             '-c', str(REPO_ROOT / 'pyproject.toml'),
@@ -136,10 +139,8 @@ def test_a_root_bound_pytest_run_of_this_file_passes() -> None:
             str(Path(__file__)),
             '-k', f'not {_THIS_TEST}',
         ],
+        budget=_ROOT_BOUND_RUN_OWN_TIME_BUDGET_SECS,
         cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
     )
     output = f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
     assert result.returncode == pytest.ExitCode.OK, output
