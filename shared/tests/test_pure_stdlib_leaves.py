@@ -94,7 +94,6 @@ PURE_STDLIB_LEAVES = (
     'project_id',
     'project_layout',
     'psi',
-    'pytest_jobserver',
     'pytest_mark_grammar',
     'python_env',
     'quality_series',
