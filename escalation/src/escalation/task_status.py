@@ -8,6 +8,7 @@ raises whenever the store cannot answer (task 9765).
 from __future__ import annotations
 
 import functools
+import time
 from collections.abc import Awaitable, Callable
 
 import anyio
@@ -23,9 +24,13 @@ AsyncTaskStatusLookup = Callable[[str], Awaitable[str | None]]
 # raises when the store cannot answer.
 TaskStatusLookup = Callable[[str], str | None]
 
-# How long one read may take before it is a refusal: well under the watcher's
-# 60 s MCP client deadline, with room for a few reads of a cluster's tasks.
+# How long one read may take before it is a refusal.
 TASK_STATUS_READ_TIMEOUT_S = 5.0
+
+# How long one corroboration's reads may take together: a read that would start
+# once it is spent is a refusal, so a cluster's reads end within it plus one
+# read's timeout (25 s), well under the watcher's 60 s MCP client deadline.
+CORROBORATION_BUDGET_S = 20.0
 
 
 class TaskStatusUnavailable(RuntimeError):
@@ -61,5 +66,21 @@ def blocking_task_status(
         return anyio.from_thread.run(
             functools.partial(read_task_status, lookup, task_id, timeout_s=timeout_s)
         )
+
+    return read
+
+
+def within_budget(
+    task_status: TaskStatusLookup, *, budget_s: float, clock: Callable[[], float] = time.monotonic,
+) -> TaskStatusLookup:
+    """*task_status*, raising TimeoutError for a read that would start *budget_s* or more after this call."""
+    deadline = clock() + budget_s
+
+    def read(task_id: str) -> str | None:
+        if clock() >= deadline:
+            raise TimeoutError(
+                f'the {budget_s} s task-store read budget is spent; did not read task {task_id!r}'
+            )
+        return task_status(task_id)
 
     return read

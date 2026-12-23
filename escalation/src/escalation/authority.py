@@ -90,6 +90,7 @@ merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -109,8 +110,15 @@ from escalation.models import (
     Escalation,
 )
 from escalation.store_identity import QueueKind
-from escalation.task_status import TERMINAL_TASK_STATUSES, TaskStatusLookup
+from escalation.task_status import (
+    CORROBORATION_BUDGET_S,
+    TERMINAL_TASK_STATUSES,
+    TaskStatusLookup,
+    within_budget,
+)
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
+
+logger = logging.getLogger(__name__)
 
 # The escalation executor rotation (PRD plans/decision-stream-prd.md §3
 # decision 3): levels {0,1,2}, every act class-gated by executor_refusal below.
@@ -493,6 +501,8 @@ class PolicyRow:
     in this module's docstring). A ``corroborate`` predicate is a fact read
     from the task store instead, and a row with one authorises only when it
     holds (:func:`corroboration_refusal`). A row needs evidence or a predicate.
+    ``corroborated_fact`` says what the predicate needs of a record, for the
+    refusal to name; a row has one exactly when it has a predicate.
     """
 
     policy_class: str
@@ -503,6 +513,7 @@ class PolicyRow:
     queue_kind: QueueKind = 'project'
     initial_state: ClassSwitch = ClassSwitch.SHADOW
     corroborate: Callable[[Escalation, TaskStatusLookup], bool] | None = None
+    corroborated_fact: str = ''
 
     def __post_init__(self) -> None:
         slug = self.policy_class
@@ -519,6 +530,12 @@ class PolicyRow:
             raise ValueError(
                 f'policy row {slug!r} requires evidence or a corroborate predicate; '
                 f'got evidence={self.evidence!r} and no corroborate'
+            )
+        if (self.corroborate is None) != (not self.corroborated_fact):
+            raise ValueError(
+                f'policy row {slug!r} needs a corroborated_fact exactly when it has a corroborate '
+                f'predicate; got corroborate={self.corroborate!r} and '
+                f'corroborated_fact={self.corroborated_fact!r}'
             )
         for pattern in self.evidence:
             if not isinstance(pattern, re.Pattern):
@@ -564,6 +581,15 @@ def _actions(*members: PolicyAction) -> frozenset[PolicyAction]:
     return frozenset(members)
 
 
+def subject_task_terminal(record: Escalation, task_status: TaskStatusLookup) -> bool:
+    """True iff the task store reads *record*'s own task done or cancelled."""
+    return task_status(record.task_id) in TERMINAL_TASK_STATUSES
+
+
+# What subject_task_terminal needs of a record, as a refusal names it.
+SUBJECT_TASK_TERMINAL_FACT = f"the record's task to read one of {sorted(TERMINAL_TASK_STATUSES)}"
+
+
 _C = EscalationCategory
 _A = PolicyAction
 _ANY_RECORD = PolicyMatch()
@@ -578,12 +604,6 @@ _ESC_ID = r'\besc-[\w-]*\d'
 _PROBE_TOKEN = r'\b(?:paused|ActiveState|MainPID|ActiveEnterTimestamp)\b\s*[=:>]\s*\S+'
 
 _FOUND_ON_MAIN_EVIDENCE = (_any_of(r'found_on_main'), _any_of(_SHA), _any_of(*_ANCESTOR))
-
-
-def subject_task_terminal(record: Escalation, task_status: TaskStatusLookup) -> bool:
-    """True iff the task store reads *record*'s own task done or cancelled."""
-    return task_status(record.task_id) in TERMINAL_TASK_STATUSES
-
 _FOUND_ON_MAIN_ACTIONS = _actions(_A.DONE_FLIP, _A.CLOSE_ONLY)
 
 # Moved classes (PRD §3 decision 7): acts already granted to the interactive
@@ -661,7 +681,7 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
     # gates with an allowlist (the 2026-08-12 operator ruling scoped that out of task 4192).
     PolicyRow(
         'stale_task_scoped', _ANY_RECORD, _actions(_A.CLOSE_ONLY), (),
-        corroborate=subject_task_terminal,
+        corroborate=subject_task_terminal, corroborated_fact=SUBJECT_TASK_TERMINAL_FACT,
     ),
     # Item 6's carve-out half and item 7: the PRD's "applies a named ruling"
     # key. A ruling citation lives in the resolution text, so it is evidence
@@ -898,6 +918,8 @@ def corroboration_refusal(
     record: Escalation,
     candidates: Sequence[Escalation],
     task_status: TaskStatusLookup,
+    *,
+    budget_s: float = CORROBORATION_BUDGET_S,
 ) -> PolicyRefusal | None:
     """Why *row*'s corroborate predicate does not hold for a close of *record*, or ``None``.
 
@@ -906,35 +928,45 @@ def corroboration_refusal(
     never refused. The predicate is applied to *record*, then to every other pending
     cascade candidate, since the close archives them all; *record* is always judged, so
     a cascade with no pending candidates is never corroborated vacuously. Each task is
-    read once and the first failure answers: a read that raises (no lookup wired, a
-    timeout, a call off a worker thread) is CORROBORATION_UNAVAILABLE, and a predicate
-    that does not hold is NOT_CORROBORATED.
+    read once, no read starts once *budget_s* is spent, and the first failure answers.
+    A predicate that raises (no lookup wired, a timeout, a spent budget, a call off a
+    worker thread, a bug in the predicate) is CORROBORATION_UNAVAILABLE, logged at
+    WARNING since it can be systemic; one that does not hold is NOT_CORROBORATED,
+    naming the row's ``corroborated_fact`` and what the predicate read.
     """
     predicate = row.corroborate
     if predicate is None:
         return None
-    reads: dict[str, str | None] = {}
+    budgeted = within_budget(task_status, budget_s=budget_s)
+    cache: dict[str, str | None] = {}
+    asked: list[tuple[str, str | None]] = []
 
     def read_once(task_id: str) -> str | None:
-        if task_id not in reads:
-            reads[task_id] = task_status(task_id)
-        return reads[task_id]
+        if task_id not in cache:
+            cache[task_id] = budgeted(task_id)
+        asked.append((task_id, cache[task_id]))
+        return cache[task_id]
 
     for subject in (record, *(c for c in candidates if c.id != record.id)):
+        first_read = len(asked)
         try:
             holds = predicate(subject, read_once)
         except Exception as exc:
+            logger.warning(
+                'corroboration unavailable: %r could not corroborate %s (task %r): %s: %s',
+                row.policy_class, subject.id, subject.task_id, type(exc).__name__, exc,
+                exc_info=True,
+            )
             return PolicyRefusal(
                 RefusalCode.CORROBORATION_UNAVAILABLE,
-                f'{row.policy_class!r} could not read task {subject.task_id!r} of '
-                f'{subject.id} from the task store: {type(exc).__name__}: {exc}',
+                f'{row.policy_class!r} could not corroborate {subject.id} '
+                f'(task {subject.task_id!r}): {type(exc).__name__}: {exc}',
             )
         if not holds:
             return PolicyRefusal(
                 RefusalCode.NOT_CORROBORATED,
-                f'{row.policy_class!r} needs task {subject.task_id!r} of {subject.id} to read '
-                f'one of {sorted(TERMINAL_TASK_STATUSES)}; the task store reads '
-                f'{reads.get(subject.task_id)!r}',
+                f'{row.policy_class!r} is not corroborated for {subject.id}: it needs '
+                f'{row.corroborated_fact}; the task store read {dict(asked[first_read:])!r}',
             )
     return None
 

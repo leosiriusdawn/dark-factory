@@ -20,6 +20,7 @@ from escalation.task_status import (
     TaskStatusUnavailable,
     blocking_task_status,
     read_task_status,
+    within_budget,
 )
 
 
@@ -89,6 +90,53 @@ class TestBlockingTaskStatus:
         with pytest.raises(RuntimeError):
             read('7')
         assert asked == []
+
+
+class _Clock:
+    """A clock that reads *now* until a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class TestWithinBudget:
+    """One deadline over a corroboration's reads, checked as each read would start."""
+
+    @staticmethod
+    def _recording(asked: list[str]):
+        def read(task_id: str) -> str | None:
+            asked.append(task_id)
+            return 'done'
+
+        return read
+
+    def test_reads_before_the_deadline_reach_the_store(self) -> None:
+        clock, asked = _Clock(), []
+        read = within_budget(self._recording(asked), budget_s=20.0, clock=clock)
+        clock.now += 19.9
+
+        assert read('7') == 'done'
+        assert asked == ['7']
+
+    def test_a_read_that_would_start_at_the_deadline_raises_without_reading(self) -> None:
+        clock, asked = _Clock(), []
+        read = within_budget(self._recording(asked), budget_s=20.0, clock=clock)
+        assert read('7') == 'done'
+        clock.now += 20.0
+
+        with pytest.raises(TimeoutError, match="20.0 s.*'8'"):
+            read('8')
+        assert asked == ['7']
+
+    def test_the_deadline_is_set_when_the_budget_is_made(self) -> None:
+        clock, asked = _Clock(), []
+        clock.now += 1000.0
+        read = within_budget(self._recording(asked), budget_s=20.0, clock=clock)
+
+        assert read('7') == 'done'
 
 
 def test_terminal_task_statuses_are_done_and_cancelled() -> None:

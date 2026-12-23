@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import logging
 import pathlib
 import re
 import types
@@ -52,6 +53,7 @@ from escalation.authority import (
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
     RULED_BY_HUMAN_FORBIDDEN,
+    SUBJECT_TASK_TERMINAL_FACT,
     SUPERVISOR_OUTAGE_ROLES,
     Attribution,
     ClassSwitch,
@@ -691,9 +693,24 @@ class TestPolicyRowInvariants:
         assert '()' in str(excinfo.value)
 
     def test_a_row_with_no_evidence_but_a_corroborate_predicate_constructs(self) -> None:
-        row = _row(policy_class='store_read', evidence=(), corroborate=subject_task_terminal)
+        row = _row(
+            policy_class='store_read', evidence=(), corroborate=subject_task_terminal,
+            corroborated_fact=SUBJECT_TASK_TERMINAL_FACT,
+        )
         assert row.corroborate is subject_task_terminal
         assert row.evidence == ()
+
+    def test_a_predicate_without_a_corroborated_fact_is_refused(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _row(policy_class='mute_read', evidence=(), corroborate=subject_task_terminal)
+        message = str(excinfo.value)
+        assert 'mute_read' in message and 'corroborated_fact' in message
+
+    def test_a_corroborated_fact_without_a_predicate_is_refused(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _row(policy_class='orphan_fact', corroborated_fact='its task to read done')
+        message = str(excinfo.value)
+        assert 'orphan_fact' in message and 'its task to read done' in message
 
     def test_a_row_with_neither_names_the_slug_and_both_requirements(self) -> None:
         with pytest.raises(ValueError) as excinfo:
@@ -1333,6 +1350,68 @@ class TestCorroborationRefusal:
             _stale_row(), head, candidates=(head, _member('esc-701-1', '701')), task_status=reads,
         )
         assert reads.asked == [_SUBJECT_TASK]
+
+    def test_a_refusal_names_the_rows_own_fact_and_what_its_predicate_read(self) -> None:
+        """The enforcement is generic: the row, not corroboration_refusal, says what must hold."""
+        fact = "the record's task to read 'done'"
+        row = _row(
+            policy_class='done_only', evidence=(), corroborated_fact=fact,
+            corroborate=lambda record, read: read(record.task_id) == 'done',
+        )
+        head = _head()
+        refusal = corroboration_refusal(
+            row, head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: 'cancelled'}),
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.NOT_CORROBORATED
+        assert fact in refusal.detail, refusal.detail
+        assert "{'604': 'cancelled'}" in refusal.detail, refusal.detail
+        assert SUBJECT_TASK_TERMINAL_FACT not in refusal.detail
+
+    def test_an_unavailable_read_is_logged_at_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        head = _head()
+        with caplog.at_level(logging.WARNING, logger='escalation.authority'):
+            corroboration_refusal(_stale_row(), head, candidates=(head,), task_status=_store_raises)
+        warnings = [r for r in caplog.records if r.name == 'escalation.authority']
+        assert len(warnings) == 1, warnings
+        assert warnings[0].levelno == logging.WARNING
+        message = warnings[0].getMessage()
+        for fragment in ('stale_task_scoped', head.id, _SUBJECT_TASK, 'RuntimeError',
+                         'task store connection reset reading 604'):
+            assert fragment in message, (fragment, message)
+
+    def test_a_predicate_that_does_not_hold_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        head = _head()
+        with caplog.at_level(logging.WARNING, logger='escalation.authority'):
+            corroboration_refusal(
+                _stale_row(), head, candidates=(head,), task_status=_reads({_SUBJECT_TASK: 'pending'}),
+            )
+        assert [r for r in caplog.records if r.name == 'escalation.authority'] == []
+
+    def test_a_bug_in_the_predicate_is_unavailable_naming_the_exception(self) -> None:
+        def broken(record: Escalation, read: TaskStatusLookup) -> bool:
+            raise AttributeError("'Escalation' object has no attribute 'subject'")
+
+        row = _row(
+            policy_class='broken_read', evidence=(), corroborate=broken,
+            corroborated_fact='a fact the predicate never reaches',
+        )
+        head = _head()
+        refusal = corroboration_refusal(row, head, candidates=(head,), task_status=_reads({}))
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        assert "AttributeError: 'Escalation' object has no attribute 'subject'" in refusal.detail
+
+    def test_no_read_starts_once_the_budget_is_spent(self) -> None:
+        head = _head()
+        reads = _reads({_SUBJECT_TASK: 'done'})
+        refusal = corroboration_refusal(
+            _stale_row(), head, candidates=(head,), task_status=reads, budget_s=0.0,
+        )
+        assert refusal is not None
+        assert refusal.code is RefusalCode.CORROBORATION_UNAVAILABLE
+        assert 'TimeoutError' in refusal.detail, refusal.detail
+        assert reads.asked == []
 
     def test_subject_task_terminal_reads_the_records_own_task(self) -> None:
         reads = _reads({_SUBJECT_TASK: 'cancelled'})
