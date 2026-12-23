@@ -8,10 +8,13 @@ heap cap: the shape of the 2026-12-23 orphan, which only the watchdog can stop.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import signal
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -27,11 +30,14 @@ CEILING_ENV = 'DF_JS_TEST_MEMORY_CEILING_MIB'
 HANG_GUARD_S = 120
 
 
-def _launch_sentinel(bound: str, mode: str, *, ceiling_mib: int) -> subprocess.CompletedProcess[str]:
+def _launch_sentinel(
+    bound: str, mode: str, *, ceiling_mib: int, stderr: int = subprocess.PIPE
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             [node_path(), str(SENTINEL), bound, mode],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             check=False,
             env={**os.environ, CEILING_ENV: str(ceiling_mib)},
@@ -42,6 +48,42 @@ def _launch_sentinel(bound: str, mode: str, *, ceiling_mib: int) -> subprocess.C
             f'the {bound!r} sentinel outlived its {HANG_GUARD_S} s hang guard, so nothing bounded its memory\n'
             f'stdout: {expired.stdout!r}\nstderr: {expired.stderr!r}'
         )
+
+
+@contextlib.contextmanager
+def _unwritable_stderr(state: str) -> Iterator[int]:
+    """Yield a pipe write end to hand a child as fd 2, on which its writes fail.
+
+    'reader closed' fails them with EPIPE (node ignores SIGPIPE): the orphan
+    whose launching call has gone away. 'pipe full' fails them with EAGAIN,
+    because node leaves fd 2 O_NONBLOCK once the watchdog's Worker starts.
+    """
+    if state not in ('reader closed', 'pipe full'):
+        raise ValueError(f'unknown stderr state {state!r}')
+    r, w = os.pipe()
+    open_fds = {r, w}
+    try:
+        if state == 'reader closed':
+            os.close(r)
+            open_fds.discard(r)
+        else:
+            _fill_pipe(w)
+        yield w
+    finally:
+        for fd in open_fds:
+            os.close(fd)
+
+
+def _fill_pipe(w: int) -> None:
+    flags = fcntl.fcntl(w, fcntl.F_GETFL)
+    fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    try:
+        for chunk in (b'x' * 4096, b'x'):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(w, chunk)
+    finally:
+        fcntl.fcntl(w, fcntl.F_SETFL, flags)
 
 
 def _growing_pid(stdout: str) -> int:
@@ -90,3 +132,13 @@ def test_a_watched_process_under_its_ceiling_exits_by_itself_with_no_watchdog_li
     assert run.returncode == 0, output
     assert 'SENTINEL IDLE' in run.stdout, output
     assert 'memory watchdog' not in run.stderr, output
+
+
+@pytest.mark.defect('review:15159:994fd6a8899f')
+@pytest.mark.parametrize('stderr_state', ['reader closed', 'pipe full'])
+def test_the_watchdog_still_kills_its_process_when_its_line_cannot_be_written(stderr_state: str) -> None:
+    with _unwritable_stderr(stderr_state) as fd:
+        run = _launch_sentinel('watchdog', 'grow', ceiling_mib=256, stderr=fd)
+
+    assert run.returncode == -signal.SIGKILL, f'stdout: {run.stdout!r}'
+    _growing_pid(run.stdout)
