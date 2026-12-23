@@ -1274,6 +1274,10 @@ class Escalation:
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.
     recut: bool = False
+    # Set only at resolve time by EscalationQueue.resolve, and only with
+    # resolution_action='restart': the next dispatch archives a plan confirmed
+    # before the ruling and plans fresh, keeping the branch (task 7708).
+    replan: bool = False
     # Benign/actionable classification stamp (escalation-lifecycle-dashboard-prd.md
     # Seam 1).  Written ONLY at a terminal-write chokepoint — queue.resolve() or
     # queue.submit_resolved() — never author-supplied at filing time.  None means
@@ -1723,6 +1727,13 @@ def recut_action_conflict(resolution_action: str | None, recut: bool) -> str | N
     if not recut or resolution_action == 'restart':
         return None
     return f"recut=True applies only to action='restart'; got action={resolution_action!r}"
+
+
+def replan_action_conflict(resolution_action: str | None, replan: bool) -> str | None:
+    """Why *replan* cannot qualify *resolution_action*, else None."""
+    if not replan or resolution_action == 'restart':
+        return None
+    return f"replan=True applies only to action='restart'; got action={resolution_action!r}"
 
 
 # The wire code of every refusal of a duplicate_of (S2 PRD C5).
