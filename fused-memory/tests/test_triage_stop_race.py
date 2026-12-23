@@ -24,6 +24,7 @@ from _triage_writer_fixtures import (
     PARENT_ID,
     PROJECT,
     CheckTransport,
+    once,
     writer_rig,
 )
 
@@ -57,7 +58,7 @@ def _write(rig, write_op_id: str, content: str = CHILD_TEXT):
 async def test_stop_at_intent(tmp_path, mock_config, build_memory_service, side):
     async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
         if side == 'before':
-            rig.transport.on_call = rig.operator_stop
+            rig.transport.on_call = once(rig.operator_stop)
         else:
             rig.mem0.on_add = rig.operator_stop
 

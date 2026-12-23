@@ -138,10 +138,10 @@ class TestArmsAndDisabledBehaviour:
 
     @pytest.mark.asyncio
     async def test_shadow_and_unwired_acks_are_byte_identical(self, tmp_path, mock_config, build_memory_service):
-        async def acks(name: str, **rig_args) -> list[dict]:
+        async def acks(name: str, **rig_args) -> tuple[list[dict], list[Check]]:
             async with writer_rig(tmp_path / name, mock_config, build_memory_service, **rig_args) as rig:
                 written = [await rig.add(), await rig.add(), await rig.add(f'{CHILD_TEXT} Again.')]
-                return [written, rig.transport.calls]
+                return written, rig.transport.calls
 
         unwired, unwired_calls = await acks('unwired', wire_writer=False)
         shadow, shadow_calls = await acks('shadow', phase=Phase.SHADOW)

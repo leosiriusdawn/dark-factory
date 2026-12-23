@@ -97,6 +97,17 @@ _CHECK_OF_PROMPT = {
 Hook = Callable[[], Awaitable[None]]
 
 
+def once(hook: Hook) -> Hook:
+    """*hook*, run on the first call only."""
+    pending = [hook]
+
+    async def run() -> None:
+        if pending:
+            await pending.pop()()
+
+    return run
+
+
 @dataclass
 class CheckTransport:
     """The candidate transport: each check answers its scripted body (or raises its exception).
