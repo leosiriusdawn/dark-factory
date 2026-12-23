@@ -8,6 +8,7 @@ and the module's leaf imports.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import pathlib
 from datetime import UTC, datetime
@@ -376,8 +377,21 @@ def test_run_context_refuses_an_empty_or_unsafe_run_id(run_id):
 # --- (g) leaf imports -------------------------------------------------------
 
 
+def _split_type_checking_imports(tree: ast.Module) -> tuple[ast.Module, ast.Module]:
+    """The module's runtime statements, and the bodies of its ``if TYPE_CHECKING:`` blocks."""
+    runtime: list[ast.stmt] = []
+    type_only: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.If) and ast.unparse(node.test) == 'TYPE_CHECKING':
+            type_only.extend(node.body)
+        else:
+            runtime.append(node)
+    return ast.Module(body=runtime, type_ignores=[]), ast.Module(body=type_only, type_ignores=[])
+
+
 def test_run_context_imports_only_the_stdlib_and_its_allowed_first_party_modules():
-    imported = imported_modules(parse_python_module(RUN_CONTEXT))
+    runtime, _ = _split_type_checking_imports(parse_python_module(RUN_CONTEXT))
+    imported = imported_modules(runtime)
     assert imported, 'no import scanned; this guard has lost its subject.'
     disallowed = sorted(
         module for module in imported if not stdlib_or_allowed(module, ALLOWED_FIRST_PARTY)
@@ -386,6 +400,19 @@ def test_run_context_imports_only_the_stdlib_and_its_allowed_first_party_modules
         f'run_context.py imports {disallowed}; it may import only the stdlib and '
         f'{sorted(ALLOWED_FIRST_PARTY)}, so never the harness.'
     )
+
+
+def test_run_context_type_only_imports_never_name_a_stage_or_the_harness():
+    _, type_only = _split_type_checking_imports(parse_python_module(RUN_CONTEXT))
+    imported = imported_modules(type_only)
+    assert imported, 'no TYPE_CHECKING import scanned; this guard has lost its subject.'
+    forbidden = sorted(
+        module for module in imported
+        if module.startswith('fused_memory.reconciliation.stages')
+        or module == 'fused_memory.reconciliation.harness'
+        or module.startswith('fused_memory.server')
+    )
+    assert not forbidden, f'run_context.py names {forbidden} even for type checking.'
 
 
 # --- (h) PayloadResult ------------------------------------------------------
