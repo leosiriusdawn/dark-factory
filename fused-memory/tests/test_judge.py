@@ -3811,6 +3811,7 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
     @pytest.mark.asyncio
     async def test_429_then_succeed_yields_a_real_verdict_and_no_halt(self, mock_journal):
+        from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
         from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
         from shared.cli_result import AgentResult
 
@@ -3818,12 +3819,11 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
         judge = self._judge(mock_journal, 'proj-cap-resume')
 
-        # First attempt: capped (429 with the CLI's cap banner, which a claude
-        # 429 needs to classify as a cap) but carrying a session id, so the
-        # loop takes the RESUME branch rather than restarting fresh.
+        # First attempt: capped, with a session id so the loop RESUMES. A
+        # claude 429 classifies as a cap only alongside a real CLI cap banner.
         capped = AgentResult(
             success=False, output='', cost_usd=0.0,
-            stderr="You've hit your usage limit. Your plan resets in 3 hours.",
+            stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             api_error_status=429, session_id='jsess-cap',
         )
         # The resumed attempt succeeds with a real payload — and, exactly as on

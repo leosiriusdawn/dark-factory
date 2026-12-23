@@ -488,9 +488,7 @@ def test_a_reserve_refusal_naming_rejected_credentials_promises_no_release(
 
 
 def _reject_credentials(gate, name: str) -> None:
-    """Mark *name* AUTH_FAILED as a real 401 on it would, through
-    ``shared.testing.drive_to``: it observes a scripted 401 on a lease of
-    *name* through ``InvokeSlot.observe`` (cf. ``shared.testing_reserve.cap_account``)."""
+    """Mark *name* AUTH_FAILED as a real 401 would, via ``shared.testing.drive_to``."""
     drive_to(gate, name, AccountPhase.AUTH_FAILED)
     assert name in gate.auth_failed_account_names
 
