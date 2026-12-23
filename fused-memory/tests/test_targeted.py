@@ -4316,10 +4316,11 @@ async def test_on_task_done_unblocks_dependents_before_the_verify_returns(
     ))
     verify_parked = asyncio.ensure_future(verify_started.wait())
     try:
-        # The run's steps are sequential awaits, so once the verify has parked
-        # nothing after it in _on_task_done can run until it returns: the
-        # unblock write must already have happened by then. Waiting on the run
-        # too means a run that never reaches the verify fails instead of hanging.
+        # reconcile_task starts the verify only after _on_task_done, unblock
+        # sweep included, has returned and the run row has settled, so the
+        # unblock write must already have happened once the verify has parked.
+        # Waiting on the run too means a run that never reaches the verify
+        # fails instead of hanging.
         await asyncio.wait({verify_parked, run}, return_when=asyncio.FIRST_COMPLETED)
         assert verify_parked.done(), 'the run returned without starting the verify'
         assert unblocked.is_set(), (
@@ -4396,6 +4397,44 @@ async def test_a_parked_verify_leaves_no_running_run_row_for_the_stale_run_reape
     assert row.completed_at == settled_at
     assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
     assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
+
+
+@pytest.mark.asyncio
+async def test_the_verify_logs_its_own_completion_after_the_run_row_settles(
+    wired_reconciler, tmp_path, caplog,
+):
+    """Task 14768: the settled run's completion line excludes the verify.
+
+    So the verify reports its own duration and action count on a second line,
+    and the two action counts together are the run's whole result.
+    """
+    wired_reconciler.verifier.verify = AsyncMock(return_value=VerificationResult(
+        verdict=VerificationVerdict.confirmed,
+        confidence=0.9,
+        evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+        summary='Confirmed via test.py',
+    ))
+
+    with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.targeted'):
+        result = await wired_reconciler.reconcile_task(
+            task_id='1', transition='done', project_id='test-project',
+            project_root=str(tmp_path),
+            task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+        )
+
+    lines = {
+        r.getMessage(): r.__dict__ for r in caplog.records
+        if r.getMessage().startswith('reconciliation.targeted_')
+    }
+    assert list(lines) == [
+        'reconciliation.targeted_completed', 'reconciliation.targeted_verify_completed',
+    ]
+    run_line = lines['reconciliation.targeted_completed']
+    verify_line = lines['reconciliation.targeted_verify_completed']
+    assert verify_line['task_id'] == '1'
+    assert verify_line['actions'] >= 1
+    assert run_line['actions'] + verify_line['actions'] == len(result['actions'])
+    assert isinstance(verify_line['duration_seconds'], float)
 
 
 # The full vocabulary this sweep emits, keyed off the dependent's own

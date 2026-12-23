@@ -785,8 +785,10 @@ class TargetedReconciler:
 
         Records the outcome under *run_id* and writes the verdict memory;
         returns the actions it took. reconcile_task runs it after the run row
-        has settled.
+        has settled, so the run's completed_at and its targeted_completed line
+        exclude the verify, which logs its own targeted_verify_completed line.
         """
+        start = datetime.now(UTC)
         title = task.get('title', '')
         description = task.get('description', '')
         actions: list[dict] = []
@@ -948,6 +950,14 @@ class TargetedReconciler:
                 {'task_id': task_id, 'error': str(e)[:500], 'stage': stage},
                 causation_id=run_id,
             )
+        logger.info(
+            'reconciliation.targeted_verify_completed',
+            extra={
+                'task_id': task_id,
+                'duration_seconds': round((datetime.now(UTC) - start).total_seconds(), 2),
+                'actions': len(actions),
+            },
+        )
         return actions
 
     async def _delete_stale_completion_echoes(

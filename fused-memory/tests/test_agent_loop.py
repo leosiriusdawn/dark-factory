@@ -1008,7 +1008,8 @@ async def test_cli_run_is_one_invocation_returning_the_terminal_payload():
     assert kwargs['model'] == config.agent_llm_model
     assert kwargs['timeout_seconds'] == float(config.agent_cli_timeout_seconds)
     # Task 14768: no narrowed cap patience, so invoke_with_cap_retry's 14-day
-    # default applies; each targeted verify is its own fire-and-forget task.
+    # default applies; the targeted verify runs after its run row settles
+    # (targeted.py::TargetedReconciler.reconcile_task).
     assert 'cap_wait_sanity_secs' not in kwargs
     assert kwargs['cwd'] == Path(config.explore_codebase_root)
     assert not kwargs.get('resume_session_id')

@@ -62,7 +62,7 @@ from fused_memory.llm.openai_responses import (
 from fused_memory.llm.transient_retry import transient_upstream_delay
 from fused_memory.maintenance import link_adjudicator
 from fused_memory.maintenance.link_heal import Verdict
-from fused_memory.services.provider_billing import classify_billing_exhaustion
+from fused_memory.services.provider_billing import classify_billing_exhaustion, is_plan_cap_status
 
 if TYPE_CHECKING:
     from anthropic.types import Message
@@ -699,14 +699,20 @@ def _user_prompt(question: Question, route: ReaderRoute, item: ReaderItem) -> st
 def _sdk_fault(route: ReaderRoute, exc: Exception) -> ReaderFault:
     """The fault an SDK failure other than a timeout reports on *route*.
 
-    On a plan-billed route every 429 is the plan's cap, whatever its body names.
+    On a plan-billed route a response the plan-route rule
+    (``services/provider_billing.py::is_plan_cap_status``) calls a cap is the
+    plan's cap, whatever its body names.
     """
     if isinstance(exc, (
         anthropic.AuthenticationError, anthropic.PermissionDeniedError,
         openai.AuthenticationError, openai.PermissionDeniedError,
     )):
         return ReaderFault.AUTHENTICATION
-    if route.plan_billed and isinstance(exc, (anthropic.RateLimitError, openai.RateLimitError)):
+    if (
+        route.plan_billed
+        and isinstance(exc, (anthropic.APIStatusError, openai.APIStatusError))
+        and is_plan_cap_status(exc.status_code)
+    ):
         return ReaderFault.PLAN_CAPPED
     if classify_billing_exhaustion(exc) is not None:
         return ReaderFault.QUOTA_EXHAUSTED
