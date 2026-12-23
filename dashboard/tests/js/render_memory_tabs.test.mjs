@@ -28,9 +28,12 @@ import {
   assertRefusesToLoad,
   click,
   oneByTestId,
+  openPage,
+  openTab,
   openWindow,
   own,
   panelTitled,
+  railButton,
   spansDescribedBy,
   sparkLine,
   statTile,
@@ -39,6 +42,8 @@ import {
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   MEMORY_EVAL_RUN_STAMPS,
+  escalationRow,
+  escalationsPayload,
   memoryEvalCard,
   memoryEvalEscalation,
   memoryEvalIssue,
@@ -49,6 +54,7 @@ import {
   memoryEvalsPayload,
   memoryOps,
   memoryStatus,
+  projectRow,
   receiptsFor,
   servingEndpoint,
   wireDatum,
@@ -1149,3 +1155,100 @@ for (const { helper, sentinel, payload, observe } of SENTINELS) {
     observe(mountMemoryEvals(t, payload(), { options: swapping(helper, sentinel) }));
   });
 }
+
+// ── MemoryTab hosts the section, and the page reaches it ─────────────────
+// Page tests assert the window's reports inside the body, as
+// render_escalation_tabs.test.mjs's page wiring does.
+
+const PA = 'pa';
+const LINKED_ESCALATION_ID = 'esc-memory-eval-1';
+
+// A one-card MEMORY_EVALS whose one metric verdict links LINKED_ESCALATION_ID
+// in the escalation queue `queue`.
+function linkedEvals(queue) {
+  const escalation = memoryEvalEscalation(LINKED_ESCALATION_ID);
+  const metrics = [memoryEvalMetric({
+    verdicts: [memoryEvalVerdict({
+      verdict: 'alarm', parity: 'alarmed_open', escalation, fingerprint: escalation.dedupe_fingerprint,
+    })],
+  })];
+  return memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)], escalation_queue: queue });
+}
+
+// The Memory tab's data plus MEMORY_EVALS and `extra`, as the polls would land it.
+function seedMemoryPage(window, extra = {}) {
+  const patch = {
+    MEMORY_STATUS: memoryStatus({ queue: busyQueue() }),
+    MEMORY_OPS: measuredOps(),
+    REFERENT_SOURCE_COUNTS: wireDatum(REFERENT_WINDOW),
+    MEMORY_EVALS: linkedEvals(PA),
+    ...extra,
+  };
+  seedDashboardData(window, { ...patch, __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)) });
+}
+
+const sectionLabels = root => [...root.querySelectorAll('span')].filter(span => span.textContent === 'memory evals');
+
+// The one memory-eval section under `root`: the grid its label heads.
+function sectionOf(root) {
+  const labels = sectionLabels(root);
+  assert.equal(labels.length, 1, 'the section must render exactly once');
+  return labels[0].closest('.grid');
+}
+
+test('MemoryTab hosts the memory-eval section once, as the last row of its grid, after the referent panel', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  seedMemoryPage(window);
+  const { container } = harness.mount(window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+
+  const section = sectionOf(container);
+  assert.deepEqual(cardPanels(section).map(cardTitle), [MEMORY_EVAL_ID]);
+  const last = container.firstElementChild.lastElementChild;
+  assert.ok(last.classList.contains('col-span-12'), last.className);
+  assert.ok(last.firstElementChild === section, "the section is not the tab grid's last row");
+  assert.ok(
+    last.previousElementSibling === panelTitled(container, 'Referent declarations · last 7d'),
+    'the section does not follow the referent panel',
+  );
+  assert.ok(!Object.keys(window.DF_TABS).includes('MemoryEvalsSection'), 'the section is exported as a tab of its own');
+});
+
+test("the page's Memory tab renders the memory-eval section, and no rail entry is a tab for evals", t => {
+  const page = openPage(t, window => seedMemoryPage(window));
+  const { root } = page;
+
+  openTab(page, 'Memory');
+
+  assert.deepEqual(cardPanels(sectionOf(root)).map(cardTitle), [MEMORY_EVAL_ID]);
+  const rail = [...root.querySelectorAll('.rail-nav button')].map(button => button.textContent);
+  assert.deepEqual(rail.filter(label => /eval/i.test(label)), []);
+  assert.deepEqual(page.consoleErrors, []);
+});
+
+test("a memory-eval escalation link opens the Escalations tab focused on that escalation's row, once", t => {
+  const target = escalationRow({ id: LINKED_ESCALATION_ID, taskId: '77', summary: 'canonical-in-top-5 regressed', project: PA });
+  const page = openPage(t, window => seedMemoryPage(window, {
+    ESCALATIONS: escalationsPayload([{ project: PA, rows: [target] }]),
+    PROJECTS: [projectRow(PA)],
+  }));
+  const { window, root } = page;
+  const dialogs = () => [...root.querySelectorAll('[role="dialog"]')];
+  openTab(page, 'Memory');
+
+  click(window, oneByTestId(root, 'memory-eval-escalation-link'));
+
+  assert.ok(railButton(root, 'Escalations').classList.contains('active'), 'the Escalations tab did not open');
+  const rows = [...root.querySelectorAll('tbody tr')].map(tr => tr.textContent);
+  assert.ok(rows.some(text => text.includes(target.summary)), `the escalations table is not rendered: ${rows}`);
+  assert.equal(dialogs().length, 1, "the focus did not open the escalation's detail sidebar");
+  assert.ok(dialogs()[0].textContent.includes(target.summary), dialogs()[0].textContent);
+  for (const notice of ['esc-focus-pending', 'esc-focus-miss']) {
+    assert.equal(byTestId(root, notice).length, 0, `the focus rendered ${notice}`);
+  }
+
+  openTab(page, 'Memory');
+  openTab(page, 'Escalations');
+  assert.equal(dialogs().length, 0, 'the focus was not consumed: reopening the tab reopened the sidebar');
+  assert.deepEqual(page.consoleErrors, []);
+});
