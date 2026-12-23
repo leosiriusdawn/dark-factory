@@ -16,6 +16,7 @@ import {
   openWindow,
   panelTitled,
   statTile,
+  styledColor,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -385,4 +386,46 @@ test("tabs.jsx::OrchTab Closed / day sparks the project's served completed_per_d
   assert.ok(!container.textContent.includes('Completed / day'), "OrchTab still captions its spark 'Completed / day'");
   const expected = referenceMarks(harness, 'Sparkline', { values: [2, 0, 5], color: window.DF_CHARTS.PALETTE.accent });
   assert.deepEqual(pathMarks(svgAfter(container, CLOSED_PER_DAY_CAPTION)), expected);
+});
+
+// ── Census tones ──
+// task_vocab.js is generated from data/census.py, and
+// tests/scripts/test_dashboard_task_vocab.py pins the two together, so
+// window.DF_TASK_VOCAB.TONES is census.TONES. Each tone names a PALETTE key;
+// a key PALETTE lacks reads undefined, which React renders as no colour.
+
+test('every census tone names a top-level PALETTE colour', t => {
+  const { window } = openWindow(t);
+  const { MEMBERS, TONES } = window.DF_TASK_VOCAB;
+  const { PALETTE } = window.DF_CHARTS;
+  assert.deepEqual([...MEMBERS].filter(member => !(member in TONES)), [], 'every census member has a tone');
+
+  const unresolved = Object.entries(TONES).filter(([, tone]) => typeof PALETTE[tone] !== 'string');
+  const colourKeys = Object.keys(PALETTE).filter(key => typeof PALETTE[key] === 'string');
+  assert.deepEqual(
+    unresolved.map(([member, tone]) => `${member}: ${tone}`),
+    [],
+    `these census tones name no top-level PALETTE colour; the colour keys are ${colourKeys.join(', ')}`,
+  );
+});
+
+test("tabs.jsx::BurnTab legend draws every census member in its tone's colour", t => {
+  const harness = openWindow(t);
+  const container = mountBurnTab(harness);
+  const { window } = harness;
+  const { MEMBERS, TONES } = window.DF_TASK_VOCAB;
+  const { PALETTE } = window.DF_CHARTS;
+  const legend = statusMixSvg(container).closest('.panel');
+
+  const swatchOf = member => {
+    const entries = [...legend.querySelectorAll('span')].filter(span => span.textContent === member && span.firstElementChild);
+    assert.equal(entries.length, 1, `the legend has no single "${member}" entry`);
+    return entries[0].firstElementChild.style.background;
+  };
+  assert.equal(swatchOf('infra-hold'), styledColor(window, PALETTE.stranded), "infra-hold's swatch is not PALETTE.stranded");
+  for (const member of MEMBERS) {
+    const swatch = swatchOf(member);
+    assert.notEqual(swatch, '', `the ${member} swatch has no colour`);
+    assert.equal(swatch, styledColor(window, PALETTE[TONES[member]]), `the ${member} swatch is not PALETTE.${TONES[member]}`);
+  }
 });
