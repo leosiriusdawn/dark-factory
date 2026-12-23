@@ -193,13 +193,16 @@ async def _open(scene: BookScene) -> KnownRedBook:
     )
 
 
-async def make_book(tmp_path: Path, **settings: Any) -> BookScene:
-    """A book over ``<tmp_path>/runs.db``, its settings *settings* over the config defaults."""
+async def make_book(tmp_path: Path, *, tables_db: Path | None = None, **settings: Any) -> BookScene:
+    """A book over ``<tmp_path>/runs.db``, its settings *settings* over the config defaults.
+
+    *tables_db* puts the book's tables in another file than the events, for a broken store.
+    """
     db = tmp_path / 'runs.db'
     scene = BookScene(
         book=None,  # type: ignore[arg-type]  # set by reopen below
         db=db,
-        store=KnownRedStore(db),
+        store=KnownRedStore(db if tables_db is None else tables_db),
         event_store=EventStore(db, run_id='known-red-test'),
         filer=FakeFiler(),
         owners=FakeOwnerStatus(),
