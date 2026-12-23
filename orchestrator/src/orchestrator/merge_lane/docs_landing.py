@@ -110,7 +110,10 @@ class DocsLandingPorts(Protocol):
         ...
 
     async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
-        """Bench remote *lease*, which gave no usable verdict by *exc*, and return the local host once free."""
+        """Bench remote *lease*, which gave no usable verdict by *exc*, and return the local host once free.
+
+        It releases *lease* before it waits for local, so the caller owns no host until it returns.
+        """
         ...
 
     async def release_host(self, lease: HostLease) -> None:
@@ -153,21 +156,36 @@ class DocsLandingPorts(Protocol):
 
 
 class _LandingHost:
-    """The host one landing holds: the lease it took, swapped for local once if that remote gives no verdict."""
+    """The host one landing holds: the lease it took, swapped for local once if that remote gives no verdict.
+
+    ``lease`` is None while the swap waits for local: the port has already released the remote,
+    so a landing cancelled in that wait has no lease to release.
+    """
 
     def __init__(self, ports: DocsLandingPorts, lease: HostLease) -> None:
         self._ports = ports
-        self.lease = lease
+        self.lease: HostLease | None = lease
 
     async def verify(self, req: MergeRequest, merge: DocsMerge, gate: DecidedGate) -> MergeOutcome | None:
         """*gate*'s checks on *merge* on the held host; a remote's ``RunnerUnavailable`` re-runs them on local."""
+        held = self._held()
         try:
-            return await self._ports.verify(req, merge, self.lease, gate)
+            return await self._ports.verify(req, merge, held, gate)
         except RunnerUnavailable as exc:
-            if self.lease.is_local:
+            if held.is_local:
                 raise
-            self.lease = await self._ports.fall_back_to_local(self.lease, exc)
+            self.lease = None
+            self.lease = await self._ports.fall_back_to_local(held, exc)
         return await self._ports.verify(req, merge, self.lease, gate)
+
+    async def release(self) -> None:
+        if self.lease is not None:
+            await self._ports.release_host(self.lease)
+
+    def _held(self) -> HostLease:
+        if self.lease is None:
+            raise RuntimeError('a docs landing verified while it held no host')
+        return self.lease
 
 
 async def land_docs_request(
@@ -183,7 +201,7 @@ async def land_docs_request(
             return DocsSettled(merge.outcome)
         return await _land_merge(ports, req, host, merge, max_cas_retries)
     finally:
-        await ports.release_host(host.lease)
+        await host.release()
 
 
 async def _land_merge(

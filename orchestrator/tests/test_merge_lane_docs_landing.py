@@ -96,6 +96,7 @@ class _Ports:
     decided: Decided | None = None
     abandon: bool = False
     stall_verify: bool = False
+    stall_fall_back: bool = False
     halt_after: str | None = None
     halt_after_nth: int = 1
     calls: list[tuple[Any, ...]] = dataclasses.field(default_factory=list)
@@ -110,6 +111,8 @@ class _Ports:
 
     async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
         self.calls.append(('fall_back_to_local', lease, exc))
+        if self.stall_fall_back:
+            await asyncio.Event().wait()
         return _LEASE
 
     async def release_host(self, lease: HostLease) -> None:
@@ -453,6 +456,23 @@ class TestARemoteThatGivesNoVerdictFallsBackToLocal:
         assert ports.names().count('fall_back_to_local') == 1
         assert _verified_leases(ports) == [_REMOTE_LEASE, _LEASE, _LEASE]
         assert ports.calls[-1] == ('release_host', _LEASE)
+
+    async def test_a_landing_cancelled_while_waiting_for_local_releases_no_host_twice(self, scene: _Scene) -> None:
+        # The port released the benched remote before it waited; the landing holds nothing to release.
+        ports = scene.ports(
+            leased=_REMOTE_LEASE, verdicts=[RunnerUnavailable('gone', kind='transport')], stall_fall_back=True,
+        )
+        landing = asyncio.ensure_future(land_docs_request(ports, scene.request(), max_cas_retries=3))
+        await poll_responsive(
+            lambda: 'fall_back_to_local' in ports.names(), timeout=_SETTLE_SECS, label='the wait for local',
+        )
+
+        landing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await landing
+
+        assert 'release_host' not in ports.names()
+        assert ports.names()[-1] == 'discard'
 
 
 class TestAHaltHoldsTheLanding:
