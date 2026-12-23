@@ -30,6 +30,7 @@ from orchestrator.agents.roles import (
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.relocated_venv import retire_relocated_venvs
 from orchestrator.review_cadence import ReviewBacklog, ReviewMode, ReviewRun, read_review_backlog
 from orchestrator.review_merge_window import (
@@ -65,12 +66,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def review_agent_id(review_id: str) -> str:
+    """The deep reviewer's agent id: what its prompt tells it and what it sends the escalation server."""
+    return f'claude-review-{review_id}'
+
+
 def render_reflection_instructions(*, project_id: str, review_id: str) -> str:
     """Step 4 of the deep-review prompt: preserve the review's insights as memories.
 
     Public because ``fused-memory/tests/test_referent_declaration_examples.py``
     runs its ``add_memory`` example through the live entities_gate.
     """
+    agent_id = review_agent_id(review_id)
     return f"""\
 4. **Reflect on your findings** — write separate memories for each insight worth preserving:
    - **Patterns and surprises** — recurring issues, unexpected gaps, systemic weaknesses
@@ -80,9 +87,9 @@ def render_reflection_instructions(*, project_id: str, review_id: str) -> str:
    - **Architectural insights** — structural observations about how modules interact, where
      coupling is tight or loose, where the design is fragile
      (`category="decisions_and_rationale"`)
-   - Use `add_memory(content=..., category=..., project_id="{project_id}", agent_id="claude-review-{review_id}")`,
+   - Use `add_memory(content=..., category=..., project_id="{project_id}", agent_id="{agent_id}")`,
      adding `entities` to declare the task(s) the insight is about, for example:
-     `add_memory(content="Task 3127's retry loop swallows the timeout error", category="observations_and_summaries", project_id="{project_id}", agent_id="claude-review-{review_id}", entities=[{{'kind': 'task', 'id': 3127}}])`
+     `add_memory(content="Task 3127's retry loop swallows the timeout error", category="observations_and_summaries", project_id="{project_id}", agent_id="{agent_id}", entities=[{{'kind': 'task', 'id': 3127}}])`
    - Declare only the referents the insight is about, and pass `[]` when none apply. Omitting
      `entities` always succeeds; a declaration that your own content contradicts is rejected
    - Write each insight as its own memory — don't batch into one blob
@@ -345,7 +352,10 @@ class ReviewCheckpoint:
         escalation_url = None
         esc = self.config.escalation
         escalation_url = f'http://{esc.host}:{esc.port}/mcp'
-        mcp_config = self.mcp.mcp_config_json(escalation_url=escalation_url)
+        agent_id = review_agent_id(review_id)
+        mcp_config = self.mcp.mcp_config_json(
+            escalation_url=escalation_url, escalation_identity=agent_id,
+        )
 
         logger.info('Review [%s]: Phase 2+3 — invoking deep reviewer agent', review_id)
         started_at = datetime.now(UTC).isoformat()
@@ -391,6 +401,7 @@ class ReviewCheckpoint:
                 codex_auth=isolation.codex_auth,
                 effort=decision.effort,
                 backend=backend,
+                env_overrides={ESCALATION_IDENTITY_ENV: agent_id},
                 work_class=WorkClass(
                     kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
                     role='deep_reviewer',
@@ -674,7 +685,7 @@ do NOT re-run these checks yourself.
         return f"""\
 ## Agent Identity
 
-- **agent_id:** `claude-review-{review_id}`
+- **agent_id:** `{review_agent_id(review_id)}`
 - **task_id:** `{escalation_task_id}`
 - **project_id:** `{project_id}`
 - **project_root:** `{project_root}`

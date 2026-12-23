@@ -36,8 +36,10 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.git_async import GitResult, run_git
 from shared.git_read_rules import git_read_rules
+from shared.roles import RoleName
 from shared.transcript_archive import archive_task_transcripts
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.agents.sandbox_dispatch import (
@@ -50,6 +52,7 @@ from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.merge_lane.completion import merge_completion_eligible
 from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
@@ -85,6 +88,8 @@ DRY_RUN_PROPOSAL_SCHEMA: dict[str, Any] = {
     },
     'additionalProperties': False,
 }
+
+_ROLE: str = RoleName.UNBLOCK_AUTO.value
 
 _RISK_LABELS: frozenset[str] = frozenset({'low', 'medium', 'human-review-required'})
 _HUMAN_REVIEW_REQUIRED: str = 'human-review-required'
@@ -549,7 +554,7 @@ async def _skip_covered_reblock(
             EventType.phase_skipped,
             task_id=task_id,
             phase=WorkflowState.BLOCKED.value,
-            role='unblock_auto',
+            role=_ROLE,
             data={
                 'reason': 'dry_run_covered',
                 'block_reason': block_reason,
@@ -753,7 +758,7 @@ async def run_dry_run_unblock(
         # so the single zero-output-timeout retry does not double-emit.
         # `md` comes from the single task fetch above the prompt build.
         decision = await resolve_and_record_route(
-            role_name='unblock_auto',
+            role_name=_ROLE,
             system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 ua_cfg.model, ua_cfg.effort, ua_cfg.budget_usd, ua_cfg.max_turns,
@@ -767,20 +772,20 @@ async def run_dry_run_unblock(
             phase=WorkflowState.BLOCKED,
         )
         work_class = task_work_class(
-            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            project_id=project_id or None, task_id=task_id, role=_ROLE,
             lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
             return await invoke_with_cap_retry(
                 usage_gate=usage_gate,
-                label=f'Task {task_id} [unblock_auto]',
+                label=f'Task {task_id} [{_ROLE}]',
                 config_dir=config_dir,
                 cost_store=cost_store,
                 run_id=run_id,
                 task_id=task_id,
                 project_id=project_id,
-                role='unblock_auto',
+                role=_ROLE,
                 work_class=work_class,
                 cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
                 # A fire-and-forget read-only investigation has no mid-work
@@ -800,7 +805,10 @@ async def run_dry_run_unblock(
                 allowed_tools=_ALLOWED_TOOLS,
                 disallowed_tools=_DISALLOWED_TOOLS,
                 setting_sources=[],
-                env_overrides=dict(_INVESTIGATION_ENV_OVERRIDES),
+                env_overrides={
+                    **_INVESTIGATION_ENV_OVERRIDES,
+                    ESCALATION_IDENTITY_ENV: caller_agent_id(task_id, _ROLE),
+                },
                 mcp_config=mcp_config,
                 output_schema=DRY_RUN_PROPOSAL_SCHEMA,
                 effort=decision.effort,
@@ -1132,7 +1140,7 @@ async def run_dry_run_unblock(
                 EventType.invocation_end,
                 task_id=task_id,
                 phase=WorkflowState.BLOCKED.value,
-                role='unblock_auto',
+                role=_ROLE,
                 cost_usd=getattr(result, 'cost_usd', 0.0),
                 duration_ms=getattr(result, 'duration_ms', int((time.monotonic() - start_time) * 1000)),
                 data={

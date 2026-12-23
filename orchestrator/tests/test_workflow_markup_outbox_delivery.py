@@ -326,7 +326,8 @@ class TestASandboxedReviewerSpoolsItsMarkupRecords:
 
     def verdict_tools_args(self, *, sandboxed: bool) -> list[str]:
         config = compose_invocation_mcp_config(
-            REVIEWER_COMPREHENSIVE, mcp=None, escalation_url=None, cwd=Path('/base/wt'),
+            REVIEWER_COMPREHENSIVE, mcp=None, escalation_url=None, escalation_identity=None,
+            cwd=Path('/base/wt'),
             task_root=Path('/base/.task-meta/task-1'), strict_mcp_config=False,
             sandboxed=sandboxed,
         )

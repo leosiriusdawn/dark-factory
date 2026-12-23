@@ -1,6 +1,7 @@
 """The deep reviewer's dispatch argv denies the uncalled built-ins and follows
 config.strict_mcp_config (task 10451), config.claude_md_in_system_prompt (task 10454)
-and config.codex_auth (task 14423)."""
+and config.codex_auth (task 14423); it sends the escalation identity it is told
+(task 9817)."""
 
 from __future__ import annotations
 
@@ -12,10 +13,12 @@ from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
+from escalation.models import IDENTITY_HEADER
 from shared.cli_result import AgentResult
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.config import OrchestratorConfig
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
 
@@ -106,3 +109,22 @@ async def test_deep_reviewer_dispatch_forwards_the_configs_codex_auth(monkeypatc
         ).run_focused()
 
     assert mock_invoke.call_args.kwargs['codex_auth'] is codex_auth
+
+
+@pytest.mark.asyncio
+async def test_deep_reviewer_sends_the_identity_it_is_told(monkeypatch):
+    """The deep reviewer's escalation entry and env carry the agent id its
+    prompt tells it (task 9817, rows 26/26a)."""
+    mock_invoke = _patch_dispatch(monkeypatch)
+
+    with review_scratch_root('review-dispatch-argv-') as project_root:
+        checkpoint = _make_checkpoint(strict_mcp_config=False, project_root=project_root)
+        checkpoint.config.fused_memory.url = 'http://localhost:8002'
+        checkpoint.mcp = McpLifecycle(checkpoint.config)
+        report = await checkpoint.run_focused()
+
+    agent_id = f'claude-review-{report.review_id}'
+    kwargs = mock_invoke.call_args.kwargs
+    assert kwargs['mcp_config']['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: agent_id}
+    assert kwargs['env_overrides'] == {ESCALATION_IDENTITY_ENV: agent_id}
+    assert f'- **agent_id:** `{agent_id}`' in kwargs['prompt']

@@ -47,6 +47,7 @@ from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 from orchestrator.triage_text import PASSAGE_CHARS
@@ -1631,6 +1632,39 @@ class TestDryRunResilienceScaffolding:
         assert call_kwargs.get('invoke_fn') is real_invoke_agent
         session_id_arg = call_kwargs.get('session_id')
         assert isinstance(session_id_arg, str) and session_id_arg
+
+    @pytest.mark.asyncio
+    async def test_env_names_its_escalation_identity_beside_the_investigation_keys(self, tmp_path):
+        """The dry run builds no escalation entry, but its worktree's ambient
+        .mcp.json does, so its env names the investigator (task 9817, row 26a)."""
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main and rerun verify',
+            'risk_label': 'low',
+            'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_with_cap_retry',
+            new=AsyncMock(return_value=agent_result),
+        ) as mock_cap_retry:
+            await run_dry_run_unblock(
+                task_id='2101',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+            )
+
+        env = mock_cap_retry.call_args.kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == 'claude-task-2101-unblock_auto'
+        assert env['CLAUDE_CODE_FORCE_SESSION_PERSISTENCE'] == '1'
+        assert env['DISABLE_AUTO_COMPACT'] == '1'
 
 
 # ---------------------------------------------------------------------------

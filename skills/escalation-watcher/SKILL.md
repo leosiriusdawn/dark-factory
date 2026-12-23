@@ -39,6 +39,13 @@ spawn: read `result.md`, don't explore"); on the t3 lane the spawn script's back
 the result file or an archived thread, never on a process exit. Running in the foreground instead
 is a self-operation, decided without asking (see "Self-operations need no permission").
 
+**Identity.** The project's `.mcp.json` sends `X-Escalation-Identity: ${ESCALATION_IDENTITY:-interactive}`,
+so start the session with `ESCALATION_IDENTITY=escalation-watcher` in its own environment, e.g.
+`ESCALATION_IDENTITY=escalation-watcher claude "/escalation-watcher"` from a plain terminal. A T3
+thread, a daemon-owned terminal emulator or an already-running tmux server starts it with an
+environment of its own instead, and then it sends `interactive`: the same human authority, with your
+`resolved_by` argument kept as `resolver_detail`.
+
 ## Claiming the Watcher Lease (single-owner-per-role)
 
 **Before entering the Main Loop for the first time**, claim the `watcher-<project>` lease (Attention

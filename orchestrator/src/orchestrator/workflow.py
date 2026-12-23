@@ -100,7 +100,7 @@ from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 from orchestrator import premise_correction
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
-from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
+from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext, caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
@@ -278,7 +278,11 @@ from orchestrator.mcp.plan_tools import (
 from orchestrator.mcp.verdict_tools import (
     deliver_markup_outbox as deliver_verdict_tools_markup_outbox,
 )
-from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
+from orchestrator.mcp_lifecycle import (
+    ESCALATION_IDENTITY_ENV,
+    plan_tools_mcp_server,
+    verdict_tools_mcp_server,
+)
 from orchestrator.merge_halt_escalation import (
     MERGE_HALT_CATEGORIES,
     MergeHaltEscalationText,
@@ -663,7 +667,9 @@ def _inject_verdict_tools_mcp(
 class McpConfigSource(Protocol):
     """The harness MCP lifecycle's half of an invocation's ``--mcp-config``."""
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict: ...
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict: ...
 
 
 def escalation_mcp_url(escalation: EscalationConfig) -> str:
@@ -675,6 +681,7 @@ def compose_invocation_mcp_config(
     *,
     mcp: McpConfigSource | None,
     escalation_url: str | None,
+    escalation_identity: str | None,
     cwd: Path,
     task_root: Path,
     strict_mcp_config: bool,
@@ -683,7 +690,8 @@ def compose_invocation_mcp_config(
     """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
 
     Each server is gated on ``role.mcp_families`` (W9-η). The ``orchestrator``
-    family takes the harness lifecycle's servers. ``plan_tools`` and
+    family takes the harness lifecycle's servers, the escalation one sent as
+    *escalation_identity*. ``plan_tools`` and
     ``verdict_tools`` each add a stdio server bound to *cwd*. The injectors
     build a skeleton when the config is None, so the reviewer, which has no
     ``orchestrator`` family, still gets verdict-tools.
@@ -700,7 +708,9 @@ def compose_invocation_mcp_config(
     """
     mcp_config = None
     if 'orchestrator' in role.mcp_families and mcp is not None:
-        mcp_config = mcp.mcp_config_json(escalation_url=escalation_url)
+        mcp_config = mcp.mcp_config_json(
+            escalation_url=escalation_url, escalation_identity=escalation_identity,
+        )
     if 'plan_tools' in role.mcp_families and cwd:
         mcp_config = _inject_plan_tools_mcp(
             mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
@@ -918,7 +928,9 @@ if TYPE_CHECKING:
 class _McpLike(Protocol):
     @property
     def url(self) -> str: ...
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict: ...
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -17058,12 +17070,14 @@ class TaskWorkflow:
         self._maybe_warn_missing_escalation(role.name)
 
         strict_mcp = scope.strict_mcp_config
+        agent_id = caller_agent_id(self.task_id, role.name)
         mcp_config = compose_invocation_mcp_config(
             role,
             mcp=self.mcp,
             escalation_url=(
                 escalation_mcp_url(self.config.escalation) if self.escalation_queue else None
             ),
+            escalation_identity=agent_id,
             cwd=cwd,
             task_root=self._artifact_roots(cwd)[1],
             strict_mcp_config=strict_mcp,
@@ -17427,7 +17441,9 @@ class TaskWorkflow:
                     # only for implementer/debugger, so a judge entry contributes
                     # only its own literal keys.  Cap hits on Claude API are handled
                     # by UsageGate account failover (wired in runner.py for eval mode).
-                    env_overrides=agent_env,
+                    # Every role names itself to the ambient .mcp.json's escalation
+                    # entry (task 9817).
+                    env_overrides={**(agent_env or {}), ESCALATION_IDENTITY_ENV: agent_id},
                     # Spawn-identity env for the SessionStart hook (task 2512) —
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
