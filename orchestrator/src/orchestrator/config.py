@@ -81,6 +81,7 @@ from orchestrator.mcp_connect_limit import (
     require_mcp_connect_limits_below_startup_grace,
 )
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -6839,6 +6840,9 @@ class OrchestratorConfig(BaseSettings):
     # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
     merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
 
+    # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
+    merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
+
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
@@ -8393,6 +8397,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
     # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
     _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
+    # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_known_red', MergeKnownRedConfig),
     # Agent-transcript archival (task 2742, PRD alpha) — a new dedicated
     # submodel, same whole-submodel-group idiom: enabled/root and the atomic
     # .retention leaf are all green-tier hot-reloadable with no separate
