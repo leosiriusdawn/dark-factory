@@ -24,6 +24,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.reconciliation import EventSource as EventOrigin
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation import run_context
 from fused_memory.reconciliation.run_context import (
     EventIntake,
     EventSource,
@@ -36,13 +37,7 @@ from fused_memory.reconciliation.run_context import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 PROJECT_ID = 'test_project'
-RUN_CONTEXT = (
-    pathlib.Path(__file__).parents[2]
-    / 'src'
-    / 'fused_memory'
-    / 'reconciliation'
-    / 'run_context.py'
-)
+RUN_CONTEXT = pathlib.Path(run_context.__file__)
 ALLOWED_FIRST_PARTY = frozenset({
     'fused_memory.models.reconciliation',
     'fused_memory.models.scope',
@@ -196,15 +191,17 @@ def test_an_assembled_payload_off_a_chunk_is_refused():
 def test_tree_snapshot_is_frozen():
     snapshot = TreeSnapshot(tree=FilteredTaskTree(), read_at=datetime.now(UTC))
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        snapshot.read_at = datetime.now(UTC)  # type: ignore[misc]
+    for field in dataclasses.fields(snapshot):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(snapshot, field.name, None)
 
 
 def test_run_context_is_frozen():
     context = _context()
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        context.run_id = 'other'  # type: ignore[misc]
+    for field in dataclasses.fields(context):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(context, field.name, None)
 
 
 def test_for_stage_returns_a_new_context_differing_only_in_stage():

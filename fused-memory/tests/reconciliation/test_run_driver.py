@@ -12,7 +12,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -32,6 +32,8 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
+from fused_memory.recon_state import event_buffer as event_buffer_module
+from fused_memory.recon_state import journal as journal_module
 from fused_memory.reconciliation.harness import ReconciliationHarness
 from fused_memory.reconciliation.run_context import RunKind, RunRequest
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
@@ -285,6 +287,23 @@ async def test_a_cancel_before_the_first_stage_ends_the_row_failed_with_its_even
 # --- Row 4, hard-kill stand-in ----------------------------------------------
 
 
+def _advance_store_clocks(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """Move the journal's and the buffer's wall clock forward by ``seconds``.
+
+    Ages the run row and its lock heartbeat past the reaper's cutoff without
+    sleeping in real time.
+    """
+    real = datetime
+
+    class _Shifted(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real.now(tz) + timedelta(seconds=seconds)
+
+    for module in (journal_module, event_buffer_module):
+        monkeypatch.setattr(module, 'datetime', _Shifted)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', KINDS)
 async def test_a_run_killed_after_its_drain_is_recovered_by_the_stale_run_reaper(
@@ -301,7 +320,7 @@ async def test_a_run_killed_after_its_drain_is_recovered_by_the_stale_run_reaper
         try:
             await wait_until_entered(entered, parked)
             assert await _drained_ids(harness, request.run_id) == own
-            await asyncio.sleep(1.1)
+            _advance_store_clocks(monkeypatch, 2)
 
             await harness._recover_stale_runs()
 
