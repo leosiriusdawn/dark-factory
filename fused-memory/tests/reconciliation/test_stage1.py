@@ -60,9 +60,11 @@ from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
+from fused_memory.reconciliation.episode_window import UNFINISHED_WRITE_START_STAT
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     CANONICAL_HUMAN_GATE_ACTION,
 )
+from fused_memory.reconciliation.live_workflow_section import LiveWorkflowSnapshot
 from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stage1_payload_format import (
     CONTEXT_FETCH_FAILED_HEADING,
@@ -5740,6 +5742,131 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
         set_stage_inputs(stage, filtered_task_tree=None)
 
         report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
+
+        assert report.stats[_CITATION_STAT] == 0
+        assert _annotation_for(report, '5891') is None
+
+
+# ---------------------------------------------------------------------------
+# Task 9796 (boundary row 9, Stage 1): the fetch facts an assembly observed ride
+# on its PayloadResult, never on the stage instance, so two runs on two
+# instances each report only their own.
+# ---------------------------------------------------------------------------
+
+_FETCH_DEGRADED_STAT = 'stage1_fetch_degraded'
+_UNDATABLE_STAT = 'stage1_undatable_freshness_records'
+
+
+def _empty_snapshot() -> LiveWorkflowSnapshot:
+    return LiveWorkflowSnapshot(rows=(), project_orchestrator_live=False)
+
+
+async def _finish_with_carry(
+    stage: MemoryConsolidator, flags: list[dict], carry: LiveWorkflowSnapshot | None,
+) -> StageReport:
+    """Hand a canned agent report and a payload carrying *carry* to Stage 1's post-processing."""
+    agent_report = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=datetime.now(UTC),
+        completed_at=datetime.now(UTC),
+        items_flagged=[dict(flag) for flag in flags],
+        stats={},
+    )
+
+    async def dedup_passthrough(*, flags, **_kwargs):
+        return flags
+
+    with patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_passthrough):
+        return await finish_stage(
+            stage, agent_report, payload=PayloadResult(text='', stats={}, carry=carry), run_id='run-carry',
+        )
+
+
+class TestPayloadResultCarriesTheRunsOwnFacts:
+    @pytest.mark.asyncio
+    async def test_two_instances_each_report_only_their_own_fetch_facts(self):
+        degraded = make_consolidator()
+        degraded_memory = degraded.memory
+        degraded_memory.get_episodes.side_effect = RuntimeError('episodes down')
+        degraded_memory.get_status.side_effect = RuntimeError('status down')
+        clean = make_consolidator()
+        watermark = Watermark(project_id='test_project')
+        before = {id(stage): dict(vars(stage)) for stage in (degraded, clean)}
+
+        degraded_result = await assemble_result(degraded, [], watermark, [], run_id='run-a')
+        clean_result = await assemble_result(clean, [], watermark, [], run_id='run-b')
+
+        assert degraded_result.stats[_FETCH_DEGRADED_STAT] == ['episodes', 'status']
+        assert clean_result.stats[_FETCH_DEGRADED_STAT] == []
+        for result in (degraded_result, clean_result):
+            assert _UNDATABLE_STAT in result.stats
+            assert UNFINISHED_WRITE_START_STAT in result.stats
+        for stage in (degraded, clean):
+            assert vars(stage) == before[id(stage)], 'assembly must write no attribute on the stage'
+
+    @pytest.mark.asyncio
+    async def test_undatable_records_are_counted_on_the_payload(self):
+        stage = make_consolidator()
+        stage.memory.get_episodes.return_value = [
+            {'uuid': 'ep-none', 'created_at': None, 'content': 'x'},
+            {'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'},
+            {'uuid': 'ep-new', 'created_at': '2026-06-02T00:00:00+00:00', 'content': 'x'},
+        ]
+        watermark = Watermark(
+            project_id='test_project', last_episode_timestamp=datetime(2026, 6, 1, tzinfo=UTC),
+        )
+
+        result = await assemble_result(stage, [], watermark, [])
+
+        assert result.stats[_UNDATABLE_STAT] == 2
+
+    @pytest.mark.asyncio
+    async def test_the_assembled_path_reports_an_event_context_fetch_failure(self):
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(
+                events=[],
+                context_items={},
+                context_fetch_failures=(
+                    ContextFetchFailure('ev1', 'task_status_changed', 'RuntimeError: taskmaster down'),
+                ),
+            ),
+        )
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert 'event_context' in result.stats[_FETCH_DEGRADED_STAT]
+
+    @pytest.mark.asyncio
+    async def test_the_carry_is_the_live_workflow_snapshot_the_payload_rendered(self, tmp_path, monkeypatch):
+        _stub_live_workflow_probes(monkeypatch)
+        stage = make_consolidator(project_root=str(tmp_path), filtered_task_tree=_active_tree(5891))
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert isinstance(result.carry, LiveWorkflowSnapshot)
+
+    @pytest.mark.asyncio
+    async def test_no_task_tree_carries_no_snapshot(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert result.carry is None
+
+    @pytest.mark.asyncio
+    async def test_the_citation_guard_reads_the_payload_carry(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        report = await _finish_with_carry(stage, [_citing_flag(_CITATION_INCIDENT)], _empty_snapshot())
+
+        assert report.stats[_CITATION_STAT] == 1
+        assert _annotation_for(report, '5891') is not None
+
+    @pytest.mark.asyncio
+    async def test_no_carry_leaves_the_citation_guard_inert(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        report = await _finish_with_carry(stage, [_citing_flag(_CITATION_INCIDENT)], None)
 
         assert report.stats[_CITATION_STAT] == 0
         assert _annotation_for(report, '5891') is None
