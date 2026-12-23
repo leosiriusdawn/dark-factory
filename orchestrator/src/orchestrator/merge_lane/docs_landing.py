@@ -5,10 +5,13 @@ pipeline is busy rides it: a chain link or batch member, verified by the full
 gate on whatever host it leases (task 14035). One picked while the lane is idle
 lands here, alone on the main tip, through its own CAS (task 10996).
 
-On the idle route the request holds the local verify host, where a narrow
-gate's checks run, for the whole landing, merges onto the main tip, and runs the
-docs checks only when the narrow gate decides that real merge is docs-only; any
-other decision returns it to the normal lane. When main moves under it, the docs
+On the idle route the request holds the host it leased for the whole landing:
+the fastest free host by ``verify_host_policy``, else the local host once free.
+A narrow gate's checks run there, its plan riding the wire spec to a remote
+(task 14033); a remote that gives no usable verdict is swapped for the local
+host once. The request merges onto the main tip and runs the docs checks only
+when the narrow gate decides that real merge is docs-only; any other decision
+returns it to the normal lane. When main moves under it, the docs
 gate is decided again on the rebased tree against the new main tip, as a
 fresh docs-lane merge onto that tip would be. Only a miss in the request's own
 change returns it. An operator or admission halt holds the landing before main
@@ -28,6 +31,7 @@ from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason, is_docs_path
 from orchestrator.verify import narrow_merge_gate_decision
+from orchestrator.verify_runner import RunnerUnavailable
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import AdvanceOutcome
@@ -98,8 +102,18 @@ _Ending = TypeVar('_Ending', bound=DocsLandingResult)
 class DocsLandingPorts(Protocol):
     """What a docs landing needs from the merge worker."""
 
-    async def lease_local_host(self) -> HostLease:
-        """The local verify host, once free: ``verify_runner.py::HostAllocator.acquire_local_when_free``."""
+    async def lease_host(self) -> HostLease:
+        """The fastest free host by ``verify_host_policy``, else the local host once free.
+
+        ``verify_runner.py::HostAllocator.acquire``, then ``acquire_local_when_free``.
+        """
+        ...
+
+    async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
+        """Bench remote *lease*, which gave no usable verdict by *exc*, and return the local host once free.
+
+        It releases *lease* before it waits for local, so the caller owns no host until it returns.
+        """
         ...
 
     async def release_host(self, lease: HostLease) -> None:
@@ -141,34 +155,67 @@ class DocsLandingPorts(Protocol):
         ...
 
 
+class _LandingHost:
+    """The host one landing holds: the lease it took, swapped for local once if that remote gives no verdict.
+
+    ``lease`` is None while the swap waits for local: the port has already released the remote,
+    so a landing cancelled in that wait has no lease to release.
+    """
+
+    def __init__(self, ports: DocsLandingPorts, lease: HostLease) -> None:
+        self._ports = ports
+        self.lease: HostLease | None = lease
+
+    async def verify(self, req: MergeRequest, merge: DocsMerge, gate: DecidedGate) -> MergeOutcome | None:
+        """*gate*'s checks on *merge* on the held host; a remote's ``RunnerUnavailable`` re-runs them on local."""
+        held = self._held()
+        try:
+            return await self._ports.verify(req, merge, held, gate)
+        except RunnerUnavailable as exc:
+            if held.is_local:
+                raise
+            self.lease = None
+            self.lease = await self._ports.fall_back_to_local(held, exc)
+        return await self._ports.verify(req, merge, self.lease, gate)
+
+    async def release(self) -> None:
+        if self.lease is not None:
+            await self._ports.release_host(self.lease)
+
+    def _held(self) -> HostLease:
+        if self.lease is None:
+            raise RuntimeError('a docs landing verified while it held no host')
+        return self.lease
+
+
 async def land_docs_request(
     ports: DocsLandingPorts, req: MergeRequest, *, max_cas_retries: int,
 ) -> DocsLandingResult:
-    """Land *req* alone on the main tip, holding the local verify host until the landing ends."""
-    lease = await ports.lease_local_host()
+    """Land *req* alone on the main tip, holding the host it leased until the landing ends."""
+    host = _LandingHost(ports, await ports.lease_host())
     try:
         if ports.halted():
             return DocsHeld()
         merge = await ports.merge_onto(req, await ports.main_sha())
         if isinstance(merge, Decided):
             return DocsSettled(merge.outcome)
-        return await _land_merge(ports, req, lease, merge, max_cas_retries)
+        return await _land_merge(ports, req, host, merge, max_cas_retries)
     finally:
-        await ports.release_host(lease)
+        await host.release()
 
 
 async def _land_merge(
-    ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge, max_cas_retries: int,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge, max_cas_retries: int,
 ) -> DocsLandingResult:
     """Verify and advance *merge*; a raise or cancel discards its worktree, which every rebased candidate shares."""
     try:
         gate = await narrow_merge_gate_decision(
             merge.merge_wt, req.config, base_sha=merge.base_sha, merge_sha=merge.merge_sha,
         )
-        ending = await _docs_verify(ports, req, lease, merge, gate, base_sha=merge.base_sha)
+        ending = await _docs_verify(ports, req, host, merge, gate, base_sha=merge.base_sha)
         if ending is not None:
             return await _discarded(ports, merge, ending)
-        return await _advance_until_settled(ports, req, lease, merge, max_cas_retries)
+        return await _advance_until_settled(ports, req, host, merge, max_cas_retries)
     except BaseException:
         with contextlib.suppress(Exception):
             await ports.discard(merge)
@@ -176,7 +223,7 @@ async def _land_merge(
 
 
 async def _docs_verify(
-    ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge,
     gate: NarrowGateDecision, *, base_sha: str,
 ) -> DocsSettled | DocsReturned | DocsHeld | None:
     """The docs checks *gate* decided, run on *merge*: None when green, else how the landing ends."""
@@ -184,12 +231,12 @@ async def _docs_verify(
         return DocsReturned(_docs_miss(gate, req.config.narrow_merge_gate.docs_paths))
     if ports.halted():
         return DocsHeld()
-    red = await ports.verify(req, merge, lease, DecidedGate(gate, base_sha, decided_by='docs_lane'))
+    red = await host.verify(req, merge, DecidedGate(gate, base_sha, decided_by='docs_lane'))
     return None if red is None else DocsSettled(red)
 
 
 async def _advance_until_settled(
-    ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge, max_cas_retries: int,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge, max_cas_retries: int,
 ) -> DocsLandingResult:
     """CAS main to the verified candidate; a lost CAS retries it, a rebase re-decides its docs gate."""
     candidate, expected_main, retries = merge, merge.base_sha, 0
@@ -206,7 +253,7 @@ async def _advance_until_settled(
         if advance.result == 'cas_failed':
             expected_main = await ports.main_sha()
             continue
-        rebased = await _reverified_rebase(ports, req, lease, candidate, advance)
+        rebased = await _reverified_rebase(ports, req, host, candidate, advance)
         if not isinstance(rebased, DocsMerge):
             return rebased
         candidate = rebased
@@ -214,7 +261,7 @@ async def _advance_until_settled(
 
 
 async def _reverified_rebase(
-    ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, verified: DocsMerge, advance: AdvanceOutcome,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, verified: DocsMerge, advance: AdvanceOutcome,
 ) -> DocsMerge | DocsSettled | DocsReturned | DocsHeld:
     """The tree *advance* rebased onto a moved main, once its docs gate against the new tip passes."""
     if advance.advanced_sha is None or advance.rebased_onto is None:
@@ -223,7 +270,7 @@ async def _reverified_rebase(
     gate = await narrow_merge_gate_decision(
         rebased.merge_wt, req.config, base_sha=rebased.base_sha, merge_sha=rebased.merge_sha,
     )
-    ending = await _docs_verify(ports, req, lease, rebased, gate, base_sha=rebased.base_sha)
+    ending = await _docs_verify(ports, req, host, rebased, gate, base_sha=rebased.base_sha)
     if ending is not None:
         return await _discarded(ports, rebased, ending)
     return rebased

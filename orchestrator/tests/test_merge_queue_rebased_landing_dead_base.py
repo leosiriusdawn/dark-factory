@@ -1129,10 +1129,23 @@ async def _land_rebased_a_then_b(scene: _DocsScene) -> tuple[MergeOutcome, list[
 
 
 def _docs_checks(scene: _DocsScene) -> list[tuple[str, ...]]:
+    """The docs checks that ran on local: A's, which holds the local host."""
     return [
         d.changed_paths for d in scene.recorder.decisions
         if d is not None and d.resolution is MergeGateResolution.DOCS
     ]
+
+
+def _remote_docs_checks(scene: _DocsScene) -> list[tuple[str, ...]]:
+    """The docs checks that ran on B's remote, which B holds through its gate (task 14033)."""
+    specs = [call.args[1] for call in scene.remote.run_merge_verify.await_args_list]
+    return [spec.narrow_gate.changed_paths for spec in specs if spec.narrow_gate is not None]
+
+
+def _remote_full_verifies(scene: _DocsScene) -> int:
+    """B's full verifies on its remote: one when its verdict on a_pre was kept and never re-dispatched."""
+    specs = [call.args[1] for call in scene.remote.run_merge_verify.await_args_list]
+    return sum(1 for spec in specs if spec.narrow_gate is None)
 
 
 @pytest.mark.asyncio
@@ -1169,6 +1182,30 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
     def config(self, git_repo: Path, git_config: GitConfig, tmp_path: Path) -> OrchestratorConfig:
         return self._config(git_repo, git_config, tmp_path)
 
+    async def test_the_successors_docs_check_runs_on_the_remote_it_holds(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """Task 14033: B, verified on the remote and still holding it, runs its docs-delta check there."""
+        async with _docs_scene(git_ops, config) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+
+        assert outcome_b.status == 'done', outcome_b
+        assert scene.gate_reasons('dd-b') == ['docs_delta']
+        specs = [call.args[1] for call in scene.remote.run_merge_verify.await_args_list]
+        assert [spec.narrow_gate is not None for spec in specs] == [False, True]
+        wire = specs[1].narrow_gate
+        assert (wire.resolution, wire.changed_paths) == (MergeGateResolution.DOCS, ('docs/note.md',))
+        # A's docs check alone ran on local.
+        assert _docs_checks(scene) == [('docs/note.md',)]
+        b_gate_rows = [
+            row for row in _events(scene.store, EventType.merge_gate_resolution, 'dd-b')
+            if row['decided_by'] == 'reverify_gate'
+        ]
+        assert [(row['decided'], row['runner']) for row in b_gate_rows] == [('docs_gate', 'remote-dd')]
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
+
     async def test_a_docs_only_move_keeps_the_successors_verify_and_lands_both(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
@@ -1183,12 +1220,13 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
         assert scene.b_voids() == []
 
         assert outcome_b.status == 'done', outcome_b
-        assert scene.remote.run_merge_verify.await_count == 1
+        assert _remote_full_verifies(scene) == 1
         assert await scene.b_kept_its_verdict_on_a_pre()
         [b_gate] = _events(store, EventType.merge_reverify_gate, 'dd-b')
         assert b_gate['reason'] == 'docs_delta', b_gate
         assert b_gate['docs_commands'], b_gate
-        assert _docs_checks(scene) == [('docs/note.md',), ('docs/note.md',)]
+        assert _docs_checks(scene) == [('docs/note.md',)]
+        assert _remote_docs_checks(scene) == [('docs/note.md',)]
         assert scene.landings() == ['dd-a', 'dd-b']
         assert invariants == []
 
@@ -1269,7 +1307,7 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
         assert scene.b_voids() == []
         assert _events(scene.store, EventType.merge_verify_cancelled, 'dd-b') == []
         assert outcome_b.status == 'done', outcome_b
-        assert scene.remote.run_merge_verify.await_count == 1
+        assert _remote_full_verifies(scene) == 1
         assert await scene.b_kept_its_verdict_on_a_pre()
         assert scene.gate_reasons('dd-b') == ['docs_delta']
         assert scene.landings() == ['dd-a', 'dd-b']

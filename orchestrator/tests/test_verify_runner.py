@@ -49,10 +49,12 @@ from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.registry import registry_db_path
+from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import UnitOutcome
-from orchestrator.verify_plan import VerifyPlan
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
     GIT_PUSH_SSH_CONFIG,
@@ -69,6 +71,7 @@ from orchestrator.verify_runner import (
     VerifyRunnerPool,
     build_merge_verify_spec,
     host_disk_refusal_result,
+    merge_spec_fits_one_remote_argument,
     poll_until_clean,
     result_from_dict,
     result_from_json,
@@ -407,6 +410,76 @@ class TestMergeVerifySpec:
         spec = dataclasses.replace(self._make_spec(), merge_config_only_full_gate_globs=())
         assert MergeVerifySpec.from_dict(spec.to_dict()).merge_config_only_full_gate_globs == ()
         assert spec_from_json(spec_to_json(spec)).merge_config_only_full_gate_globs == ()
+
+    # --- task 14033: a narrow decision rides the spec to a remote host ---
+
+    def test_a_carried_narrow_gate_round_trips(self):
+        plan = VerifyPlan(runs=(
+            PlannedRun('src/a', parse_config_command('pytest src/a/tests/test_guard.py'), ScopeKind.FILE_SCOPED,
+                       'pytest: docs_gate: guard', scoped_targets=('src/a/tests/test_guard.py',)),
+        ))
+        decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), plan, ('docs/x.md',))
+        wire = NarrowGateWire.of(decision, [ModuleConfig(prefix='src/a', test_command='pytest src/a')])
+        spec = dataclasses.replace(self._make_spec(), narrow_gate=wire)
+
+        restored = spec_from_json(spec_to_json(spec))
+
+        assert restored == spec
+        assert restored.narrow_gate is not None and restored.narrow_gate.decision() == decision
+
+    def test_a_spec_without_a_narrow_gate_leaves_the_key_out(self, tmp_path):
+        spec = build_merge_verify_spec(
+            OrchestratorConfig(project_root=tmp_path),
+            [ModuleConfig(prefix='src/a', test_command='pytest src/a', type_check_command='pyright src/a')],
+            ('src/a/f.py',),
+        )
+        record = spec.to_dict()
+
+        assert spec.narrow_gate is None
+        assert 'narrow_gate' not in record
+        assert spec_to_json(MergeVerifySpec.from_dict(record)) == spec_to_json(spec)
+
+    # Measured on a real dark_factory docs-only decision (2026-12-23): 33 runs over 11 modules
+    # and 655 scoped targets, an 83,441-byte wire in an 85,691-byte spec.
+
+    def test_a_dark_factory_sized_narrow_spec_fits_one_remote_argument(self):
+        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=655)
+
+        assert 80_000 < len(spec_to_json(spec).encode()) < 95_000
+        assert merge_spec_fits_one_remote_argument(spec)
+
+    def test_a_narrow_spec_past_the_argument_limit_does_not_fit(self):
+        # A guard family about two thirds larger: one ssh spawn of it would fail with E2BIG.
+        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=1100)
+
+        assert len(spec_to_json(spec).encode()) > 131_071
+        assert not merge_spec_fits_one_remote_argument(spec)
+
+
+def _narrow_spec_of(*, modules: int, runs_per_module: int, targets: int) -> MergeVerifySpec:
+    """A docs-only spec carrying a narrow plan of that many modules, runs and scoped test targets."""
+    prefixes = [f'package{index:02d}' for index in range(modules)]
+    slots = [(prefix, slot) for prefix in prefixes for slot in range(runs_per_module)]
+    runs = []
+    for index, (prefix, slot) in enumerate(slots):
+        scoped = tuple(
+            f'{prefix}/tests/test_whole_tree_guard_family_{slot}_{case:04d}.py'
+            for case in range(index, targets, len(slots))
+        )
+        runs.append(PlannedRun(
+            prefix, parse_config_command(f'cd {prefix} && uv run pytest {" ".join(t.split("/", 1)[1] for t in scoped)}'),
+            ScopeKind.FILE_SCOPED, f'pytest: docs_gate: the whole-tree guard family {slot}', scoped_targets=scoped,
+        ))
+    decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), VerifyPlan(runs=tuple(runs)), ('docs/x.md',))
+    registry = [
+        ModuleConfig(
+            prefix=prefix, test_command=f'cd {prefix} && uv run pytest',
+            lint_command=f'cd {prefix} && uv run ruff check', type_check_command=f'cd {prefix} && uv run pyright',
+        )
+        for prefix in prefixes
+    ]
+    spec = build_merge_verify_spec(OrchestratorConfig(project_root=Path('/repo')), [], ('docs/x.md',))
+    return dataclasses.replace(spec, narrow_gate=NarrowGateWire.of(decision, registry))
 
 
 # ---------------------------------------------------------------------------
