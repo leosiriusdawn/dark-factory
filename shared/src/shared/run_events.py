@@ -514,6 +514,12 @@ class EventType(StrEnum):
     # in task 7302's ConflictEvidence spelling; counterpart_task_ids is [] because
     # the conflict is against main itself.
     dispatch_base_conflict = 'dispatch_base_conflict'
+    # A merger run skipped because the pre-merger rebase onto main already moved
+    # the branch past the lane's conflict (task 10465).  Sole emit site:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._resolve_and_resubmit,
+    # once per skipped run; skips never chain.  task_id-keyed.  data:
+    #   {branch, pre_rebase_head, rebased_head}
+    merger_skipped_after_rebase = 'merger_skipped_after_rebase'
     # PRD merge-worktree-lifecycle-integrity §4 C4 (task 2930/η): the serial-lane
     # TRIPWIRE — a second concurrent LOCAL merge verify was dispatched while the
     # _MERGE_AHEAD_BOUND-derived per-host in-flight bound is 1.  DETECTION ONLY:

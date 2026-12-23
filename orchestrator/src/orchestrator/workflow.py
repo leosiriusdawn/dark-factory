@@ -14323,6 +14323,7 @@ class TaskWorkflow:
     async def _submit_to_merge_queue(
         self, branch_name: str, pre_rebased: bool = False,
         *, merge_phase: bool = False, submitted_by_settle: bool = False,
+        after_merger_skip: bool = False,
     ) -> WorkflowOutcome:
         """Submit a merge request to the queue and await the result.
 
@@ -14336,6 +14337,8 @@ class TaskWorkflow:
         the merge in-place instead of requeueing via the scheduler.
         *submitted_by_settle* marks the first submission after the settle
         at merge entry (``MergeRequest.submitted_by_settle``).
+        *after_merger_skip* marks a resubmit that skipped the merger, so a
+        conflict on it always runs the merger (task 10465).
         """
         from orchestrator.merge_lane.intake import (
             emit_merge_deduplicated,
@@ -14414,9 +14417,7 @@ class TaskWorkflow:
             # already present before re-adding it makes the derivation
             # correct for a prefixed caller too, instead of silently
             # producing `task/task/<id>`.
-            canonical_branch = (
-                f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
-            )
+            canonical_branch = self._full_branch_name(branch_name)
             if rc == 0 and branch_head.strip():
                 own_base = await self._own_work_base()
                 check = await merge_gates._check_plan_files_touched_in_branch(
@@ -14623,6 +14624,11 @@ class TaskWorkflow:
         # the value (resubmit / post-restart re-dispatch).
         first_enqueued_at = await self._stamp_first_merge_enqueue()
 
+        # The branch tip, read once after the rebind (task 10465): it is the
+        # request's snapshot_tip (journaled, and reported on merge_queued and
+        # merge_finalized) and the coalesce gate's new tip below.
+        submit_tip = await self._submit_tip_or_none()
+
         future: asyncio.Future[MergeOutcome] = asyncio.get_event_loop().create_future()
         from orchestrator.merge_lane.worker import QueuedBranch, lane_for_task_metadata
         merge_request = MergeRequest(
@@ -14638,6 +14644,7 @@ class TaskWorkflow:
             merge_first_enqueued_at=first_enqueued_at,
             awaited_by_workflow=True,
             submitted_by_settle=submitted_by_settle,
+            snapshot_tip=submit_tip,
         )
 
         attached = False
@@ -14647,18 +14654,18 @@ class TaskWorkflow:
             _entry = _registry.entry(branch_name)
             old_tip = _entry.snapshot_tip if _entry is not None else None
             verifying = _entry.verifying if _entry is not None else False
-
-            rc_tip, tip_out, _ = await _run(
-                ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
-            )
-            new_tip = tip_out.strip() if rc_tip == 0 and tip_out.strip() else None
+            new_tip = submit_tip
 
             if not (old_tip and new_tip):
-                # Cannot classify topology when either tip is unavailable (e.g.
-                # rev-parse failed or entry has no snapshot_tip yet).  Fall
-                # through to an independent enqueue rather than blindly attaching
-                # — coalescing against an older tip could resolve this workflow
-                # as DONE before its newer commits are included.
+                # Cannot classify topology when either tip is unavailable: the
+                # rev-parse above failed, or the entry carries no tip because
+                # register_and_enqueue_merge_request or the MCP door's fresh
+                # dispatch acquired it (only recovery, re_snapshot and the MCP
+                # REPLACE arm stamp one).  Fall through to an independent
+                # enqueue rather than blindly attaching: coalescing against an
+                # older tip could resolve this workflow as DONE before its
+                # newer commits are included.  This arm goes when every slot
+                # carries a tip (plans/one-merge-request-per-task-prd.md D7).
                 logger.debug(
                     f'Task {self.task_id}: coalesce skipped — tips unavailable '
                     f'(old={old_tip!r}, new={new_tip!r}); enqueueing independently.'
@@ -14774,7 +14781,7 @@ class TaskWorkflow:
         if result.status == 'conflict':
             return await self._resolve_and_resubmit(
                 branch_name, result.conflict_details,
-                merge_phase=merge_phase,
+                merge_phase=merge_phase, may_skip_merger=not after_merger_skip,
             )
         return await self._handle_blocked_merge_outcome(result, merge_phase=merge_phase)
 
@@ -15224,24 +15231,27 @@ class TaskWorkflow:
 
     async def _resolve_and_resubmit(
         self, branch_name: str, conflict_details: str,
-        *, merge_phase: bool = False,
+        *, merge_phase: bool = False, may_skip_merger: bool = True,
     ) -> WorkflowOutcome:
         """Resolve merge conflicts in the task worktree, then re-submit.
 
         This runs OUTSIDE the merge queue — the worker is free to process
-        other merges while this task resolves its conflicts.
+        other merges while this task resolves its conflicts.  When the
+        rebase onto main succeeds and moves the branch, the conflict is
+        presumed cleared and the branch is resubmitted with no merger run
+        (task 10465).  Skips never chain: the resubmit after a skip passes
+        *may_skip_merger* False to the next conflict.
         """
         assert self.worktree is not None and self.artifacts is not None
         logger.info(
             f'Task {self.task_id}: merge conflicts detected, '
             f'resolving outside queue'
         )
-        # Rebase onto current main so MERGER works on up-to-date state
-        if (
-            not await self._whole_branch_rebase_withheld('the conflict resolution')
-            and await self.git_ops.rebase_onto_main(self.worktree)
-        ):
-            await self._restamp_branch_base_if_no_own_commits()
+        skipped = await self._rebase_before_merger(
+            branch_name, may_skip_merger=may_skip_merger, merge_phase=merge_phase,
+        )
+        if skipped is not None:
+            return skipped
         merger_result, verdict = await self._invoke_merger(
             partial(self.briefing.build_merger_prompt, conflict_details),
         )
@@ -15267,6 +15277,81 @@ class TaskWorkflow:
         # Re-submit to queue (now resolved, needs fresh merge)
         return await self._submit_to_merge_queue(
             branch_name, pre_rebased=False, merge_phase=merge_phase,
+        )
+
+    async def _submit_tip_or_none(self) -> str | None:
+        """The worktree HEAD a merge request carries as its snapshot_tip, or None when unread or unreadable.
+
+        Read only when an in-flight registry is wired: the readers that act on
+        the tip (restart recovery acquiring a slot with it, and the coalesce
+        gate classifying against a slot) work through that registry. Every
+        harness-built workflow carries one (``Harness`` builds it
+        unconditionally); a workflow built without one, as unit tests build
+        it, spawns no git here, as before task 10465.
+        """
+        if self.merge_inflight_registry is None or self.worktree is None:
+            return None
+        rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+        tip = out.strip()
+        return tip if rc == 0 and tip else None
+
+    async def _rebase_before_merger(
+        self, branch_name: str, *, may_skip_merger: bool, merge_phase: bool,
+    ) -> WorkflowOutcome | None:
+        """Rebase onto current main so MERGER works on up-to-date state; None means run the merger.
+
+        A rebase the settle withholds, a conflicting rebase, and a rebase
+        with *may_skip_merger* False all return None.  A clean rebase that
+        moved HEAD resubmits with no merger run and returns that outcome.
+        """
+        assert self.worktree is not None
+        if await self._whole_branch_rebase_withheld('the conflict resolution'):
+            return None
+        head_before = (
+            await self._head_commit_or_none('merger skip check') if may_skip_merger else None
+        )
+        if not await self.git_ops.rebase_onto_main(self.worktree):
+            return None
+        await self._restamp_branch_base_if_no_own_commits()
+        if head_before is None:
+            return None
+        return await self._skip_merger_if_rebase_moved(
+            branch_name, head_before, merge_phase=merge_phase,
+        )
+
+    def _full_branch_name(self, branch_name: str) -> str:
+        """The prefixed branch for *branch_name*, bare (``7``) or already prefixed (``task/7``)."""
+        return f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
+
+    async def _skip_merger_if_rebase_moved(
+        self, branch_name: str, head_before: str, *, merge_phase: bool,
+    ) -> WorkflowOutcome | None:
+        """Resubmit with no merger run when the rebase just moved HEAD; None means run the merger.
+
+        An unreadable HEAD after the rebase, or a rebase that left HEAD in
+        place, runs the merger (fail-safe).
+        """
+        head_after = await self._head_commit_or_none('merger skip check')
+        if head_after is None or head_after == head_before:
+            return None
+        logger.info(
+            'Task %s: the pre-merger rebase moved the branch %s -> %s; '
+            'resubmitting without a merger run',
+            self.task_id, head_before[:12], head_after[:12],
+        )
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.merger_skipped_after_rebase,
+                task_id=self.task_id,
+                data={
+                    'branch': self._full_branch_name(branch_name),
+                    'pre_rebase_head': head_before,
+                    'rebased_head': head_after,
+                },
+            )
+        return await self._submit_to_merge_queue(
+            branch_name, pre_rebased=False, merge_phase=merge_phase,
+            after_merger_skip=True,
         )
 
     async def _invoke_merger(
