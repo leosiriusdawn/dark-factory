@@ -8,10 +8,18 @@ of having to remember it.
 
 ``cockpit/tests/smoke/conftest.py`` needs no wiring of its own: pytest loads
 conftests hierarchically, so the smoke suite inherits everything below.
+
+The cockpit depends on ``shared`` only, yet the workspace venv installs
+orchestrator for other members, so a meta-path finder makes ``import
+orchestrator`` raise for the whole suite (B8); every cockpit test is then
+evidence of the contract, and ``test_cockpit_depends_on_shared_only.py``
+proves the blocker is live.
 """
+import importlib.abc
 import sys
 from pathlib import Path
 
+import pytest
 from hypothesis import settings
 
 # Sibling helpers (`_cockpit_*.py`) import by bare name; enforced by
@@ -40,6 +48,28 @@ from df_verify_cache_plugin import arm_verify_cache_plugin
 from shared.pytest_fake_clock import fake_clock as fake_clock
 from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 from shared.pytest_timeout_delivery import arm_timeout_delivery
+
+
+class _OrchestratorBlocker(importlib.abc.MetaPathFinder):
+    """Refuse ``orchestrator`` and its submodules: the cockpit depends on ``shared`` only."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'orchestrator' or fullname.startswith('orchestrator.'):
+            raise ImportError(
+                f'{fullname}: cockpit depends on shared only (cockpit/pyproject.toml; '
+                'plans/review-all-s19-package-layering-and-private-seams-prd.md B8)',
+                name=fullname,
+            )
+        return None
+
+
+if 'orchestrator' in sys.modules:
+    raise pytest.UsageError(
+        'orchestrator was imported before cockpit/tests/conftest.py could block it '
+        '(a plugin or one of the imports above pulled it in); '
+        'the cockpit depends on shared only (B8), so this suite cannot prove it'
+    )
+sys.meta_path.insert(0, _OrchestratorBlocker())
 
 
 def pytest_configure(config):
