@@ -902,12 +902,13 @@ def repair_document(obj: Any) -> tuple[Any, list[Outcome]]:
 
     LOUDLY means all the way to the operator, not merely into this return
     value: :meth:`Summary.with_file` counts it into ``did_not_converge`` (or
-    ``skipped_did_not_converge`` for a refused file), :func:`main` prints it, and it forces :data:`EXIT_DID_NOT_CONVERGE`. The
-    outcome has never been OBSERVED on either live corpus, which is precisely
-    why the wiring has to exist BEFORE something makes it reachable — a
-    tripwire connected to nothing is not a tripwire. Never observed is all it
-    is: unreachability was never a guarantee from B5, and that correction is
-    written once, at :data:`_MAX_REPAIR_ROUNDS`.
+    ``skipped_did_not_converge`` for a refused file), :func:`main` prints it,
+    and it forces :data:`EXIT_DID_NOT_CONVERGE`. The outcome has never been
+    OBSERVED on either live corpus, which is precisely why the wiring has to
+    exist BEFORE something makes it reachable — a tripwire connected to
+    nothing is not a tripwire. Never observed is all it is: unreachability was
+    never a guarantee from B5, and that correction is written once, at
+    :data:`_MAX_REPAIR_ROUNDS`.
     """
     # The two outcome classes accumulate DIFFERENTLY across rounds, because
     # they mean different things:
@@ -1328,6 +1329,29 @@ class FileVerdict:
                 f'rewrite={"present" if self.rewrite is not None else "None"}'
             )
 
+    @classmethod
+    def from_counts(
+        cls,
+        refusal_reason: str | None,
+        counts: _OutcomeCounts,
+        rewrite: Rewrite | None = None,
+    ) -> FileVerdict:
+        """The one place a scanned document's tally becomes a verdict.
+
+        Every count is passed by keyword, so pyright checks each name against
+        both :class:`_OutcomeCounts` and this class; a field renamed or added
+        on one side alone is a type error here, not a runtime TypeError.
+        """
+        return cls(
+            refusal_reason=refusal_reason,
+            strings_detected=counts.strings_detected,
+            leak_unrepaired=counts.leak_unrepaired,
+            quoted_only=counts.quoted_only,
+            repairs=counts.repairs,
+            stalls=counts.stalls,
+            rewrite=rewrite,
+        )
+
     def diff(self) -> str:
         """The rewrite's unified diff, or ``''`` when there is nothing to land."""
         return self.rewrite.diff() if self.rewrite is not None else ''
@@ -1404,10 +1428,10 @@ def classify_file(target: Target, root: Path | str) -> FileVerdict:
 
     gate = _write_gate(target, root, loaded)
     if isinstance(gate, Refusal):
-        return FileVerdict(refusal_reason=gate.reason, **counts._asdict())
+        return FileVerdict.from_counts(gate.reason, counts)
 
     rewrite = Rewrite(gate, loaded.raw, new_obj) if counts.repairs else None
-    return FileVerdict(refusal_reason=None, rewrite=rewrite, **counts._asdict())
+    return FileVerdict.from_counts(None, counts, rewrite)
 
 
 # ---------------------------------------------------------------------------

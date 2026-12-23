@@ -3068,18 +3068,13 @@ def test_a_file_verdict_refuses_an_inconsistent_rewrite(refusal_reason, repairs,
 # --- the one accumulator: Summary.with_file --------------------------------
 
 
-def _rw() -> 'sweep.Rewrite':
-    """A filesystem-free Rewrite for a writable-with-repairs verdict."""
-    return _mu_rewrite()
-
-
 def _refused(reason=sweep.REASON_LIVE_LANE_PRESENT, **counts) -> 'sweep.FileVerdict':
     return sweep.FileVerdict(refusal_reason=reason, **counts)
 
 
 def _writable(repairs: int = 3, **counts) -> 'sweep.FileVerdict':
     return sweep.FileVerdict(
-        refusal_reason=None, repairs=repairs, rewrite=_rw() if repairs else None, **counts
+        refusal_reason=None, repairs=repairs, rewrite=_mu_rewrite() if repairs else None, **counts
     )
 
 
@@ -3159,21 +3154,20 @@ def test_with_file_returns_a_new_summary_and_leaves_the_receiver_alone():
 
 
 @pytest.mark.parametrize(
-    ('make_verdict', 'landing_name'),
+    ('make_verdict', 'landing'),
     [
-        (_refused, 'WRITTEN'),
-        (lambda: _writable(0), 'PENDING'),
-        (lambda: _writable(3), 'NO_REWRITE'),
+        (_refused, sweep.Landing.WRITTEN),
+        (lambda: _writable(0), sweep.Landing.PENDING),
+        (lambda: _writable(3), sweep.Landing.NO_REWRITE),
     ],
     ids=['refused-written', 'clean-pending', 'rewrite-no-rewrite'],
 )
-def test_with_file_refuses_a_landing_that_contradicts_the_verdict(make_verdict, landing_name):
+def test_with_file_refuses_a_landing_that_contradicts_the_verdict(make_verdict, landing):
     verdict = make_verdict()
-    landing = sweep.Landing[landing_name]
 
     with pytest.raises(ValueError) as excinfo:
         sweep.Summary.empty().with_file(verdict, landing)
 
     message = str(excinfo.value)
-    assert repr(landing) in message or str(landing) in message
+    assert f'landing={landing!r}' in message
     assert 'rewrite=' + ('present' if verdict.rewrite is not None else 'None') in message
