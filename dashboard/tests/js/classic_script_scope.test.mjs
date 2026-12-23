@@ -84,6 +84,7 @@ const EXPECTED_WINDOW_GLOBALS = {
   'system_health.js': 'DF_SYSTEM_HEALTH',
   'spend_readings.js': 'DF_SPEND_READINGS',
   'persisted_state.js': 'DF_PERSISTED_STATE',
+  'value_memo.js': 'DF_VALUE_MEMO',
   'invariant_chip.js': 'DF_INVARIANT_CHIP',
   'deferral_cell.js': 'DF_DEFERRAL_CELL',
   'render_failure.js': 'DF_RENDER_FAILURE',

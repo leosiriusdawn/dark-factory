@@ -6,13 +6,15 @@
 //
 // A helper module, not a test: the `*.test.mjs` glob skips it.
 //
-// State, refs and effect dependencies live in per-call slots. A setter whose
+// State, refs, memos and effect dependencies live in per-call slots. A setter whose
 // value is unchanged schedules nothing. An effect runs after its render only
 // when a dependency changed, and first runs the cleanup its previous run
 // returned, so a cleanup that cancels work is observable. render() repeats
 // while an effect set state, as React's commit loop does, and returns the last
 // render's result. A setter called between renders, by a settled promise, is
-// seen by the next render().
+// seen by the next render(). A memo recomputes when it has no slot, when its
+// dependency count changed, or when any dependency is not Object.is-equal to
+// the stored one, and otherwise returns the stored value.
 export function reactStandIn() {
   const slots = [];
   let cursor = 0;
@@ -46,6 +48,18 @@ export function reactStandIn() {
     if (!(at in slots)) slots[at] = { current: initial };
     return slots[at];
   }
+  function useMemo(factory, deps) {
+    const at = cursor++;
+    const previous = slots[at];
+    if (
+      previous
+      && previous.deps.length === deps.length
+      && deps.every((dep, i) => Object.is(dep, previous.deps[i]))
+    ) return previous.value;
+    const value = factory();
+    slots[at] = { deps, value };
+    return value;
+  }
   function render(component) {
     for (let pass = 0; pass < 10; pass += 1) {
       cursor = 0;
@@ -57,5 +71,5 @@ export function reactStandIn() {
     }
     throw new Error('the hook never settled');
   }
-  return { useState, useEffect, useRef, render };
+  return { useState, useEffect, useRef, useMemo, render };
 }

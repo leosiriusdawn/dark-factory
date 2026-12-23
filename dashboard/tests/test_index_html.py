@@ -1816,6 +1816,7 @@ _MODULE_EDGES = {
         'tab_escalation_analytics.jsx',
         'tab_tasks.jsx',
     )),
+    'value_memo.js': _ModuleEdges(consumers=('esc_flow_diagram.jsx', 'tab_escalation_analytics.jsx', 'tabs.jsx')),
     'render_failure.js': _ModuleEdges(consumers=('app.jsx',)),
     'performance_history.js': _ModuleEdges(consumers=('tabs.jsx',)),
     'merge_chains.jsx': _ModuleEdges(reads=('shell.jsx', 'merge_queue.js'), consumers=('tabs.jsx',)),

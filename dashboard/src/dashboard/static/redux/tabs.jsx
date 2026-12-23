@@ -52,6 +52,8 @@ const { useState: uS } = React;
 // The persisted UI-preference hooks — persisted_state.js.
 const { createPersistedHooks } = window.DF_PERSISTED_STATE;
 const { usePersistedState, useOpenSet } = createPersistedHooks(React);
+// Content-keyed memo of a chart element — value_memo.js.
+const { useValueMemo } = window.DF_VALUE_MEMO.createValueMemo(React);
 // OrchTab requests and lists terminal windows through task_snapshot.js's hook.
 const { useTerminalWindows } = createTerminalWindowHooks(React, window.DF_DATA_LOADER);
 
@@ -1193,6 +1195,27 @@ function CostsTab({ projectFilter }) {
 }
 
 // ── Burndown ──
+//
+// The status-mix chart and the velocity sparks are memoised on the content
+// they draw, so a poll that carried the same series redraws neither
+// (value_memo.js states the contract the element builders obey). StatTile,
+// DatumReading and Pip read the clock, so they stay outside every memo.
+function burnStatusMixElement(labels, stacks, height) {
+  return <SA labels={labels} stacks={stacks} height={height} countAxis formatX={window.DF_SHELL.fmtDateTime} />;
+}
+
+function burnVelocitySparkElement(series, labels, smoothSecs, color) {
+  return <SP values={deriveVelocitySeries(series, labels, smoothSecs)} color={color} />;
+}
+
+function BurnStatusMixChart({ labels, stacks, height }) {
+  return useValueMemo(burnStatusMixElement, labels, stacks, height);
+}
+
+function BurnVelocitySpark({ series, labels, smoothSecs, color }) {
+  return useValueMemo(burnVelocitySparkElement, series, labels, smoothSecs, color);
+}
+
 function BurnTab({ projectFilter, displayWindow }) {
   const b = DF.BURNDOWN;
   const [view, setView] = uS('aggregate'); // 'aggregate' | 'per-project'
@@ -1265,7 +1288,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                 <span key={l} style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 10, background: c, marginRight: 5, verticalAlign: 'middle', borderRadius: 2 }}></span>{l}</span>
               ))}
             </div>
-            <SA labels={b.labels} stacks={burndownStacks(b, CP)} height={300} countAxis formatX={window.DF_SHELL.fmtDateTime} />
+            <BurnStatusMixChart labels={b.labels} stacks={burndownStacks(b, CP)} height={300} />
           </div>
         </div>
       )}
@@ -1289,7 +1312,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                       <td className="num" style={{ color: CP.bad }}><DatumReading datum={pbLatest} format={r => r.counts.blocked} /></td>
                       <td className="num" style={{ color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></td>
                       <td className="num" style={{ color: CP.info }}><DatumReading datum={pbLatest} format={heldReading} /></td>
-                      <td style={{ width: 200 }}><div style={{ height: 22 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.accent} /></div></td>
+                      <td style={{ width: 200 }}><div style={{ height: 22 }}><BurnVelocitySpark series={pb.done} labels={pb.labels} smoothSecs={smoothSecs} color={CP.accent} /></div></td>
                     </tr>
                   );
                 })}
@@ -1333,7 +1356,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                         is, restored from its label_spans: b.labels is the sorted union across all
                         projects (redux_api.py shape_burndown), so pairing it with pb.* both
                         overruns and index-shifts them. */}
-                    <SA labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} countAxis formatX={window.DF_SHELL.fmtDateTime} />
+                    <BurnStatusMixChart labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} />
                   </div>
                 </div>
 
@@ -1346,11 +1369,11 @@ function BurnTab({ projectFilter, displayWindow }) {
                     </div>
                     <div>
                       <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Completion trend</div>
-                      <div style={{ height: 36 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.ok} /></div>
+                      <div style={{ height: 36 }}><BurnVelocitySpark series={pb.done} labels={pb.labels} smoothSecs={smoothSecs} color={CP.ok} /></div>
                     </div>
                     <div>
                       <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Backlog change rate</div>
-                      <div style={{ height: 36 }}><SP values={deriveVelocitySeries(pb.pending, pb.labels, smoothSecs)} color={CP.warn} /></div>
+                      <div style={{ height: 36 }}><BurnVelocitySpark series={pb.pending} labels={pb.labels} smoothSecs={smoothSecs} color={CP.warn} /></div>
                     </div>
                   </div>
                 </div>

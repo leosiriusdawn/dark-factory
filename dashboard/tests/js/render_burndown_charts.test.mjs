@@ -7,14 +7,17 @@
 // script text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   assertRefusesToLoad,
+  chartRecorder,
   click,
   group,
   openPage,
   openTab,
   openWindow,
+  own,
   panelTitled,
   statTile,
   styledColor,
@@ -115,15 +118,19 @@ const AGGREGATE_SERIES = (member, sample) => (member + 1) * (sample + 1) + membe
 const PROJECT_SERIES = (member, sample) => AGGREGATE_SERIES(member, sample) + 50;
 
 // `aggregate` and `project` rewrite the built blocks.
+// The receipt is stamped at the WINDOW's clock, as data.js stamps it, so a
+// served Datum's displayed age counts on from it when that clock moves.
 function burnSeed(window, { aggregate = block => block, project = block => block } = {}) {
   const vocab = window.DF_TASK_VOCAB;
+  const receipt = receiptsFor(window.DF_DATA_LOADER, ['BURNDOWN', 'PROJECTS']);
+  for (const entry of Object.values(receipt)) entry.receivedAt = window.Date.now();
   return {
     PROJECTS: [projectRow(P)],
     BURNDOWN: aggregate(burndownBlock(vocab, AGGREGATE_SAMPLES, { ...VERDICT, projects: [] }, { series: AGGREGATE_SERIES })),
     BURNDOWN_BY_PROJECT: {
       [P]: project(burndownProjectBlock(vocab, PROJECT_SAMPLES, AGGREGATE_SAMPLES, VERDICT, { series: PROJECT_SERIES })),
     },
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['BURNDOWN', 'PROJECTS']),
+    __receipt: receipt,
   };
 }
 
@@ -383,6 +390,109 @@ test('tabs.jsx::BurnTab redraws the Net velocity spark at the smoothing chip the
 
   assert.equal(onChip(chips), picked);
   assert.deepEqual(pathMarks(tileSpark(container, 'Net velocity')), expected);
+});
+
+// ── Memoised charts ──
+// BurnTab's status-mix charts and velocity sparks are memoised on the content
+// they draw (value_memo.js). An equal-content poll (burnSeed rebuilt, so every
+// payload is a fresh object, as data.js::applyKey lands each poll) must redraw
+// none of them; any change they read must leave the tab exactly as a fresh
+// mount draws it. Renders are recorded from load, since tabs.jsx destructures
+// DF_CHARTS then. StatTile's own Sparkline is not counted: it reads the clock,
+// so it redraws on every poll by design.
+
+const BURN_RECORDED = ['StackedAreaChart', 'Sparkline'];
+
+function openRecordingBurn(t) {
+  const { seen, beforeScripts } = chartRecorder(BURN_RECORDED);
+  const harness = openWindow(t, { beforeScripts });
+  const instant = Date.parse('2026-10-14T10:05:00Z');
+  harness.window.Date.now = () => instant;
+  return { harness, seen };
+}
+
+// How many recorded Sparkline renders drew the project's done or pending
+// velocity at `smoothSecs`.
+function velocitySparkRenders(window, seen, smoothSecs) {
+  const { deriveVelocitySeries } = window.DF_CHARTS;
+  const pb = window.DF_BURNDOWN_BANDS.projectBurndownBlock(window.DF_DATA, P);
+  const velocities = [pb.done, pb.pending].map(series => own(deriveVelocitySeries(series, pb.labels, smoothSecs)));
+  return seen.Sparkline.filter(props => velocities.some(values => isDeepStrictEqual(own(props.values || []), values))).length;
+}
+
+for (const { view, show } of BURN_VIEWS) {
+  test(`tabs.jsx::BurnTab ${view} view redraws no status mix and no velocity spark on an equal-content poll`, t => {
+    const { harness, seen } = openRecordingBurn(t);
+    const { window } = harness;
+    seedDashboardData(window, burnSeed(window));
+    const handle = harness.mount(window.DF_TABS.BurnTab, BURN_PROPS);
+    show(window, handle.container);
+    const smoothSecs = smoothSecsFor(window);
+    const charts = seen.StackedAreaChart.length;
+    const sparks = velocitySparkRenders(window, seen, smoothSecs);
+    assert.ok(charts > 0 && sparks > 0, `precondition: the ${view} view draws a status mix and a velocity spark`);
+
+    seedDashboardData(window, burnSeed(window));
+    handle.rerender(BURN_PROPS);
+    assert.equal(seen.StackedAreaChart.length, charts, 'an equal-content poll redrew a status mix');
+    assert.equal(velocitySparkRenders(window, seen, smoothSecs), sparks, 'an equal-content poll redrew a velocity spark');
+  });
+}
+
+const laterLastLabel = labels => [...labels.slice(0, -1), new Date(Date.parse(labels.at(-1)) + 30 * 60000).toISOString()];
+const bumped = (values, at, by) => values.map((value, i) => (i === at ? value + by : value));
+
+// Each case changes one input BurnTab's memoised charts read. `seed` rebuilds
+// the poll; `chip` is the smoothing chip clicked; `props` are the props
+// rerendered with; `clockMovesMs` moves the clock on after the poll lands (its
+// receipt is stamped at the clock). The fresh mount gets the same view, chip,
+// props and clock. The clock cases re-deliver the same content: every clock
+// reader (StatTile, DatumReading, Pip) must move, and none may be frozen inside
+// a memoised chart builder.
+const BURN_STALENESS_CASES = [
+  { input: 'an aggregate series value', view: 'aggregate', seed: { aggregate: b => ({ ...b, pending: bumped(b.pending, 1, 7) }) } },
+  { input: 'a project series value', view: 'per-project', seed: { project: pb => ({ ...pb, done: bumped(pb.done, 1, 7) }) } },
+  { input: 'a label', view: 'aggregate', seed: { aggregate: b => ({ ...b, labels: laterLastLabel(b.labels) }) } },
+  { input: 'the smoothing chip', view: 'aggregate', chip: '1h' },
+  { input: 'the display window', view: 'per-project', props: { ...BURN_PROPS, displayWindow: '7d' } },
+  { input: 'nothing but the browser clock, hours on', view: 'aggregate', seed: {}, clockMovesMs: 3 * 3600000 },
+  { input: 'nothing but the browser clock, hours on', view: 'per-project', seed: {}, clockMovesMs: 3 * 3600000 },
+];
+
+function pickChip(window, container, chip) {
+  const chips = smoothingChips(window, container);
+  click(window, [...chips.querySelectorAll('button')].find(button => button.textContent === chip));
+}
+
+for (const { input, view, seed, chip, props = BURN_PROPS, clockMovesMs = 0 } of BURN_STALENESS_CASES) {
+  test(`tabs.jsx::BurnTab ${view} view, after a change to ${input}, draws exactly as a fresh mount`, t => {
+    const { harness } = openRecordingBurn(t);
+    const { window } = harness;
+    const { show } = BURN_VIEWS.find(candidate => candidate.view === view);
+    seedDashboardData(window, burnSeed(window));
+    const handle = harness.mount(window.DF_TABS.BurnTab, BURN_PROPS);
+    show(window, handle.container);
+    const before = handle.container.innerHTML;
+
+    if (seed) seedDashboardData(window, burnSeed(window, seed));
+    if (clockMovesMs) {
+      const later = window.Date.now() + clockMovesMs;
+      window.Date.now = () => later;
+    }
+    handle.rerender(props);
+    if (chip) pickChip(window, handle.container, chip);
+    const after = handle.container.innerHTML;
+    assert.notEqual(after, before, `changing ${input} changed nothing drawn`);
+
+    const fresh = harness.mount(window.DF_TABS.BurnTab, props);
+    show(window, fresh.container);
+    if (chip) pickChip(window, fresh.container, chip);
+    assert.equal(after, fresh.container.innerHTML, `the re-rendered tab is stale after a change to ${input}`);
+  });
+}
+
+test('tabs.jsx refuses to load without window.DF_VALUE_MEMO', () => {
+  assertRefusesToLoad('tabs.jsx', 'DF_VALUE_MEMO');
 });
 
 const CLOSED_PER_DAY_CAPTION = 'Closed / day (any path: gates, recon and bulk closes included)';
