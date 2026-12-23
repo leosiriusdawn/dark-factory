@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
-
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,

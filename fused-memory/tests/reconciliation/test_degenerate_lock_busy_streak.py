@@ -162,5 +162,6 @@ async def test_every_cycles_consolidator_shares_the_harness_streak(tmp_path: Pat
     first, second = (build.stages[0] for build in stages.builds)
 
     assert isinstance(first, MemoryConsolidator) and isinstance(second, MemoryConsolidator)
-    assert first.degenerate_lock_busy_streaks is second.degenerate_lock_busy_streaks
-    assert first.degenerate_lock_busy_streaks.count(_PROJECT) == 0
+    streaks = first.collaborators.degenerate_lock_busy_streaks
+    assert streaks is second.collaborators.degenerate_lock_busy_streaks
+    assert streaks.count(_PROJECT) == 0

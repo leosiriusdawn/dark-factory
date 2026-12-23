@@ -17,7 +17,9 @@ from shared.streak import KeyedStreaks
 from fused_memory.config.schema import ReconciliationConfig, ServerConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from fused_memory.reconciliation.degenerate_task_node_sweep import DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD
+from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+)
 from fused_memory.reconciliation.harness import build_pipeline_stages
 from fused_memory.reconciliation.run_context import (
     EscalationEndpoint,

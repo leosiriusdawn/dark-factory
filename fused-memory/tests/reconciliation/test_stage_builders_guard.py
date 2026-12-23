@@ -30,15 +30,13 @@ HELPER = 'reconciliation/stage_builders.py'
 STAGE_CLASSES = frozenset({'BaseStage', 'MemoryConsolidator', 'TaskKnowledgeSync', 'IntegrityCheck'})
 STAGE_INPUTS = frozenset().union(
     *(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()),
-    {'known_projects', '_escalation_url', '_escalation_queue'},
+    {'known_projects'},
 )
-# Same-named attributes of TierConfig, ReconReportState and ReconciliationHarness, not of a stage.
+# Same-named attributes of TierConfig and ReconReportState, not of a stage.
 NON_STAGE_WRITES = frozenset({
     ('tier', 'episode_limit'),
     ('tier', 'memory_limit'),
     ('state', 'known_projects'),
-    ('harness', '_escalation_url'),
-    ('harness', '_escalation_queue'),
 })
 _PREFILTER_TOKENS = (*STAGE_CLASSES, *STAGE_INPUTS, 'assemble_payload', 'after_report', '.run(')
 
@@ -189,9 +187,9 @@ def _rules_of(source: str) -> set[Rule]:
         ('stage.memory_limit += 1', Rule.write),
         ('stage.index_health: dict = {}', Rule.write),
         ("setattr(stage, 'known_projects', {})", Rule.write),
-        ("monkeypatch.setattr(stage, '_escalation_queue', queue)", Rule.write),
+        ("monkeypatch.setattr(stage, 'known_projects', projects)", Rule.write),
         ("patch.object(stage, 'known_projects', {})", Rule.write),
-        ("mock.patch.object(stage, '_escalation_url', 'u')", Rule.write),
+        ("mock.patch.object(stage, 'known_projects', {})", Rule.write),
         ('stage.known_projects = projects', Rule.write),
         ('await stage.assemble_payload([], watermark, [])', Rule.assemble),
         ('await self.assemble_payload([], watermark, [])', Rule.assemble),
@@ -214,8 +212,6 @@ def test_each_forbidden_shape_yields_its_rule(source, rule):
         'tier.episode_limit = 5',
         'self.tier.memory_limit = 10',
         'state.known_projects = {}',
-        'harness._escalation_url = url',
-        'harness._escalation_queue = queue',
         'await iterator.run(page)',
         'build_stage(MemoryConsolidator, deps, filtered_task_tree=tree)',
         "await run_stage(stage, [], watermark, [], run_id='r')",

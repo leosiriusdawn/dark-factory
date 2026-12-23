@@ -593,10 +593,9 @@ async def test_harness_construction_has_no_vestigial_stages(
     ~150 existing `harness.stages[N]` call sites elsewhere in this file keep
     working unchanged.
 
-    Also proves the escalation URL/queue reach stages only through the
-    per-cycle `_make_stages` path (which self-propagates them, see
-    `_propagate_escalation_queue`) and not through a stale `self.stages`
-    reference inside `_start_escalation_server`.
+    Also proves starting the escalation server does not resurrect a
+    `self.stages` reference: each run's stages get the escalation endpoint
+    as a construction collaborator.
     """
     from pathlib import Path
 
@@ -4716,6 +4715,7 @@ async def test_every_built_stage_hands_its_cli_call_the_cost_store(
         await harness.run_full_cycle('test-project', 'test-trigger')
 
     stages = _builds(harness)[0].stages
+    assert [stage.collaborators.cost_store for stage in stages] == [store] * len(stages)
     assert [ledger.cost_store for ledger in ledgers] == [store] * len(stages)
     assert [ledger.role for ledger in ledgers] == [
         LedgerRole.for_stage(stage.stage_id) for stage in stages

@@ -211,6 +211,35 @@ async def test_a_harness_without_a_queue_hands_no_escalation_endpoint(tmp_path, 
     assert factory.builds[0].collaborators.escalation is None
 
 
+@pytest.mark.asyncio
+async def test_runs_after_the_escalation_server_starts_carry_its_url(tmp_path, monkeypatch):
+    _stub_runs(monkeypatch, flag_in_full_runs=False)
+    factory = _RecordingFactory()
+    queue = MagicMock(queue_dir=tmp_path / 'esc')
+    async with open_harness(tmp_path, **_harness_kwargs(factory, escalation_queue=queue)) as harness:
+        await harness.run_full_cycle(PROJECT, 'before-start', tier=TIER)
+        with (
+            patch('fused_memory.reconciliation.harness.create_escalation_server', return_value=MagicMock()),
+            patch(
+                'fused_memory.reconciliation.harness.EmbeddedUvicornServer',
+                return_value=MagicMock(serve=AsyncMock()),
+            ),
+            patch('fused_memory.reconciliation.harness._sleep', AsyncMock()),
+            patch('fused_memory.reconciliation.harness.HAS_ESCALATION', True),
+        ):
+            try:
+                await harness._start_escalation_server()
+                await harness.run_full_cycle(PROJECT, 'after-start', tier=TIER)
+            finally:
+                await harness._stop_escalation_server()
+    config = harness.config
+    before, after = (build.collaborators.escalation for build in factory.builds)
+    assert before == EscalationEndpoint(queue=queue, url=None)
+    assert after == EscalationEndpoint(
+        queue=queue, url=f'http://{config.escalation_host}:{config.escalation_port}/mcp',
+    )
+
+
 # --- the inputs ---------------------------------------------------------------
 
 

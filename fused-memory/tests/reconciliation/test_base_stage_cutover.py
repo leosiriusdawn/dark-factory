@@ -384,21 +384,21 @@ class TestHarnessForwardsReconState:
 
     @pytest.mark.asyncio
     async def test_stages_receive_recon_report_state(self, tmp_path, monkeypatch):
-        """All three stages get _recon_report_state set to the injected state object."""
+        """All three stages are built with the injected state object in their recon-report endpoint."""
         state = _FakeReconState()
         for stage in await self._built_stages(tmp_path, monkeypatch, state):
-            assert stage._recon_report_state is state, (
-                f'Stage {stage.stage_id} must have _recon_report_state set'
+            assert stage.collaborators.recon_report.state is state, (
+                f'Stage {stage.stage_id} must carry the injected recon-report state'
             )
 
     @pytest.mark.asyncio
     async def test_stages_receive_recon_report_port_from_config(self, tmp_path, monkeypatch):
-        """All three stages get _recon_report_port from config.server.recon_report_port."""
+        """All three stages get their recon-report port from config.server.recon_report_port."""
         state = _FakeReconState()
         # Default ServerConfig has recon_report_port=8003
         for stage in await self._built_stages(tmp_path, monkeypatch, state):
-            assert stage._recon_report_port == 8003, (
-                f'Stage {stage.stage_id} must have _recon_report_port=8003 from config'
+            assert stage.collaborators.recon_report.port == 8003, (
+                f'Stage {stage.stage_id} must have recon-report port 8003 from config'
             )
 
 

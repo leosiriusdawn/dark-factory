@@ -63,10 +63,10 @@ def make_consolidator(
 ) -> MemoryConsolidator:
     """Build a MemoryConsolidator with mocked deps through ``stage_builders.build_stage``.
 
-    ``recon_report_port`` is forwarded to the constructor only when given, so
-    ``BaseStage``'s own default stays the single point of truth for the port.
+    ``recon_report_port`` is forwarded only when given, so ServerConfig's
+    default (which ``build_stage`` applies) stays the single point of truth for the port.
     ``project_id`` names the stage's scope project. ``stage_kwargs`` are
-    forwarded to ``build_stage``: constructor kwargs, harness-set inputs
+    forwarded to ``build_stage``: collaborator keywords, harness-set inputs
     (overriding the ``episode_limit=5`` / ``memory_limit=10`` defaults), and
     ``escalation_url`` / ``escalation_queue``.
 
