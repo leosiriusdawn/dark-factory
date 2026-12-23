@@ -119,8 +119,15 @@ class _RecoveredRun(WorkflowRun[_ArchitectSideRecorder]):
         rows = self.event_store.fetch_events_by_type(EventType.recovered_plan_demoted)
         return [row['data']['escalation_ids'] for row in rows]
 
-    def stale_resumes(self) -> list[str]:
-        return [role for role, session in self.stub.resumes if session == _STALE_SESSION]
+    def stale_resume_attempts(self) -> list[str]:
+        """Each role that tried to resume the stale session: passed it to the CLI, or had it vetoed pre-flight for want of a transcript."""
+        passed = [role for role, session in self.stub.resumes if session == _STALE_SESSION]
+        vetoed = [
+            row['data']['role']
+            for row in self.event_store.fetch_events_by_type(EventType.session_resume_failed)
+            if row['data'].get('session_id') == _STALE_SESSION
+        ]
+        return passed + vetoed
 
 
 @pytest.mark.asyncio
@@ -139,7 +146,7 @@ class TestARecoveredPlanAndTheRulingsSinceItsConfirmation:
         assert ruling_id in archived.name
         assert archived == superseded.archived_as
         assert run.demoted() == [[ruling_id]]
-        assert run.stale_resumes() == []
+        assert run.stale_resume_attempts() == []
 
     async def test_a_plain_restart_ruling_reaches_the_architect_and_archives_nothing(
         self, tmp_path, monkeypatch,
@@ -155,7 +162,7 @@ class TestARecoveredPlanAndTheRulingsSinceItsConfirmation:
         assert superseded is None
         assert run.superseded_archive() == []
         assert run.demoted() == [[ruling_id]]
-        assert run.stale_resumes() == []
+        assert run.stale_resume_attempts() == []
 
     async def test_a_plan_confirmed_after_the_ruling_is_used_as_is(self, tmp_path, monkeypatch):
         run = _RecoveredRun(tmp_path, monkeypatch, confirmed_at=_CONFIRMED_AFTER_THE_RULING)
@@ -167,3 +174,6 @@ class TestARecoveredPlanAndTheRulingsSinceItsConfirmation:
         assert run.briefing.built == []
         assert run.demoted() == []
         assert run.superseded_archive() == []
+        assert run.stale_resume_attempts() == ['implementer'], (
+            'the adopted plan keeps its pending resume, so the probe above sees an attempt'
+        )

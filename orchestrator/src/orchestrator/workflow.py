@@ -3671,7 +3671,7 @@ class TaskWorkflow:
                 # SIMPLE_TASK already populated self.plan — skip the
                 # initial_plan / _plan() branch entirely.
                 pass
-            elif self.initial_plan and self._adopt_initial_plan():
+            elif self.initial_plan and await self._adopt_initial_plan():
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
                     f'({len(self.plan.get("steps", []))} steps)'
@@ -7346,8 +7346,8 @@ class TaskWorkflow:
         plan = self.artifacts.read_plan_model()
         return plan.lifecycle.task_text_fp if plan is not None else None
 
-    def _adopt_initial_plan(self) -> bool:
-        """Write ``initial_plan`` and adopt it when it is confirmed; False leaves it on disk for ``_plan()``.
+    async def _adopt_initial_plan(self) -> bool:
+        """Write ``initial_plan`` and adopt it when it is confirmed and no ruling postdates a recovered one; False leaves it on disk for ``_plan()``.
 
         An injected plan is confirmed INJECTED first. A recovered plan keeps
         its own lifecycle: a PARTIAL one is never confirmed here, so it reaches
@@ -7357,11 +7357,35 @@ class TaskWorkflow:
         self.artifacts.write_plan(self.initial_plan)
         if self.initial_plan_origin == 'injected':
             self.artifacts.confirm_injected_plan()
-        if not is_confirmed(self.artifacts.read_plan_model()):
+        plan = self.artifacts.read_plan_model()
+        if not is_confirmed(plan):
+            return False
+        if self.initial_plan_origin == 'recovered' and await self._recovered_plan_awaits_rulings(plan):
             return False
         self.artifacts.stamp_plan_provenance(self.session_id)
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
+        return True
+
+    async def _recovered_plan_awaits_rulings(self, plan: Plan) -> bool:
+        """Whether rulings resolved after the recovered *plan* was confirmed send it to ``_plan()`` (task 7708).
+
+        On a hit the pending session resume is dropped: the resumed session
+        worked from the plan those rulings postdate.
+        """
+        rulings = await self._rulings_since_confirmation(plan, purpose='recovered plan')
+        if not rulings:
+            return False
+        self._clear_pending_resume()
+        if self.event_store:
+            self.event_store.emit(
+                EventType.recovered_plan_demoted, task_id=self.task_id,
+                data={'escalation_ids': [ruling.escalation_id for ruling in rulings]},
+            )
+        logger.info(
+            'Task %s: the recovered plan predates %d ruling(s); it will be planned, not resumed',
+            self.task_id, len(rulings),
+        )
         return True
 
     async def _stamp_authored_plan(self) -> None:
