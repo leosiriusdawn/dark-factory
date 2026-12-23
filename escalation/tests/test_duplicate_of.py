@@ -51,20 +51,23 @@ def _archived_json(queue: EscalationQueue, escalation_id: str) -> dict[str, Any]
     return json.loads(path.read_text())
 
 
+def _model(escalation_id: str, **kw: Any) -> Escalation:
+    return Escalation(
+        id=escalation_id, task_id='1', agent_role='implementer', severity='blocking',
+        category='scope_violation', summary='s', **kw,
+    )
+
+
 class TestTheModelField:
     def test_it_defaults_to_none(self) -> None:
-        rec = Escalation(id='esc-1-1', task_id='1', agent_role='implementer', summary='s')
-        assert rec.duplicate_of is None
+        assert _model('esc-1-1').duplicate_of is None
 
     def test_it_round_trips_through_json(self) -> None:
-        rec = Escalation(
-            id='esc-1-2', task_id='1', agent_role='implementer', summary='s',
-            duplicate_of='esc-1-1',
-        )
+        rec = _model('esc-1-2', duplicate_of='esc-1-1')
         assert Escalation.from_json(rec.to_json()).duplicate_of == 'esc-1-1'
 
     def test_a_legacy_record_without_the_key_loads_with_none(self) -> None:
-        legacy = Escalation(id='esc-1-3', task_id='1', agent_role='implementer', summary='s').to_dict()
+        legacy = _model('esc-1-3').to_dict()
         del legacy['duplicate_of']
         assert Escalation.from_dict(legacy).duplicate_of is None
 

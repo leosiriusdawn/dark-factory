@@ -69,6 +69,7 @@ from escalation.models import (
     ResolutionEvent,
     ResolveAction,
     UnknownEscalationValue,
+    duplicate_of_conflict,
     max_severity,
     parse_action,
     recut_action_conflict,
@@ -1205,6 +1206,7 @@ class EscalationQueue:
         children: dict[str, dict] | None = None,
         superseded_by: list[int] | None = None,
         cascade_parent: Escalation | None = None,
+        duplicate_of: str | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1242,6 +1244,14 @@ class EscalationQueue:
         ``resolution_action`` on the applied path only; never on the
         already-terminal path and not propagated through the member cascade —
         a cascade member's event carries its parent's, as it does the action.
+
+        ``duplicate_of`` (S2 PRD C5): the id of the survivor this record
+        duplicates. A non-dismissing close, the record's own id
+        (``models.duplicate_of_conflict``) or an id in neither tier raises
+        ``ValueError`` BEFORE the lock, so nothing is persisted (INV-1).
+        Stamped on the applied path only; never on the already-terminal path
+        and not propagated through the member cascade: a member is no
+        duplicate of the survivor.
 
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
@@ -1355,6 +1365,13 @@ class EscalationQueue:
             )
         if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
             raise ValueError(conflict)
+        if (conflict := duplicate_of_conflict(escalation_id, duplicate_of, dismiss=dismiss)) is not None:
+            raise ValueError(conflict)
+        if duplicate_of is not None and self.get(duplicate_of) is None:
+            raise ValueError(
+                f'duplicate_of={duplicate_of!r} on escalation {escalation_id} names no '
+                f'record in {self.queue_dir} (pending or archived)'
+            )
 
         # Seed BEFORE the lock so the early returns below leave a complete dict
         # rather than a stale caller-supplied one (the add_members_to_l2
@@ -1388,6 +1405,8 @@ class EscalationQueue:
                 esc.superseded_by = superseded_by
             if parsed_action is not None:
                 esc.resolution_action = parsed_action
+            if duplicate_of is not None:
+                esc.duplicate_of = duplicate_of
             esc.recut = recut
             return True
 
