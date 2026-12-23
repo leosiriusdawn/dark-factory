@@ -103,6 +103,23 @@ def read_class_states(queue_dir: Path) -> Mapping[str, ClassSwitch] | PolicyStat
         return exc
 
 
+def coordinator_must_wait(
+    record: Escalation,
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
+    *,
+    now: datetime,
+) -> bool:
+    """True iff the coordinator must not resolve *record* yet (:func:`~escalation.authority.coordinator_denied`).
+
+    *class_states* is :func:`read_class_states`' answer. An unreadable state file
+    leaves the coordinator free: the executor is refused on that same file, so
+    nothing can race the coordinator.
+    """
+    if isinstance(class_states, PolicyStateUnreadable):
+        return False
+    return coordinator_denied(record, class_states, now=now)
+
+
 def identity_resolve_refusal(
     identity: str | None,
     rec: Escalation,
@@ -124,10 +141,10 @@ def identity_resolve_refusal(
     and the coordinator are gated here. The executor needs a
     ``resolution_class`` and a verdict of ``None`` from
     :func:`~escalation.authority.executor_refusal`. The coordinator is refused
-    while *rec* carries a fresh executor claim. *class_states* is
-    :func:`read_class_states`' answer; only the executor branch reads it, as it
-    does the pending cascade *candidates* and the *task_status* read a corroborated
-    row needs.
+    while *rec* carries a fresh executor claim on a class live on this queue
+    (:func:`coordinator_must_wait`). *class_states* is :func:`read_class_states`'
+    answer, and both branches read it. Only the executor branch reads the pending
+    cascade *candidates* and the *task_status* read a corroborated row needs.
     """
     if ruled_by_human is True and identity in RULED_BY_HUMAN_FORBIDDEN:
         return {
@@ -156,7 +173,7 @@ def identity_resolve_refusal(
             'policy_refusal': str(refusal.code),
             'policy_class': rec.policy_class,
         }
-    if identity == COORDINATOR_IDENTITY and coordinator_denied(rec, now):
+    if identity == COORDINATOR_IDENTITY and coordinator_must_wait(rec, class_states, now=now):
         return {
             'error': (
                 f'{rec.id} is claimed by the executor as {rec.policy_class!r} '
