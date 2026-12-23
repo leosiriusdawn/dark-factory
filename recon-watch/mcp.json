@@ -1,6 +1,7 @@
 {
   "mcpServers": {
-    "escalation":   { "type": "http", "url": "http://127.0.0.1:8103/mcp" },
+    "escalation":   { "type": "http", "url": "http://127.0.0.1:8103/mcp",
+                      "headers": { "X-Escalation-Identity": "${ESCALATION_IDENTITY:-interactive}" } },
     "fused-memory": { "type": "http", "url": "http://127.0.0.1:8002/mcp" }
   }
 }
