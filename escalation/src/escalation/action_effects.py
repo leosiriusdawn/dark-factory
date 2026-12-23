@@ -74,6 +74,7 @@ takes its record write from ``record_disposition``, and
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -139,6 +140,11 @@ class RecordDisposition(StrEnum):
         """Whether the action moves the record to the archive (closes it)."""
         return self is not RecordDisposition.KEEP_OPEN_AT_L2
 
+    @property
+    def dismisses(self) -> bool:
+        """Whether the action archives the record dismissed rather than resolved."""
+        return self is RecordDisposition.ARCHIVE_DISMISSED
+
 
 class ActionPrecondition(StrEnum):
     """A condition the record must meet for a resolve_issue action to be legal."""
@@ -192,10 +198,32 @@ ACTION_EFFECTS: dict[tuple[ResolveAction, object, object], TaskEffect] = {
 # The legal resolve_issue actions, in declaration order.
 RESOLVE_ACTIONS: tuple[ResolveAction, ...] = tuple(ResolveAction)
 
-# The actions whose wildcard row archives the record, in declaration order.
-CLOSING_ACTIONS: tuple[ResolveAction, ...] = tuple(
-    action for action in RESOLVE_ACTIONS if ACTION_EFFECTS[(action, ANY, ANY)].record_disposition.archives
-)
+
+def actions_whose_rows_all(
+    holds: Callable[[RecordDisposition], bool],
+    effects: Mapping[tuple[ResolveAction, object, object], TaskEffect] = ACTION_EFFECTS,
+) -> tuple[ResolveAction, ...]:
+    """The actions with a row in *effects*, every row of which has a record disposition *holds* admits.
+
+    Every row counts, not only the wildcard one: :func:`effect_for` prefers a specific
+    row, so an action is only safe to classify by what all its rows say. An action with
+    no row at all is left out. The answer is in ``ResolveAction`` declaration order.
+    """
+    dispositions: dict[ResolveAction, list[RecordDisposition]] = {}
+    for (action, _level_class, _category), effect in effects.items():
+        dispositions.setdefault(action, []).append(effect.record_disposition)
+    return tuple(
+        action for action in RESOLVE_ACTIONS
+        if action in dispositions and all(holds(d) for d in dispositions[action])
+    )
+
+
+# The actions that always archive the record, in declaration order.
+CLOSING_ACTIONS: tuple[ResolveAction, ...] = actions_whose_rows_all(lambda d: d.archives)
+
+# The actions that always dismiss the record, in declaration order: the only ones
+# that may name a duplicate_of survivor (S2 PRD C5).
+DISMISSING_ACTIONS: tuple[ResolveAction, ...] = actions_whose_rows_all(lambda d: d.dismisses)
 
 # The action a bare close implies, keyed over models.TERMINAL_STATUSES.
 _DEFAULT_ACTION_BY_TERMINAL_STATUS: dict[EscalationStatus, ResolveAction] = {
