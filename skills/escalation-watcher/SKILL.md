@@ -1829,12 +1829,15 @@ pending L2 (also runnable across all queues via `scripts/member-chain-sweep.py`,
 - For a dark-factory item, `get_task_escalation_history(task_id=<subject task>,
   project_root=<root>)` lists every record ever filed on the subject task, archived rulings
   included — it answers for this server's queue only.
-- If the member's status is terminal, **read its `resolution` TEXT — status alone is useless**
-  (both shapes below show `dismissed`):
-  - substantive ruling text ⇒ this L2 is ANSWERED. Recover the ruling verbatim from the record
-    the member's `cascade_parent_id` names rather than re-deriving it.
-  - `"DUPLICATE of esc-X (survivor, stays open)"` ⇒ the **opposite**: a dedup pass deliberately
+- If the member's status is terminal, **read `duplicate_of` on the member and on the L2 its
+  `cascade_parent_id` names — status alone is useless** (every shape below shows `dismissed`, and
+  resolution prose is never the signal):
+  - either record carries `duplicate_of` ⇒ the **opposite** of a ruling: a dedup pass deliberately
     kept THIS record live; the question may be genuinely open.
+  - neither does ⇒ the member's `resolution` holds the substantive ruling, and this L2 is ANSWERED.
+    Recover the ruling verbatim from the record the member's `cascade_parent_id` names rather than
+    re-deriving it.
+  - the cascade parent cannot be read ⇒ unknown: treat the member as not ruled.
 
 When the probe fires, the item's ask changes from "human must decide" to **"human must ratify and
 propagate"** — a much cheaper request. Present it that way, with the recovered ruling attached.
@@ -1846,9 +1849,10 @@ orphaned by a terminated session.
 its own.** A record can be a deliberately-preserved PIN whose value is its *existence*, not its
 question: esc-3105-3 scores 15/15 ruled members on this probe and must NOT be closed (it is the
 last hold on task 3105 / task 3546's mu-gate specimen; its sibling 3371 was destroyed by a bulk
-close cascade on 2026-08-08; companion esc-3105-5 carries the DO-NOT-CLOSE flag as
-`root_cause = veto-pin-do-not-close:3105`). From the member chain alone, a pin and an answered
-question are indistinguishable. The machine-readable marker now exists (task 4377): a record whose
+close cascade on 2026-08-08; companion esc-3105-5 historically carried the DO-NOT-CLOSE flag as a
+`root_cause` key). That key convention is retired: a pin, a DO-NOT-CLOSE companion included, is now
+declared only with `declare_pin` on the record that must stay open, and no `root_cause` value marks
+one. From the member chain alone, a pin and an answered question are indistinguishable. The machine-readable marker now exists (task 4377): a record whose
 **`pin_declared_by`** is non-empty has been declared load-bearing, and `resolve_issue` refuses
 every non-`park` action on it — and on any L2 whose cascade would close it — with
 `{'code': 'declared_pin_refused', 'declared_pins': [...]}`. It rides every compact row, so read it
@@ -1861,8 +1865,9 @@ companions before proposing any disposition remains the protection. This session
 `declare_pin` (who may declare is stated once, in `skills/escalation-watcher-auto/SKILL.md`
 "Declared pins"), but this check is REPORT-ONLY and declaring is a human ratification: when the
 probe finds a likely pin that carries no `pin_declared_by`, report it as a *candidate pin* naming
-what appears to rely on it, for the human to ratify and declare. esc-3105-3 itself is still in that
-state.
+what appears to rely on it, for the human to ratify. Once the human ratifies, this session runs
+`declare_pin(escalation_id=<the record>, declared_by=[<what relies on it>], reason=<why>)`.
+esc-3105-3 itself is still in that state.
 
 **Carve-out: mechanically actioning a ruling Leo has ALREADY made.** You do not need Leo's
 permission a second time to do the bookkeeping on a decision he has already made and that has
@@ -1890,9 +1895,9 @@ esc-3105-5 fails at item 5 and keeps working exactly as it does today.
    enumerable via the `ListAgents` tool; a session that ran out of context, was closed, or whose
    work landed hours ago with the record still open is terminated for this purpose. If it may still
    be running, leave the record and note it.
-5. **The record is NOT a pin.** `pin_declared_by` is empty, `pins_recovery` is empty, `root_cause`
-   is not a `veto-pin-do-not-close:*` key, and no DO-NOT-CLOSE companion record exists for the same
-   task. **This is the protection that must not be weakened** — if any of the four is unclear, treat
+5. **The record is NOT a pin.** `pin_declared_by` is empty, `pins_recovery` is empty, and no other
+   pending record on the same task carries a non-empty `pin_declared_by` (a DO-NOT-CLOSE companion).
+   **This is the protection that must not be weakened** — if any of the three is unclear, treat
    the record as a pin and stop. (A non-empty `pin_declared_by` is refused by `resolve_issue`
    regardless; `acknowledge_declared_pins` is never the answer on this path.)
 6. **The sideways check has been run** — `get_pending_escalations(task_id=...)` for the subject
@@ -1916,9 +1921,9 @@ exist. Leo ruled it option C on 2026-09-01 via the "The Identity Seam" briefing 
 now opens `RETARGETED 2026-09-01 — option C of esc-3881-3, ruled by Leo via "The Identity Seam"
 briefing`, its scope was rewritten to the safe-A shape, and deps were wired to 3669/3672/4932/4985
 — but that session ran out of context before closing the record, so the L2 sat pending with its
-question already answered. `pin_declared_by` empty, `pins_recovery` empty, `root_cause` the substantive
-`design-concern:3881:…` key rather than a veto-pin key, no DO-NOT-CLOSE companion, sole member
-`esc-3881-2` cascade-closing cleanly: all six hold, so the watcher closes it and reports.
+question already answered. `pin_declared_by` empty, `pins_recovery` empty, no DO-NOT-CLOSE
+companion, sole member `esc-3881-2` cascade-closing cleanly: all six hold, so the watcher closes it
+and reports.
 
 **Expect orphans; they are not anomalies.** That same sitting's docs commit (`3057ffedfd`) recorded
 the esc-3673-1 / esc-3375-1 half of the ruling and never mentioned 3881 at all — which is exactly
@@ -1934,7 +1939,11 @@ annotation" above).
 done by hand): before designating any survivor, run this check on the shared members. Never keep
 an already-answered record open as the survivor — close it against the recovered ruling, recording
 where the ruling lives. The 08-19 pass did the opposite on three clusters and manufactured three
-of the five instances above.
+of the five instances above. Once the survivor is designated, dismiss each duplicate with
+`resolve_issue(escalation_id=<duplicate>, action='close_only', duplicate_of='<survivor id>',
+resolution_class=..., ruled_by_human=...)`. Never record the survivor only in `resolution` prose:
+the sitting gates and `scripts/member-chain-sweep.py` read only the field. The field's contract is
+on `escalation/src/escalation/models.py::Escalation`.
 
 ### Sitting preparer (`prepare-sitting` mode)
 
@@ -2024,7 +2033,7 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
 #### Gate facts are yours to supply
 
 The script measures only what the stores state outright: the pin markers, the DO-NOT-CLOSE
-companions, and the member chain. Carve-out gates 1-4 (`ruling`, `names_this_record`, `executed`,
+companions, and the member chain's `duplicate_of` facts. Carve-out gates 1-4 (`ruling`, `names_this_record`, `executed`,
 `session_terminated`) and `pins_recovery` arrive as the preparation's `gate_facts`. Take
 `pins_recovery` from the `get_pending_escalations` compact row, where the server annotates it at read
 time; it is not on disk. Each fact is `{held, evidence, source_kind}`, and `ruling` holds only from a
@@ -2547,7 +2556,7 @@ hold**:
    checked it itself against the diff, plan, code or test output. Never take it from the record's
    own text.
 4. **Nothing waits on it.** The subject task is not blocked on this record, and the record is not
-   a pin: `pin_declared_by` is empty and `root_cause` is not `veto-pin-do-not-close:*`.
+   a pin: `pin_declared_by` is empty.
 5. **Accept is enough.** After checking, the answer is "accept as done" with no follow-up work.
 6. **It overrides nothing of the human's.** Accepting does not:
    - contradict an existing ruling;
