@@ -15,7 +15,9 @@ import path from 'node:path';
 
 import {
   allowAsyncAct,
+  click,
   openWindow,
+  orchTaskRow,
   panelTitled,
   settle,
   statTile,
@@ -26,6 +28,7 @@ import { REDUX_DIR } from './_served_bundle.mjs';
 import { buildDashboardWindow, seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
+  burndownProjectBlock,
   costsPayload,
   memoryOps,
   memoryStatus,
@@ -186,7 +189,7 @@ test("the running tile reads the fleet census under its tile's reading, with the
   const tile = statTile(container, runningTile.label);
 
   assert.ok(tile.querySelector('.val').textContent.startsWith(expected), tile.querySelector('.val').textContent);
-  assert.equal(tile.querySelector('.unit'), null);
+  assert.equal(tile.querySelectorAll('.unit').length, 0, 'the running tile carries no unit');
   assert.equal(tile.querySelector('.lbl').textContent, runningTile.label, 'the running tile carries no hint');
   assert.equal(sparkLine(tile), window.DF_SPARK_PATH.sparkPaths(D.BURNDOWN.in_progress, 100, 28).line);
   assert.notEqual(sparkLine(tile), window.DF_SPARK_PATH.sparkPaths(D.BURNDOWN.pending, 100, 28).line,
@@ -391,3 +394,372 @@ for (const global of ['DF_TASK_SNAPSHOT', 'DF_MEMORY_READINGS', 'DF_SPEND_READIN
     assertRefusesToLoad('tab_overview.jsx', global);
   });
 }
+
+// ── OrchTab ───────────────────────────────────────────────────────────────
+
+const RUN_ROW_FIELDS = { loops: 0, attempts: 3, started: 12, lane: 'merge', phase: 'verify', lane_state: 'queued' };
+const BARE_ROW_FIELDS = { loops: null, attempts: null, started: null, lane: null, phase: null, lane_state: null };
+
+// pa lists two in-progress rows (one with every runtime field, one with none)
+// and a pending one; pb lists only a pending row, so its default in-flight
+// view lists nothing although its census counts in-flight tasks.
+const ORCH_ROWS = {
+  [PA]: [
+    taskRow({ id: '11', project: PA, status: 'in-progress', ...RUN_ROW_FIELDS }),
+    taskRow({ id: '12', project: PA, status: 'in-progress', ...BARE_ROW_FIELDS }),
+    taskRow({ id: '13', project: PA, status: 'pending' }),
+  ],
+  [PB]: [taskRow({ id: '22', project: PB, status: 'pending' })],
+};
+
+function orchSnapshot(vocab) {
+  const census = fleetCensuses(vocab);
+  return {
+    [PA]: tasksSnapshotEntry(ORCH_ROWS[PA], census[PA]),
+    [PB]: tasksSnapshotEntry(ORCH_ROWS[PB], census[PB]),
+  };
+}
+
+const ORCH_ROWS_DEFAULT = [
+  orchestratorRow({ pid: 1, project: PA, running: true }),
+  orchestratorRow({ pid: 2, project: PB, running: false }),
+];
+
+// pa's own running history differs from the aggregate's, so a tile drawing
+// the wrong scope's spark reads differently.
+const PA_RUNNING_HISTORY = [2, 6];
+
+// OrchTab's data, as the polls would land it. `snapshot` (a function of the
+// vocabulary) replaces TASKS_SNAPSHOT.
+function seedOrchestrators(window, { orchestrators = ORCH_ROWS_DEFAULT, snapshot = orchSnapshot } = {}) {
+  const vocab = window.DF_TASK_VOCAB;
+  const projects = [...new Set(orchestrators.map(o => o.project))];
+  const patch = {
+    ORCHESTRATORS: orchestrators,
+    PROJECTS: projects.map(projectRow),
+    TASKS_SNAPSHOT: snapshot(vocab),
+    BURNDOWN: { ...burndownBlock(vocab, RUNNING_HISTORY.length, NO_PARITY_BREACH), in_progress: RUNNING_HISTORY },
+    BURNDOWN_BY_PROJECT: {
+      [PA]: {
+        ...burndownProjectBlock(vocab, PA_RUNNING_HISTORY.length, RUNNING_HISTORY.length, NO_PARITY_BREACH),
+        in_progress: PA_RUNNING_HISTORY,
+      },
+      [PB]: burndownProjectBlock(vocab, RUNNING_HISTORY.length, RUNNING_HISTORY.length, NO_PARITY_BREACH),
+    },
+  };
+  seedDashboardData(window, { __receipt: receiptsFor(window.DF_DATA_LOADER, Object.keys(patch)), ...patch });
+}
+
+function mountOrch(harness, projectFilter = []) {
+  return harness.mount(harness.window.DF_TABS.OrchTab, { projectFilter, search: '' });
+}
+
+function seededOrch(t, { projectFilter, before = () => {}, ...seed } = {}) {
+  const harness = openWindow(t);
+  seedOrchestrators(harness.window, seed);
+  before(harness.window);
+  const handle = mountOrch(harness, projectFilter);
+  return { harness, window: harness.window, container: handle.container, handle };
+}
+
+// The ProjectGroup of the one orchestrator of `project`.
+function orchGroup(container, project) {
+  const heads = [...container.querySelectorAll('.proj-head')].filter(head => head.querySelector('.name')?.textContent === project);
+  assert.equal(heads.length, 1, `expected exactly one orchestrator group for ${project}`);
+  return heads[0].closest('.panel');
+}
+
+// The census pips: the last pip per view in the group's summary.
+function censusPips(window, group) {
+  const pips = [...group.querySelectorAll('.proj-head .summary > .pip')];
+  return pips.slice(pips.length - window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.length);
+}
+
+function filterButtons(group) {
+  return [...group.querySelectorAll('[aria-label="Task filter"] button')];
+}
+
+function filterButton(group, label) {
+  const button = filterButtons(group).find(candidate => candidate.textContent.startsWith(`${label} · `));
+  assert.ok(button, `no "${label}" filter button`);
+  return button;
+}
+
+function emptyCells(group) {
+  return [...group.querySelectorAll('tbody td.empty')];
+}
+
+const DEFAULT_ORCH_FILTER = { in_flight: true, backlog: false, terminal: false };
+
+for (const { arm, projectFilter, scope } of [
+  { arm: 'no project filter', projectFilter: [], scope: null },
+  { arm: 'filtered to pa', projectFilter: [PA], scope: [PA] },
+]) {
+  test(`tabs.jsx::OrchTab's census tiles read censusOver over the filter's scope, with that scope's history (${arm})`, t => {
+    const { window, container } = seededOrch(t, { projectFilter });
+    const { censusOver, censusHistory, CENSUS_TILES } = window.DF_TASK_SNAPSHOT;
+    const D = window.DF_DATA;
+    const census = censusOver(D, scope);
+    const other = censusOver(D, scope === null ? [PA] : null);
+
+    const labels = [...container.querySelectorAll('.kpi')].map(tile => tile.querySelector('.lbl').firstChild.textContent);
+    assert.deepEqual(labels, ['Orchestrators', ...Array.from(CENSUS_TILES, tile => tile.label)]);
+    for (const tile of CENSUS_TILES) {
+      const drawn = statTile(container, tile.label);
+      assert.equal(drawn.querySelector('.val').textContent, view(window, census, tile.reading).text, tile.key);
+      const history = censusHistory(D, scope, tile);
+      const expected = history && history.length > 0 ? window.DF_SPARK_PATH.sparkPaths(history, 100, 28).line : null;
+      assert.equal(sparkLine(drawn), expected, `${tile.key} spark`);
+    }
+    const running = CENSUS_TILES.find(tile => tile.key === 'running');
+    assert.notEqual(view(window, census, running.reading).text, view(window, other, running.reading).text,
+      'precondition: the two scopes read different numbers');
+  });
+}
+
+test("each orchestrator's summary draws one pip per census view, reading that project's census", t => {
+  const { window, container } = seededOrch(t);
+  const { projectCensus, CENSUS_VIEWS } = window.DF_TASK_SNAPSHOT;
+  const P = window.DF_CHARTS.PALETTE;
+  const D = window.DF_DATA;
+
+  const readings = [PA, PB].map(project => {
+    const pips = censusPips(window, orchGroup(container, project));
+    const census = projectCensus(D, project);
+    assert.equal(pips.length, CENSUS_VIEWS.length);
+    CENSUS_VIEWS.forEach((v, i) => {
+      const expected = view(window, census, v.reading).text;
+      assert.ok(pips[i].textContent.startsWith(expected), `${project} ${v.key}: ${pips[i].textContent}`);
+      assert.equal(pips[i].querySelector('.pip-dot').style.background, styledColor(window, P[v.tone]), `${project} ${v.key}`);
+    });
+    return pips.map(pip => pip.textContent);
+  });
+  assert.notDeepEqual(readings[0], readings[1], 'two projects with different censuses read differently');
+});
+
+function progressOf(group) {
+  const bar = group.querySelector('.stack-bar');
+  return { header: bar.previousElementSibling.children[1], bar, legend: [...bar.nextElementSibling.children] };
+}
+
+for (const { arm, snapshot, header } of [
+  { arm: 'a measured census', snapshot: orchSnapshot, header: null },
+  {
+    arm: 'a measured empty census',
+    snapshot: vocab => ({ ...orchSnapshot(vocab), [PA]: tasksSnapshotEntry([], taskCensus({}, vocab)) }),
+    header: '0/0',
+  },
+]) {
+  test(`the Progress header, bar and legend read the project census (${arm})`, t => {
+    const { window, container } = seededOrch(t, { snapshot });
+    const { projectCensus, censusSegments, terminalOfTotal, CENSUS_VIEWS } = window.DF_TASK_SNAPSHOT;
+    const P = window.DF_CHARTS.PALETTE;
+    const census = projectCensus(window.DF_DATA, PA);
+
+    const progress = progressOf(orchGroup(container, PA));
+
+    assert.equal(progress.header.textContent, view(window, census, terminalOfTotal).text);
+    if (header !== null) assert.equal(progress.header.textContent, header);
+    assert.deepEqual(
+      [...progress.bar.children].map(span => [span.style.width, span.style.background]),
+      Array.from(censusSegments(census), segment => [`${segment.share}%`, styledColor(window, P[segment.tone])]),
+    );
+    assert.deepEqual(progress.legend.map(entry => entry.textContent), Array.from(CENSUS_VIEWS, v => view(window, census, v.reading).text));
+  });
+}
+
+test('the Task filter buttons are the census views with their counts; only in-flight is on, and a flip is per orchestrator', t => {
+  const { window, container } = seededOrch(t);
+  const { projectCensus, CENSUS_VIEWS } = window.DF_TASK_SNAPSHOT;
+  const D = window.DF_DATA;
+  const buttonTexts = project => Array.from(CENSUS_VIEWS, v => `${v.label} · ${view(window, projectCensus(D, project), v.count).text}`);
+  const pa = orchGroup(container, PA);
+  const pb = orchGroup(container, PB);
+
+  assert.deepEqual(filterButtons(pa).map(button => button.textContent), buttonTexts(PA));
+  assert.deepEqual(filterButtons(pb).map(button => button.textContent), buttonTexts(PB));
+  assert.deepEqual(filterButtons(pa).map(button => button.className), Array.from(CENSUS_VIEWS, v => (v.key === 'in_flight' ? 'on' : '')));
+  assert.equal(orchTaskRow(window, pa, ORCH_ROWS[PA][2]) === undefined, true, 'the pending row is not listed by default');
+
+  click(window, filterButton(pa, 'backlog'));
+
+  assert.equal(filterButton(pa, 'backlog').className, 'on');
+  assert.deepEqual(filterButtons(pb).map(button => button.className), Array.from(CENSUS_VIEWS, v => (v.key === 'in_flight' ? 'on' : '')));
+  assert.ok(orchTaskRow(window, pa, ORCH_ROWS[PA][2]), 'backlog lists the pending row');
+});
+
+test("a filter stored under the retired 'df.orch.filter' key is ignored, and a flip persists under 'df.orch.views'", t => {
+  const { window, container } = seededOrch(t, {
+    before: win => win.localStorage.setItem('df.orch.filter', JSON.stringify({ 1: { active: false, pending: true, complete: true } })),
+  });
+  const pa = orchGroup(container, PA);
+  assert.deepEqual(filterButtons(pa).map(button => button.className), ['on', '', '']);
+
+  click(window, filterButton(pa, 'backlog'));
+
+  assert.deepEqual(JSON.parse(window.localStorage.getItem('df.orch.views'))[1], { in_flight: true, backlog: true, terminal: false });
+});
+
+const ORCH_TASK_HEADERS = ['ID', 'Title', 'Agent', 'Loops', 'Tries', 'Age', 'Lane', 'Phase', 'State', 'Deps', 'Locks', 'Status'];
+
+test('the task table draws twelve columns, each runtime cell through rtCell or rtAge', t => {
+  const { window, container } = seededOrch(t);
+  const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
+  const pa = orchGroup(container, PA);
+
+  assert.deepEqual([...pa.querySelectorAll('thead th')].map(th => th.textContent), ORCH_TASK_HEADERS);
+  assert.ok(!container.textContent.includes('Current focus'));
+  for (const row of pa.querySelectorAll('tbody tr')) assert.equal(row.querySelectorAll('td').length, ORCH_TASK_HEADERS.length);
+
+  const runtimeCells = row => {
+    const cells = [...orchTaskRow(window, pa, row).querySelectorAll('td')];
+    return ['Loops', 'Tries', 'Age', 'Lane', 'Phase', 'State'].map(header => cells[ORCH_TASK_HEADERS.indexOf(header)].textContent);
+  };
+  const expectedCells = row => [rtCell(row.loops), rtCell(row.attempts), rtAge(row.started), rtCell(row.lane), rtCell(row.phase), rtCell(row.lane_state)].map(String);
+  const [measured, bare] = ORCH_ROWS[PA];
+  assert.deepEqual(runtimeCells(measured), expectedCells(measured));
+  assert.deepEqual(runtimeCells(bare), expectedCells(bare));
+  assert.equal(runtimeCells(measured)[0], '0', 'an honest 0 reads 0');
+  assert.deepEqual(runtimeCells(bare), ['—', '—', '—', '—', '—', '—']);
+  assert.ok(!pa.textContent.includes('nullm'));
+});
+
+test("an orchestrator whose selected views list nothing reads DF_ORCH_FILTER's empty label, and again with nothing selected", t => {
+  const { window, container } = seededOrch(t);
+  const { orchEmptyLabel } = window.DF_ORCH_FILTER;
+  const pb = orchGroup(container, PB);
+  assert.notEqual(orchEmptyLabel(DEFAULT_ORCH_FILTER), 'No tasks', "precondition: the label differs from tabs.jsx's fallback");
+
+  assert.deepEqual(emptyCells(pb).map(td => td.textContent), [orchEmptyLabel(DEFAULT_ORCH_FILTER)]);
+
+  click(window, filterButton(pb, 'in-flight'));
+
+  assert.deepEqual(emptyCells(pb).map(td => td.textContent), [orchEmptyLabel({ in_flight: false, backlog: false, terminal: false })]);
+  assert.ok(!pb.textContent.includes('[object Object]'));
+});
+
+test('offline and degraded orchestrators draw distinct pips, and offline wins when both are flagged', t => {
+  const orchestrators = [
+    orchestratorRow({ pid: 3, project: 'pc', running: false, offline: true, degraded: false, error: 'probe refused' }),
+    orchestratorRow({ pid: 4, project: 'pd', running: true, offline: false, degraded: true }),
+    orchestratorRow({ pid: 5, project: 'pe', running: false, offline: true, degraded: true }),
+  ];
+  const { window, container } = seededOrch(t, { orchestrators, snapshot: () => ({}) });
+  const P = window.DF_CHARTS.PALETTE;
+  // An assertion never compares DOM elements: a failing one would inspect
+  // the whole jsdom graph to describe them, which can outlast the run.
+  const pipsReading = (project, text) => [...orchGroup(container, project).querySelectorAll('.proj-head .summary > .pip')]
+    .filter(pip => pip.textContent === text);
+
+  const [offline] = pipsReading('pc', 'offline');
+  assert.equal(pipsReading('pc', 'offline').length, 1);
+  assert.equal(offline.getAttribute('title'), 'probe refused');
+  assert.equal(offline.querySelector('.pip-dot').style.background, styledColor(window, P.bad));
+  assert.equal(pipsReading('pc', 'state unknown').length, 0);
+
+  const [degraded] = pipsReading('pd', 'state unknown');
+  assert.equal(pipsReading('pd', 'state unknown').length, 1);
+  assert.equal(degraded.querySelector('.pip-dot').style.background, styledColor(window, P.warn));
+  assert.notEqual(degraded.querySelector('.pip-dot').style.background, styledColor(window, P.bad));
+
+  assert.equal(pipsReading('pe', 'offline').length, 1);
+  assert.equal(pipsReading('pe', 'state unknown').length, 0, 'offline suppresses the degraded pip');
+});
+
+// viewRows over a project's rows with its terminal window unrequested, as
+// OrchTab lists a project whose filter does not select terminal.
+function listing(window, project, filter = DEFAULT_ORCH_FILTER) {
+  const { viewRows, projectRows, unrequestedTerminalRows } = window.DF_TASK_SNAPSHOT;
+  return viewRows(projectRows(window.DF_DATA, project), unrequestedTerminalRows(undefined), filter);
+}
+
+test('a project whose rows are a hole draws one placeholder naming the reason', t => {
+  const reason = 'the /tasks rows read for pb timed out';
+  const { window, container } = seededOrch(t, {
+    snapshot: vocab => {
+      const entries = orchSnapshot(vocab);
+      return { ...entries, [PB]: { ...entries[PB], rows: wireDatum(null, { as_of: null, state: 'unknown', reason }) } };
+    },
+  });
+  const { placeholder } = listing(window, PB);
+  assert.ok(placeholder && placeholder.title.includes(reason), 'precondition: the listing has a placeholder naming the reason');
+
+  const cells = emptyCells(orchGroup(container, PB));
+
+  assert.deepEqual(cells.map(td => [td.textContent, td.getAttribute('title')]), [[placeholder.text, placeholder.title]]);
+});
+
+test('a stale rows Datum lists its rows and a note saying why', t => {
+  const reason = 'served from the last good read, 3h old';
+  const { window, container } = seededOrch(t, {
+    snapshot: vocab => {
+      const entries = orchSnapshot(vocab);
+      return { ...entries, [PA]: { ...entries[PA], rows: wireDatum(ORCH_ROWS[PA], { state: 'stale', reason }) } };
+    },
+  });
+  const { notes } = listing(window, PA);
+  assert.equal(notes.length, 1, 'precondition: the stale listing carries one note');
+  const pa = orchGroup(container, PA);
+
+  for (const row of ORCH_ROWS[PA].filter(row => row.status === 'in-progress')) assert.ok(orchTaskRow(window, pa, row), row.id);
+  assert.deepEqual(emptyCells(pa).map(td => td.textContent), Array.from(notes));
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(settle => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+test("selecting terminal requests that project's window once, names the request while it is pending, then lists the window", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  seedOrchestrators(window);
+  const loader = window.DF_DATA_LOADER;
+  const { viewRows, projectRows } = window.DF_TASK_SNAPSHOT;
+  const terminalUrl = project => loader.ON_DEMAND_KEYS.terminal.url(project);
+  const answer = deferred();
+  const asked = stubFetch(window, { [terminalUrl(PA)]: answer.promise });
+  const handle = mountOrch(harness);
+  const selected = { ...DEFAULT_ORCH_FILTER, terminal: true };
+  const expectedListing = () => viewRows(projectRows(window.DF_DATA, PA), loader.onDemandDatum('terminal', PA, null), selected);
+
+  click(window, filterButton(orchGroup(handle.container, PA), 'terminal'));
+
+  assert.deepEqual(asked.filter(url => url === terminalUrl(PA)), [terminalUrl(PA)]);
+  assert.ok(!asked.includes(terminalUrl(PB)), 'pb selects no terminal view, so its window is not requested');
+  const pending = expectedListing().placeholder;
+  assert.ok(pending && !pending.title.includes('not yet fetched'), `precondition: the pending listing names its request: ${pending?.title}`);
+  assert.deepEqual(emptyCells(orchGroup(handle.container, PA)).map(td => [td.textContent, td.getAttribute('title')]),
+    [[pending.text, pending.title]]);
+
+  const doneRow = taskRow({ id: '14', project: PA, status: 'done' });
+  answer.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      served_at: '2026-10-14T10:00:00+00:00',
+      [loader.ON_DEMAND_KEYS.terminal.key(PA)]: wireDatum([doneRow], { state: 'lower_bound', reason: 'newest 200' }),
+    }),
+  });
+  await settle(window);
+
+  const landed = expectedListing();
+  assert.equal(landed.placeholder, null, 'precondition: the window has landed');
+  assert.equal(landed.notes.length, 1, 'precondition: the lower_bound window carries a note');
+  const pa = orchGroup(handle.container, PA);
+  assert.ok(orchTaskRow(window, pa, doneRow), 'the done row is listed');
+  assert.deepEqual(emptyCells(pa).map(td => td.textContent), Array.from(landed.notes));
+
+  handle.rerender({ projectFilter: [], search: '' });
+  await settle(window);
+
+  assert.deepEqual(asked.filter(url => url === terminalUrl(PA)), [terminalUrl(PA)], 'a re-render does not re-request');
+});
+
+test('tabs.jsx refuses to load without window.DF_TASK_SNAPSHOT', () => {
+  assertRefusesToLoad('tabs.jsx', 'DF_TASK_SNAPSHOT');
+});
