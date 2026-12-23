@@ -10857,6 +10857,88 @@ async def test_backlog_iterator_deadline_restores_only_the_in_flight_chunk(
     assert await event_buffer.count_buffered('test-project') == 2
 
 
+@pytest.mark.asyncio
+async def test_backlog_iterator_chunk_drains_follow_their_run_rows(
+    journal, event_buffer, mock_memory_service, tmp_path,
+):
+    """Task 9757 (C1 invariant 1): every drain_by_ids of a backlog run finds
+    that chunk's run row already written and running."""
+    harness, _ = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    for _ in range(3):
+        await event_buffer.push(_make_event())
+    original_drain_by_ids = event_buffer.drain_by_ids
+    rows_at_drain: list[tuple[str, str] | None] = []
+
+    async def drain_by_ids_spy(*args, **kwargs):
+        row = await journal.get_run(kwargs['run_id'])
+        rows_at_drain.append(None if row is None else (str(row.status), row.trigger_reason))
+        return await original_drain_by_ids(*args, **kwargs)
+
+    event_buffer.drain_by_ids = drain_by_ids_spy
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        await BacklogIterator(
+            harness.config, harness.journal, harness.buffer, harness,
+        ).run('test-project')
+
+    assert rows_at_drain, 'no chunk was drained; this test has lost its subject.'
+    assert all(
+        row is not None and row[0] == 'running' and row[1].startswith('backlog_chunk:')
+        for row in rows_at_drain
+    ), rows_at_drain
+
+
+@pytest.mark.asyncio
+async def test_backlog_iterator_deadline_restores_the_in_flight_chunk_once_before_raising(
+    journal, event_buffer, mock_memory_service, tmp_path,
+):
+    """Task 9757 (C1 invariant 9): when the iteration deadline fires in chunk
+    2, that chunk's run restores its own events exactly once, in its
+    cancellation arm, before TimeoutError reaches the iterator's caller; the
+    completed chunk is never restored."""
+    deadline = _ManualDeadline()
+    harness, _ = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    _first_stage_completes_once_then(harness, _expiring_stage_run(deadline))
+    for _ in range(3):
+        await event_buffer.push(_make_event())
+    original_restore = event_buffer.restore_drained
+    restored_run_ids: list[str] = []
+
+    async def restore_spy(project_id, *args, **kwargs):
+        restored_run_ids.append(kwargs['run_id'])
+        return await original_restore(project_id, *args, **kwargs)
+
+    event_buffer.restore_drained = restore_spy
+
+    restored_when_raised: list[str] | None = None
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        try:
+            await BacklogIterator(
+                harness.config, harness.journal, harness.buffer, harness,
+                iteration_deadline=deadline.arm,
+            ).run('test-project')
+        except TimeoutError:
+            restored_when_raised = list(restored_run_ids)
+
+    assert restored_when_raised is not None, 'TimeoutError did not propagate'
+    runs = await journal.get_recent_runs('test-project')
+    [completed_chunk] = [r for r in runs if r.status == 'completed']
+    [in_flight_chunk] = [r for r in runs if r.status == 'failed']
+    assert restored_when_raised == [in_flight_chunk.id]
+    assert restored_run_ids == [in_flight_chunk.id]
+    assert completed_chunk.id not in restored_run_ids
+
+
 # ── Tests for Task 2040: bound BacklogIterator with a cumulative budget ────
 
 
