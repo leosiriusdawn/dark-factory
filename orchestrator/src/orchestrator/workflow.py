@@ -14623,6 +14623,12 @@ class TaskWorkflow:
         # the value (resubmit / post-restart re-dispatch).
         first_enqueued_at = await self._stamp_first_merge_enqueue()
 
+        # The branch tip, read once after the rebind (task 10465): it is the
+        # request's snapshot_tip (journaled, and reported on merge_queued and
+        # merge_finalized) and the coalesce gate's new tip below.
+        rc_tip, tip_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+        submit_tip = tip_out.strip() if rc_tip == 0 and tip_out.strip() else None
+
         future: asyncio.Future[MergeOutcome] = asyncio.get_event_loop().create_future()
         from orchestrator.merge_lane.worker import QueuedBranch, lane_for_task_metadata
         merge_request = MergeRequest(
@@ -14638,6 +14644,7 @@ class TaskWorkflow:
             merge_first_enqueued_at=first_enqueued_at,
             awaited_by_workflow=True,
             submitted_by_settle=submitted_by_settle,
+            snapshot_tip=submit_tip,
         )
 
         attached = False
@@ -14647,18 +14654,18 @@ class TaskWorkflow:
             _entry = _registry.entry(branch_name)
             old_tip = _entry.snapshot_tip if _entry is not None else None
             verifying = _entry.verifying if _entry is not None else False
-
-            rc_tip, tip_out, _ = await _run(
-                ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
-            )
-            new_tip = tip_out.strip() if rc_tip == 0 and tip_out.strip() else None
+            new_tip = submit_tip
 
             if not (old_tip and new_tip):
-                # Cannot classify topology when either tip is unavailable (e.g.
-                # rev-parse failed or entry has no snapshot_tip yet).  Fall
-                # through to an independent enqueue rather than blindly attaching
-                # — coalescing against an older tip could resolve this workflow
-                # as DONE before its newer commits are included.
+                # Cannot classify topology when either tip is unavailable: the
+                # rev-parse above failed, or the entry carries no tip because
+                # register_and_enqueue_merge_request or the MCP door's fresh
+                # dispatch acquired it (only recovery, re_snapshot and the MCP
+                # REPLACE arm stamp one).  Fall through to an independent
+                # enqueue rather than blindly attaching: coalescing against an
+                # older tip could resolve this workflow as DONE before its
+                # newer commits are included.  This arm goes when every slot
+                # carries a tip (plans/one-merge-request-per-task-prd.md D7).
                 logger.debug(
                     f'Task {self.task_id}: coalesce skipped — tips unavailable '
                     f'(old={old_tip!r}, new={new_tip!r}); enqueueing independently.'
