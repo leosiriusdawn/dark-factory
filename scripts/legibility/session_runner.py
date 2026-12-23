@@ -46,7 +46,7 @@ from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.neutral_cwd import neutral_cli_cwd
@@ -416,7 +416,7 @@ def _sweep_stale_session_config_dirs_once() -> None:
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=default_scratch_root(),
         on_reclaimed=lambda reclaimed: logger.info(
             "reclaimed %d stale legibility config dir(s) under %s", reclaimed, prefix,
         ),
