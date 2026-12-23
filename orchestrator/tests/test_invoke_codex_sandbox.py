@@ -222,7 +222,9 @@ async def test_a_read_only_codex_cell_runs_git_status_and_denies_worktree_writes
             [*argv[:separator + 1], 'sh', '-c', _PROBE], cwd=cwd, env=env,
             capture_output=True, text=True, check=False,
         )
-        outcome.update(line.split('=', 1) for line in probe.stdout.split())
+        for line in probe.stdout.split():
+            key, _, value = line.partition('=')
+            outcome[key] = value
         return SubprocessResult(stdout='', stderr=probe.stderr, returncode=probe.returncode, duration_ms=1)
 
     await invoke_agent(
