@@ -519,3 +519,164 @@ test("tab_tasks.jsx::TasksTab ignores the retired 'df.tasksFilters' key and star
 test('tab_tasks.jsx refuses to load without window.DF_TASK_SNAPSHOT', () => {
   assertRefusesToLoad('tab_tasks.jsx', 'DF_TASK_SNAPSHOT');
 });
+
+// ── Focus header (task 4137): one narrowing site feeds the head and the body ──
+
+// Counts every call through window.DF_GRAPH_LAYOUT[name] for each of `names`,
+// in calls[name]. Pass `beforeScripts` to openWindow: it traps the
+// assignment of window.DF_GRAPH_LAYOUT, so tab_tasks.jsx's load-time
+// destructure binds the counting wrappers. It sees a call through the window
+// global only: graph_layout.js's own internal calls go through its local
+// bindings and are not counted.
+function layoutRecorder(names) {
+  const calls = Object.fromEntries(names.map(name => [name, 0]));
+  function beforeScripts(window) {
+    let layout;
+    Object.defineProperty(window, 'DF_GRAPH_LAYOUT', {
+      configurable: true,
+      enumerable: true,
+      get: () => layout,
+      set(assigned) {
+        const wrapped = { ...assigned };
+        for (const name of names) {
+          const real = assigned[name];
+          assert.equal(typeof real, 'function', `DF_GRAPH_LAYOUT has no function ${name}`);
+          wrapped[name] = (...args) => {
+            calls[name] += 1;
+            return real(...args);
+          };
+        }
+        layout = wrapped;
+      },
+    });
+  }
+  return { calls, beforeScripts };
+}
+
+// Project p holds a chain A -> B and an unrelated C; q holds one row D.
+function focusFixture() {
+  const a = taskRow({ id: '1', project: P, title: 'chain head' });
+  const b = taskRow({ id: '2', project: P, title: 'chain tail', deps: [{ id: '1', done: false }] });
+  const c = taskRow({ id: '3', project: P, title: 'unrelated' });
+  const d = taskRow({ id: '4', project: Q, title: 'other project' });
+  return { a, b, c, d, rows: { [P]: [a, b, c], [Q]: [d] } };
+}
+
+// A group head's "n/m shown" label: the span whose text holds ' shown'.
+function shownLabel(groupPanel) {
+  const labels = [...groupPanel.querySelectorAll('.proj-head .summary span')].filter(span =>
+    /^\d+\/\d+ shown/.test(span.textContent));
+  assert.equal(labels.length, 1, 'expected one "n/m shown" label in the group head');
+  return labels[0].textContent;
+}
+
+const shownNumerator = label => Number(label.split('/')[0]);
+// Whatever follows "n/m shown": a suffix the head carries only in some states.
+const shownSuffix = label => label.replace(/^\d+\/\d+ shown/, '');
+
+function enterFocusOn(window, container, task) {
+  click(window, graphNode(container, task));
+  const buttons = container.querySelectorAll('.focus-btn');
+  assert.equal(buttons.length, 1, 'the detail pane offers one focus button for a selected task');
+  click(window, buttons[0]);
+}
+
+function pressEscape(window) {
+  window.React.act(() => {
+    window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+}
+
+// The rows a group lists under the default views: the array focusGroupView reads.
+function listedRows(window, project) {
+  const { viewRows, projectRows } = window.DF_TASK_SNAPSHOT;
+  return viewRows(projectRows(window.DF_DATA, project), unrequestedTerminal(window, project), DEFAULT_VIEWS).rows;
+}
+
+test("tab_tasks.jsx::TasksTab heads each focused group with focusGroupView's count, the nodes its body draws", t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const { b, rows } = focusFixture();
+  seedTasks(window, rows);
+  const { container } = mountTasks(harness);
+  enterFocusOn(window, container, b);
+
+  const focus = { focusMode: true, selectedId: b.id, focusAnchorId: b.id };
+  for (const project of [P, Q]) {
+    const expected = window.DF_GRAPH_LAYOUT.focusGroupView(listedRows(window, project), focus);
+    const panel = group(container, project);
+    assert.equal(shownNumerator(shownLabel(panel)), expected.shownCount, `${project}: the head counts the narrowed rows`);
+    assert.equal(nodeCount(panel), expected.shownCount, `${project}: the body draws the rows the head counts`);
+  }
+  assert.ok(shownNumerator(shownLabel(group(container, P))) < rows[P].length,
+    'precondition: focus narrows p (its unrelated row drops out)');
+});
+
+test('tab_tasks.jsx::TasksTab says why a group focus emptied, distinct from an empty filter', t => {
+  const filterEmpty = filterEmptySentence(t);
+  const harness = openWindow(t);
+  const { window } = harness;
+  const { b, rows } = focusFixture();
+  seedTasks(window, rows);
+  const { container } = mountTasks(harness);
+  const before = shownLabel(group(container, Q));
+  enterFocusOn(window, container, b);
+
+  const q = group(container, Q);
+  const focus = { focusMode: true, selectedId: b.id, focusAnchorId: b.id };
+  assert.ok(window.DF_GRAPH_LAYOUT.focusGroupView(listedRows(window, Q), focus).emptiedByFocus, 'precondition: focus empties q');
+  assert.equal(shownSuffix(before), '', 'an unfocused head carries no suffix');
+  assert.notEqual(shownSuffix(shownLabel(q)), '', 'an emptied head says why');
+  assert.equal(shownSuffix(shownLabel(group(container, P))), '', 'a group focus did not empty carries no suffix');
+  assert.equal(nodeCount(q), 0);
+  const empties = emptyTexts(q);
+  assert.equal(empties.length, 1, 'the emptied group draws one .empty');
+  assert.notEqual(empties[0], filterEmpty, 'an emptied focus must not read as an empty filter');
+});
+
+test('tab_tasks.jsx::TasksTab still explains a group focus emptied while it is collapsed', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const { b, rows } = focusFixture();
+  seedTasks(window, rows);
+  const { container } = mountTasks(harness);
+  click(window, group(container, Q).querySelector('.proj-head'));
+  assert.ok(emptyTexts(group(container, Q)).length === 0 && nodeCount(group(container, Q)) === 0,
+    'precondition: the folded group renders no body');
+  enterFocusOn(window, container, b);
+
+  const q = group(container, Q);
+  assert.notEqual(shownSuffix(shownLabel(q)), '', 'the folded head still says why focus emptied it');
+  assert.equal(nodeCount(q), 0);
+  assert.deepEqual(emptyTexts(q), [], 'the folded group still renders no body');
+});
+
+test("tab_tasks.jsx::TasksTab narrows no group through window.DF_GRAPH_LAYOUT.focusSubset", t => {
+  const recorder = layoutRecorder(['focusSubset', 'focusGroupView']);
+  const harness = openWindow(t, { beforeScripts: recorder.beforeScripts });
+  const { window } = harness;
+  const { b, rows } = focusFixture();
+  seedTasks(window, rows);
+  const { container } = mountTasks(harness);
+  enterFocusOn(window, container, b);
+
+  assert.ok(recorder.calls.focusGroupView > 0, 'precondition: the tab narrows through focusGroupView');
+  assert.equal(recorder.calls.focusSubset, 0,
+    'a second narrowing site called focusSubset through the window (an internal call would not be seen)');
+});
+
+test('tab_tasks.jsx::TasksTab drops focus on Escape: every head returns to its unfocused count', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const { b, rows } = focusFixture();
+  seedTasks(window, rows);
+  const { container } = mountTasks(harness);
+  const unfocused = Object.fromEntries([P, Q].map(project => [project, shownLabel(group(container, project))]));
+  enterFocusOn(window, container, b);
+  assert.notEqual(shownLabel(group(container, P)), unfocused[P], 'precondition: focus changed p\'s head');
+
+  pressEscape(window);
+  for (const project of [P, Q]) {
+    assert.equal(shownLabel(group(container, project)), unfocused[project], `${project}'s head after Escape`);
+  }
+});
