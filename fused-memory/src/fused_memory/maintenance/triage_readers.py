@@ -26,7 +26,9 @@ snapshot of it, reported usage, and every quote found in the ORIGINAL text
 after :func:`normalized` (Unicode NFC and whitespace collapse, the module's
 one quote rule). A quote not found is INVALID_EVIDENCE, never a NO, and
 UNCLEAR stays UNCLEAR. Each call is one attempt; a 429 reports its back-off
-(at least the throttle floor) and is never retried inline.
+(at least the throttle floor) and is never retried inline. On a plan-billed
+route (:attr:`ReaderRoute.plan_billed`) that 429 is PLAN_CAPPED: the plan's
+cap, which the caller waits out rather than counting as a failure.
 
 A reading's persisted form (:meth:`ReaderOutcome.as_record`) is text-free:
 words, flags, faults and quote offsets, lengths and sha256 digests only.
@@ -184,6 +186,8 @@ class ReaderFault(StrEnum):
     THROTTLED = 'throttled'
     #: HTTP 429 because the paid allowance is spent (services/provider_billing.py).
     QUOTA_EXHAUSTED = 'quota_exhausted'
+    #: Any HTTP 429 on a plan-billed route: the plan's cap, a back-off and never a failure.
+    PLAN_CAPPED = 'plan_capped'
     #: HTTP 401 or 403: the route's key was refused.
     AUTHENTICATION = 'authentication'
     #: The call's timeout expired.
@@ -194,8 +198,9 @@ class ReaderFault(StrEnum):
 
 #: Faults of the route rather than of the answer: they say nothing about the question asked.
 ROUTE_FAULTS: Final[frozenset[ReaderFault]] = frozenset({
-    ReaderFault.THROTTLED, ReaderFault.QUOTA_EXHAUSTED, ReaderFault.AUTHENTICATION,
-    ReaderFault.LATE, ReaderFault.TRANSPORT, ReaderFault.MODEL_DRIFT, ReaderFault.MISSING_USAGE,
+    ReaderFault.THROTTLED, ReaderFault.QUOTA_EXHAUSTED, ReaderFault.PLAN_CAPPED,
+    ReaderFault.AUTHENTICATION, ReaderFault.LATE, ReaderFault.TRANSPORT, ReaderFault.MODEL_DRIFT,
+    ReaderFault.MISSING_USAGE,
 })
 #: Faults of the answer itself (malformed, cut off, or quoting what is not there).
 ANSWER_FAULTS: Final[frozenset[ReaderFault]] = frozenset(ReaderFault) - ROUTE_FAULTS
@@ -373,7 +378,7 @@ class ReaderOutcome:
     item_id: str
     reading: Reading | None = None
     fault: ReaderFault | None = None
-    #: Seconds to back off before this route's next call; set for THROTTLED only.
+    #: Seconds to back off before this route's next call; set for THROTTLED and PLAN_CAPPED only.
     retry_after: float | None = None
     resolved_model: str | None = None
     usage: TokenUsage | None = None
@@ -447,6 +452,9 @@ class ReaderRoute:
     api_key: str = field(repr=False)
     call_timeout_seconds: float
     throttle_floor_seconds: float
+    #: Billed to a subscription plan, so a 429 is the plan's cap and is waited out,
+    #: never a failure (Leo's rule, ``shared/src/shared/cli_invoke.py``).
+    plan_billed: bool = False
 
     @property
     def model(self) -> str:
@@ -569,8 +577,10 @@ def build_routes(
             raise RouteRefused(ReaderId.OPUS, 'needs both base_url and api_key_env')
         if not is_loopback_url(opus.base_url):
             raise RouteRefused(ReaderId.OPUS, f'base_url {opus.base_url!r} is not a loopback endpoint')
+        # The Opus route is the loopback plan proxy or nothing, so it is always plan billed.
         routes[ReaderId.OPUS] = _route(
             config, ReaderId.OPUS, opus.base_url, _credential(ReaderId.OPUS, opus.api_key_env, environ),
+            plan_billed=True,
         )
     astra = config.astra
     if astra.base_url is not None or astra.api_key_env is not None:
@@ -581,9 +591,11 @@ def build_routes(
                 ReaderId.ASTRA,
                 f'base_url {astra.base_url!r} is neither the SDK default nor plan_route.proxy_url',
             )
+        # Past that refusal a set base_url is the plan proxy; unset is the per-token SDK default.
         routes[ReaderId.ASTRA] = _route(
             config, ReaderId.ASTRA, astra.base_url,
             _credential(ReaderId.ASTRA, astra.api_key_env, environ),
+            plan_billed=astra.base_url is not None,
         )
     return routes
 
@@ -595,13 +607,16 @@ def _credential(reader: ReaderId, name: str, environ: Mapping[str, str]) -> str:
     return value
 
 
-def _route(config: TriageAuditConfig, reader: ReaderId, base_url: str | None, key: str) -> ReaderRoute:
+def _route(
+    config: TriageAuditConfig, reader: ReaderId, base_url: str | None, key: str, *, plan_billed: bool,
+) -> ReaderRoute:
     return ReaderRoute(
         reader=reader,
         base_url=base_url,
         api_key=key,
         call_timeout_seconds=config.call_timeout_seconds,
         throttle_floor_seconds=config.throttle_floor_seconds,
+        plan_billed=plan_billed,
     )
 
 
@@ -634,9 +649,9 @@ async def ask_reader(
     except (TimeoutError, anthropic.APITimeoutError, openai.APITimeoutError):
         return ReaderOutcome(route.reader, question, item.item_id, fault=ReaderFault.LATE)
     except (anthropic.AnthropicError, openai.OpenAIError) as exc:
-        fault = _sdk_fault(exc)
+        fault = _sdk_fault(route, exc)
         retry_after = None
-        if fault is ReaderFault.THROTTLED:
+        if fault in (ReaderFault.THROTTLED, ReaderFault.PLAN_CAPPED):
             named = transient_upstream_delay(exc, 1, base_delay_seconds=0.0)
             retry_after = max(route.throttle_floor_seconds, named or 0.0)
         return ReaderOutcome(
@@ -681,13 +696,18 @@ def _user_prompt(question: Question, route: ReaderRoute, item: ReaderItem) -> st
     return link_adjudicator.render_user_prompt(_shard(route, item))
 
 
-def _sdk_fault(exc: Exception) -> ReaderFault:
-    """The fault an SDK failure other than a timeout reports."""
+def _sdk_fault(route: ReaderRoute, exc: Exception) -> ReaderFault:
+    """The fault an SDK failure other than a timeout reports on *route*.
+
+    On a plan-billed route every 429 is the plan's cap, whatever its body names.
+    """
     if isinstance(exc, (
         anthropic.AuthenticationError, anthropic.PermissionDeniedError,
         openai.AuthenticationError, openai.PermissionDeniedError,
     )):
         return ReaderFault.AUTHENTICATION
+    if route.plan_billed and isinstance(exc, (anthropic.RateLimitError, openai.RateLimitError)):
+        return ReaderFault.PLAN_CAPPED
     if classify_billing_exhaustion(exc) is not None:
         return ReaderFault.QUOTA_EXHAUSTED
     if isinstance(exc, (anthropic.RateLimitError, openai.RateLimitError)):
