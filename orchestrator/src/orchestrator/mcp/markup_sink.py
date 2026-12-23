@@ -20,8 +20,8 @@ concrete emitter, wired at each registration site against that site's own spec.
 
 Every record is filed through the one escalation filing entry point,
 ``escalation/src/escalation/filing.py::EscalationFiler``, which also contains
-an eval-lane record (writes it resolved ``close_only``); this sink gates
-nothing itself. Shape inherited from ``fused_memory.server.markup_tripwire.
+an eval-lane record (writes it resolved ``close_only``) at every level; this
+sink gates nothing itself. Shape inherited from ``fused_memory.server.markup_tripwire.
 emit_markup_storm_escalation``, the in-repo precedent for filing from an MCP
 server process: same queue dir, same never-raises posture, same
 log-and-return-None on any failure.
@@ -504,15 +504,20 @@ def storm_detail(
     ])
 
 
-def _entry_level(declared: object) -> Literal[0, 1]:
-    """The filing policy's entry level for a record that declares *declared*.
+def _residue_filing(declared: object) -> tuple[Literal['critical', 'blocking'], Literal[0, 1]]:
+    """The severity and the policy's entry level for a residue that declares level *declared*.
 
-    0 or 1 as declared; anything else enters at 1, and a level-2 record reaches
-    level 2 by its born-at-L2 severity, not by the policy (see :func:`file_residue`).
+    A declared level of 2 or more files ``critical``: the door keeps the
+    middleware's level 2 only for a born-at-L2 severity under a sentinel role
+    (``escalation/src/escalation/filing.py::EscalationFiler._decide``), and it
+    then reads no entry level from the policy. Any other record files
+    ``blocking``, entering at 0 when it declares 0 and at 1 otherwise. A
+    ``bool`` or a non-integer is no declared level.
     """
-    if declared == 0 and not isinstance(declared, bool):
-        return 0
-    return 1
+    level = declared if isinstance(declared, int) and not isinstance(declared, bool) else None
+    if level is not None and level >= 2:
+        return 'critical', 1
+    return 'blocking', 0 if level == 0 else 1
 
 
 def file_residue(
@@ -533,22 +538,29 @@ def file_residue(
     the ``level=2`` the middleware declares, a pending record carrying a live
     task id halts that task. See :attr:`MarkupSinkSpec.residue_anchor_task_id`.
 
+    An eval-lane record is contained at EVERY level
+    (``EvalLaneScope.ALL_LEVELS``), not only above level 0 as the door's
+    default is: a record declaring level 0, or a kind the middleware grew
+    later that declares no level, is still a caller's payload from an eval
+    cell, and it is written resolved ``close_only`` like the rest.
+
     Blocking: call it from a thread that runs no event loop
     (``EscalationFiler.file_blocking``).
     """
-    from escalation.filing import EscalationDraft, FilingPolicy, expect_written, subject_for
-
-    declared_level = record.get('level', 0)
-    born_at_l2 = (
-        isinstance(declared_level, int) and not isinstance(declared_level, bool)
-        and declared_level >= 2
+    from escalation.filing import (
+        EscalationDraft,
+        EvalLaneScope,
+        FilingPolicy,
+        NoDedup,
+        expect_written,
+        subject_for,
     )
+
+    severity, entry_level = _residue_filing(record.get('level', 0))
     draft = EscalationDraft(
         subject=subject_for(spec.residue_anchor_task_id),
         agent_role=spec.agent_role,
-        # The door keeps the middleware's level 2 only for a born-at-L2
-        # severity under a sentinel role (escalation/filing.py::EscalationFiler._decide).
-        severity='critical' if born_at_l2 else 'blocking',
+        severity=severity,
         # The middleware OWNS this vocabulary (INV-7). A second site re-deciding
         # a record's category or level is exactly the two-mechanisms-on-one-
         # boundary failure this module exists to rule against.
@@ -561,10 +573,10 @@ def file_residue(
         detail=residue_detail(record, subject_task_id, spec),
         worktree=str(worktree),
     )
-    policy = FilingPolicy.none(level=_entry_level(declared_level))
+    policy = FilingPolicy(dedup=NoDedup(), level=entry_level, eval_lane=EvalLaneScope.ALL_LEVELS)
     return expect_written(
         filer.file_blocking(draft, policy),
-        f'the {spec.server_label} residue filing under FilingPolicy.none()',
+        f'the {spec.server_label} residue filing under NoDedup()',
     )
 
 
@@ -623,10 +635,14 @@ def file_storm(
     still the right trade — the alarm is about the LEAK, which is one leak —
     but "we chose not to file this" must not read as "nothing happened".
 
-    A failed deduped filing falls THROUGH to one undeduped filing rather than
-    bailing out — losing duplicate suppression is strictly better than losing
-    the alarm for an actively running leak. Same posture ``markup_tripwire``
-    takes.
+    A queue that cannot be READ falls THROUGH to one undeduped filing rather
+    than bailing out — losing duplicate suppression is strictly better than
+    losing the alarm for an actively running leak. Same posture
+    ``markup_tripwire`` takes. The read is tried here first, because a failed
+    filing does not say which step failed: a write the queue refused is the
+    loss it is, tried once, so it is never retried into a duplicate alarm or
+    reported twice. The door repeats the read under its subject lock, and a
+    failure there is a failed filing like any other.
 
     ``subject_task_id`` is taken in the position :func:`file_residue` already
     puts it, so a reader of one filer is not surprised by the other. It rides
@@ -640,29 +656,25 @@ def file_storm(
     (``EscalationFiler.file_blocking``).
     """
     from escalation.categories import EscalationCategory
-    from escalation.filing import (
-        FilingFailed,
-        FilingPolicy,
-        OpenAtLevel,
-        Suppressed,
-        expect_written,
-    )
+    from escalation.filing import FilingPolicy, OpenAtLevel, Suppressed, expect_written
 
     draft = _storm_draft(worktree, subject_task_id, record, spec)
-    # Today's fold: any pending record under the anchor, at any level, in the
-    # storm category.
-    folded = FilingPolicy(
-        dedup=OpenAtLevel(any_level=True, category=EscalationCategory(MARKUP_BOUNDARY_STORM_CATEGORY)),
-        level=MARKUP_STORM_LEVEL,
-    )
+    category = EscalationCategory(MARKUP_BOUNDARY_STORM_CATEGORY)
     try:
-        outcome = filer.file_blocking(draft, folded)
-    except FilingFailed:
+        filer.queue.find_open(spec.storm_anchor_task_id, level=None, category=category)
+    except Exception:
         logger.exception(
             'markup guard: could not check for an open burst alarm; filing a '
             'new one rather than losing it',
         )
-        outcome = filer.file_blocking(draft, FilingPolicy.none(level=MARKUP_STORM_LEVEL))
+        policy = FilingPolicy.none(level=MARKUP_STORM_LEVEL)
+    else:
+        # Today's fold: any pending record under the anchor, at any level, in
+        # the storm category.
+        policy = FilingPolicy(
+            dedup=OpenAtLevel(any_level=True, category=category), level=MARKUP_STORM_LEVEL,
+        )
+    outcome = filer.file_blocking(draft, policy)
     if isinstance(outcome, Suppressed):
         _log_fold(filer, outcome.open_id, subject_task_id, record)
         return outcome.open_id
@@ -908,12 +920,13 @@ def make_record_sink(
     which is accounted for and answered with ``None``.
 
     AN EVAL-LANE RECORD REACHES THE DELIVERY LIKE ANY OTHER (task 6479).
-    plan-tools is injected into every eval cell, and an eval worktree is a
-    linked worktree of the main checkout, so its records reach the production
-    queue. The filing door contains them: its eval-lane step
+    plan-tools is injected into every eval cell, and its records reach the
+    queue :func:`resolve_project_root` names, which for an eval cell is the
+    eval worktree root's, not production's (task 15046). The filing door
+    contains them there: its eval-lane step
     (``escalation/src/escalation/filing.py::EscalationFiler``) writes such a
-    record resolved ``close_only``, so nothing is left pending. This shell
-    gates nothing.
+    record resolved ``close_only``, at every level (:func:`file_residue`), so
+    nothing is left pending. This shell gates nothing.
 
     THE LOSS ITSELF IS DURABLE AND COUNTABLE (task 7128, INV-4). Every
     :class:`RecordLost`, of any kind and for any :class:`LossCause`, is logged

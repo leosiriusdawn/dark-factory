@@ -120,6 +120,25 @@ class TestQueueDeliveryAnswersALossAsAValue:
         (raised,) = queue.raised
         assert lost.error is raised
 
+    def test_a_refused_storm_is_tried_once_and_not_called_unreadable(self, tmp_path, caplog):
+        """A write the queue refused is the loss it is: one attempt, so no duplicate alarm and one report."""
+        queue = RememberingRefusal(tmp_path / 'queue')
+        deliver = markup_sink.queue_delivery(
+            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: EscalationFiler(queue),
+        )
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
+            lost = deliver(tmp_path, SUBJECT, storm_record())
+
+        assert isinstance(lost, markup_sink.RecordLost)
+        assert lost.cause is markup_sink.LossCause.SUBMIT_FAILED
+        (raised,) = queue.raised
+        assert lost.error is raised
+        assert [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.mcp.markup_sink' and r.levelno >= logging.ERROR
+        ] == []
+
     def test_a_raising_resolver_propagates_to_the_shell(self, tmp_path):
         def exploding_root(worktree: Path) -> Path | None:
             raise RuntimeError('the resolver blew up')

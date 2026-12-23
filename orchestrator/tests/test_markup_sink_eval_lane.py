@@ -1,11 +1,12 @@
 """An eval cell's markup records are contained by the filing door, never left pending (task 6479).
 
-plan-tools is injected into every eval cell, and an eval worktree is a LINKED
-worktree of the main checkout, so the markup sink would otherwise file pending
-records into production ``data/escalations``. The sink no longer gates them
+plan-tools is injected into every eval cell. Its records reach the queue
+``markup_sink.resolve_project_root`` names, which for an eval cell is the eval
+worktree root's rather than production's (task 15046). The sink gates nothing
 itself: it files through ``escalation/src/escalation/filing.py::EscalationFiler``,
-whose eval-lane step writes the record resolved ``close_only``. These tests drive
-the public sink against a real ``EscalationQueue`` under ``tmp_path``.
+whose eval-lane step writes the record resolved ``close_only``, and a residue
+asks for that at every level. These tests drive the public sink against a real
+``EscalationQueue`` under ``tmp_path``.
 """
 
 from __future__ import annotations
@@ -65,8 +66,19 @@ def _storm_record() -> dict[str, Any]:
     }
 
 
+def _unrecognised_record() -> dict[str, Any]:
+    """A kind the middleware grew later, declaring no level: it is filed as residue entering at level 0."""
+    return {
+        'error_type': 'mcp_markup_some_later_kind',
+        'tool': 'add_design_decision',
+        'field': 'decision',
+        'raw_value': 'the caller payload',
+    }
+
+
 RECORD_KINDS = pytest.mark.parametrize(
-    'record', [_residue_record, _storm_record], ids=['residue', 'storm'],
+    'record', [_residue_record, _storm_record, _unrecognised_record],
+    ids=['residue', 'storm', 'unrecognised-level-0'],
 )
 
 

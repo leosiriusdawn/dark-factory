@@ -51,6 +51,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
+from escalation.models import Sentinel
 from fastmcp import FastMCP
 from pydantic import ValidationError
 from shared.defects import (
@@ -1629,8 +1630,8 @@ _MARKUP_AGENT_ROLE = 'harness-plan-tools-markup-guard'
 #: load-bearing at that: the middleware declares residue at ``level=2``, and a
 #: pending level>=2 record carrying a LIVE task id halts that task. See
 #: ``MarkupSinkSpec.residue_anchor_task_id`` for the full reading of the gate.
-_MARKUP_RESIDUE_ANCHOR_TASK_ID = 'plan-tools-markup-residue'
-_MARKUP_STORM_ANCHOR_TASK_ID = 'plan-tools-markup-storm'
+_MARKUP_RESIDUE_ANCHOR_TASK_ID = Sentinel.PLAN_TOOLS_MARKUP_RESIDUE.value
+_MARKUP_STORM_ANCHOR_TASK_ID = Sentinel.PLAN_TOOLS_MARKUP_STORM.value
 
 _MARKUP_UNATTRIBUTED_SUBJECT = markup_sink.MARKUP_UNATTRIBUTED_SUBJECT
 
