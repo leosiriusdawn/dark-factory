@@ -18,6 +18,7 @@ from shared.run_events import EventType
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.known_red_wire import CoveredCheck
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import (
@@ -124,6 +125,9 @@ def _selection(run: dict[str, RunReason | None], **flags: tuple[bool, bool]) -> 
     )
 
 
+_A2_KNOWN = CoveredCheck(module='a', test_id='tests/test_2.py::test_2', file=A2)
+
+
 def _all(*files: str) -> frozenset[str]:
     return frozenset(files)
 
@@ -206,6 +210,30 @@ class TestCredited:
         verify = _verify(*_green('a'), module_leg_unit('a/sub', Leg.TEST, 1), passed=False)
         assert credited(None, (*ENUMERATION, nested), ('a', 'a/sub', 'b'), verify) == {'a': _all(A1, A2)}
 
+
+    def test_a_red_leg_left_only_with_known_reds_credits_its_module_but_their_files(self):
+        verify = _verify(
+            module_leg_unit('a', Leg.TEST, 1), *_green('b'), failing_test_ids=[],
+            failing_test_ids_by_module={'a': []}, over_known_red=(_A2_KNOWN,),
+        )
+        assert credited(None, ENUMERATION, PREFIXES, verify) == {'a': _all(A1), 'b': _all(B3, B4)}
+
+    def test_a_remaining_id_beside_known_reds_credits_nothing_for_its_module(self):
+        verify = _verify(
+            module_leg_unit('a', Leg.TEST, 1), *_green('b'), passed=False, failing_test_ids=['tests/test_1.py::test_1'],
+            failing_test_ids_by_module={'a': ['tests/test_1.py::test_1']}, over_known_red=(_A2_KNOWN,),
+        )
+        assert credited(None, ENUMERATION, PREFIXES, verify) == {'b': _all(B3, B4)}
+
+    def test_scenario_45_a_worker_death_red_credits_nothing_for_its_module(self):
+        verify = dataclasses.replace(
+            _verify(
+                module_leg_unit('a', Leg.TEST, 1), *_green('b'), passed=False,
+                failing_test_ids=[], failing_test_ids_by_module={'a': []},
+            ),
+            test_output="worker 'gw0' crashed while running 'a/tests/test_1.py::test_1'\n",
+        )
+        assert credited(None, ENUMERATION, PREFIXES, verify) == {'b': _all(B3, B4)}
 
 class _CountingEnumeration(tuple):
     """An enumeration that counts how many times it is walked."""
@@ -631,6 +659,18 @@ class TestRecordVerdictOutcome:
             return tally.visits
 
         assert await visits_for(500) == await visits_for(1)
+
+    async def test_scenario_28_a_leg_red_only_on_a_known_red_covers_its_module_but_that_file(self, repo):
+        dispatch = _left_out_dispatch(repo, dict.fromkeys(ENUMERATION, RunReason.VALUE))
+        verdict = _verify(
+            module_leg_unit('a', Leg.TEST, 1), *_green('b'), failing_test_ids=[],
+            failing_test_ids_by_module={'a': []}, over_known_red=(_A2_KNOWN,),
+        )
+        await record_verdict_outcome(dispatch, verdict, _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        git = GitCli(repo.root, 'main')
+        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path) is not None}
+        assert covered == {A1, B3, B4}
 
     async def test_a_passed_verdict_writes_no_would_leak(self, repo):
         dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
