@@ -1763,6 +1763,14 @@ merge_verify_max_concurrent_modules: 1
 # plans/verify-oversubscription-control-prd.md §10.
 deferred_main_probe_max_concurrent: 1
 
+# Known-red path in log mode: every red merge verify the known-red arm would take
+# starts a detached control on its root commit and writes a control_run row with
+# its seconds; nothing is armed, covered or released and no verify host is held.
+# Measures a control's real time before any control holds a host. 'on' is leaf B6.
+# plans/rotating-merge-test-schedule-prd.md §6.7, §6.11, D8.
+merge_known_red:
+  mode: log
+
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
 # Remote replay logs first (A5.2); 'on' is an operator action after three days in log, and remote_merge_mode on also waits for epsilon (task 5655).
