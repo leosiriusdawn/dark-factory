@@ -302,6 +302,7 @@ class TestAdjudicateCapPatience:
         with patch(_INVOKE_PATH, new=AsyncMock(return_value=_OK)) as mock_invoke:
             await _do_adjudicate(adj, cap_wait_sanity_secs=12345.0)
 
+        assert mock_invoke.await_args is not None
         assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == 12345.0
 
     async def test_defaults_to_the_inline_bound(self, tmp_path):
@@ -314,6 +315,7 @@ class TestAdjudicateCapPatience:
             await _do_adjudicate(adj)
 
         assert _ADJUDICATOR_CAP_WAIT_SANITY_SECS == 60.0
+        assert mock_invoke.await_args is not None
         assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == 60.0
 
 

@@ -622,6 +622,7 @@ class TestPlanCap:
         assert outcome.fault is ReaderFault.PLAN_CAPPED
         assert outcome.reading is None
         assert outcome.retry_after == retry_after
+        assert outcome.retry_after is not None
         assert outcome.retry_after >= plan.throttle_floor_seconds
         assert len(call.requests) == 1
         assert outcome.as_record()['fault'] == 'plan_capped'
