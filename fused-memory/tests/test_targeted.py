@@ -30,7 +30,11 @@ from fused_memory.middleware.recall_annotation import Binding, bind_tasks
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.memory import MemoryResult
-from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict
+from fused_memory.models.reconciliation import (
+    RunStatus,
+    VerificationResult,
+    VerificationVerdict,
+)
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.recon_state.backlog_policy import BacklogVerdict
 from fused_memory.recon_state.journal import ReconciliationJournal
@@ -4331,6 +4335,67 @@ async def test_on_task_done_unblocks_dependents_before_the_verify_returns(
     assert [a['task_id'] for a in applied] == ['2']
     assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
     assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:14768:5b217aaa1823')
+async def test_a_parked_verify_leaves_no_running_run_row_for_the_stale_run_reaper(
+    wired_reconciler, journal, tmp_path,
+):
+    """Task 14768: the targeted run's row settles before the verify waits.
+
+    The verify waits out a usage cap with the default patience, and the
+    harness's stale-run reaper terminalises every status='running' row past
+    its cutoff whatever its run_type. Both recovery passes read only
+    status='running' rows, so an empty get_running_runs while the verify is
+    parked means neither can reach this run.
+    """
+    import asyncio
+
+    verify_may_return = asyncio.Event()
+    verify_started = asyncio.Event()
+
+    async def _held_verify(**_kwargs):
+        verify_started.set()
+        await verify_may_return.wait()
+        return VerificationResult(
+            verdict=VerificationVerdict.confirmed,
+            confidence=0.9,
+            evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+            summary='Confirmed via test.py',
+        )
+
+    wired_reconciler.verifier.verify = AsyncMock(side_effect=_held_verify)
+
+    run = asyncio.create_task(wired_reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=str(tmp_path),
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    ))
+    verify_parked = asyncio.ensure_future(verify_started.wait())
+    try:
+        await asyncio.wait({verify_parked, run}, return_when=asyncio.FIRST_COMPLETED)
+        assert verify_parked.done(), 'the run returned without starting the verify'
+        assert not run.done()
+
+        assert await journal.get_running_runs() == []
+        row = (await journal.get_recent_runs('test-project', limit=1))[0]
+        assert row.status == RunStatus.completed
+        settled_at = row.completed_at
+        assert settled_at is not None
+        assert not await journal.complete_run_if_status(
+            row, expected_status=RunStatus.running, status=RunStatus.failed,
+        )
+    finally:
+        verify_parked.cancel()
+        verify_may_return.set()
+        result = await run
+
+    row = (await journal.get_recent_runs('test-project', limit=1))[0]
+    assert row.status == RunStatus.completed
+    assert row.completed_at == settled_at
+    assert len(await _journal_rows(journal, 'verify', 'codebase', 'confirmed')) == 1
+    assert any(a['type'] == 'knowledge_captured' for a in result['actions'])
 
 
 # The full vocabulary this sweep emits, keyed off the dependent's own
