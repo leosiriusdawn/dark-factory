@@ -4,7 +4,8 @@ and schedule store written only through the producers' public writers.
 merge_verify rows go through ``EventStore.emit`` with ``record.schedule_block`` blocks over ``plan_selection``
 of a small pure snapshot, and file_coverage rows through ``state.record_verdict``. ``EventStore.emit`` stamps a
 row with the wall clock, so ``verify_row`` restamps the row it wrote to the scene's time; that UPDATE is the one
-write here that no producer makes. Imports no test file and no merge-lane module.
+write here that no producer makes. Imports no test file and no merge-lane module; its helpers are
+_git_fixtures, _scene_git, _merge_test_schedule_fit and _flake_ledger_fakes.
 """
 from __future__ import annotations
 
@@ -18,12 +19,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from _flake_ledger_fakes import FakeLedgerTaskClient
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_test_schedule_fit import model_fit
 from _scene_git import commit, git
 from shared.project_layout import runs_db, verify_outcomes_db
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.flake_ledger import ledger_db_path, open_debt, read_debt
+from orchestrator.guard_state import guard_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
@@ -38,6 +42,7 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
 from orchestrator.merge_test_schedule.replay import (
+    REPLAY_COMMAND,
     Baseline,
     ModuleTiming,
     ReplayRecord,
@@ -57,7 +62,12 @@ from orchestrator.merge_test_schedule.state import (
 )
 from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
-from orchestrator.offline_lane_episode_state import CommandRecord, Episode, EpisodeStore
+from orchestrator.offline_lane_episode_state import (
+    EPISODES_FILE,
+    CommandRecord,
+    Episode,
+    EpisodeStore,
+)
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_outcome_store import NodeExecution, Outcome, RunIdentity, Stage, record_leg
 
@@ -287,6 +297,19 @@ class ReadoutScene:
         episodes = {node: _covered_episode(node, task_id) for node in nodes}
         record = dataclasses.replace(CommandRecord.empty(REPLAY_COMMAND), episodes=episodes)
         EpisodeStore(self.root, clock=lambda: NOW).save(record)
+
+    def episodes_path(self) -> Path:
+        path = guard_path(self.root, EPISODES_FILE)
+        assert path is not None
+        return path
+
+    def debt_owner(self, test_id: str) -> str:
+        """Open flake debt for *test_id* through the ledger's open_debt, whose task client files its owner."""
+        ledger = ledger_db_path(self.root)
+        asyncio.run(open_debt(ledger, 'scene', test_id, task_client=FakeLedgerTaskClient(), now=RECENT))
+        row = read_debt(ledger, test_id)
+        assert row is not None and row.owner_task_id is not None, row
+        return row.owner_task_id
 
     def replay(self, record: ReplayRecord) -> Path:
         return write_replay_record(self.root, record)

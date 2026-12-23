@@ -17,12 +17,15 @@ from _merge_test_schedule_readout_scene import (
     A2,
     B1,
     B2,
+    FAILING,
     NOW,
     RECENT,
     SECONDS,
     STALE,
+    TURN_ON_LANDINGS,
     Files,
     ReadoutScene,
+    all_marks_met,
     assert_read_only,
     matched_report,
     mismatched_report,
@@ -906,3 +909,161 @@ class TestNegativeValue:
         assert _readout_json(readout, capsys, scene)['negative_value'] is None
         _code, text = _readout_text(readout, capsys, scene)
         assert NO_PRODUCER in _section(text, 'D14')
+
+
+
+MARKS = ('would_leaks', 'bound', 'unavailable', 'replay_time', 'subset_failures', 'landings')
+
+
+def _turn_on(readout, capsys, scene: ReadoutScene, config) -> tuple[int, list[str], dict]:
+    code = readout.main(['--turn-on-check', '--project-root', str(scene.root), '--config', str(config)], now=NOW)
+    lines = capsys.readouterr().out.splitlines()
+    verdict = _last_json(lines)
+    assert set(verdict) >= {'verdict', 'marks', 'failed'}, verdict
+    return code, lines, verdict
+
+
+def _mark_line(lines: list[str], key: str) -> str:
+    found = [line for line in lines[:-1] if line.startswith(f'mark {key}:')]
+    assert len(found) == 1, (key, lines)
+    return found[0]
+
+
+class TestTurnOnCheck:
+    def test_every_mark_met_exits_0(self, readout, capsys, scene):
+        config = all_marks_met(scene)
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 0, lines
+        assert verdict['verdict'] == 'pass'
+        assert verdict['failed'] == []
+        assert verdict['marks'] == {key: 'met' for key in MARKS}
+        for key in MARKS:
+            line = _mark_line(lines, key)
+            assert 'measured' in line and 'threshold' in line and line.endswith(': met'), line
+        minimum = [line for line in lines if line.startswith('landing minimum:')]
+        assert len(minimum) == 1
+        assert f'{TURN_ON_LANDINGS} landings' in minimum[0]
+        assert 'stop rule' in minimum[0]
+
+    @pytest.mark.parametrize(('key', 'spoil'), [
+        ('would_leaks', lambda scene: scene.would_leaks(
+            would_leak('rk1', A2, observed_at=RECENT - timedelta(minutes=30), cursor=1, heat=99),
+        )),
+        ('bound', lambda scene: scene.breach_event('mk1', 't' * 40, [{'path': B2, 'uncovered': None, 'bound': 8}])),
+        ('unavailable', lambda scene: scene.verify_row(unavailable_block('rk-u'))),
+    ])
+    def test_a_mark_failing_alone_exits_1(self, readout, capsys, scene, key, spoil):
+        config = all_marks_met(scene)
+        spoil(scene)
+
+        code, _lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1
+        assert verdict['verdict'] == 'fail'
+        assert verdict['failed'] == [key]
+        assert verdict['marks'][key] == 'not_met'
+
+    @pytest.mark.parametrize(('key', 'knobs'), [
+        ('replay_time', {'replay_wall': 60.0}),
+        ('subset_failures', {'owned': False}),
+        ('subset_failures', {'failing_overflow': 1}),
+        ('landings', {'landings': TURN_ON_LANDINGS - 1}),
+    ])
+    def test_a_figure_failing_alone_exits_1(self, readout, capsys, scene, key, knobs):
+        config = all_marks_met(scene, **knobs)
+
+        code, _lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1
+        assert verdict['failed'] == [key]
+        assert verdict['marks'][key] == 'not_met'
+
+    @pytest.mark.parametrize(('knobs', 'keys'), [
+        ({'blocks': False}, {'would_leaks', 'unavailable', 'replay_time'}),
+        ({'moves': False}, {'bound'}),
+        ({'replays': False}, {'replay_time', 'subset_failures'}),
+        ({'baseline': False}, {'replay_time'}),
+    ])
+    def test_a_producer_removed_is_no_producer(self, readout, capsys, scene, knobs, keys):
+        config = all_marks_met(scene, **knobs)
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1
+        assert set(verdict['failed']) == keys
+        for key in keys:
+            assert verdict['marks'][key] == 'no_producer'
+            assert NO_PRODUCER in _mark_line(lines, key)
+
+    def test_a_failing_id_owned_by_open_flake_debt_is_owned(self, readout, capsys, scene):
+        config = all_marks_met(scene, owned=False)
+        assert scene.debt_owner(FAILING)
+
+        code, lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 0, lines
+        assert verdict['marks']['subset_failures'] == 'met'
+
+    @pytest.mark.parametrize('fault', ['replay_record', 'block', 'episodes'])
+    def test_a_read_error_exits_1(self, readout, capsys, scene, fault):
+        config = all_marks_met(scene)
+        if fault == 'replay_record':
+            (scene.root / 'data' / 'orchestrator' / 'merge-schedule-replays' / 'zz-bad.json').write_text('{"format": 1}')
+        elif fault == 'block':
+            scene.verify_row({'status': 'planned', 'run_key': 'rk-bad'})
+        else:
+            scene.episodes_path().write_text('[not json')
+
+        code, _lines, verdict = _turn_on(readout, capsys, scene, config)
+
+        assert code == 1
+        assert verdict['verdict'] == 'fail'
+        assert verdict.get('error')
+
+    def test_a_config_that_does_not_load_exits_1_with_a_json_line(self, readout, capsys, scene, tmp_path):
+        code, _lines, verdict = _turn_on(readout, capsys, scene, tmp_path / 'absent.yaml')
+
+        assert code == 1
+        assert verdict['verdict'] == 'fail'
+        assert 'absent.yaml' in verdict['error']
+
+    def test_each_threshold_is_the_section_pass_mark(self, readout, capsys, scene):
+        config = all_marks_met(scene)
+
+        _code, lines, _verdict = _turn_on(readout, capsys, scene, config)
+        document = _readout_json(readout, capsys, scene)
+
+        for key, section in (
+            ('would_leaks', 'would_leaks'), ('bound', 'bound_breaches'), ('unavailable', 'unavailable'),
+            ('replay_time', 'subset_replays'),
+        ):
+            assert f'threshold {document[section]["pass_mark"]};' in _mark_line(lines, key), key
+
+    def test_the_turn_on_check_is_read_only(self, readout, capsys, scene):
+        config = all_marks_met(scene)
+        before = snapshot_tree(scene.root)
+
+        _turn_on(readout, capsys, scene, config)
+
+        assert_read_only(before, snapshot_tree(scene.root))
+
+
+class TestLiveCheckAgreesWithTheReadout:
+    """The live check's two block predicates are written twice, stdlib and package; one scene pins they agree."""
+
+    @pytest.mark.parametrize('report', [None, 'matched', 'mismatched'])
+    def test_blocks_and_matched_digests_agree(self, readout, capsys, scene, report):
+        scene.write_config()
+        fit = scene.fit()
+        scene.verify_row(planned_block('rk-l', fit=fit))
+        chosen = {'matched': matched_report(), 'mismatched': mismatched_report(), None: None}[report]
+        scene.verify_row(planned_block('rk-r', fit=fit, report=chosen, runner_is_local=False), runner='remote-a')
+
+        _code, _lines, live = _live(readout, capsys, scene)
+        document = _readout_json(readout, capsys, scene)
+
+        matched = document['remote_digests']['matched']
+        assert (live['counts']['remote_digest_matched'] >= 1) == (matched >= 1)
+        assert (live['counts']['schedule_blocks'] >= 1) == (document['unavailable']['dispatches'] >= 1)
