@@ -9,20 +9,23 @@ from a partial read.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.project_layout import runs_db, verify_outcomes_db
 from shared.run_events import EventType
 
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
+from orchestrator.flake_ledger import FlakeOccurrenceRow
 from orchestrator.merge_test_schedule.model import ModelFit, require_aware
+from orchestrator.merge_test_schedule.negative_value import NegativeValueLists, negative_value_lists
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
 from orchestrator.merge_test_schedule.replay import (
     MalformedReplayRecord,
@@ -45,6 +48,9 @@ from orchestrator.merge_test_schedule.state import (
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, Stage
+
+if TYPE_CHECKING:
+    from orchestrator.config import OrchestratorConfig
 
 
 class ReadoutReadError(Exception):
@@ -413,6 +419,45 @@ def read_replays(project_root: Path, window: ReadWindow) -> tuple[ReplayRecord, 
     return tuple(record for record in records if window.holds(record.started_at))
 
 
+_FLAKE_ROWS = (
+    'SELECT id, observed_at, test_id, project_id, verdict, call_site, runner, merge_sha, task_id, psi_cpu_some10, '
+    'detail, failing_host, rerun_host FROM flake_occurrence WHERE observed_at >= ? ORDER BY observed_at, id'
+)
+_OPEN_OWNERS = 'SELECT test_id, owner_task_id FROM flake_debt WHERE resolved_at IS NULL AND owner_task_id IS NOT NULL'
+
+
+def _runs_db_rows(project_root: Path, what: str, sql: str, args: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+    """Rows of a mode=ro query of runs.db; none when it or the table does not exist (the ledger is provisioned
+    lazily, so a runs.db without its tables is a project whose ledger never wrote)."""
+    path = runs_db(project_root)
+    if not path.exists():
+        return []
+    try:
+        with closing(_connect_ro(path)) as conn:
+            present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (what,)).fetchone()
+            return [] if present is None else conn.execute(sql, args).fetchall()
+    except sqlite3.Error as exc:
+        raise ReadoutReadError(f'{path}: {what}: {exc}') from exc
+
+
+def read_flake_rows(project_root: Path, since: datetime) -> tuple[FlakeOccurrenceRow, ...]:
+    """The flake ledger's rows since *since*, oldest first, read without the ledger's provisioning reader."""
+    stamp = since.astimezone(UTC).isoformat()
+    return tuple(
+        FlakeOccurrenceRow(
+            id=row[0], observed_at=row[1], test_id=row[2], project_id=row[3], verdict=row[4], call_site=row[5],
+            runner=row[6], merge_sha=row[7], task_id=row[8], psi_cpu_some10=row[9], detail=row[10],
+            failing_host=row[11], rerun_host=row[12],
+        )
+        for row in _runs_db_rows(project_root, 'flake_occurrence', _FLAKE_ROWS, (stamp,))
+    )
+
+
+def read_open_owners(project_root: Path) -> dict[str, str]:
+    """Each open flake debt's owner task, by test id."""
+    return {str(test_id): str(owner) for test_id, owner in _runs_db_rows(project_root, 'flake_debt', _OPEN_OWNERS, ())}
+
+
 @dataclass(frozen=True)
 class MarkEvidence:
     """What the turn-on marks are judged on; a subset of ReadoutEvidence, read with no git work."""
@@ -442,6 +487,8 @@ class ReadoutEvidence:
     newest_fit: ModelFit | None
     outcome_runs: tuple[OutcomeRun, ...]
     controls: ControlRuns
+    #: D14's lists at main's head; None when no fit is stored.
+    negative_value: NegativeValueLists | ScheduleUnavailable | None = None
 
 
 async def _read_marks(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
@@ -492,8 +539,16 @@ async def _read_readout(project_root: Path, schedule: MergeTestScheduleConfig, w
     )
 
 
-def read_readout_evidence(
-    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow,
-) -> ReadoutEvidence:
-    """Every section's evidence; synchronous, so call it with no running event loop."""
-    return asyncio.run(_read_readout(project_root, schedule, window))
+def read_readout_evidence(project_root: Path, config: OrchestratorConfig, window: ReadWindow) -> ReadoutEvidence:
+    """Every section's evidence; synchronous, so call it with no running event loop.
+
+    D14's lists plan main's head in git, which the marks' evidence never does.
+    """
+    schedule = config.merge_test_schedule
+    evidence = asyncio.run(_read_readout(project_root, schedule, window))
+    if evidence.newest_fit is None:
+        return evidence
+    owners = read_open_owners(project_root)
+    flake_rows = read_flake_rows(project_root, window.end - timedelta(days=schedule.older_red_days))
+    lists = negative_value_lists(project_root, config, evidence.newest_fit, flake_rows, owners, window.end)
+    return dataclasses.replace(evidence, negative_value=lists)

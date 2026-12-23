@@ -58,8 +58,12 @@ def _config_env(monkeypatch):
 
 
 @pytest.fixture
-def scene(tmp_path) -> ReadoutScene:
-    return ReadoutScene.build(tmp_path / 'project')
+def scene(tmp_path, monkeypatch) -> ReadoutScene:
+    """conftest's autouse isolation sets ORCH_PROJECT_ROOT to tmp_path, which outranks the yaml's project_root,
+    so it is pointed at the scene, whose module configs load_config discovers."""
+    built = ReadoutScene.build(tmp_path / 'project')
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(built.root))
+    return built
 
 
 def _live_scene(scene: ReadoutScene, *, at: datetime = RECENT) -> ReadoutScene:

@@ -3,7 +3,8 @@
 The scene is the readout's git repo: modules alpha and beta, each with a test_command, and four test files.
 The fit, the flake rows and the open owners are chosen so each list's membership and order follow from
 model.value's arithmetic: U 1000 and F 25 make a class's catch value hazard x 25000, and K 0.05 makes a
-file's flake cost its flake rate x 50.
+file's flake cost its flake rate x 50. The scene's schedule store is cold, so no file has a cached guard flag
+and each reads as a guard (state.py::_file_state's conservative default); guard and rest share one hazard here.
 """
 from __future__ import annotations
 
@@ -49,8 +50,12 @@ def _red(path: str) -> FlakeOccurrenceRow:
 
 @pytest.fixture
 def scene(tmp_path, monkeypatch) -> ReadoutScene:
+    """conftest's autouse isolation sets ORCH_PROJECT_ROOT to tmp_path, which outranks the yaml's project_root,
+    so it is pointed at the scene, whose module configs load_config discovers."""
     monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
-    return ReadoutScene.build(tmp_path / 'project')
+    built = ReadoutScene.build(tmp_path / 'project')
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(built.root))
+    return built
 
 
 def _lists(scene: ReadoutScene, **overrides) -> NegativeValueLists | ScheduleUnavailable:
@@ -74,13 +79,13 @@ class TestNegativeValueLists:
         assert lists.head == scene.head()
         first, second = _listed(lists)
         assert first == [
-            (A1, FileClass.REST, 30.0, pytest.approx(10.0), pytest.approx(20.0), '701'),
-            (B1, FileClass.REST, 30.0, pytest.approx(10.0), pytest.approx(20.0), '702'),
-            (B2, FileClass.REST, 15.0, pytest.approx(10.0), pytest.approx(5.0), None),
+            (A1, FileClass.GUARD, 30.0, pytest.approx(10.0), pytest.approx(20.0), '701'),
+            (B1, FileClass.GUARD, 30.0, pytest.approx(10.0), pytest.approx(20.0), '702'),
+            (B2, FileClass.GUARD, 15.0, pytest.approx(10.0), pytest.approx(5.0), None),
         ]
         assert second == [
-            (A1, FileClass.REST, pytest.approx(10.0), pytest.approx(25.0), '701'),
-            (B1, FileClass.REST, pytest.approx(10.0), pytest.approx(15.0), '702'),
+            (A1, FileClass.GUARD, pytest.approx(10.0), pytest.approx(25.0), '701'),
+            (B1, FileClass.GUARD, pytest.approx(10.0), pytest.approx(15.0), '702'),
         ]
 
     def test_a_recently_red_file_is_valued_at_the_recent_red_hazard(self, scene):

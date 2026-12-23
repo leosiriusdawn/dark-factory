@@ -225,7 +225,7 @@ def _readout(args: argparse.Namespace, now: datetime) -> int:
         return EXIT_FAILED
     window = readout.ReadWindow(now - timedelta(days=args.days), now)
     try:
-        evidence = readout.read_readout_evidence(args.project_root, config.merge_test_schedule, window)
+        evidence = readout.read_readout_evidence(args.project_root, config, window)
     except readout.ReadoutReadError as exc:
         print(f'merge_test_schedule_readout: {exc}', file=sys.stderr)
         return EXIT_FAILED

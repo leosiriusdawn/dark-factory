@@ -15,7 +15,8 @@ from datetime import datetime
 from typing import Any
 
 from orchestrator.merge_test_schedule.model import PRICED_CLASSES, Mode, ModelFit
-from orchestrator.merge_test_schedule.plan import is_bound_due, uncovered_moves
+from orchestrator.merge_test_schedule.negative_value import LIST_CAP, NegativeValueEntry
+from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, is_bound_due, uncovered_moves
 from orchestrator.merge_test_schedule.readout_sources import (
     MarkEvidence,
     ReadoutEvidence,
@@ -847,6 +848,49 @@ def causing_landings(evidence: ReadoutEvidence) -> Section:
     return Section('causing_landings', title, rule, lines, value)
 
 
+def _entry_value(entry: NegativeValueEntry) -> dict[str, Any]:
+    return {
+        'path': entry.path, 'cls': entry.cls.value, 'seconds': entry.seconds, 'catch_value': entry.catch_value,
+        'excess': entry.excess, 'flake_cost': entry.flake_cost, 'owner': entry.owner,
+    }
+
+
+def _entry_line(entry: NegativeValueEntry, figure: str) -> str:
+    owner = 'no owner' if entry.owner is None else f'owner task {entry.owner}'
+    return f'  {entry.path} ({entry.cls.value}): {figure}, catch value {entry.catch_value:.2f}; {owner}'
+
+
+def negative_value(evidence: ReadoutEvidence) -> Section:
+    """Section 14: D14's two lists at main's head, from the newest fit."""
+    rule = (
+        'main\'s head planned as one new request (m = e = 1) with the newest fit; catch value is model.value at '
+        f'zero seconds; list 1: run seconds above the catch value, by the excess, ties by path, at most {LIST_CAP}; '
+        'list 2: flake rate x K x U above the catch value; owners are open de-flake tasks'
+    )
+    title = '14. D14: files worth less than they cost'
+    lists = evidence.negative_value
+    if lists is None:
+        return Section('negative_value', title, rule, None, None)
+    if isinstance(lists, ScheduleUnavailable):
+        value: dict[str, Any] = {'unavailable': {'reason': lists.reason.value, 'detail': lists.detail}}
+        return Section('negative_value', title, rule, (f'plan unavailable: {lists.reason.value} ({lists.detail})',), value)
+    first, second = lists.run_longer_than_value, lists.flake_costlier_than_value
+    value = {
+        'head': lists.head,
+        'run_longer_than_value': [_entry_value(entry) for entry in first],
+        'run_longer_total': lists.run_longer_total,
+        'flake_costlier_than_value': [_entry_value(entry) for entry in second],
+    }
+    lines = (
+        f'main head {lists.head}',
+        f'list 1, run time above catch value: {lists.run_longer_total} files, {len(first)} shown',
+        *(_entry_line(entry, f'{entry.seconds:.1f} s, excess {entry.excess or 0.0:.2f}') for entry in first),
+        f'list 2, flake cost above catch value: {len(second)} files',
+        *(_entry_line(entry, f'flake cost {entry.flake_cost or 0.0:.2f}') for entry in second),
+    )
+    return Section('negative_value', title, rule, lines, value)
+
+
 def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:
     """Every section, in the readout's order."""
     marks = evidence.marks
@@ -865,5 +909,6 @@ def readout_sections(evidence: ReadoutEvidence) -> tuple[Section, ...]:
         subset_replays(marks),
         controls(evidence),
         causing_landings(evidence),
+        negative_value(evidence),
         stop_rule(evidence),
     )
