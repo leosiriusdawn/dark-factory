@@ -3286,7 +3286,7 @@
     "orchestrator/tests/test_workflow_merge_submit_tip.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_workflow_merge_superseded.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/test_workflow_merge_thrash.py": {"patch_targets": [], "private_reads": 65},
-    "orchestrator/tests/test_workflow_merger_skip_after_rebase.py": {"patch_targets": [], "private_reads": 2},
+    "orchestrator/tests/test_workflow_merger_skip_after_rebase.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_workflow_narrowing_exit_reports.py": {"patch_targets": ["gates._check_plan_files_touched_in_branch"], "private_reads": 2},
     "orchestrator/tests/test_workflow_operator_merge_cancel.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/test_workflow_plan_files_gate_own_work_base.py": {"patch_targets": [], "private_reads": 2},

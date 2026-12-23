@@ -71,11 +71,9 @@ async def _commit(cwd: Path, name: str, content: str | None = None) -> str:
     return await _git(cwd, 'rev-parse', 'HEAD')
 
 
-async def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
-    rc, _, _ = await _runner(
-        ['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=cwd,
-    )
-    return rc == 0
+async def _parent(cwd: Path, commit: str) -> str:
+    """The task branch carries one commit, so a rebase onto main makes main's tip its parent."""
+    return await _git(cwd, 'rev-parse', f'{commit}^')
 
 
 def _git_sync(cwd: Path, *args: str) -> None:
@@ -106,14 +104,16 @@ class _Merger:
 
 
 class _Scene:
-    def __init__(self, repo: Path, worktree: Path, tmp: Path) -> None:
+    def __init__(
+        self, repo: Path, worktree: Path, tmp: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         self.repo = repo
         self.worktree = worktree
         self.events = EventStore(tmp / 'runs.db', 'run-1')
         self.queue: asyncio.Queue = asyncio.Queue()
         self.queued: list[MergeRequest] = []
         self.wf = self._workflow()
-        self.merger = _install_merger(self.wf, worktree)
+        self.merger = _install_merger(self.wf, worktree, monkeypatch)
 
     def _workflow(self) -> TaskWorkflow:
         assignment = MagicMock()
@@ -182,9 +182,11 @@ class _Scene:
                 req.result.set_result(MergeOutcome('done', merge_sha=main_sha))
 
 
-def _install_merger(wf: TaskWorkflow, worktree: Path) -> _Merger:
+def _install_merger(
+    wf: TaskWorkflow, worktree: Path, monkeypatch: pytest.MonkeyPatch,
+) -> _Merger:
     merger = _Merger(wf, worktree)
-    wf._invoke = merger  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_invoke', merger)
     return merger
 
 
@@ -196,7 +198,7 @@ async def _resolve(wf: TaskWorkflow) -> WorkflowOutcome:
 
 
 @pytest.fixture
-def scene(tmp_path: Path) -> _Scene:
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
     (repo / '.git' / 'info' / 'exclude').write_text('.worktrees/\n.task/\n')
     worktree = repo / '.worktrees' / TASK
@@ -204,7 +206,7 @@ def scene(tmp_path: Path) -> _Scene:
     (worktree / 'task-work.txt').write_text('task-work\n')
     _git_sync(worktree, 'add', 'task-work.txt')
     _git_sync(worktree, 'commit', '-q', '-m', 'task-work')
-    return _Scene(repo, worktree, tmp_path)
+    return _Scene(repo, worktree, tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +233,7 @@ async def test_clean_rebase_that_moves_the_branch_skips_the_merger(scene: _Scene
         'branch': FULL_BRANCH, 'pre_rebase_head': pre, 'rebased_head': rebased,
     }
     assert rebased != pre
-    assert await _is_ancestor(scene.repo, main_tip, rebased)
+    assert await _parent(scene.repo, rebased) == main_tip
 
 
 async def test_rebase_conflict_runs_the_merger(scene: _Scene) -> None:
@@ -268,7 +270,7 @@ async def test_conflict_after_a_skip_always_runs_the_merger(scene: _Scene) -> No
     assert len(scene.skip_rows()) == 1
     assert len(scene.merger.heads) == 1, 'the conflict after a skip runs the merger'
     main_tip = await _git(scene.repo, 'rev-parse', 'main')
-    assert await _is_ancestor(scene.repo, main_tip, scene.merger.heads[0]), (
+    assert await _parent(scene.repo, scene.merger.heads[0]) == main_tip, (
         'the second rebase moved the branch too, and the merger still ran'
     )
     assert len(scene.queued) == 2
