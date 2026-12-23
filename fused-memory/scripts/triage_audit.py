@@ -95,12 +95,6 @@ from fused_memory.maintenance.triage_audit_setup import (
     deployed_renderer,
     expectations,
 )
-
-# Re-exported: callers of this script read the audit's expectations by these names.
-from fused_memory.maintenance.triage_audit_setup import expected_adjudicator as expected_adjudicator
-from fused_memory.maintenance.triage_audit_setup import (
-    expected_policy_digest as expected_policy_digest,
-)
 from fused_memory.maintenance.triage_readers import (
     Question,
     ReaderCall,

@@ -52,6 +52,7 @@ from fused_memory.maintenance.triage_audit_ledger import (
     ledger_path,
 )
 from fused_memory.maintenance.triage_audit_render import RECORDED_RECALL_MODULE, RendererCommand
+from fused_memory.maintenance.triage_audit_setup import expected_adjudicator, expected_policy_digest
 from fused_memory.maintenance.triage_readers import ReaderFault, ReaderId
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.triage_evidence import (
@@ -181,7 +182,7 @@ def populate(ws: Workspace) -> None:
         await store.open()
         try:
             armed = await store.arm_epoch(ArmRequest(
-                release_id='rel-cli', policy_digest=cli.expected_policy_digest(),
+                release_id='rel-cli', policy_digest=expected_policy_digest(),
                 expected_prior_epoch=None, at=cli_now(-2),
             ))
             assert armed.state is not None
@@ -198,7 +199,7 @@ def populate(ws: Workspace) -> None:
 
     asyncio.run(build())
     config = cli.load_config(str(ws.config_path))
-    sweep = cli.expected_adjudicator(config)
+    sweep = expected_adjudicator(config)
     ws.link_heal().run([
         SweptLink(child_id=f'mem-{key}', parent_id='mem-parent-1', child_text=tagged(CHILD_TEXT, key),
                   parent_text=PARENT_TEXT, verdict=Verdict.SAME, model=sweep.model,
@@ -437,7 +438,7 @@ class TestSnapshot:
         text = json.dumps(report)
         for needle in (PARENT_TEXT[:40], CHILD_TEXT[:40], 'keyctl'):
             assert needle not in text
-        assert report['policy_digest'] == cli.expected_policy_digest()
+        assert report['policy_digest'] == expected_policy_digest()
         assert {op['write_key'] for op in report['ops']} == {'w-a', 'w-d'}
         assert report['decisive'] is True, report['refusals']
 
