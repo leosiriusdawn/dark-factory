@@ -125,7 +125,7 @@ class LiveKeep(StrEnum):
     PREVIEW_UNREADABLE = 'preview_unreadable'
     #: The final parent vanished, moved under another record or changed text since it was judged.
     TARGET_CHANGED = 'target_changed'
-    #: A standalone in scope already holds the same normalized text, or the probe could not tell.
+    #: A standalone in scope already holds the same normalized text.
     DUPLICATE_RISK = 'duplicate_risk'
     #: The decision's deadline passed before its intent could commit.
     LATE = 'late'
@@ -133,7 +133,7 @@ class LiveKeep(StrEnum):
     NOT_CONFIRMED = 'not_confirmed'
     #: The journal could not commit the intent.
     INTENT_NOT_DURABLE = 'intent_not_durable'
-    #: An unexpected failure before the intent; logged by class name.
+    #: An unexpected failure before the intent (a recheck read included); logged by class name.
     FAULT = 'fault'
 
 
