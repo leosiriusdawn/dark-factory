@@ -39,12 +39,10 @@ from pathlib import Path
 import _checkout as _checkout
 from legibility import account_pool
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-    no_mcp_servers_config,
-)
+from shared.account_state import PoolFrozen
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
@@ -52,7 +50,6 @@ from shared.config_dir import (
     sweep_stale_pid_dirs_once,
 )
 from shared.neutral_cwd import neutral_cli_cwd
-from shared.usage_gate import PoolFrozen
 
 logger = logging.getLogger("legibility.session_runner")
 
