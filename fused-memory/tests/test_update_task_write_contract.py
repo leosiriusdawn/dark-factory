@@ -52,8 +52,6 @@ from fused_memory.middleware.deterministic_task_guard import (
 from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.recon_state.event_buffer import EventBuffer
 
-pytestmark = [pytest.mark.whole_tree_guard]
-
 
 @pytest.fixture
 def backend() -> AsyncMock:
