@@ -653,6 +653,58 @@ def _debug_loop_green(scene: BoundaryScene) -> dict[str, Any]:
     return greens[-1]
 
 
+
+class TestTheSettleVerifyRunsOutsideThePreEnqueueWindow:
+    """Task 15057, 8438's shape: S resubmits on a new tip while N implements, so N re-stacks at merge entry.
+
+    The re-stack's task-role verify must run with no pre-enqueue stamp held:
+    Scheduler.merge_phase_ages is what
+    orchestrator/src/orchestrator/harness.py::Harness._recover_stranded_merge_phases reads, and
+    its threshold excludes a task-role verify.
+
+    The boundary scene leaves config.pre_merge_reverify off, so every verify of N after its merge-phase entry
+    is one of the settle's: the re-stack's, then the replay's verify_rerun once S lands changed.
+    """
+
+    async def test_the_restack_verify_holds_no_pre_enqueue_stamp(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            resubmitted: list[asyncio.Future] = []
+
+            async def resubmit_s(_worktree: Path) -> None:
+                resubmitted.append(await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'}))
+
+            scene.agents.after_work['N'] = resubmit_s
+            stamped_at_merge_phase_verify: list[bool] = []
+
+            def on_verify(task_id: str) -> None:
+                if task_id == 'N' and _at_merge_entry(scene, 'N'):
+                    stamped_at_merge_phase_verify.append('N' in scene.scheduler.merge_phase_ages())
+
+            scene.verify.on_call = on_verify
+            n_slot = scene.start(pending('N', 'f.py'))
+
+            await scene.until(
+                lambda: _attempt_state(scene, 'N') is AttemptState.SEALED and _at_merge_entry(scene, 'N'),
+                label='N re-stacks and waits on S at merge entry', slot=n_slot,
+            )
+            # The re-stack's verify only: S has not landed yet, so there is no replay.
+            assert stamped_at_merge_phase_verify == [False], stamped_at_merge_phase_verify
+
+            [s_again] = resubmitted
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_again)
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['restacks'] == 1
+            # The re-stack's verify, then the replay's verify_rerun onto the main S landed on changed.
+            assert stamped_at_merge_phase_verify == [False, False], stamped_at_merge_phase_verify
+
 class TestRow28TheWayBackToTheDebugLoop:
     """Row 28, PRD 5.6 step 5: a red verify at the settle sends the task back to its debug loop, not out of its slot."""
 

@@ -643,8 +643,9 @@ class _SettleRun:
 
     A settle can run more than once (the workflow's way back after a
     VerifyRed calls run() again on the same settle), and each run is its own
-    wait: it leaves the pre-enqueue window, announces its wait, counts its
-    unknown streak, and files and closes its alarms.
+    wait: it leaves the pre-enqueue window at its first wait or verify
+    (:meth:`QueuedWorkSettle._leave_window_once`), announces its wait, counts
+    its unknown streak, and files and closes its alarms.
     """
 
     #: This run's wait, which the wait alarm reads.
@@ -774,9 +775,9 @@ class QueuedWorkSettle:
                 return self._return(dropped_dependency)
             self._note_round(this_run, answers)
             if not any(answer.state in _WAITING for answer in answers):
-                return await self._onto_main(attempt, answers)
+                return await self._onto_main(this_run, attempt, answers)
             if _needs_restack(answers):
-                restacked = await self._restack(attempt, answers)
+                restacked = await self._restack(this_run, attempt, answers)
                 if isinstance(restacked, int):
                     built_at = restacked
                     continue
@@ -929,7 +930,7 @@ class QueuedWorkSettle:
             _resolve_alarm(self._escalations, esc_id, f'The settle of task {self._task_id} at merge entry ended.')
 
     async def _restack(
-        self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
+        self, this_run: _SettleRun, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
     ) -> int | SettleVerdict | None:
         """PRD 5.6 step 2: build a fresh base from main and every live edge's current tip, replay the own commits onto it, verify.
 
@@ -969,7 +970,7 @@ class QueuedWorkSettle:
         self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
         built_at = self._built_at = self._register.moment
-        if not await self._verify():
+        if not await self._verify_outside_window(this_run):
             return VerifyRed(restacked_onto=built.commit)
         return built_at
 
@@ -1025,15 +1026,28 @@ class QueuedWorkSettle:
             ],
         })
 
-    async def _wait_once(self, this_run: _SettleRun, moment: int) -> None:
-        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass.
+    async def _leave_window_once(self, this_run: _SettleRun) -> None:
+        """Leave the pre-enqueue window at this run's first wait or verify (task 15057).
 
-        A run's first wait leaves the pre-enqueue window: each merge entry
-        (a later one after the way back included) wrote its stamps again.
+        Once per run: each merge entry (a later one after the way back
+        included) wrote its stamps again.  The strand sweep's threshold
+        excludes a wait and a task-role verify, so neither may run inside the
+        window it times (OPERATIONS.md § 'A merge phase stranded before
+        enqueue (`merge_phase_stranded`, task 4589)').  A run with neither
+        stays inside it, so the sweep still times that quick path.
         """
         if not this_run.left_window:
             this_run.left_window = True
             await self._leave_pre_enqueue_window()
+
+    async def _verify_outside_window(self, this_run: _SettleRun) -> bool:
+        """The settle's verify, run outside the pre-enqueue window; the only caller of the verify port."""
+        await self._leave_window_once(this_run)
+        return await self._verify()
+
+    async def _wait_once(self, this_run: _SettleRun, moment: int) -> None:
+        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass, outside the pre-enqueue window."""
+        await self._leave_window_once(this_run)
         began = self._monotonic()
         try:
             await self._wait(self._register.wait_for_change(moment), self._config.early_start.settle_poll_secs)
@@ -1042,7 +1056,7 @@ class QueuedWorkSettle:
             this_run.waited_secs += waited
             self._waited_secs += waited
 
-    async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+    async def _onto_main(self, this_run: _SettleRun, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
         """PRD 5.6 steps 3 and 4: commit what is uncommitted, move the own work onto main, verify once more unless nothing changed.
 
         A branch that merged main above its base is carried onto that main
@@ -1058,7 +1072,7 @@ class QueuedWorkSettle:
         )
         match evidence.kind:
             case CarryEvidenceKind.NO_MAIN_MERGE:
-                return await self._replay_onto_main(answers)
+                return await self._replay_onto_main(this_run, answers)
             case CarryEvidenceKind.REJECTED:
                 return Blocked(
                     f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and its resolved tree '
@@ -1071,9 +1085,9 @@ class QueuedWorkSettle:
                     f'{evidence.detail}',
                 )
             case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
-                return await self._carry_onto_main(evidence, answers)
+                return await self._carry_onto_main(this_run, evidence, answers)
 
-    async def _replay_onto_main(self, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+    async def _replay_onto_main(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
         """Replay the own commits onto main, handing each pause to the merger."""
         replay = await replay_own_work_onto_main(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
@@ -1095,9 +1109,11 @@ class QueuedWorkSettle:
                 f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main ended '
                 f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
             )
-        return await self._settled(answers, conflict_resolved=conflict_resolved)
+        return await self._settled(this_run, answers, conflict_resolved=conflict_resolved)
 
-    async def _carry_onto_main(self, evidence: CarryEvidence, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+    async def _carry_onto_main(
+        self, this_run: _SettleRun, evidence: CarryEvidence, answers: tuple[EdgeAnswer, ...],
+    ) -> SettleVerdict:
         """Carry the resolved tree of a branch that merged main onto that main.
 
         Every edge of this round must have landed as built on, though the git
@@ -1120,10 +1136,11 @@ class QueuedWorkSettle:
                 f'{carry.outcome.value}: {carry.detail}',
             )
         carried_from = evidence.old_tip if evidence.kind is CarryEvidenceKind.CARRIABLE else evidence.carried_from
-        return await self._settled(answers, conflict_resolved=False, carried_from=carried_from)
+        return await self._settled(this_run, answers, conflict_resolved=False, carried_from=carried_from)
 
     async def _settled(
-        self, answers: tuple[EdgeAnswer, ...], *, conflict_resolved: bool, carried_from: str | None = None,
+        self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...], *,
+        conflict_resolved: bool, carried_from: str | None = None,
     ) -> SettleVerdict:
         """The own work is on main: keep no edge, record the settle, and verify unless nothing changed (PRD 5.6 step 4)."""
         self._scheduler.keep_edges(self._task_id, ())
@@ -1134,6 +1151,6 @@ class QueuedWorkSettle:
             conflict_resolved=conflict_resolved, verify_rerun=verify_rerun, carried_from=carried_from,
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
-        if verify_rerun and not await self._verify():
+        if verify_rerun and not await self._verify_outside_window(this_run):
             return VerifyRed(restacked_onto=None)
         return settled

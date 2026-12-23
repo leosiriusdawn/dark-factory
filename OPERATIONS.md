@@ -3526,8 +3526,13 @@ three hours in that window with no event.
 **The signal.** The scheduler keeps an in-memory stamp per task for the
 pre-enqueue window. The workflow writes it at merge entry and again at the top
 of each merge attempt. It is cleared when the merge request is durably
-enqueued, and when the workflow slot exits. The self-redeploy coordinator reads
-the same stamp for its merge-phase grace.
+enqueued, and when the workflow slot exits. A task built on queued work also
+clears it at its settle's first wait or verify at merge entry
+(`orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle`, task
+15057), so the timed window holds no task-role verify unless
+`pre_merge_reverify` is on, which is why that switch alone stands the sweep
+down. The self-redeploy coordinator reads the same stamp for its merge-phase
+grace.
 
 **What holds a task.** A stamp past the threshold is recovered only if
 **none** of these holds the task:

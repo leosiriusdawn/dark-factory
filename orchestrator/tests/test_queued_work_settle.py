@@ -1015,6 +1015,65 @@ class TestTheRestack:
         assert await _own_paths_above_main(scene) == [N_FILE]
 
 
+
+class TestTheSettleLeavesThePreEnqueueWindow:
+    """A run leaves the window at its first wait OR verify (task 15057).
+
+    The strand sweep times the window, and its threshold excludes a
+    task-role verify, so no settle verify may run inside it.  A settle with
+    neither a wait nor a verify stays inside the window, so the sweep still
+    times it.
+    """
+
+    async def test_a_restack_before_any_wait_leaves_the_window_before_its_verify(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        scene.reopen('S')
+        await scene.reseal('S', new_tip=True)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        assert settling.windows_left_at_verify == [1]
+        assert len(settling.windows_left) == 1, 'the wait after the verify does not leave again'
+        await settling.stop()
+
+    async def test_a_replay_onto_main_with_a_verify_leaves_the_window_before_it(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_changed('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled) and verdict.verify_rerun
+        assert settling.windows_left_at_verify == [1]
+        assert len(settling.windows_left) == 1
+
+    async def test_two_verifies_in_one_run_leave_the_window_once(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        await scene.land_changed('S1')
+        scene.reopen('S2')
+        await scene.reseal('S2', new_tip=True)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+        await scene.land_as_built_on('S2')
+        scene.end('S2')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert isinstance(verdict, Settled) and verdict.verify_rerun
+        assert settling.windows_left_at_verify == [1, 1]
+        assert len(settling.windows_left) == 1
+
+    async def test_a_settle_with_neither_a_wait_nor_a_verify_stays_inside_the_window(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert settling.verify.calls == 0
+        assert settling.windows_left == []
+
 class TestARestartAfterARestack:
     """A settle that re-stacked N recorded a base no launch announced; a fresh settle still reads its start."""
 
