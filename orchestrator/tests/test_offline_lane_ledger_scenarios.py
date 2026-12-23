@@ -383,6 +383,29 @@ async def test_a_command_naming_no_test_owes_no_debt_for_a_clear_or_a_recovery(t
     assert [effect.debts_offered for effect in effects] == [()] * 3
 
 
+def _contradictions(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and 'names_tests: false' in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_that_names_one_anyway_warns_of_the_contradiction(tmp_path: Path, caplog):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    named_none = Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '1')
+    with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_episodes'):
+        await lane.pass_with(HEAD1, named_none, _run('detect', HEAD1, lane.clock(), returncode=1), None)
+        assert _contradictions(caplog) == []
+        lane.clock.advance(minutes=30)
+
+        await lane.red(reproduced=(A,), cleared=(B,))
+
+    (message,) = _contradictions(caplog)
+    assert COMMAND in message and A in message and B in message
+    assert _rows(lane) == []
+
+
 # --- a cleared test owes debt unless an open fix task covers it ---------------------------
 
 
