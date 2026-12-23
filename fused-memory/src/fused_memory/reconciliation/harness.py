@@ -10,7 +10,7 @@ import os
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import nullcontext, suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -54,7 +54,7 @@ from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import context_assembler
-from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry, RunActivity
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+    from fused_memory.reconciliation.stages.base import BaseStage
     from fused_memory.services.overreach_shadow import OverreachFlagPage
 
 try:
@@ -602,24 +603,33 @@ class UnknownProjectError(ValueError):
 
 
 @dataclasses.dataclass(frozen=True)
-class _RunPrologue:
-    """What a run read before its first stage: the diagnostics
-    :meth:`ReconciliationHarness._read_run_prologue` reads for a pipeline run,
-    or the findings :meth:`ReconciliationHarness._read_remediation_prologue`
-    kept for a remediation pass.
-
-    ``all_fresh_skipped`` is set only when the scope-freshness precheck
-    confirmed every finding fresh: the pass then completes without a stage.
-    """
+class _PipelinePrologue:
+    """What :meth:`ReconciliationHarness._read_run_prologue` read before a
+    pipeline run's first stage."""
 
     tree: TreeSnapshot
-    prior_s3_findings: list[dict] | None = None
-    task_count_verification: dict | None = None
-    status_correction_reconciliation: dict | None = None
-    graphiti_queue_health: dict | None = None
-    index_health: dict | None = None
-    remediation_findings: list[dict] | None = None
-    all_fresh_skipped: list[dict] | None = None
+    prior_s3_findings: list[dict] | None
+    task_count_verification: dict
+    status_correction_reconciliation: dict | None
+    graphiti_queue_health: dict | None
+    index_health: dict | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _RemediationPrologue:
+    """The task tree a remediation pass runs on, and the findings the
+    scope-freshness precheck left it to re-investigate."""
+
+    tree: TreeSnapshot
+    findings: list[dict]
+
+
+@dataclasses.dataclass(frozen=True)
+class _AllFreshPass:
+    """The scope-freshness precheck confirmed every finding of a remediation
+    pass fresh: the pass completes with no stage and no post-completion tail."""
+
+    skipped: list[dict]
 
 
 def is_backlog_size(buffer_size: int, config) -> bool:
@@ -1380,8 +1390,8 @@ class ReconciliationHarness:
     ) -> None:
         """Apply tier limits and mode-specific attributes to MemoryConsolidator.
 
-        Called by drive for every run kind, so the kinds cannot diverge in
-        attribute configuration.
+        Called by :meth:`_wire_consolidator` for every run kind, so the kinds
+        cannot diverge in attribute configuration.
 
         Note: filtered_task_tree and filtered_task_tree_fetched_at here apply
         only to Stage 1 (MemoryConsolidator). Stage 2 (TaskKnowledgeSync)
@@ -3722,18 +3732,7 @@ class ReconciliationHarness:
         current_stage_name: StageId | None = None
         stage_1_overreach_flags: OverreachFlagPage | None = None
         cycle_start_time: datetime | None = None
-        # A run with a parent reports its stages on the parent's entry rather
-        # than opening its own, so the cycle-progress alarm (task 3767) keeps
-        # aging one entry per cycle.
-        if request.parent_run_id is not None:
-            activity = nullcontext(
-                self._active_runs.lend(request.parent_run_id, borrower_run_id=run_id)
-            )
-        else:
-            activity = self._active_runs.track(
-                run_id, project_id, run.started_at.isoformat()
-            )
-        with activity as _active:
+        with self._activity_for(request, run) as _active:
             try:
                 # First in the try, so a cancel landing after its commit, but
                 # before it returns, still ends the row failed (INV-6); before
@@ -3753,19 +3752,14 @@ class ReconciliationHarness:
                     },
                 )
                 watermark = await self.journal.get_watermark(project_id)
-                match policy.preparation:
-                    case RunPreparation.prologue:
-                        prologue = await self._read_run_prologue(scope, run_id)
-                    case RunPreparation.scope_freshness:
-                        prologue = await self._read_remediation_prologue(request, run, scope)
-                snapshot = prologue.tree
-
-                if prologue.all_fresh_skipped is not None:
+                prepared = await self._prepare_run(request, run, scope)
+                if isinstance(prepared, _AllFreshPass):
                     # D5: a pass whose findings are all confirmed fresh launches
                     # no stage and runs no post-completion tail: the return
                     # skips the else below.
-                    await self._complete_all_fresh_pass(run, prologue.all_fresh_skipped)
+                    await self._complete_all_fresh_pass(run, prepared.skipped)
                     return run
+                snapshot = prepared.tree
 
                 cycle_start_time = datetime.now(UTC)
                 stages = self._make_stages(scope)
@@ -3827,44 +3821,11 @@ class ReconciliationHarness:
                             cycle_start_time,
                         )
 
-                    # Apply tier limits, prior S3 or remediation findings, cycle
-                    # fence, and task tree to Stage 1, and the overreach flags
-                    # its kind's policy row shows it.
-                    if isinstance(stage, MemoryConsolidator):
-                        if policy.shows_overreach_flags:
-                            stage_1_overreach_flags = await fetch_overreach_flags(
-                                self.memory.overreach_shadow, scope.project_id,
-                            )
-                        self._configure_consolidator(
-                            stage, tier,
-                            prior_s3_findings=prologue.prior_s3_findings,
-                            cycle_fence_time=cycle_start_time,
-                            assembled_payload=request.assembled_payload,
-                            remediation_findings=prologue.remediation_findings,
-                            filtered_task_tree=snapshot.tree,
-                            filtered_task_tree_fetched_at=snapshot.read_at,
-                            task_count_verification=prologue.task_count_verification,
-                            graphiti_queue_health=prologue.graphiti_queue_health,
-                            index_health=prologue.index_health,
-                            status_correction_reconciliation=(
-                                prologue.status_correction_reconciliation
-                            ),
-                            overreach_flags=stage_1_overreach_flags,
-                        )
-
-                    # Wire harness-fetched task tree into Stage 2 via symmetric helper (ref: task 455)
-                    if isinstance(stage, TaskKnowledgeSync):
-                        self._configure_task_sync(
-                            stage,
-                            filtered_task_tree=snapshot.tree,
-                            filtered_task_tree_fetched_at=snapshot.read_at,
-                            remediation_mode=policy.remediation_mode,
-                        )
-
-                    # Wire harness-fetched task tree into Stage 3 for task-dump
-                    # spot-check (task 1661); a remediation pass's Stage 3 does none.
-                    if isinstance(stage, IntegrityCheck) and not policy.remediation_mode:
-                        stage.filtered_task_tree = snapshot.tree
+                    shown = await self._wire_stage(
+                        stage, request, prepared, scope=scope, cycle_fence=cycle_start_time,
+                    )
+                    if shown is not None:
+                        stage_1_overreach_flags = shown
 
                     ctx = context.for_stage(stage.stage_id)
                     report = await stage.run(
@@ -3928,6 +3889,105 @@ class ReconciliationHarness:
                 # transcripts, so the parent's tail ages from this run's end.
                 _active.hand_back()
                 await self._persist_stage_reports_then_gc_config_dir(run)
+
+    def _activity_for(
+        self, request: RunRequest, run: ReconciliationRun,
+    ) -> AbstractContextManager[RunActivity]:
+        """The activity entry *run* reports its stages on.
+
+        A run with a parent reports on the parent's entry rather than opening
+        its own, so the cycle-progress alarm (task 3767) keeps aging one entry
+        per cycle.
+        """
+        if request.parent_run_id is not None:
+            return nullcontext(
+                self._active_runs.lend(request.parent_run_id, borrower_run_id=run.id)
+            )
+        return self._active_runs.track(run.id, run.project_id, run.started_at.isoformat())
+
+    async def _prepare_run(
+        self, request: RunRequest, run: ReconciliationRun, scope: ProjectScope,
+    ) -> _PipelinePrologue | _RemediationPrologue | _AllFreshPass:
+        """What *run* reads before its first stage, as its kind's policy row prepares it."""
+        match request.kind.policy.preparation:
+            case RunPreparation.prologue:
+                return await self._read_run_prologue(scope, run.id)
+            case RunPreparation.scope_freshness:
+                return await self._read_remediation_prologue(request, run, scope)
+
+    async def _wire_stage(
+        self,
+        stage: BaseStage,
+        request: RunRequest,
+        prologue: _PipelinePrologue | _RemediationPrologue,
+        *,
+        scope: ProjectScope,
+        cycle_fence: datetime,
+    ) -> OverreachFlagPage | None:
+        """Hand *stage* what its run read before it; return the overreach page
+        Stage 1 was shown, which the run acknowledges once durably completed."""
+        policy = request.kind.policy
+        snapshot = prologue.tree
+        if isinstance(stage, MemoryConsolidator):
+            return await self._wire_consolidator(
+                stage, request, prologue, scope=scope, cycle_fence=cycle_fence,
+            )
+        if isinstance(stage, TaskKnowledgeSync):
+            # The harness-fetched tree, through the symmetric helper (task 455).
+            self._configure_task_sync(
+                stage,
+                filtered_task_tree=snapshot.tree,
+                filtered_task_tree_fetched_at=snapshot.read_at,
+                remediation_mode=policy.remediation_mode,
+            )
+        elif isinstance(stage, IntegrityCheck) and not policy.remediation_mode:
+            # The tree for the task-dump spot-check (task 1661), which a
+            # remediation pass's Stage 3 does not do.
+            stage.filtered_task_tree = snapshot.tree
+        return None
+
+    async def _wire_consolidator(
+        self,
+        stage: MemoryConsolidator,
+        request: RunRequest,
+        prologue: _PipelinePrologue | _RemediationPrologue,
+        *,
+        scope: ProjectScope,
+        cycle_fence: datetime,
+    ) -> OverreachFlagPage | None:
+        """Apply tier limits, cycle fence, task tree and *prologue*'s reads to
+        Stage 1, with the overreach page its kind's policy row shows it; return
+        that page."""
+        overreach_flags = (
+            await fetch_overreach_flags(self.memory.overreach_shadow, scope.project_id)
+            if request.kind.policy.shows_overreach_flags else None
+        )
+        snapshot = prologue.tree
+        match prologue:
+            case _PipelinePrologue():
+                self._configure_consolidator(
+                    stage, request.tier,
+                    prior_s3_findings=prologue.prior_s3_findings,
+                    cycle_fence_time=cycle_fence,
+                    assembled_payload=request.assembled_payload,
+                    filtered_task_tree=snapshot.tree,
+                    filtered_task_tree_fetched_at=snapshot.read_at,
+                    task_count_verification=prologue.task_count_verification,
+                    graphiti_queue_health=prologue.graphiti_queue_health,
+                    index_health=prologue.index_health,
+                    status_correction_reconciliation=prologue.status_correction_reconciliation,
+                    overreach_flags=overreach_flags,
+                )
+            case _RemediationPrologue():
+                self._configure_consolidator(
+                    stage, request.tier,
+                    cycle_fence_time=cycle_fence,
+                    remediation_findings=prologue.findings,
+                    filtered_task_tree=snapshot.tree,
+                    filtered_task_tree_fetched_at=snapshot.read_at,
+                    overreach_flags=overreach_flags,
+                )
+        return overreach_flags
 
     async def _advance_watermark(self, run: ReconciliationRun, watermark: Watermark) -> None:
         """Move *run*'s project watermark past the run, which processed its events."""
@@ -4021,7 +4081,7 @@ class ReconciliationHarness:
             case EventIntake.none:
                 return []
 
-    async def _read_run_prologue(self, scope: ProjectScope, run_id: str) -> _RunPrologue:
+    async def _read_run_prologue(self, scope: ProjectScope, run_id: str) -> _PipelinePrologue:
         """The pre-stage reads every stage of one run shares."""
         project_root = scope.project_root
         # Load prior S3 findings from last completed run (backstop for normal pass)
@@ -4084,7 +4144,7 @@ class ReconciliationHarness:
             )
             index_health = None
 
-        return _RunPrologue(
+        return _PipelinePrologue(
             prior_s3_findings=prior_s3_findings,
             tree=tree,
             task_count_verification=task_count_verification,
@@ -4095,9 +4155,10 @@ class ReconciliationHarness:
 
     async def _read_remediation_prologue(
         self, request: RunRequest, run: ReconciliationRun, scope: ProjectScope,
-    ) -> _RunPrologue:
+    ) -> _RemediationPrologue | _AllFreshPass:
         """The pre-stage reads of a remediation pass: its task tree, and the
-        findings the scope-freshness precheck leaves to re-investigate.
+        findings the scope-freshness precheck leaves to re-investigate, or
+        :class:`_AllFreshPass` when the precheck confirmed every finding fresh.
 
         The parent's tree is reused when the request carries one (task 478);
         otherwise the pass fetches its own and stamps the read instant itself.
@@ -4166,7 +4227,6 @@ class ReconciliationHarness:
 
         # Only a POSITIVE freshness confirmation of every finding skips the
         # stages; a precheck that raised (freshness None) never does.
-        all_fresh_skipped: list[dict] | None = None
         if freshness is not None and not findings and freshness.skipped:
             logger.info(
                 'reconciliation.remediation_skipped_all_fresh',
@@ -4177,12 +4237,8 @@ class ReconciliationHarness:
                     **freshness.stats,
                 },
             )
-            all_fresh_skipped = list(freshness.skipped)
-        return _RunPrologue(
-            tree=tree,
-            remediation_findings=findings,
-            all_fresh_skipped=all_fresh_skipped,
-        )
+            return _AllFreshPass(skipped=list(freshness.skipped))
+        return _RemediationPrologue(tree=tree, findings=findings)
 
     async def _record_cancelled_run(
         self,

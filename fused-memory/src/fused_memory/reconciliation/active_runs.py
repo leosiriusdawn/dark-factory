@@ -1,21 +1,22 @@
 """In-process registry of reconciliation full cycles currently in flight.
 
 Source of the machine-readable ``recon_busy`` signal on the fused-memory
-``/health`` endpoint (task 2703 δ). ``ReconciliationHarness.run_full_cycle``
-wraps its stage-execution block in::
+``/health`` endpoint (task 2703 δ). ``ReconciliationHarness.drive`` wraps its
+stage-execution block in::
 
     with self._active_runs.track(run_id, project_id, started_at) as active:
         for stage in stages:
             active.stage(stage.stage_id.value)
             ...
 
-(a remediation pass opens no entry of its own: it ``lend``s its parent's) so
-a full cycle in flight is a structured entry, and — because the entry is
+so a full cycle in flight is a structured entry, and — because the entry is
 cleared in the context manager's ``finally`` — it is cleared on EVERY exit
 path: a normal return, an ``Exception``, or the ``asyncio.CancelledError``
 that a timeout/shutdown raises mid-stage (survey E1). That last case is why
 this is a context manager and not a pair of add/remove calls: a restart
 cancelled mid-cycle must not leak a phantom-busy entry.
+
+A remediation pass opens no entry: it ``lend``s its parent's.
 
 Each entry also carries a progress stamp (``progressed_at``, moved on entry
 and on every stage transition) and the ``stage_run_id`` whose stage CLI is
@@ -33,6 +34,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Protocol
 
 
 def _utc_now() -> datetime:
@@ -49,6 +51,15 @@ class CycleProgress:
     stage: str | None
     stage_run_id: str
     progressed_at: datetime
+
+
+class RunActivity(Protocol):
+    """What a run reports its stages through: its own tracked entry, or an
+    entry lent to it."""
+
+    def stage(self, name: str | None) -> None: ...
+
+    def hand_back(self) -> None: ...
 
 
 class _RunHandle:
