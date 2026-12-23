@@ -44,11 +44,14 @@ p50/p99, and the 4 lock timeouts forcing cold verifies.
 - **No live task's lane was reseeded in POST** [m]. Downgrades and
   `--disk-pressure` passes were both 0, and all 70 same-task, same-lane
   verify pairs kept their seed. PRE had 2 such reseeds by the same method.
-- **Free space fell, but not because of the cutover** [m]. POST lost
-  93 GiB/day against PRE's 120, reached 1,172 GiB on 12-20, then recovered to
-  1,959 GiB at the snapshot. No floor was reached. The plateau is not
-  identifiable from one week [i], and large steps of up to +485 GiB are
-  unexplained by either GC arm.
+- **Free space fell in both weeks, at rates that cannot be told apart** [i].
+  POST lost 93 GiB/day [−203, +17] against PRE's 120 [−210, −31] [m], and
+  the CIs overlap almost entirely. The decline predates the cutover, so the
+  cutover is not its sole cause. Whether the record gate adds to it is not
+  separated. POST reached 1,172 GiB on 12-20, then recovered to 1,959 GiB at
+  the snapshot [m]. No floor was reached. The plateau is not identifiable
+  from one week [i], and large steps of up to +485 GiB are unexplained by
+  either GC arm [m].
 - **Seed cost doubled for reasons this report cannot attribute** [m].
   Whole-seed p50 went from 319 to 635 s, and POST is slower in each loaded
   concurrency stratum (1, 2, ≥3; stratum 0 is inconclusive at n = 8 and 5).
@@ -412,10 +415,16 @@ evidence check and 2,461 GiB at 19:55Z. The first POST sample reads 2,453 GiB
 | POST+ (flip → snapshot) | −61.9 GiB/day (2.4) | – |
 
 The 5-minute samples are strongly autocorrelated, so the naive SE is far too
-small. The daily-mean CI is the honest one. **Free space fell faster in PRE,
-with both arms resetting about 1,400 lanes/day, than in POST** [m]. The POST
-CI includes zero. The cutover did not speed up the decline. The decline
-predates the cutover, so it is not an effect of the record gate.
+small. The daily-mean CI is the honest one.
+
+**The PRE and POST slopes cannot be told apart** [i]. The point estimates
+are −120 GiB/day in PRE, with both arms resetting about 1,400 lanes/day, and
+−93 in POST. But the CIs overlap almost entirely, and the POST CI includes
+zero [m]. PRE's slope rests largely on its last two days. Its calendar-day
+means held between 3,004 and 3,302 GiB through 12-13, then fell to 2,574 on
+12-14 and 2,328 on 12-15 [m]. The decline predates the cutover, so the
+cutover is not its sole cause. This data does not separate whether the
+record gate contributes [i]. "Open / unverified" names one way it could.
 
 ### Floor events [m]
 
@@ -852,8 +861,9 @@ support:
 - **The floors were not exercised.** The POST minimum was 1,172 GiB, above
   the 500 GiB soft floor and the 200 GiB emergency floor. The decline,
   −93 GiB/day in POST with a CI that includes 0, predates the cutover:
-  PRE was −120 GiB/day. Its cause is not established, and the plateau is not
-  identifiable from one week. The linear projection to the soft floor is
+  PRE was −120 GiB/day, and the two slopes cannot be told apart. Its cause
+  is not established, nor is whether the record gate adds to it. The plateau
+  is not identifiable from one week. The linear projection to the soft floor is
   15.7 days from the snapshot, 7.2 days at the CI's steep end and never at
   its shallow end. That is a reason to re-measure free space at the 14-day
   mark (gate 3078's soak), not evidence for changing a floor now.
@@ -878,8 +888,19 @@ support:
   reset still holds.
 - **The plateau is not identifiable yet.** The decline's driver is unknown.
   Seven POST+ steps of +150 GiB or more were seen, the largest +485 GiB at
-  12-20 17:35Z, which neither GC arm explains. Something else on the pool
-  frees and consumes hundreds of GiB.
+  12-20 17:32→17:37Z, which neither GC arm explains. Something else on the
+  pool frees and consumes hundreds of GiB.
+  - One candidate is not separated: base-generation churn together with
+    longer lane retention. Seven base generations (664–670) served POST's
+    88 ledger seeds in one week [m] (Seed cost, (3)): 84 from 664–669 and 4
+    from gen.670.
+  - A reflink lane shares extents with the generation it was cloned from.
+    So a lane the record gate now keeps longer could keep an older
+    generation's extents allocated after the base has moved on [i]. That is
+    a way the gate could feed the decline.
+  - No instrument here measures the bytes a retired generation still pins.
+    PRE's generation churn is unknown, because 137 of its ledger seeds carry
+    no `base_gen`. So this candidate is neither confirmed nor excluded.
 - **Between-phase counts disagree in PRE.** The ledger and verify-bracketed
   counts give 2 cases (0.29/day). The assigned-interval count gives 685/day.
   They measure different things (Between-phase resets), and they are not
