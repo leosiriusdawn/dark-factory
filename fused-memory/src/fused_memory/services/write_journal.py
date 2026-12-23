@@ -19,7 +19,7 @@ import json
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -593,6 +593,27 @@ class UndecodableJournalRow(ValueError):
         super().__init__(f'mem0 intent of write_op_id={write_op_id} does not decode ({cause})')
         self.write_op_id = write_op_id
         self.cause = cause
+
+
+#: ``authorize()``: whether a gated Mem0 intent may commit, asked inside the unit that inserts it.
+IntentAuthorization = Callable[[], Awaitable[bool]]
+
+
+class Mem0IntentNotCommitted(RuntimeError):
+    """A gated Mem0 intent was not committed, so its write must not reach Mem0 (:meth:`WriteJournal.log_mem0_intent`)."""
+
+    def __init__(self, intent_id: str, write_op_id: str, why: str) -> None:
+        super().__init__(f'mem0 intent {intent_id} of write_op_id={write_op_id} not committed: {why}')
+        self.intent_id = intent_id
+        self.write_op_id = write_op_id
+
+
+class Mem0IntentRefused(Mem0IntentNotCommitted):
+    """The intent's authorization answered no."""
+
+
+class Mem0IntentNotDurable(Mem0IntentNotCommitted):
+    """The authorization or the insert failed; the unit rolled back."""
 
 
 def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
@@ -1283,6 +1304,7 @@ class WriteJournal:
         metadata: dict | None = None,
         payload_digest: str | None,
         write_method: Mem0WriteMethod,
+        authorize: IntentAuthorization | None = None,
     ) -> None:
         """Write-ahead a Mem0 write intent.
 
@@ -1295,9 +1317,18 @@ class WriteJournal:
 
         Fire-and-forget: logs loudly (ERROR) on failure but never raises — a
         journaling hiccup must not fail an otherwise-good write.
+
+        With *authorize* the intent is REQUIRED instead: *authorize* is awaited
+        inside the write unit, before the insert, so whatever it checks still
+        holds when the intent commits (the write-triage live override,
+        ``server/triage_writer.py``). A refusal raises :class:`Mem0IntentRefused`
+        and any failure :class:`Mem0IntentNotDurable`; either way nothing is
+        written and the caller must not write to Mem0.
         """
         try:
             async with self._require_access().write() as db:
+                if authorize is not None and not await authorize():
+                    raise Mem0IntentRefused(intent_id, write_op_id, 'authorization refused')
                 await db.execute(
                     """INSERT INTO mem0_intents
                        (id, write_op_id, causation_id, project_id, agent_id,
@@ -1319,7 +1350,11 @@ class WriteJournal:
                         datetime.now(UTC).isoformat(),
                     ),
                 )
+        except Mem0IntentRefused:
+            raise
         except Exception as e:
+            if authorize is not None:
+                raise Mem0IntentNotDurable(intent_id, write_op_id, type(e).__name__) from e
             logger.error(f'Failed to log mem0_intent {intent_id}: {e}')
 
     async def resolve_mem0_intent(
