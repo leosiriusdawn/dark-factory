@@ -5,10 +5,14 @@
 // on every poll; a content key hits whenever the poll carried the same data.
 //
 // THE CONTRACT, whose single home is this header (consumers point here):
-//   - derive is a module-scope pure function that reads nothing but its
-//     arguments: never window.DF_DATA, never the clock (Date.now), never
-//     mutable module state. An inline closure is safe but useless: derive is
-//     part of the key, so a new closure recomputes every render.
+//   - derive is a module-scope function that reads nothing that can change
+//     after load except its arguments. Constants, components and DF_* helper
+//     modules bound at load (or read off window at call time, since they never
+//     change) are fine. window.DF_DATA, the clock (Date.now), storage, a user
+//     preference and mutable module state are not: a memo hit would freeze
+//     them, so pass what is needed as an argument or keep the reader outside
+//     the memo. An inline closure is safe but useless: derive is part of the
+//     key, so a new closure recomputes every render.
 //   - every argument is JSON data. contentKey refuses a function, Map, Set or
 //     symbol, which JSON would silently drop or flatten.
 //   - a call site passes a fixed number of arguments (React's deps rule).

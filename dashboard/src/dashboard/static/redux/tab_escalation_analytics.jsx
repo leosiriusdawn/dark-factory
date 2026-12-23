@@ -8,9 +8,9 @@
  * file are covered by `node --test` under dashboard/tests/js/.
  *
  * Each panel body is a module-scope render function memoised on the content of
- * its arguments; value_memo.js states the contract those bodies obey (they
- * read nothing but their arguments: no DF_DATA, no clock). The StatTiles and
- * the corpus-age caption read the clock, so they stay outside every body.
+ * its arguments; value_memo.js's header states the contract those bodies
+ * obey. The StatTiles and the corpus-age caption read the clock, so they stay
+ * outside every body.
  *
  * Load order: tabs.jsx → tab_escalation_analytics.jsx → app.jsx
  * Export:     window.DF_TABS.EscalationAnalyticsTab  (additive mutation of
