@@ -17,6 +17,7 @@ import _pytest_ignore_fixtures as fixtures
 import pytest
 import pytest_asyncio
 from _merge_test_schedule_replay_scene import (
+    EVERY_TEST_FILE,
     GREEN_LEFT_OUT,
     MERGE_VERIFY_MS,
     MOVED_AT,
@@ -27,6 +28,7 @@ from _merge_test_schedule_replay_scene import (
     build_scene,
 )
 from _pytest_ignore_fixtures import T0, StepClock
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS, NO_VERDICT_VARIABLE
 from shared.project_layout import runs_db
 
 from orchestrator.merge_test_schedule import replay
@@ -266,10 +268,12 @@ async def scene(tmp_path, monkeypatch) -> ReplayScene:
     return await build_scene(tmp_path, monkeypatch)
 
 
-async def _replay(scene: ReplayScene, capsys, nodes=(), *, clock=None, **schedule) -> tuple[int, list[str]]:
+async def _replay(
+    scene: ReplayScene, capsys, nodes=(), *, clock=None, lane_reads_no_verdict: bool = False, **schedule,
+) -> tuple[int, list[str]]:
     config = scene.config(**schedule)
     capsys.readouterr()
-    rc = await run_replay(config, nodes, clock=clock or StepClock())
+    rc = await run_replay(config, nodes, clock=clock or StepClock(), lane_reads_no_verdict=lane_reads_no_verdict)
     return rc, capsys.readouterr().out.splitlines()
 
 
@@ -458,6 +462,78 @@ class TestScenario17:
         assert len(replay_records(scene.main)) == 2
 
 
+# Task 15015: under the lane's handshake a replay that did not run, or ran no test, gives the lane no
+# verdict (exit NO_VERDICT_EXIT_STATUS), so a capped or gated recheck never clears a held red.
+
+
+async def _cap_reached(tmp_path, monkeypatch) -> tuple[ReplayScene, dict[str, object]]:
+    scene = await build_scene(tmp_path, monkeypatch)
+    _write_records_today(scene, 2)
+    return scene, {}
+
+
+async def _mode_off(tmp_path, monkeypatch) -> tuple[ReplayScene, dict[str, object]]:
+    return await build_scene(tmp_path, monkeypatch), {'mode': 'off'}
+
+
+async def _cap_of_0(tmp_path, monkeypatch) -> tuple[ReplayScene, dict[str, object]]:
+    return await build_scene(tmp_path, monkeypatch), {'replay_runs_per_day': 0}
+
+
+async def _no_qualifying_row(tmp_path, monkeypatch) -> tuple[ReplayScene, dict[str, object]]:
+    return await build_scene(tmp_path, monkeypatch, verdict_passed=False), {}
+
+
+async def _digest_mismatch(tmp_path, monkeypatch) -> tuple[ReplayScene, dict[str, object]]:
+    return await build_scene(tmp_path, monkeypatch, digest='0' * 64), {}
+
+
+@pytest.mark.asyncio
+class TestScenario17NoVerdict:
+    @pytest.mark.parametrize('stage', [_mode_off, _cap_reached, _cap_of_0, _no_qualifying_row, _digest_mismatch])
+    async def test_scenario_17_a_replay_that_did_not_run_gives_the_lane_no_verdict(
+        self, tmp_path, monkeypatch, capsys, stage,
+    ):
+        scene, schedule = await stage(tmp_path, monkeypatch)
+        records_before = replay_records(scene.main)
+
+        rc, lines = await _replay(scene, capsys, lane_reads_no_verdict=True, **schedule)
+
+        assert rc == NO_VERDICT_EXIT_STATUS
+        assert len(_did_not_run(lines)) == 1, lines
+        assert replay_records(scene.main) == records_before
+        assert scene.recorded() == set()
+
+    async def test_scenario_17_a_replay_that_could_not_run_still_exits_1_under_the_handshake(self, scene, capsys):
+        replays_dir(scene.main).mkdir(parents=True)
+        (replays_dir(scene.main) / '20261222T090000Z-broken.json').write_text('{"format": 1}\n')
+
+        rc, lines = await _replay(scene, capsys, lane_reads_no_verdict=True)
+
+        assert rc == 1
+        assert [line for line in lines if line.startswith(COULD_NOT_RUN)], lines
+
+    async def test_scenario_17_a_confirm_that_did_not_run_exits_0_under_the_handshake(self, scene, capsys):
+        rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,), lane_reads_no_verdict=True, mode='off')
+
+        assert rc == 0
+        assert len(_did_not_run(lines)) == 1, lines
+
+    @pytest.mark.large
+    @pytest.mark.parametrize(('lane_reads_no_verdict', 'exit_status'), [(True, NO_VERDICT_EXIT_STATUS), (False, 0)])
+    async def test_scenario_17_a_replay_that_ran_no_test_gives_the_lane_no_verdict(
+        self, tmp_path, monkeypatch, capsys, lane_reads_no_verdict, exit_status,
+    ):
+        scene = await build_scene(tmp_path, monkeypatch, left_out=EVERY_TEST_FILE)
+
+        rc, _lines = await _replay(scene, capsys, lane_reads_no_verdict=lane_reads_no_verdict)
+
+        assert rc == exit_status
+        (record,) = replay_records(scene.main)
+        assert record.modules and all(module.collected_nothing for module in record.modules)
+        assert scene.recorded() == set()
+
+
 _PASSES_ALONE = fixtures.RECORDING_PRELUDE + '''
 
 def test_a():
@@ -598,5 +674,22 @@ class TestReplayCli:
         )
 
         assert result.exit_code == 0, result.output
+        assert _did_not_run(result.output.splitlines()), result.output
+        assert replay_records(scene.main) == ()
+
+    def test_scenario_17_the_cli_under_the_lane_handshake_gives_no_verdict(self, tmp_path, monkeypatch):
+        from click.testing import CliRunner
+
+        from orchestrator.cli import main
+
+        scene = asyncio.run(build_scene(tmp_path, monkeypatch))
+        monkeypatch.delenv('PROJECT_ROOT', raising=False)
+        monkeypatch.setenv(NO_VERDICT_VARIABLE, '1')
+
+        result = CliRunner().invoke(
+            main, ['merge-test-schedule', 'replay', '--config', str(scene.write_config(mode='off'))],
+        )
+
+        assert result.exit_code == NO_VERDICT_EXIT_STATUS, result.output
         assert _did_not_run(result.output.splitlines()), result.output
         assert replay_records(scene.main) == ()
