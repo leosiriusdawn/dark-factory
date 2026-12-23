@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  assertRefusesToLoad,
   click,
   group,
   openPage,
@@ -39,6 +40,24 @@ function pathMarks(root) {
     fill: path.getAttribute('fill'),
     stroke: path.getAttribute('stroke'),
   }));
+}
+
+function pathData(root) {
+  return [...root.querySelectorAll('svg path')].map(path => path.getAttribute('d'));
+}
+
+function yTickLabels(container) {
+  return [...container.querySelectorAll('svg text[text-anchor="end"]')].map(text => text.textContent);
+}
+
+// The plot box, read back from the gridlines: floor is the lowest (largest y1),
+// top the highest; x0 and width are where they start and how far they run.
+function chartFrame(svg) {
+  const lines = [...svg.querySelectorAll('line')];
+  assert.ok(lines.length > 0, 'the chart drew no gridlines to read its frame from');
+  const ys = lines.map(line => Number(line.getAttribute('y1')));
+  const x1 = Number(lines[0].getAttribute('x1'));
+  return { floor: Math.max(...ys), top: Math.min(...ys), x0: x1, width: Number(lines[0].getAttribute('x2')) - x1 };
 }
 
 function viewBoxHeight(svg) {
@@ -428,4 +447,148 @@ test("tabs.jsx::BurnTab legend draws every census member in its tone's colour", 
     assert.notEqual(swatch, '', `the ${member} swatch has no colour`);
     assert.equal(swatch, styledColor(window, PALETTE[TONES[member]]), `the ${member} swatch is not PALETTE.${TONES[member]}`);
   }
+});
+
+// ── Chart primitives keep a hole a hole ──
+// Each component is mounted directly from window.DF_CHARTS, and its expected
+// geometry is spark_path.js's own builder output (window.DF_SPARK_PATH) over
+// the frame the component rendered: a missing sample draws nothing, a measured
+// zero still draws, and no coordinate is NaN.
+
+function mountChart(harness, name, props) {
+  const component = harness.window.DF_CHARTS[name];
+  assert.equal(typeof component, 'function', `DF_CHARTS exports no ${name}`);
+  return harness.mount(component, props).container;
+}
+
+function strokePath(container) {
+  const strokes = [...container.querySelectorAll('svg path[fill="none"]')];
+  assert.equal(strokes.length, 1, `expected one stroke path, found ${strokes.length}`);
+  return strokes[0].getAttribute('d');
+}
+
+const SPARKS = [
+  { name: 'Sparkline', builder: 'sparkPaths' },
+  { name: 'StepSpark', builder: 'stepPaths' },
+];
+const HOLED = [1, null, 3, 4];
+
+for (const { name, builder } of SPARKS) {
+  test(`charts.jsx::${name} draws ${builder}'s line, broken across a hole`, t => {
+    const harness = openWindow(t);
+    const { sparkPaths, stepPaths } = harness.window.DF_SPARK_PATH;
+    assert.notEqual(sparkPaths(HOLED, 100, 28).line, stepPaths(HOLED, 100, 28).line, 'the two builders agree, so a crossed builder is invisible');
+
+    const line = strokePath(mountChart(harness, name, { values: HOLED, width: 100, height: 28 }));
+    assert.equal(line, harness.window.DF_SPARK_PATH[builder](HOLED, 100, 28).line);
+    assert.equal(line.match(/M/g).length, 2, 'the line must be two subpaths across the hole');
+  });
+
+  for (const values of [[null, null, null], [undefined, NaN]]) {
+    test(`charts.jsx::${name} draws nothing for an all-hole series [${values.map(String)}], not a floor line`, t => {
+      const harness = openWindow(t);
+      assert.equal(mountChart(harness, name, { values, width: 100, height: 28 }).querySelector('svg'), null);
+    });
+  }
+}
+
+const FIVE_LABELS = ['a', 'b', 'c', 'd', 'e'];
+
+test("charts.jsx::LineChart draws axisPaths' line over its own frame, skipping holes, with no NaN", t => {
+  const harness = openWindow(t);
+  const values = [1, null, 3, undefined, 2];
+  const container = mountChart(harness, 'LineChart', { series: [{ values }], labels: FIVE_LABELS });
+  const { axisPaths, axisMax, plottableMax } = harness.window.DF_SPARK_PATH;
+
+  assert.ok(pathData(container).every(d => !d.includes('NaN')), `a path carries NaN: ${pathData(container)}`);
+  const frame = chartFrame(container.querySelector('svg'));
+  const range = axisMax(plottableMax(values, 1), 4, false);
+  const geom = { x0: frame.x0, y0: frame.top, width: frame.width, height: frame.floor - frame.top, count: FIVE_LABELS.length, min: 0, range };
+  assert.equal(strokePath(container), axisPaths(values, geom).line);
+  assert.equal(yTickLabels(container).at(-1), String(range));
+});
+
+test('charts.jsx::LineChart keeps its axes for an all-hole series and draws no series', t => {
+  const harness = openWindow(t);
+  const container = mountChart(harness, 'LineChart', { series: [{ values: FIVE_LABELS.map(() => null) }], labels: FIVE_LABELS });
+
+  assert.equal(yTickLabels(container).length, 5);
+  assert.equal(container.querySelectorAll('svg line').length, 5);
+  assert.deepEqual(pathData(container), []);
+});
+
+test("charts.jsx::StackedAreaChart scales and draws stackedAreaPaths' bands, a hole carried as unknown", t => {
+  const harness = openWindow(t);
+  const stacks = [
+    { key: 'a', color: 'red', values: [1, null, 2] },
+    { key: 'b', color: 'blue', values: [1, 1, 1] },
+  ];
+  const container = mountChart(harness, 'StackedAreaChart', { stacks, labels: ['x', 'y', 'z'], formatY: String });
+  const frame = chartFrame(container.querySelector('svg'));
+  const geom = { x0: frame.x0, y0: frame.top, width: frame.width, height: frame.floor - frame.top, count: 3 };
+  const built = harness.window.DF_SPARK_PATH.stackedAreaPaths(stacks, geom, max => max);
+
+  assert.equal(yTickLabels(container).at(-1), String(built.max), 'the axis must top out at the measured totals');
+  assert.deepEqual(pathData(container), [...built.paths].filter(Boolean));
+  assert.ok(pathData(container).every(d => !d.includes('NaN')), `a band carries NaN: ${pathData(container)}`);
+});
+
+test('charts.jsx::BarChart draws no bar for a hole, keeps its label, and a zero-height bar for a measured zero', t => {
+  const harness = openWindow(t);
+  const container = mountChart(harness, 'BarChart', { values: [2, null, 0, 4], labels: ['a', 'b', 'c', 'd'] });
+
+  const heights = [...container.querySelectorAll('svg rect')].map(rect => Number(rect.getAttribute('height')));
+  assert.equal(heights.length, 3, 'one rect per measured slot');
+  assert.ok(heights.every(Number.isFinite), `a bar height is not finite: ${heights}`);
+  assert.equal(heights[1], 0, 'the measured zero draws a zero-height bar');
+  const categories = [...container.querySelectorAll('svg text[text-anchor="middle"]')].map(text => text.textContent);
+  assert.deepEqual(categories, ['a', 'b', 'c', 'd'], 'the hole keeps its category label');
+});
+
+test('charts.jsx::HistBar draws nothing for a hole and a floored empty bar for a measured zero', t => {
+  const harness = openWindow(t);
+  const values = [2, null, 0];
+  const container = mountChart(harness, 'HistBar', { values });
+  const { barFractions, plottableMax } = harness.window.DF_SPARK_PATH;
+  const [measured, hole, zero] = container.firstElementChild.children;
+
+  assert.equal(hole.style.height, '');
+  assert.equal(hole.style.background, '');
+  assert.equal(zero.style.height, '0%');
+  assert.equal(zero.style.minHeight, '1px');
+  assert.equal(measured.style.height, `${barFractions(values, plottableMax(values, 1)).fractions[0] * 100}%`);
+});
+
+const DOLLARS = v => `$${v.toFixed(2)}`;
+
+function hbarRows(container) {
+  return [...container.firstElementChild.children].map(row => ({
+    value: row.querySelector('.mono').textContent,
+    bars: row.lastElementChild.children,
+  }));
+}
+
+test('charts.jsx::HBarChart renders a row with no value as an em dash and no bar, never calling formatVal on it', t => {
+  const harness = openWindow(t);
+  const container = mountChart(harness, 'HBarChart', { rows: [{ label: 'a', total: 2 }, { label: 'b' }], formatVal: DOLLARS });
+
+  const [a, b] = hbarRows(container);
+  assert.equal(a.value, '$2.00');
+  assert.equal(b.value, '—');
+  assert.equal(b.bars.length, 0, 'the row with no value draws no fill');
+});
+
+test('charts.jsx::HBarChart draws no segment for a key the row lacks, titling the rest through formatVal', t => {
+  const harness = openWindow(t);
+  const segments = [{ key: 'x', color: 'red', label: 'X' }, { key: 'y', color: 'blue', label: 'Y' }];
+  const rows = [{ label: 'a', total: 3, x: 1, y: 2 }, { label: 'b', total: 1, x: 1 }];
+  const container = mountChart(harness, 'HBarChart', { rows, segments, formatVal: DOLLARS });
+
+  const [, b] = hbarRows(container);
+  assert.equal(b.bars.length, 1, 'the row lacking y draws exactly one segment');
+  assert.equal(b.bars[0].title, `X: ${DOLLARS(1)}`);
+});
+
+test('charts.jsx refuses to load without window.DF_SPARK_PATH', () => {
+  assertRefusesToLoad('charts.jsx', 'DF_SPARK_PATH');
 });
