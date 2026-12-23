@@ -6,9 +6,11 @@ import gc
 import subprocess
 import sys
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import FrameType
 
 import pytest
 from _stage1_figures_fixtures import observed_pass_at
@@ -217,6 +219,44 @@ class TestTablesPass:
         assert sorted(module.module for module in delivered) == ['alpha', 'beta']
 
 
+@contextmanager
+def _collector_paused() -> Iterator[None]:
+    """No automatic collection runs a finalizer while the window's frames are live."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+class _FramePinningCycle:
+    """Garbage as an earlier test leaves it, whose finalizer keeps the frame it ran in, as pytest keeps an unraisable exception's traceback."""
+
+    def __init__(self, kept: list[FrameType]) -> None:
+        self.kept = kept
+        self.cycle: _FramePinningCycle | None = self
+
+    def __del__(self) -> None:
+        self.kept.append(sys._getframe())
+
+
+@contextmanager
+def _frame_pinning_garbage() -> Iterator[None]:
+    """Cyclic garbage that pins the frame of any collection run inside the window, so such a collection fails the release check; freed by refcount on exit."""
+    kept: list[FrameType] = []
+    planted = weakref.ref(_FramePinningCycle(kept))
+    try:
+        yield
+    finally:
+        survivor = planted()
+        if survivor is not None:
+            survivor.cycle = None
+        del survivor
+        kept.clear()
+
+
 class TestStreaming:
     def test_each_module_of_the_tables_pass_is_delivered_once_in_name_order(self, store: ObservationStore) -> None:
         observations = {
@@ -238,7 +278,6 @@ class TestStreaming:
         build = ModuleObservations.of
 
         def watched_of(module: str, files: tuple) -> ModuleObservations:
-            gc.collect()
             released_when_read.append(all(ref() is None for ref in earlier))
             return build(module, files)
 
@@ -247,7 +286,9 @@ class TestStreaming:
             earlier.extend(weakref.ref(observed) for observed in module.files)
 
         monkeypatch.setattr(ModuleObservations, 'of', staticmethod(watched_of))
-        assert isinstance(read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded()), ReadPasses)
+        with _collector_paused(), _frame_pinning_garbage():
+            read = read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
+        assert isinstance(read, ReadPasses), read
         assert released_when_read == [True, True]
 
     def test_an_error_the_consumer_raises_propagates_as_itself_not_as_a_read_failure(
