@@ -46,7 +46,7 @@ from shared.mcp_markup_middleware import (
     ResiduePreservation,
     residue_header_lines,
 )
-from shared.project_layout import escalation_queue_dir
+from shared.project_layout import escalation_queue_dir, worktree_store_root
 
 logger = logging.getLogger(__name__)
 
@@ -232,10 +232,15 @@ class MarkupSinkSpec:
 def resolve_project_root(worktree: Path) -> Path | None:
     """The project root whose escalation queue this server files into.
 
-    ``--git-common-dir``, NOT ``--show-toplevel``: from a task worktree the
-    toplevel is the WORKTREE, while the common dir is the MAIN checkout's
-    ``.git`` — whose parent is project_root, the one queue every lane and every
-    watcher already reads. Measured in a live task worktree.
+    For a task worktree that is the MAIN checkout. ``--git-common-dir``, NOT
+    ``--show-toplevel``: from a task worktree the toplevel is the WORKTREE,
+    while the common dir is the MAIN checkout's ``.git`` — whose parent is
+    project_root, the one queue every lane and every watcher already reads.
+    Measured in a live task worktree. For an eval cell's worktree it is the
+    eval worktree root instead, so every markup channel (the direct sink, the
+    fact journal and the outbox relays, all of which resolve through here)
+    keeps an eval cell's records out of production stores; the rule is
+    ``shared/src/shared/project_layout.py::worktree_store_root``.
 
     Never raises: a git failure degrades to a logged ``None``, which costs the
     operator a queued record rather than turning a decided refusal into an
@@ -268,7 +273,7 @@ def resolve_project_root(worktree: Path) -> Path | None:
         # A plain checkout answers with the relative ``.git``; a linked
         # worktree answers with the main checkout's absolute path.
         git_dir = (worktree / git_dir).resolve()
-    return git_dir.parent
+    return worktree_store_root(worktree, git_dir.parent)
 
 
 def resolve_subject(
