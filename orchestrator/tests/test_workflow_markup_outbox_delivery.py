@@ -54,6 +54,11 @@ async def invoke_simple_task(workflow, cwd: Path) -> AgentResult:
     return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
 
 
+def give_an_outbox(workflow) -> None:
+    """Create the task's outbox root, as its first spool would, so the invocation delivers."""
+    workflow.artifacts.artifact_path(MARKUP_OUTBOX).mkdir(parents=True)
+
+
 def outbox_of(
     workflow, spec: markup_sink.MarkupSinkSpec = plan_tools.MARKUP_SINK_SPEC,
 ) -> markup_outbox.MarkupOutbox:
@@ -127,6 +132,7 @@ class TestTheInvocationDeliversItsOutbox:
         self, git_repo, git_ops, task_assignment,
     ):
         workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        give_an_outbox(workflow)
         loop_thread = threading.get_ident()
         delivered_on: list[int] = []
 
@@ -150,6 +156,7 @@ class TestTheInvocationDeliversItsOutbox:
         self, git_repo, git_ops, task_assignment, caplog,
     ):
         workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        give_an_outbox(workflow)
 
         with patch(
             'orchestrator.workflow.deliver_plan_tools_markup_outbox',
@@ -186,6 +193,26 @@ class TestTheInvocationDeliversItsOutbox:
 
         assert result.success is True
         assert not escalation_queue_dir(git_repo.resolve()).exists()
+
+    async def test_a_task_with_no_outbox_skips_the_delivery(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        """No worker-thread hop, so the ``finally`` does not yield the loop to other tasks."""
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+
+        with patch(
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox',
+        ) as plan_delivery, patch(
+            'orchestrator.workflow.deliver_verdict_tools_markup_outbox',
+        ) as verdict_delivery, patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(success=True, output=''),
+        ):
+            await invoke_simple_task(workflow, cwd)
+
+        plan_delivery.assert_not_called()
+        verdict_delivery.assert_not_called()
 
     async def test_a_spooled_verdict_tools_residue_reaches_the_queue(
         self, git_repo, git_ops, task_assignment,
@@ -230,6 +257,7 @@ class TestTheInvocationDeliversItsOutbox:
         self, git_repo, git_ops, task_assignment, caplog,
     ):
         workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        give_an_outbox(workflow)
 
         with patch(
             'orchestrator.workflow.deliver_verdict_tools_markup_outbox',

@@ -136,6 +136,7 @@ from orchestrator.architect_phase_verdict import (
     read_exit_reports,
 )
 from orchestrator.artifacts import (
+    MARKUP_OUTBOX,
     PLAN_SCHEMA_VERSION,
     Amendment,
     CommitProvenance,
@@ -17515,7 +17516,8 @@ class TaskWorkflow:
                         },
                     )
             # Last, so the archive hook above keeps its no-await guarantee.
-            await asyncio.shield(asyncio.to_thread(self._deliver_markup_outboxes))
+            if self._has_markup_outbox():
+                await asyncio.shield(asyncio.to_thread(self._deliver_markup_outboxes))
         completed_at = datetime.now(UTC).isoformat()
         if sandbox_modules is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.
@@ -19337,13 +19339,29 @@ class TaskWorkflow:
             data=data,
         )
 
+    def _has_markup_outbox(self) -> bool:
+        """Whether this task has a markup outbox for ``_invoke`` to deliver.
+
+        The first spool creates the outbox root
+        (``orchestrator/src/orchestrator/mcp/markup_outbox.py::_spool``), so a
+        task whose servers never spooled, which covers every unsandboxed one,
+        has none. ``_invoke`` then skips the worker-thread hop and does not
+        yield the event loop in its ``finally``, as it did not before the hop.
+        One ``lstat``; a link or a stray file there still reaches the delivery,
+        which refuses it with a log line.
+        """
+        return self.artifacts is not None and os.path.lexists(
+            self.artifacts.artifact_path(MARKUP_OUTBOX),
+        )
+
     def _deliver_markup_outboxes(self) -> None:
         """File what each sandboxed per-invocation server spooled; never raises.
 
         A sandboxed plan-tools or verdict-tools spools the markup escalation
         records it cannot file (tasks 7927, 3262). ``_invoke`` delivers after
-        EVERY invocation, so a leftover from an earlier failed delivery goes
-        out too. It runs on a worker thread, because the delivery files through
+        every invocation whose task has an outbox (``_has_markup_outbox``), so
+        a leftover from an earlier failed delivery goes out too. It runs on a
+        worker thread, because the delivery files through
         the door's blocking entry, which refuses a thread running an event loop
         (``escalation/filing.py::EscalationFiler.file_blocking``). ``_invoke``
         awaits it under ``asyncio.shield``, so a shutdown cancellation cannot
