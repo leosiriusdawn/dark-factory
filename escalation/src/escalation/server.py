@@ -2532,13 +2532,17 @@ def create_server(
     def _identity_guard(ctx: ResolveGateInput, reads: RecordedReads) -> Callable[[Escalation], None]:
         """The guard ``queue.resolve`` calls under the record's lock: ``identity_policy`` judged again.
 
-        It judges the record as re-read under the lock, with freshly read class switches
-        and a fresh clock, and replays the snapshot's task-store reads rather than reading
-        again (``task_status.py::RecordedReads``). A refusal raises RefusedUnderLock.
+        It judges the record as re-read under the lock, its members read again (``queue.get``
+        takes no lock), with freshly read class switches and a fresh clock, and replays the
+        snapshot's task-store reads rather than reading again
+        (``task_status.py::RecordedReads``): a member folded in after the snapshot names a
+        task never read, so a corroborated row refuses it ``corroboration_unavailable``.
+        A refusal raises RefusedUnderLock.
         """
         def guard(fresh: Escalation) -> None:
             refusal = identity_policy(rejudged(
-                ctx, fresh, class_states=read_class_states(queue.queue_dir),
+                ctx, fresh, members=tuple(queue.get(member_id) for member_id in fresh.members),
+                class_states=read_class_states(queue.queue_dir),
                 now=datetime.now(UTC), task_status=reads.replay,
             ))
             if refusal is not None:
@@ -2588,9 +2592,10 @@ def create_server(
                 guard=_identity_guard(ctx, reads),
             )
         except RefusedUnderLock as exc:
+            # The wire answer is a snapshot refusal's; the log subject marks the race.
             return _refused(
                 'resolve_issue', exc.refusal, identity=ctx.identity, escalation_id=escalation_id,
-                subject=escalation_id,
+                subject=f'{escalation_id} (under lock)',
             )
         except (ResolutionClassRequired, DuplicateOfRefused) as exc:
             # DuplicateOfRefused here is the gate's survivor read gone stale (say, a

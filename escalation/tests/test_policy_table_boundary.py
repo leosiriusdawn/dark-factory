@@ -1,6 +1,8 @@
-"""Boundary rows 1-8 of ``plans/decision-stream-prd.md`` §5.5, over real HTTP.
+"""Boundary rows 1-8 and 4a of ``plans/decision-stream-prd.md`` §5.5, over real HTTP.
 
-Task 8422. Each test owns a fresh queue directory, and with it that queue's
+Task 8422; task 8477 added row 4a, the executor's ``release_policy_class`` verb
+(TestClaimRelease) and the identity gate's re-check under the record's lock
+(TestIdentityGateHoldsUnderTheLock). Each test owns a fresh queue directory, and with it that queue's
 ``policy-table-state.json``, served by conftest's ``serve_escalation_mcp``.
 Identities are sent through ``_escalation_http.escalation_http_call`` (the one
 place the header literals live) and taken from ``escalation.authority``.
@@ -10,12 +12,14 @@ read-back goes through ``queue.get``.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _close_refusal_http import STALE
 from _escalation_http import escalation_http_call, escalation_http_rows
 from _escalation_seed import seed_escalation
 
@@ -30,6 +34,7 @@ from escalation.store_identity import StoreIdentity
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _TASK = '8422'
+_FOLDED_TASK = '701'
 _LANDING = 'landing_provenance'
 _LANDING_EVIDENCE = (
     'found_on_main at 1a2b3c4d; git merge-base --is-ancestor 1a2b3c4d main rc=0'
@@ -379,9 +384,20 @@ class TestClaimRelease:
 
 
 class _Race:
-    """What the trailing test gate lands, set by the test before it resolves."""
+    """What the trailing test gate lands, set by the test before it resolves.
+
+    It also serves the task store: every task reads done, and ``asked`` records each
+    task id the server read.
+    """
 
     land: Callable[[EscalationQueue, Escalation], None] | None = None
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def read_task(self, task_id: str) -> str | None:
+        self.asked.append(task_id)
+        return 'done'
 
 
 @pytest.fixture
@@ -395,7 +411,9 @@ def racing(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue, 
             race.land(EscalationQueue(queue_dir), ctx.rec)
         return None
 
-    base_url, _port, queue = serve_escalation_mcp(queue_dir, resolve_gates=(*RESOLVE_GATES, trailing))
+    base_url, _port, queue = serve_escalation_mcp(
+        queue_dir, resolve_gates=(*RESOLVE_GATES, trailing), task_status_lookup=race.read_task,
+    )
     return base_url, queue, race
 
 
@@ -408,7 +426,9 @@ class TestIdentityGateHoldsUnderTheLock:
     the same directory, then admits.
     """
 
-    async def test_a_claim_landing_after_the_snapshot_refuses_the_coordinator(self, racing):
+    async def test_a_claim_landing_after_the_snapshot_refuses_the_coordinator(
+        self, racing, caplog: pytest.LogCaptureFixture,
+    ):
         base_url, queue, race = racing
 
         def land_claim(second: EscalationQueue, rec: Escalation) -> None:
@@ -421,12 +441,20 @@ class TestIdentityGateHoldsUnderTheLock:
         set_class_state(queue.queue_dir, _LANDING, ClassSwitch.LIVE)
         record = _landing_record(queue)
 
-        result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
+        with caplog.at_level(logging.INFO, logger='escalation.server'):
+            result = await _resolve(base_url, record.id, identity=COORDINATOR_IDENTITY)
 
         assert result.get('code') == 'claimed_by_executor', result
         assert result.get('gate') == 'identity_policy'
         assert result.get('policy_class') == _LANDING
         assert _status(queue, record.id) == 'pending'
+        # The journal tells the race from a snapshot refusal; the wire answer does not.
+        refusals = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.server' and 'refused by gate identity_policy' in r.getMessage()
+        ]
+        assert len(refusals) == 1, refusals
+        assert f'(claimed_by_executor) for {record.id} (under lock);' in refusals[0], refusals
 
     async def test_a_class_leaving_live_after_the_snapshot_refuses_the_executor(self, racing):
         base_url, queue, race = racing
@@ -460,6 +488,39 @@ class TestIdentityGateHoldsUnderTheLock:
         assert result.get('code') == 'level_forbidden', result
         assert result.get('policy_refusal') == 'no_fresh_claim'
         assert _status(queue, record.id) == 'pending'
+
+    async def test_a_member_folded_after_the_snapshot_is_judged_without_reading_the_store(
+        self, racing,
+    ):
+        """The re-check judges the members of the re-read record, which ``queue.resolve`` cascades.
+
+        The folded member's task was never read by the snapshot, and the re-check reads
+        no task store (``task_status.py::RecordedReads.replay``), so the corroborated
+        close is refused as unavailable rather than cascading over an unjudged member.
+        """
+        base_url, queue, race = racing
+        head = seed_escalation(
+            queue, level=2, task_id=_TASK, category='task_failure',
+            **_executor_claim(timedelta(minutes=10), STALE),
+        )
+        folded = seed_escalation(queue, level=1, task_id=_FOLDED_TASK, category='task_failure')
+
+        def fold_member(second: EscalationQueue, rec: Escalation) -> None:
+            assert second.add_members_to_l2(rec.id, [folded.id]) is not None
+
+        race.land = fold_member
+        set_class_state(queue.queue_dir, STALE, ClassSwitch.LIVE)
+
+        result = await _resolve(
+            base_url, head.id, identity=EXECUTOR_IDENTITY,
+            resolution=f'get_task {_TASK} -> status: done', resolution_class='benign',
+        )
+
+        assert result.get('code') == 'level_forbidden', result
+        assert result.get('policy_refusal') == 'corroboration_unavailable'
+        assert _status(queue, head.id) == 'pending'
+        assert _status(queue, folded.id) == 'pending'
+        assert race.asked == [_TASK]
 
 
 class TestStateFileAndPromotion:

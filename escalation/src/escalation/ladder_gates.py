@@ -376,17 +376,20 @@ def rejudged(
     ctx: ResolveGateInput,
     fresh: Escalation,
     *,
+    members: tuple[Escalation | None, ...],
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
     now: datetime,
     task_status: TaskStatusLookup,
 ) -> ResolveGateInput:
     """*ctx* re-based on *fresh*, the record as re-read under its lock (task 8477).
 
-    The cascade candidates are recomputed from *fresh* and *ctx*'s member reads; the
-    class states, clock and task-status read are the caller's fresh ones.
+    *members* are the caller's reads of *fresh*'s members, not the snapshot's:
+    ``queue.resolve`` cascades over the re-read record's members, so a member folded
+    in after the snapshot is judged too. The cascade candidates are recomputed from
+    them; the class states, clock and task-status read are also the caller's fresh ones.
     """
     return dataclasses.replace(
-        ctx, rec=fresh, candidates=tuple(cascade_candidates(fresh, ctx.members)),
+        ctx, rec=fresh, members=members, candidates=tuple(cascade_candidates(fresh, members)),
         class_states=class_states, now=now, task_status=task_status,
     )
 
