@@ -33,6 +33,7 @@ from fastmcp import Client, FastMCP
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -140,7 +141,7 @@ async def spawn(
         escalation_url=ESCALATION_URL,
     )
 
-    with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')):
+    with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))):
         await run_stage(stage, [], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
 
     return json.loads(dump.read_text())

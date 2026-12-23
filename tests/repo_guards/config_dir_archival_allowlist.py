@@ -100,7 +100,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
     # -------------------------------------------------------------------- 3
     {
         'path': 'fused-memory/src/fused_memory/reconciliation/stages/base.py',
-        'qualname': 'BaseStage.run',
+        'qualname': 'BaseStage._run_agent',
         'destroyed_by': (
             'cli_stage_runner.gc_run_config_dir, called from '
             'ReconciliationHarness._persist_stage_reports_then_gc_config_dir '
@@ -128,7 +128,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'hooks, because neither is enough alone:'
             '\n\n'
             'The PRODUCER hook, BaseStage._archive_stage_transcripts, runs in '
-            'the finally of BaseStage.run and COPIES each stage transcript as '
+            'the finally of BaseStage._run_agent and COPIES each stage transcript as '
             'the stage exits, cancellation included. It copies rather than '
             'moves because the σ --resume seam must still read the source. It '
             'is what covers interrupted runs, which skip the terminal GC by '

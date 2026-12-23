@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import functools
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -23,7 +23,7 @@ from _auto_consolidation_wiring import scripted_wiring, seed_passed_calibration
 from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import ConsolidationAutoConfig
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_executor import (
@@ -31,10 +31,9 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
     run_auto_consolidation,
 )
 from fused_memory.reconciliation.stages import memory_consolidator as memory_consolidator_module
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage, set_stage_inputs
+from reconciliation.stage_builders import finish_stage, set_stage_inputs
 
 
 def _tree() -> FilteredTaskTree:
@@ -90,14 +89,11 @@ def stage(tmp_path, ledger, wiring, monkeypatch):
 
 
 async def _run(stage, run_id='run-wiring') -> StageReport:
-    with patch.object(BaseStage, 'run', new=AsyncMock(return_value=_base_report())):
-        return await run_stage(
-            stage,
-            events=[],
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
-            run_id=run_id,
-        )
+    return await finish_stage(
+        stage,
+        _base_report(),
+        run_id=run_id,
+    )
 
 
 @pytest.mark.asyncio

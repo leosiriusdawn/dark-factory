@@ -29,6 +29,7 @@ from fused_memory.reconciliation import run_context
 from fused_memory.reconciliation.run_context import (
     EventIntake,
     EventSource,
+    PayloadResult,
     RunContext,
     RunKind,
     RunPolicy,
@@ -47,6 +48,7 @@ ALLOWED_FIRST_PARTY = frozenset({
     'fused_memory.models.reconciliation',
     'fused_memory.models.scope',
     'fused_memory.reconciliation.task_filter',
+    'fused_memory.utils.validation',
 })
 
 
@@ -365,10 +367,16 @@ def test_for_stage_returns_a_new_context_differing_only_in_stage():
     assert context.stage is StageId.memory_consolidator
 
 
+@pytest.mark.parametrize('run_id', ['', 'a b', 'x\n'])
+def test_run_context_refuses_an_empty_or_unsafe_run_id(run_id):
+    with pytest.raises(ValueError, match='run_id'):
+        dataclasses.replace(_context(), run_id=run_id)
+
+
 # --- (g) leaf imports -------------------------------------------------------
 
 
-def test_run_context_imports_only_the_stdlib_and_three_first_party_modules():
+def test_run_context_imports_only_the_stdlib_and_its_allowed_first_party_modules():
     imported = imported_modules(parse_python_module(RUN_CONTEXT))
     assert imported, 'no import scanned; this guard has lost its subject.'
     disallowed = sorted(
@@ -378,3 +386,36 @@ def test_run_context_imports_only_the_stdlib_and_three_first_party_modules():
         f'run_context.py imports {disallowed}; it may import only the stdlib and '
         f'{sorted(ALLOWED_FIRST_PARTY)}, so never the harness.'
     )
+
+
+# --- (h) PayloadResult ------------------------------------------------------
+
+
+def test_payload_result_defaults_carry_to_none():
+    result = PayloadResult(text='t', stats={'a': 1})
+
+    assert (result.text, dict(result.stats), result.carry) == ('t', {'a': 1}, None)
+
+
+def test_payload_result_is_frozen():
+    result = PayloadResult(text='t', stats={'a': 1})
+
+    for field in dataclasses.fields(result):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(result, field.name, None)
+
+
+def test_payload_result_stats_are_a_copy():
+    """Mutating the dict handed in leaves the result's stats unchanged; the static Mapping type forbids writes."""
+    given = {'a': 1}
+    result = PayloadResult(text='t', stats=given)
+
+    given['b'] = 2
+
+    assert dict(result.stats) == {'a': 1}
+
+
+def test_payload_result_keeps_the_carry_by_identity():
+    carried = object()
+
+    assert PayloadResult(text='', stats={}, carry=carried).carry is carried

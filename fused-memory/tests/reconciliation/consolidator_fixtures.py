@@ -3,7 +3,7 @@
 Several suites need the same mock-backed ``MemoryConsolidator``, among them
 behavioural payload/section rendering tests and the structural builder-parity
 guard (task 4708), which needs a real instance only to drive
-``_render_required_sections()``.
+``_render_required_sections(...)``.
 
 WHY A MODULE RATHER THAN A CROSS-SUITE IMPORT. The parity guard used to obtain the
 factory with ``from reconciliation.test_stage1 import _make_consolidator``. That

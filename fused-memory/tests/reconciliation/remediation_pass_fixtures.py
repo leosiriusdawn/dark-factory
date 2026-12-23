@@ -141,7 +141,7 @@ async def prepare_remediation_pass(
     await seed_persistence(journal, findings)
 
     async def fake_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ):
         now = datetime.now(UTC)
         items_flagged = findings if isinstance(self, IntegrityCheck) else []

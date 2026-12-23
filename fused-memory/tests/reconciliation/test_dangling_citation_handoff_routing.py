@@ -68,8 +68,7 @@ def stage_1_calls(monkeypatch):
     calls: list[tuple[list[dict] | None, list[dict] | None]] = []
     integrity_runs: list[int] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None,
-                       resume_session_id=None) -> StageReport:
+    async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
         now = datetime.now(UTC)
         items: list[dict[str, Any]] = []
         if isinstance(self, MemoryConsolidator):

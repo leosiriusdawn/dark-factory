@@ -23,7 +23,7 @@ async def test_open_harness_drives_a_full_cycle_through_stubbed_stages(tmp_path,
     invoked: list[StageId] = []
 
     async def fake_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ):
         invoked.append(self.stage_id)
         now = datetime.now(UTC)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 
 import pytest
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -15,9 +17,11 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledge
 from reconciliation.stage_builders import (
     PIPELINE_STAGES,
     assemble,
-    binds_run_id,
+    assemble_result,
     build_stage,
+    finish_stage,
     mock_stage_deps,
+    run_context,
     run_stage,
     set_stage_inputs,
 )
@@ -172,44 +176,88 @@ async def test_run_stage_forwards_the_production_harness_call_shape():
     await run_stage(stage, [], watermark, [], run_id='r-2', model='opus')
 
     assert report.stage == StageId.memory_consolidator
-    assert stage.calls == [
-        (([], watermark, [], 'r-1'), {'model': None}),
-        (([], watermark, [], 'r-2'), {'model': 'opus'}),
+    assert [(args[:3], kwargs) for args, kwargs in stage.calls] == [(([], watermark, []), {})] * 2
+    contexts = [args[3] for args, _ in stage.calls]
+    assert all(isinstance(ctx, RunContext) for ctx in contexts)
+    assert [(ctx.run_id, ctx.model, ctx.stage) for ctx in contexts] == [
+        ('r-1', None, StageId.memory_consolidator),
+        ('r-2', 'opus', StageId.memory_consolidator),
     ]
 
 
 @pytest.mark.asyncio
-async def test_assemble_binds_the_run_id_and_returns_the_payload():
+async def test_finish_stage_hands_the_report_through_the_stages_post_processing():
+    stage = build_stage(IntegrityCheck, mock_stage_deps(), filtered_task_tree=None)
+    canned = StageReport(
+        stage=StageId.integrity_check,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        completed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        items_flagged=[],
+        stats={},
+    )
+
+    report = await finish_stage(stage, canned)
+
+    assert report is canned
+    assert report.stats['phantom_task_creation_findings_dropped'] == 0
+
+
+def _assembly_deps() -> dict:
     deps = mock_stage_deps()
     deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-    stage = build_stage(TaskKnowledgeSync, deps)
+    deps['memory_service'].get_episodes.return_value = []
+    deps['memory_service'].mem0.get_all.return_value = {'results': []}
+    deps['memory_service'].get_status.return_value = {}
+    deps['memory_service'].earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
+    return deps
 
-    payload = await assemble(stage, [], Watermark(project_id='test_project'), [], run_id='test-run')
+
+def _assembly_stage(stage_cls: type[BaseStage]) -> BaseStage:
+    # Stage 1 refuses to assemble until the harness has set its fetch limits.
+    limits = {'episode_limit': 5, 'memory_limit': 5} if stage_cls is MemoryConsolidator else {}
+    return build_stage(stage_cls, _assembly_deps(), **limits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
+async def test_assemble_returns_the_payload_text_without_a_run_id(stage_cls):
+    stage = _assembly_stage(stage_cls)
+
+    payload = await assemble(stage, [], Watermark(project_id='test_project'), [])
 
     assert isinstance(payload, str)
+    assert payload.startswith('## ')
 
 
 @pytest.mark.asyncio
-async def test_assemble_without_a_run_id_keeps_the_stage_missing_run_id_guard():
-    deps = mock_stage_deps()
-    deps['taskmaster'].get_tasks.return_value = {'tasks': []}
+@pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
+async def test_assemble_result_returns_the_payload_result(stage_cls):
+    stage = _assembly_stage(stage_cls)
+
+    result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+    assert isinstance(result, PayloadResult)
+    assert result.text.startswith('## ')
+
+
+@pytest.mark.asyncio
+async def test_assemble_without_a_run_id_assembles_under_the_test_run_id():
+    deps = _assembly_deps()
     stage = build_stage(TaskKnowledgeSync, deps)
 
-    with pytest.raises(RuntimeError):
-        await assemble(stage, [], Watermark(project_id='test_project'), [])
+    await assemble(stage, [], Watermark(project_id='test_project'), [])
 
-
-@pytest.mark.parametrize(
-    ('stage_cls', 'binds'),
-    [(TaskKnowledgeSync, True), (MemoryConsolidator, False), (IntegrityCheck, False)],
-)
-def test_binds_run_id_names_the_stages_assemble_binds_a_run_id_for(stage_cls, binds):
-    assert binds_run_id(build_stage(stage_cls, mock_stage_deps())) is binds
+    deps['journal'].get_run.assert_awaited_with('test-run')
 
 
 @pytest.mark.asyncio
-async def test_assemble_refuses_a_run_id_for_a_stage_that_binds_none():
-    stage = build_stage(MemoryConsolidator, mock_stage_deps())
+@pytest.mark.parametrize('helper', [assemble, assemble_result])
+async def test_assembly_refuses_both_a_run_id_and_a_run(helper):
+    """The assembly half of the seam refuses what run_stage refuses: a run_id it would ignore."""
+    stage = build_stage(TaskKnowledgeSync, _assembly_deps())
 
-    with pytest.raises(TypeError, match='MemoryConsolidator'):
-        await assemble(stage, [], Watermark(project_id='test_project'), [], run_id='r')
+    with pytest.raises(TypeError, match='exactly one of run_id= or run='):
+        await helper(
+            stage, [], Watermark(project_id='test_project'), [],
+            run_id='asked-for', run=run_context(stage, run_id='given'),
+        )

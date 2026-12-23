@@ -8,6 +8,7 @@ import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -35,8 +36,9 @@ from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
 from reconciliation.stage_builders import (
     assemble,
-    binds_run_id,
+    assemble_result,
     build_stage,
+    finish_stage,
     run_stage,
     set_stage_inputs,
 )
@@ -111,6 +113,7 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stage_report_format import (
     FLAGGED_ITEMS_CHAR_BUDGET,
     format_flagged_items,
@@ -2202,8 +2205,9 @@ class BaseStageValidationTest:
         events,
         watermark,
         prior_reports,
-    ) -> str:
-        return 'fake payload'
+        run,
+    ) -> PayloadResult[Any]:
+        return PayloadResult(text='fake payload', stats={})
 
     @staticmethod
     async def _fake_run_stage_via_cli(**kwargs):
@@ -2330,8 +2334,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.stage == StageId.memory_consolidator
         assert result.completed_at is not None
         assert result.items_flagged == []
+        # assemble_payload is faked here with empty stats, so the three keys a
+        # real Stage 1 assembly always carries (stage1_fetch_degraded,
+        # stage1_undatable_freshness_records, stage1_unfinished_graphiti_write_start)
+        # are absent: since task 9796 they ride on its PayloadResult, which
+        # BaseStage.run merges. test_stage1.py::TestPayloadResultCarriesTheRunsOwnFacts
+        # pins them on a real assembly.
         assert result.stats == {
-            'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
             # Always present (task-2029 amendment), even when nothing was flagged —
@@ -2396,18 +2405,8 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'curator_gate_resolution_scanned': 0,
             'curator_gate_resolution_flags_emitted': 0,
             'curator_gate_resolution_errors': 0,
-            # Always present (task 4574, mirrors stage1_fetch_degraded above): set
-            # before the remediation early-return so the key is unconditionally
-            # present. 0 here because this test's mock_deps stub out the LLM-driving
-            # super().run() call, so assemble_payload's episode/Mem0 freshness
-            # filters — the only place that increments this counter — never run,
-            # leaving it at its __init__/reset value of 0.
-            'stage1_undatable_freshness_records': 0,
             # Always present (task 5499): None because no backlog payload was assembled.
             'stage1_assembled_budget': None,
-            # Always present (task 4620); None because assemble_payload never ran
-            # here, so Stage 1 took no unfinished-Graphiti-write sample.
-            'stage1_unfinished_graphiti_write_start': None,
             # Always present (task 3052), zeroed in the same block as the
             # task-3084 curator-gate trio above and for the same reason: they
             # are set BEFORE the remediation early-return, so a caller reading
@@ -2541,8 +2540,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.stage == StageId.memory_consolidator
         assert result.completed_at is not None
         assert result.items_flagged == []
+        # assemble_payload is faked here with empty stats, so the three keys a
+        # real Stage 1 assembly always carries (stage1_fetch_degraded,
+        # stage1_undatable_freshness_records, stage1_unfinished_graphiti_write_start)
+        # are absent: since task 9796 they ride on its PayloadResult, which
+        # BaseStage.run merges. test_stage1.py::TestPayloadResultCarriesTheRunsOwnFacts
+        # pins them on a real assembly.
         assert result.stats == {
-            'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
             # Always present (task-2029 amendment), even when nothing was flagged —
@@ -2607,18 +2611,8 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'curator_gate_resolution_scanned': 0,
             'curator_gate_resolution_flags_emitted': 0,
             'curator_gate_resolution_errors': 0,
-            # Always present (task 4574, mirrors stage1_fetch_degraded above): set
-            # before the remediation early-return so the key is unconditionally
-            # present. 0 here because this test's mock_deps stub out the LLM-driving
-            # super().run() call, so assemble_payload's episode/Mem0 freshness
-            # filters — the only place that increments this counter — never run,
-            # leaving it at its __init__/reset value of 0.
-            'stage1_undatable_freshness_records': 0,
             # Always present (task 5499): None because no backlog payload was assembled.
             'stage1_assembled_budget': None,
-            # Always present (task 4620); None because assemble_payload never ran
-            # here, so Stage 1 took no unfinished-Graphiti-write sample.
-            'stage1_unfinished_graphiti_write_start': None,
             # Always present (task 3052), zeroed in the same block as the
             # task-3084 curator-gate trio above and for the same reason: they
             # are set BEFORE the remediation early-return, so a caller reading
@@ -3744,8 +3738,7 @@ class TestStagePayloadProjectIdGuideline:
         elif extra_setup == 'taskmaster':
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        run_id = 'test-run' if binds_run_id(stage) else None
-        payload = await assemble(stage, [], Watermark(project_id=project_id), [], run_id=run_id)
+        payload = await assemble(stage, [], Watermark(project_id=project_id), [])
 
         assert PROJECT_ID_GUIDELINE.format(project_id=project_id) in payload
         assert PROJECT_ID_GUIDELINE in stage.get_system_prompt()
@@ -4184,7 +4177,7 @@ class TestMemoryConsolidatorFilteredTaskTree:
             filtered_task_tree=self._make_active_tree(2),
         )
 
-        payload = await stage._format_assembled_payload(watermark)
+        payload = await assemble(stage, [], watermark, [])
 
         assert '### Active Task Tree' in payload
         assert 'Active task 1' in payload
@@ -5736,7 +5729,7 @@ class TestBriefingKnownGapsRefresh:
         }
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=StageResult(success=True, report={'summary': 'ok'})),
@@ -6107,17 +6100,14 @@ class TestMemoryConsolidatorFlagDedup:
         dedup_mock = AsyncMock(return_value=deduplicated)
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-uuid',
             )
 
@@ -6157,17 +6147,14 @@ class TestMemoryConsolidatorFlagDedup:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-uuid',
             )
 
@@ -6239,7 +6226,6 @@ class TestMemoryConsolidatorTerminalMetadataFilter:
             return kwargs.get('flags', [])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=_dedup_spy,
@@ -6249,11 +6235,9 @@ class TestMemoryConsolidatorTerminalMetadataFilter:
                 new=AsyncMock(side_effect=lambda taskmaster, project_root, flags: flags),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -6351,7 +6335,6 @@ class TestMemoryConsolidatorStaleBulkGetStatusesFilter:
         ack_mock = AsyncMock(return_value=1)
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=_dedup_spy,
@@ -6365,11 +6348,9 @@ class TestMemoryConsolidatorStaleBulkGetStatusesFilter:
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -6439,7 +6420,6 @@ async def _run_consolidator_filter_chain(
     ack_mock = AsyncMock(return_value=1)
     module = 'fused_memory.reconciliation.stage1_flag_chain'
     with (
-        patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
         patch(f'{module}.dedup_flags', new=_dedup_spy),
         patch(
             f'{module}.filter_false_absence_flags',
@@ -6447,11 +6427,11 @@ async def _run_consolidator_filter_chain(
         ),
         patch(f'{module}.acknowledge_resolved_flags', new=ack_mock),
     ):
-        report = await run_stage(
+        report = await finish_stage(
             stage,
-            events=[] if events is None else events,
-            watermark=Watermark(project_id=stage.project_id),
-            prior_reports=[],
+            base_report,
+            [] if events is None else events,
+            [],
             run_id='r-test',
         )
     return report, dedup_call_args, ack_mock
@@ -6716,7 +6696,6 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         ack_mock = AsyncMock(return_value=1)
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kwargs: kwargs.get('flags', [])),
@@ -6730,11 +6709,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -6782,7 +6759,6 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         ack_mock = AsyncMock(return_value=0)
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kwargs: kwargs.get('flags', [])),
@@ -6796,11 +6772,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -6835,14 +6809,11 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             tokens_used=100,
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
-                run_id='r-test',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='r-test',
+        )
 
         assert 'stage1_flag_markers_acknowledged' in report.stats, (
             'stat must be present even when nothing was flagged, not absent'
@@ -6893,7 +6864,6 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             return [f for f in flags if f.get('task_id') != suppressed_flag['task_id']]
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=_fake_dedup),
@@ -6907,11 +6877,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -6985,7 +6953,6 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             return [f for f in flags if f.get('task_id') != suppressed_flag['task_id']]
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=_fake_dedup),
@@ -6999,11 +6966,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-test',
             )
 
@@ -7063,17 +7028,14 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         dedup_mock = AsyncMock(return_value=[hor_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.track_human_operator_stalls', new=track_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.compute_stalled_task_ids', new=compute_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.maybe_escalate_stalled_tasks', new=escalate_mock),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-1201',
             )
 
@@ -7111,17 +7073,14 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         dedup_mock = AsyncMock(return_value=[hor_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.track_human_operator_stalls', new=track_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.compute_stalled_task_ids', new=compute_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.maybe_escalate_stalled_tasks', new=escalate_mock),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-1201-b',
             )
 
@@ -7150,16 +7109,13 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         dedup_mock = AsyncMock(return_value=[non_hor_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.track_human_operator_stalls', new=track_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.maybe_escalate_stalled_tasks', new=escalate_mock),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-1201-c',
             )
 
@@ -7192,16 +7148,13 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         dedup_mock = AsyncMock(return_value=[hor_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.track_human_operator_stalls', new=track_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.maybe_escalate_stalled_tasks', new=escalate_mock),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-1201-d',
             )
 
@@ -7233,16 +7186,13 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         escalate_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.track_human_operator_stalls', new=track_mock),
             patch('fused_memory.reconciliation.stages.memory_consolidator.maybe_escalate_stalled_tasks', new=escalate_mock),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-1201-e',
             )
 
@@ -10780,33 +10730,6 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         assert project_id_used == 'reify', \
             f'search must be called with project_id="reify", got: {project_id_used}'
 
-    @pytest.mark.asyncio
-    async def test_assemble_payload_raises_before_search_when_current_run_id_is_none(
-        self, mock_deps, watermark,
-    ):
-        """Guard must raise RuntimeError BEFORE any filter_task_tree / Mem0 / Taskmaster I/O
-        when _current_run_id is not set, so callers get an early, attributable failure.
-
-        After the guard was hoisted to the top of assemble_payload() (task 1273), the raise
-        happens before the filter_task_tree branch, so neither taskmaster.get_tasks nor
-        memory_service.search should be awaited.
-        """
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        # Intentionally NOT setting stage._current_run_id — that is the SUT condition.
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-
-        with pytest.raises(RuntimeError) as excinfo:
-            await assemble(stage, [], watermark, [])
-
-        # Guard must fire BEFORE any Taskmaster I/O (filter_task_tree fetch).
-        mock_deps['taskmaster'].get_tasks.assert_not_awaited()
-        # Guard must fire BEFORE the Mem0 search — no search round-trip on bad setup.
-        mock_deps['memory_service'].search.assert_not_awaited()
-
-        # Error message must name the attribute.
-        msg = str(excinfo.value)
-        assert '_current_run_id' in msg
-
 
 class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
     """Mem0 active-query flags — including task-1139/bug-mechanics ones — render in the payload."""
@@ -10860,7 +10783,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
         """A Mem0 active-query flag with task_id=1139 renders in the payload (no suppression)."""
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = [
-            # run_id='test-run' matches stage._current_run_id so this flag lands in
+            # run_id='test-run' matches the assembling run's id so this flag lands in
             # partition.current → active_flags.  With the guard removed it must render.
             self._make_flag('mem-1139', 'some flag for task 1139', '1139', run_id='test-run'),
         ]
@@ -10881,7 +10804,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
             'but does NOT include them in flagged_items'
         )
         mock_deps['memory_service'].search.return_value = [
-            # run_id='test-run' matches stage._current_run_id so the flag lands in
+            # run_id='test-run' matches the assembling run's id so the flag lands in
             # partition.current → active_flags.  With the guard removed it must render.
             self._make_flag('mem-bug', bug_content, '', run_id='test-run'),
         ]
@@ -11156,7 +11079,6 @@ class TestReconMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11172,10 +11094,8 @@ class TestReconMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=5),
@@ -11191,9 +11111,10 @@ class TestReconMarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats.get('recon_markers_gc_swept') == 5
@@ -11230,7 +11151,6 @@ class TestReconMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11246,10 +11166,8 @@ class TestReconMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=0),
@@ -11265,9 +11183,10 @@ class TestReconMarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert 'recon_markers_gc_swept' in report.stats
@@ -11313,7 +11232,6 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11329,10 +11247,8 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._sweep_stale_persistence_markers',
                 new=AM(return_value=4),
@@ -11343,9 +11259,10 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats.get('stale_persistence_markers_gc_swept') == 4
@@ -11362,7 +11279,6 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11378,10 +11294,8 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._sweep_stale_persistence_markers',
                 new=AM(return_value=0),
@@ -11392,9 +11306,10 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert 'stale_persistence_markers_gc_swept' in report.stats
@@ -11443,7 +11358,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11459,10 +11373,8 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=5),
@@ -11478,9 +11390,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
                 new=AM(return_value=7),
             ) as mock_sweep,
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats.get('stale_mem0_flag_markers_gc_swept') == 7
@@ -11502,7 +11415,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11518,10 +11430,8 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=0),
@@ -11537,9 +11447,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert 'stale_mem0_flag_markers_gc_swept' in report.stats
@@ -11590,7 +11501,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11606,10 +11516,8 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=5),
@@ -11630,9 +11538,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
                 new=AM(return_value=7),
             ) as mock_sweep,
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats.get('stale_mem0_flag_for_stage2_markers_gc_swept') == 7
@@ -11663,7 +11572,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -11679,10 +11587,8 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=0),
@@ -11703,9 +11609,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert 'stale_mem0_flag_for_stage2_markers_gc_swept' in report.stats
@@ -11746,7 +11653,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from unittest.mock import AsyncMock as AM
         from unittest.mock import patch
 
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage, base_report = self._stage(mock_deps)
         mock_deps['taskmaster'].get_statuses = AM(return_value={
@@ -11754,7 +11660,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         })
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=0),
@@ -11775,10 +11680,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
                 new=AM(return_value=0),
             ) as mock_sweep,
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[], watermark=Watermark(project_id='reify'),
-                prior_reports=[], run_id='test-run',
+                base_report,
+                run_id='test-run',
             )
 
         # Sorted, terminal-only — i.e. it really came from
@@ -11807,7 +11712,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from unittest.mock import AsyncMock as AM
         from unittest.mock import patch
 
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage, base_report = self._stage(mock_deps)
         mock_deps['taskmaster'].get_statuses = AM(
@@ -11815,7 +11719,6 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync._gc_recon_markers',
                 new=AM(return_value=0),
@@ -11836,10 +11739,10 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
                 new=AM(return_value=0),
             ) as mock_sweep,
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=Watermark(project_id='reify'),
-                prior_reports=[], run_id='test-run',
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats['stale_mem0_flag_for_stage2_markers_gc_swept'] == 0
@@ -11848,7 +11751,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
 
 
 class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
-    """TaskKnowledgeSync.run() sets report.stats['stale_missing_run_id_markers'] after super().run()."""
+    """Stage 2's report carries stats['stale_missing_run_id_markers']: assemble_payload counts it on its PayloadResult.stats, and BaseStage.run merges those into the report after the agent turn."""
 
     @pytest.fixture
     def mock_deps(self):
@@ -11867,7 +11770,7 @@ class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
 
     @pytest.mark.asyncio
     async def test_missing_run_id_markers_stat_set_after_run(self, mock_deps):
-        """run() injects stale_missing_run_id_markers into report.stats after super().run()."""
+        """The run's report carries stale_missing_run_id_markers, merged from the payload stats by BaseStage.run."""
         from types import SimpleNamespace
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -12196,7 +12099,8 @@ class TestAssemblePayloadRunWindowStart:
 
 
 class TestRescuedInWindowMarkersStat:
-    """TaskKnowledgeSync.run() sets report.stats['rescued_in_window_markers'] (task-1369 amendment).
+    """Stage 2's report carries stats['rescued_in_window_markers'] (task-1369 amendment): assemble_payload
+    counts it on its PayloadResult.stats, and BaseStage.run merges those into the report after the agent turn.
 
     Non-zero when the run-window guard rescues same-cycle Stage-1 markers whose
     run_id was omitted or mis-stamped.  Surfaced alongside stale_missing_run_id_markers
@@ -12366,6 +12270,71 @@ class TestRescuedInWindowMarkersStat:
             f"not a re-derived predicate over active_flags (which would yield 2); "
             f"got: {report.stats.get('rescued_in_window_markers')}"
         )
+
+    # -- Task 9796 (boundary row 9, Stage 2): the counts ride on the PayloadResult --
+
+    _MARKER_CREATED_AT = datetime(2026, 5, 15, 10, 0, 0, tzinfo=UTC)
+
+    def _stage_whose_run_started_at(self, mock_deps, started_at: datetime) -> TaskKnowledgeSync:
+        """A Stage 2 whose journal says its run began at *started_at*; one Stage-2 marker with no run_id."""
+        from types import SimpleNamespace
+
+        journal = AsyncMock()
+        journal.get_run = AsyncMock(return_value=MagicMock(started_at=started_at))
+        memory_service = AsyncMock()
+        memory_service.count_memories_by_metadata.return_value = 0
+        memory_service.delete_memory = AsyncMock(return_value=None)
+        memory_service.add_memory.return_value = {'memory_ids': []}
+        memory_service.search.return_value = [
+            SimpleNamespace(
+                id='no-run-id', content='a Stage-1 flag whose producer omitted run_id',
+                metadata={'flag_for_stage2': True, 'task_id': '2'},
+                created_at=self._MARKER_CREATED_AT.isoformat(),
+            ),
+        ]
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        return build_stage(
+            TaskKnowledgeSync,
+            {**mock_deps, 'journal': journal, 'memory_service': memory_service, 'taskmaster': taskmaster},
+            scope=_scope('reify', '/home/leo/src/reify'),
+        )
+
+    @pytest.mark.asyncio
+    async def test_two_instances_each_report_only_their_own_marker_counts(self, mock_deps):
+        in_window = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT - timedelta(seconds=1))
+        after_marker = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT + timedelta(hours=1))
+        watermark = Watermark(project_id='reify')
+        before = {id(stage): dict(vars(stage)) for stage in (in_window, after_marker)}
+
+        rescued = await assemble_result(in_window, [], watermark, [], run_id='run-a')
+        stale = await assemble_result(after_marker, [], watermark, [], run_id='run-b')
+
+        assert rescued.stats['rescued_in_window_markers'] == 1
+        assert rescued.stats['stale_missing_run_id_markers'] == 0
+        assert stale.stats['rescued_in_window_markers'] == 0
+        assert stale.stats['stale_missing_run_id_markers'] == 1
+        for result in (rescued, stale):
+            assert 'stage2_markers_carried_forward' in result.stats
+            assert 'stage2_recon_report_systemic_polled' in result.stats
+        for stage in (in_window, after_marker):
+            assert vars(stage) == before[id(stage)], 'assembly must write no attribute on the stage'
+
+    @pytest.mark.asyncio
+    async def test_the_carry_is_the_combined_flags_the_payload_rendered(self, mock_deps):
+        stage = self._stage_whose_run_started_at(mock_deps, self._MARKER_CREATED_AT - timedelta(seconds=1))
+        stage1_report = StageReport(
+            stage=StageId.memory_consolidator,
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+            items_flagged=[{'memory_id': 'stage1-flag', 'task_id': '5', 'flag_type': 'x', 'description': 'd'}],
+            stats={},
+        )
+
+        result = await assemble_result(stage, [], Watermark(project_id='reify'), [stage1_report], run_id='run-c')
+
+        assert isinstance(result.carry, tuple)
+        assert [flag['flag_id'] for flag in result.carry] == ['stage1-flag', 'no-run-id']
 
 
 class TestStage3PayloadIncludesProjectRoot:
@@ -12652,7 +12621,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12710,7 +12679,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12757,7 +12726,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12807,7 +12776,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12870,7 +12839,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12968,7 +12937,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'done'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13007,7 +12976,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'pending'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13047,7 +13016,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'done'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13092,7 +13061,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'in-progress'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13150,7 +13119,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         )
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13182,7 +13151,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13213,7 +13182,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -15355,14 +15324,11 @@ class TestIntegrityCheckKeepsTaskCountFindings:
             items_flagged=items_flagged,
             stats={},
         )
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            return await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='run-task-count-finding',
-            )
+        return await finish_stage(
+            stage,
+            base_report,
+            run_id='run-task-count-finding',
+        )
 
     @pytest.mark.asyncio
     async def test_a_finding_quoting_task_counts_survives(self, mock_deps):
@@ -15385,9 +15351,9 @@ class TestIntegrityCheckContaminationCeilingWiring:
     """IntegrityCheck.run() must apply filter_contamination_ceiling_findings and
     surface report.stats['contamination_ceiling_findings_dropped'] (task 2826).
 
-    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and the
-    patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into the
-    same IntegrityCheck.run() override.
+    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and its
+    stage_builders.finish_stage runs — the new gate is wired into the same
+    IntegrityCheck post-agent processing.
 
     RED until step-6 wires filter_contamination_ceiling_findings into run() and
     sets the stat.
@@ -15448,14 +15414,11 @@ class TestIntegrityCheckContaminationCeilingWiring:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='autopilot_video'),
-                prior_reports=[],
-                run_id='run-2826',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-2826',
+        )
 
         categories = [f.get('category') for f in report.items_flagged]
         assert 'missing_knowledge' not in categories, (
@@ -15510,14 +15473,11 @@ class TestIntegrityCheckContaminationCeilingWiring:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='run-2826',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-2826',
+        )
 
         assert len(report.items_flagged) == 2, (
             "Both findings must survive for non-retired project 'reify'; "
@@ -15536,8 +15496,8 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
     step-5).
 
     Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and
-    patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into
-    the same IntegrityCheck.run() override.
+    its stage_builders.finish_stage runs — the new gate is wired into the same
+    IntegrityCheck post-agent processing.
 
     RED until step-6 wires filter_false_phantom_task_creation_flags into
     run() and sets the stat.
@@ -15594,14 +15554,11 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='origin'),
-                prior_reports=[],
-                run_id='run-2525',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-2525',
+        )
 
         assert phantom_flag not in report.items_flagged, (
             'Phantom tasks_created finding corroborated by a cross-project task must be '
@@ -15643,14 +15600,11 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='origin'),
-                prior_reports=[],
-                run_id='run-2525',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-2525',
+        )
 
         assert report.items_flagged == [benign_flag], (
             'Non-phantom finding must survive unchanged; '
@@ -15721,12 +15675,11 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
-        watermark = Watermark(project_id='reify')
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report(run_id))):
-            return await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id=run_id,
-            )
+        return await finish_stage(
+            stage,
+            self._base_report(run_id),
+            run_id=run_id,
+        )
 
     @pytest.mark.asyncio
     async def test_run_writes_one_authoritative_ledger_row(self, mock_deps, ledger_store):
@@ -15781,12 +15734,9 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        watermark = Watermark(project_id='reify')
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=full_report)):
-            await run_stage(stage, events=[], watermark=watermark, prior_reports=[], run_id=run_id)
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=remediation_report)):
-            await run_stage(stage, events=[], watermark=watermark, prior_reports=[], run_id=run_id)
+        await finish_stage(stage, full_report, run_id=run_id)
+        await finish_stage(stage, remediation_report, run_id=run_id)
 
         record = await ledger_store.get_by_identity(
             'reify', 'cycle_summary', flag_type='task_knowledge_sync', run_id=run_id,
@@ -15838,10 +15788,8 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
             scope=_scope('reify', '/home/leo/src/reify'),
             remediation_mode=True,
         )
-        watermark = Watermark(project_id='reify')
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=remediation_report)):
-            await run_stage(stage, events=[], watermark=watermark, prior_reports=[], run_id=run_id)
+        await finish_stage(stage, remediation_report, run_id=run_id)
 
         presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
@@ -15885,10 +15833,8 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         assert stage.remediation_mode is False
-        watermark = Watermark(project_id='reify')
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=full_report)):
-            await run_stage(stage, events=[], watermark=watermark, prior_reports=[], run_id=run_id)
+        await finish_stage(stage, full_report, run_id=run_id)
 
         presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
@@ -16175,14 +16121,35 @@ class TestAcknowledgeResolvedStage1Markers:
 
         ack_mock.assert_not_called()
 
+    async def test_the_payload_carry_tuple_is_joined_like_a_list(self, monkeypatch):
+        """rendered_flags arrives as the PayloadResult carry, a tuple; it joins exactly as a list does."""
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
+        from fused_memory.reconciliation.stages.task_knowledge_sync import (
+            _acknowledge_resolved_stage1_markers,
+        )
+
+        ack_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_mock)
+
+        result = await _acknowledge_resolved_stage1_markers(
+            AsyncMock(), 'p', 'r1',
+            [{'action': 'flag_deleted', 'flag_id': 'F1'}],
+            ({'flag_id': 'F1', 'task_id': '7', 'flag_type': 'x'},),
+        )
+
+        assert result == 1
+        ack_mock.assert_awaited_once()
+        assert ack_mock.await_args is not None
+        assert [(f['task_id'], f['flag_type']) for f in ack_mock.await_args.args[3]] == [('7', 'x')]
+
 
 class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
-    """TaskKnowledgeSync.run() sets report.stats['stage2_flag_markers_acknowledged']
+    """TaskKnowledgeSync.after_report sets report.stats['stage2_flag_markers_acknowledged']
     from _acknowledge_resolved_stage1_markers's return value (task-2029 scenario b).
 
     Monkeypatches the module-level _acknowledge_resolved_stage1_markers helper
     (step-9A covers its own join/delegate behavior exhaustively) — these tests
-    verify only that run() calls it and threads its count into report.stats.
+    verify only that after_report calls it and threads its count into report.stats.
     Mirrors TestTaskKnowledgeSyncStaleFlagMarkersGcSweptStat.
     """
 
@@ -16203,19 +16170,17 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
 
     @pytest.mark.asyncio
     async def test_stage2_flag_markers_acknowledged_stat_set_after_run(self, mock_deps):
-        """run() calls _acknowledge_resolved_stage1_markers(self.memory,
+        """after_report calls _acknowledge_resolved_stage1_markers(self.memory,
         self.project_id, run_id, flag_deleted_records, rendered_flags) and
-        injects its return value into report.stats. Since BaseStage.run is
-        mocked wholesale here, assemble_payload never runs, so rendered_flags
-        falls back to [] (the getattr(self, '_stage2_combined_flags', [])
-        default) — this test asserts that fallback wiring, not the join logic.
+        injects its return value into report.stats. finish_stage hands it an
+        empty payload, whose carry is None, so rendered_flags is empty — this
+        test asserts that wiring, not the join logic.
         """
         from datetime import UTC, datetime
         from unittest.mock import AsyncMock as AM
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -16232,21 +16197,20 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         ack_mock = AM(return_value=2)
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync'
                 '._acknowledge_resolved_stage1_markers',
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert report.stats.get('stage2_flag_markers_acknowledged') == 2
@@ -16257,7 +16221,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         assert call_args[1] == 'reify'
         assert call_args[2] == 'test-run'
         assert call_args[3] == flag_deleted_records
-        assert call_args[4] == []
+        assert list(call_args[4]) == []
 
     @pytest.mark.asyncio
     async def test_stage2_flag_markers_acknowledged_stat_explicit_zero(self, mock_deps):
@@ -16268,7 +16232,6 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         from unittest.mock import patch
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
 
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
@@ -16284,92 +16247,64 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
         with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.task_knowledge_sync'
                 '._acknowledge_resolved_stage1_markers',
                 new=AM(return_value=0),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
+                base_report,
+                run_id='test-run',
             )
 
         assert 'stage2_flag_markers_acknowledged' in report.stats
         assert report.stats['stage2_flag_markers_acknowledged'] == 0
 
-    @pytest.mark.asyncio
-    async def test_stale_combined_flags_reset_at_top_of_run_not_leaked_to_join(self, mock_deps):
-        """A PRIOR run's leftover self._stage2_combined_flags must never be
-        visible to a later run's flag_deleted_records join.
-
-        self._stage2_combined_flags is normally (re)populated by
-        assemble_payload() during super().run(); here BaseStage.run is mocked
-        wholesale (assemble_payload never runs), so this test simulates an
-        instance REUSED across runs where a skipped/early-return assembly path
-        left a stale value on the attribute from a previous run. Without an
-        explicit reset at the top of run(), the getattr(...) fallback in the
-        post-flight guard would see the STALE list (it is non-empty, so the
-        `or []` does not kick in) instead of the current run's — a stale-join
-        hazard, even though flag_ids being run-scoped usually yields a 0-match
-        join in practice (amendment round 2, reviewer finding: robustness).
-        """
-        from datetime import UTC, datetime
-        from unittest.mock import AsyncMock as AM
-        from unittest.mock import patch
-
-        from fused_memory.models.reconciliation import StageId, StageReport
-        from fused_memory.reconciliation.stages.base import BaseStage
-
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-
-        # Simulate a previous run's leftover combined_flags sitting on the
-        # instance BEFORE this run starts.
-        stage._stage2_combined_flags = [
-            {'flag_id': 'STALE', 'task_id': '999', 'flag_type': 'stale_ghost'}
-        ]
-
-        mock_deps['memory_service'].search.return_value = []
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-
-        flag_deleted_records = [{'action': 'flag_deleted', 'flag_id': 'F1'}]
-        base_report = StageReport(
+    @staticmethod
+    def _report_deleting(flag_id: str) -> StageReport:
+        return StageReport(
             stage=StageId.task_knowledge_sync,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
             items_flagged=[],
-            stats={'flag_deleted_records': flag_deleted_records},
+            stats={'flag_deleted_records': [{'action': 'flag_deleted', 'flag_id': flag_id}]},
             llm_calls=0,
             tokens_used=0,
         )
-        watermark = Watermark(project_id='reify')
 
-        ack_mock = AM(return_value=0)
+    @pytest.mark.asyncio
+    async def test_marker_acknowledgment_joins_the_payload_carry(self, mock_deps, monkeypatch):
+        """The join reads the combined flags this run's payload carried (task 9796), nothing on self."""
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
 
-        with (
-            patch.object(BaseStage, 'run', new=AM(return_value=base_report)),
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync'
-                '._acknowledge_resolved_stage1_markers',
-                new=ack_mock,
-            ),
-        ):
-            await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='test-run'
-            )
+        ack_writer = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_writer)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
+        payload = PayloadResult(text='', stats={}, carry=({'flag_id': 'F1', 'task_id': '7', 'flag_type': 'x'},))
 
-        ack_mock.assert_awaited_once()
-        assert ack_mock.await_args is not None
-        call_args = ack_mock.await_args.args
-        assert call_args[4] == [], (
-            'a previous run\'s leftover _stage2_combined_flags must not be '
-            f'visible to this run\'s join; got {call_args[4]!r}'
+        report = await finish_stage(stage, self._report_deleting('F1'), payload=payload, run_id='test-run')
+
+        assert report.stats['stage2_flag_markers_acknowledged'] == 1
+        ack_writer.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_no_carry_acknowledges_nothing(self, mock_deps, monkeypatch):
+        import fused_memory.reconciliation.stages.task_knowledge_sync as tks_mod
+
+        ack_writer = AsyncMock(return_value=1)
+        monkeypatch.setattr(tks_mod, 'acknowledge_resolved_flags', ack_writer)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
+
+        report = await finish_stage(
+            stage, self._report_deleting('F1'), payload=PayloadResult(text='', stats={}), run_id='test-run',
         )
+
+        assert report.stats['stage2_flag_markers_acknowledged'] == 0
+        ack_writer.assert_not_awaited()
 
 
 class TestReconPoolMapImportOrder:
@@ -18144,7 +18079,6 @@ class TestMemoryConsolidatorEntityStandingDecision:
 
         try:
             with (
-                patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
                 patch(
                     'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                     new=_dedup_spy,
@@ -18158,11 +18092,9 @@ class TestMemoryConsolidatorEntityStandingDecision:
                     new=AsyncMock(return_value=0),
                 ),
             ):
-                report = await run_stage(
+                report = await finish_stage(
                     stage,
-                    events=[],
-                    watermark=Watermark(project_id='p'),
-                    prior_reports=[],
+                    base_report,
                     run_id='r-esd-a',
                 )
         finally:
@@ -18203,7 +18135,6 @@ class TestMemoryConsolidatorEntityStandingDecision:
 
         try:
             with (
-                patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
                 patch(
                     'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                     new=AsyncMock(side_effect=lambda **kwargs: kwargs.get('flags', [])),
@@ -18217,11 +18148,9 @@ class TestMemoryConsolidatorEntityStandingDecision:
                     new=ack_mock,
                 ),
             ):
-                report = await run_stage(
+                report = await finish_stage(
                     stage,
-                    events=[],
-                    watermark=Watermark(project_id='p'),
-                    prior_reports=[],
+                    base_report,
                     run_id='r-esd-b',
                 )
         finally:
@@ -18268,7 +18197,6 @@ class TestMemoryConsolidatorEntityStandingDecision:
 
         try:
             with (
-                patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
                 patch(
                     'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                     new=AsyncMock(side_effect=lambda **kwargs: kwargs.get('flags', [])),
@@ -18282,11 +18210,9 @@ class TestMemoryConsolidatorEntityStandingDecision:
                     new=AsyncMock(return_value=0),
                 ),
             ):
-                report = await run_stage(
+                report = await finish_stage(
                     stage,
-                    events=[],
-                    watermark=Watermark(project_id='p'),
-                    prior_reports=[],
+                    base_report,
                     run_id='r-esd-c',
                 )
         finally:
@@ -18331,18 +18257,15 @@ class TestMemoryConsolidatorEntityStandingDecision:
         esd_mock = AsyncMock()
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.'
                 'filter_entity_standing_decisions',
                 new=esd_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                base_report,
                 run_id='r-esd-remediation',
             )
 
@@ -18395,9 +18318,6 @@ class TestMemoryConsolidatorSuppressionStreak:
     async def _run_cycle(self, stage, run_id: str, flags: list[dict]) -> StageReport:
         """One full Stage-1 cycle whose LLM pass emitted *flags*."""
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._make_base_report(flags))
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kwargs: kwargs.get('flags', [])),
@@ -18411,11 +18331,9 @@ class TestMemoryConsolidatorSuppressionStreak:
                 new=AsyncMock(return_value=0),
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='p'),
-                prior_reports=[],
+                self._make_base_report(flags),
                 run_id=run_id,
             )
 
@@ -18688,8 +18606,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
 
     @staticmethod
     @contextlib.contextmanager
-    def _full_cycle(base_report, **extra):
-        """BaseStage.run stubbed to *base_report*, plus the filter-chain stubs.
+    def _full_cycle(**extra):
+        """The filter-chain stubs for a finish_stage full cycle.
 
         An *extra* stub replaces the flag-chain stub of the same name; any other
         name is stubbed in memory_consolidator.
@@ -18713,9 +18631,6 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
             owner = flag_chain if f'{flag_chain}.{name}' in stubs else consolidator
             stubs[f'{owner}.{name}'] = mock
         with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
-            )
             for target, mock in stubs.items():
                 stack.enter_context(patch(target, new=mock))
             yield
@@ -18730,12 +18645,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         unrelated = {'task_id': '4102', 'flag_type': 'missing_deliverable'}
         base_report = self._make_base_report([specimen, unrelated])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-full',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-4223-full')
 
         assert specimen not in (report.items_flagged or [])
         assert unrelated in (report.items_flagged or [])
@@ -18758,12 +18669,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         specimen = self._stranded_flag(flag_type='liveness_anomaly_unattended_workflow')
         base_report = self._make_base_report([specimen])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-5463-action-channel',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-5463-action-channel')
 
         assert specimen not in (report.items_flagged or [])
         assert report.stats['preservation_specimen_suppressed'] == 1
@@ -18786,12 +18693,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         specimen = self._stranded_flag(flag_type='stranded_merge_phase_liveness')
         base_report = self._make_base_report([specimen])
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-remediation',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='r-4223-remediation',
+        )
 
         assert specimen not in (report.items_flagged or [])
         assert report.stats['preservation_specimen_suppressed'] == 1
@@ -18811,12 +18717,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
 
         base_report = self._make_base_report([{'task_id': '9', 'flag_type': 'task_absent'}])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-quiet',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-4223-quiet')
 
         assert report.stats['preservation_specimen_suppressed'] == 0
         assert report.stats['preservation_specimen_unresolved'] == 0
@@ -18833,12 +18735,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
 
         base_report = self._make_base_report([{'task_id': '9', 'flag_type': 'task_absent'}])
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-quiet-remediation',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='r-4223-quiet-remediation',
+        )
 
         assert report.stats['preservation_specimen_suppressed'] == 0
         assert report.stats['preservation_specimen_unresolved'] == 0
@@ -18855,12 +18756,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         specimen = self._stranded_flag()
         base_report = self._make_base_report([specimen])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-degraded',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-4223-degraded')
 
         assert specimen in (report.items_flagged or [])
         assert report.stats['preservation_specimen_suppressed'] == 0
@@ -18889,12 +18786,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         base_report = self._make_base_report([specimen, survivor])
         ack_mock = AsyncMock(return_value=0)
 
-        with self._full_cycle(base_report, acknowledge_resolved_flags=ack_mock):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-ack',
-            )
+        with self._full_cycle(acknowledge_resolved_flags=ack_mock):
+            report = await finish_stage(stage, base_report, run_id='r-4223-ack')
 
         assert report.stats['preservation_specimen_suppressed'] == 1
         ack_mock.assert_awaited_once()
@@ -18910,16 +18803,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         base_report = self._make_base_report([specimen])
 
         with self._full_cycle(
-            base_report,
             filter_preservation_specimen_flags=AsyncMock(
                 side_effect=RuntimeError('guard exploded'),
             ),
         ):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-boom',
-            )
+            report = await finish_stage(stage, base_report, run_id='r-4223-boom')
 
         assert specimen in (report.items_flagged or [])
         assert report.stats['preservation_specimen_suppressed'] == 0
@@ -18939,12 +18827,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         base_report = self._make_base_report([specimen])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(self._GUARD, new=AsyncMock(side_effect=RuntimeError('guard exploded'))),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                base_report,
                 run_id='r-4223-boom-remediation',
             )
 
@@ -18969,12 +18856,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
         base_report = self._make_base_report(storm_flags)
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-4223-storm',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-4223-storm')
 
         assert report.stats['preservation_specimen_suppressed'] == n
         pending = queue.get_by_task('3105', status='pending', level=1)
@@ -19013,12 +18896,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
         base_report = self._make_base_report(storm_flags)
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-5464-storm-remediation',
-            )
+        await finish_stage(
+            stage,
+            base_report,
+            run_id='r-5464-storm-remediation',
+        )
 
         pending = queue.get_by_task('3105', status='pending', level=1)
         assert len(pending) == 1
@@ -19038,12 +18920,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         )
         base_report = self._make_base_report([self._stranded_flag()])
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-5464-unresolved-remediation',
-            )
+        await finish_stage(
+            stage,
+            base_report,
+            run_id='r-5464-unresolved-remediation',
+        )
 
         assert len(self._pending_unresolved(queue)) == 1
 
@@ -19056,12 +18937,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage.journal.get_recent_runs = AsyncMock(return_value=[])
         base_report = self._make_base_report([self._stranded_flag()])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-5464-single-blip',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-5464-single-blip')
 
         assert self._pending_unresolved(queue) == []
         assert report.stats['preservation_specimen_unresolved'] == 1
@@ -19073,12 +18950,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         self._degraded_memory(stage)
         base_report = self._make_base_report([self._stranded_flag()])
 
-        with self._full_cycle(base_report):
-            report = await run_stage(
-                stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
-                run_id='r-5464-observation',
-            )
+        with self._full_cycle():
+            report = await finish_stage(stage, base_report, run_id='r-5464-observation')
 
         assert report.stats[CANDIDATE_TASK_IDS_STAT] == ['3105']
         assert report.stats[UNRESOLVED_TASK_IDS_STAT] == ['3105']
@@ -19092,12 +18965,11 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         base_report = self._make_base_report([self._stranded_flag()])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(self._GUARD, new=AsyncMock(side_effect=RuntimeError('guard exploded'))),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                base_report,
                 run_id='r-5464-boom-remediation',
             )
 

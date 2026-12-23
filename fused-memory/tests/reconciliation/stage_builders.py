@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, TypeVar
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, RunKind
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -23,9 +25,11 @@ __all__ = [
     'PIPELINE_STAGES',
     'PipelineStage',
     'assemble',
-    'binds_run_id',
+    'assemble_result',
     'build_stage',
+    'finish_stage',
     'mock_stage_deps',
+    'run_context',
     'run_stage',
     'set_stage_inputs',
 ]
@@ -68,7 +72,7 @@ PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
 _ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escalation_queue': '_escalation_queue'})
 _ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
 _ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
-_RUN_ID_ATTRIBUTE = '_current_run_id'
+_CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _pipeline_entry(stage_cls: type[BaseStage]) -> PipelineStage | None:
@@ -135,22 +139,95 @@ def set_stage_inputs(stage: BaseStage, **inputs: Any) -> None:
         setattr(stage, _ENDPOINT_INPUTS.get(key, key), value)
 
 
+def run_context(
+    stage: BaseStage,
+    *,
+    run_id: str = 'test-run',
+    model: str | None = None,
+    kind: RunKind = RunKind.FULL,
+    stage_id: StageId | None = None,
+    scope: ProjectScope | None = None,
+) -> RunContext:
+    """A RunContext for *stage*: its own scope and stage id unless overridden, a fixed cycle fence."""
+    return RunContext(
+        run_id=run_id,
+        kind=kind,
+        scope=stage.scope if scope is None else scope,
+        stage=stage.stage_id if stage_id is None else stage_id,
+        model=model,
+        window_start=None,
+        cycle_fence=_CYCLE_FENCE,
+        tree_read_at=None,
+    )
+
+
+def _context_for(stage: BaseStage, run_id: str | None, model: str | None, run: RunContext | None) -> RunContext:
+    if (run_id is None) == (run is None):
+        raise TypeError('pass exactly one of run_id= or run=')
+    if run is not None:
+        if model is not None:
+            raise TypeError('model= comes from the run context; pass it to run_context()')
+        return run
+    assert run_id is not None
+    return run_context(stage, run_id=run_id, model=model)
+
+
 async def run_stage(
     stage: BaseStage,
     events: list[ReconciliationEvent],
     watermark: Watermark,
     prior_reports: list[StageReport],
     *,
-    run_id: str,
+    run_id: str | None = None,
     model: str | None = None,
+    run: RunContext | None = None,
 ) -> StageReport:
-    """Run *stage* with the production harness's call shape."""
-    return await stage.run(events, watermark, prior_reports, run_id, model=model)
+    """Run *stage* with the production harness's call shape, under *run* or a context built from *run_id*/*model*."""
+    return await stage.run(events, watermark, prior_reports, _context_for(stage, run_id, model, run))
 
 
-def binds_run_id(stage: BaseStage) -> bool:
-    """Whether *stage*'s class declares a run id that must be bound before assembly."""
-    return hasattr(type(stage), _RUN_ID_ATTRIBUTE)
+async def finish_stage(
+    stage: BaseStage,
+    report: StageReport,
+    events: Iterable[ReconciliationEvent] = (),
+    prior_reports: Iterable[StageReport] = (),
+    *,
+    run_id: str = 'test-run',
+    model: str | None = None,
+    payload: PayloadResult[Any] | None = None,
+) -> StageReport:
+    """Run *stage*'s handling of an agent *report* (everything after the agent turn) and return the report.
+
+    *payload* is what the run assembled; it defaults to an empty one.
+    """
+    await stage.after_report(
+        report,
+        payload or PayloadResult(text='', stats={}),
+        run_context(stage, run_id=run_id, model=model),
+        events=list(events),
+        prior_reports=list(prior_reports),
+    )
+    return report
+
+
+async def assemble_result(
+    stage: BaseStage,
+    events: list[ReconciliationEvent],
+    watermark: Watermark,
+    prior_reports: list[StageReport],
+    *,
+    run_id: str | None = None,
+    run: RunContext | None = None,
+) -> PayloadResult[Any]:
+    """Assemble *stage*'s payload under *run*, or a context built from *run_id* ('test-run' when neither is given).
+
+    Passing both is refused, as :func:`run_stage` refuses it.
+    """
+    if run_id is None and run is None:
+        run_id = 'test-run'
+    return await stage.assemble_payload(
+        events, watermark, prior_reports, _context_for(stage, run_id, None, run),
+    )
 
 
 async def assemble(
@@ -160,10 +237,7 @@ async def assemble(
     prior_reports: list[StageReport],
     *,
     run_id: str | None = None,
+    run: RunContext | None = None,
 ) -> str:
-    """Assemble *stage*'s payload, first binding *run_id* when given."""
-    if run_id is not None:
-        if not binds_run_id(stage):
-            raise TypeError(f'{type(stage).__name__} binds no run id; call assemble without run_id')
-        setattr(stage, _RUN_ID_ATTRIBUTE, run_id)
-    return await stage.assemble_payload(events, watermark, prior_reports)
+    """Assemble *stage*'s payload text; *run_id* and *run* as for :func:`assemble_result`."""
+    return (await assemble_result(stage, events, watermark, prior_reports, run_id=run_id, run=run)).text

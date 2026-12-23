@@ -119,7 +119,7 @@ async def test_stage2_run_for_formerly_snapshotting_project_writes_no_snapshot()
 
 
 async def _stage_report_shaped_before_retirement(
-    self, events, watermark, prior_reports, run_id, model=None,
+    self, events, watermark, prior_reports, run,
 ):
     now = datetime.now(UTC)
     stats = (

@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import (
     acknowledge_resolved_flags,
@@ -30,9 +30,8 @@ from fused_memory.reconciliation.flag_identity import (
     compute_content_fingerprint_signature,
     compute_marker_signature,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import finish_stage
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -352,14 +351,11 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id=self.PROJECT_ID),
-                prior_reports=[],
-                run_id='r2',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='r2',
+        )
 
         assert not [f for f in report.items_flagged if f.get('description') in ('d1', 'd2')]
         moot_row = await ledger.get_by_identity(self.PROJECT_ID, MARKER, '777', self.ST, '')

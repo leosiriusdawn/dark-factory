@@ -3828,9 +3828,8 @@ class ReconciliationHarness:
                     if shown is not None:
                         stage_1_overreach_flags = shown
 
-                    ctx = context.for_stage(stage.stage_id)
                     report = await stage.run(
-                        events, watermark, reports, ctx.run_id, model=ctx.model,
+                        events, watermark, reports, context.for_stage(stage.stage_id),
                     )
                     reports.append(report)
                     run.stage_reports[stage.stage_id] = report

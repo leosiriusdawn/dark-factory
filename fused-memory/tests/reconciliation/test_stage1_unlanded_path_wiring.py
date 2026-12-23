@@ -22,12 +22,10 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     StageId,
     StageReport,
-    Watermark,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage, set_stage_inputs
+from reconciliation.stage_builders import finish_stage, set_stage_inputs
 
 pytestmark = pytest.mark.medium
 
@@ -111,17 +109,16 @@ async def _run(
     dedup_mock: AsyncMock,
 ) -> StageReport:
     with (
-        patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
         patch(
             'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
             new=dedup_mock,
         ),
     ):
-        return await run_stage(
+        return await finish_stage(
             stage,
-            events=events,
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
+            base_report,
+            events,
+            [],
             run_id='run-5626',
         )
 

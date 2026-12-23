@@ -5,7 +5,8 @@ from __future__ import annotations
 import functools
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -68,6 +69,7 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 )
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
@@ -202,6 +204,44 @@ async def write_stage1_cycle_summary(
     )
 
 
+@dataclass
+class _Stage1Fetches:
+    """The fetch facts one ``assemble_payload`` call observed; it lives exactly that call.
+
+    *degraded_sources* names each source whose fetch failed (task 1812): an
+    empty list is a genuine empty corpus, and 'event_context' means the
+    ContextAssembler could not fetch some event's context (task 5370).
+    *undatable_records* counts episode/Mem0 records excluded from the "new"
+    lists because their timestamp was missing, empty or unparseable (task
+    4574, INV-2). *unfinished_write_start* is sampled just before the episode
+    fetch; see reconciliation/episode_window.py.
+    """
+
+    degraded_sources: list[str] = field(default_factory=list)
+    undatable_records: int = 0
+    unfinished_write_start: datetime | None = None
+
+    def as_stats(self) -> dict[str, Any]:
+        return {
+            'stage1_fetch_degraded': list(self.degraded_sources),
+            'stage1_undatable_freshness_records': self.undatable_records,
+            UNFINISHED_WRITE_START_STAT: unfinished_write_start_stat(self.unfinished_write_start),
+        }
+
+
+@dataclass(frozen=True)
+class Stage1SectionInputs:
+    """The per-assembly inputs every ``REQUIRED_SECTIONS`` renderer receives.
+
+    One value, so a section that needs a new per-assembly input adds a field
+    here and every other renderer's signature stays as it is. A renderer reads
+    only the fields it needs. *live_workflow* is the assembly's one
+    live-workflow snapshot, which is also the payload's carry.
+    """
+
+    live_workflow: LiveWorkflowSnapshot | None
+
+
 class MemoryConsolidator(BaseStage):
     """Stage 1: Review and consolidate memories across Graphiti and Mem0."""
 
@@ -218,6 +258,9 @@ class MemoryConsolidator(BaseStage):
     # via _render_required_sections() — adding a section is ONE edit here, not
     # one edit per builder. Enforced by
     # tests/reconciliation/test_stage1_payload_section_parity.py.
+    # Every renderer takes the assembly's Stage1SectionInputs, so a section that
+    # needs a new per-assembly input adds a field there, not a parameter to
+    # every other renderer.
     #
     # Replaces the drift mechanism behind three hand-fixed instances of the same
     # defect — tasks 2150, 2552 and 3839 each wired ONE section into ONE missed
@@ -281,25 +324,6 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    # Fetch degraded sources for the current run — reset at the top of assemble_payload
-    # and _format_assembled_payload; copied to report.stats['stage1_fetch_degraded'] in run()
-    # (task 1812). Empty list = genuine empty corpus; non-empty = fetch failure on that source.
-    # 'event_context' means the ContextAssembler could not fetch some event's context (task 5370).
-    # Initialized per-instance in __init__ to avoid the shared-mutable-default hazard.
-    _fetch_degraded_sources: list
-
-    # Count of episode/Mem0 records excluded from the "new" lists in the current
-    # cycle because their timestamp was missing, empty, or unparseable (task 4574).
-    # Reset at the top of assemble_payload and _format_assembled_payload, mirroring
-    # _fetch_degraded_sources; copied to report.stats['stage1_undatable_freshness_records']
-    # in run(). These records are excluded (never re-surfaced forever like 894fbe90)
-    # but counted and logged at the failure point rather than silently dropped —
-    # design invariant INV-2 structured-facts-at-failure.
-    _undatable_freshness_records: int
-
-    # Sampled just before the episode fetch; see reconciliation/episode_window.py.
-    _unfinished_graphiti_write_start: datetime | None
-
     def __init__(
         self,
         *args,
@@ -312,26 +336,19 @@ class MemoryConsolidator(BaseStage):
             KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD)
             if degenerate_lock_busy_streaks is None else degenerate_lock_busy_streaks
         )
-        # Per-instance initialisation: avoids shared-mutable-default hazard.
-        # A class-level [] would be mutated in-place by any append() that ran before
-        # the run-local reset in assemble_payload / _format_assembled_payload, leaking
-        # state across all instances (and across reused-instance runs).
-        self._fetch_degraded_sources: list = []
-        self._undatable_freshness_records: int = 0
-        self._unfinished_graphiti_write_start: datetime | None = None
-        self._live_workflow_snapshot: LiveWorkflowSnapshot | None = None
 
-    async def run(
+    async def after_report(
         self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
-    ) -> StageReport:
-        """Run Stage 1's agent, then guard, extend and post-process its report.
+        report: StageReport,
+        payload: PayloadResult[LiveWorkflowSnapshot],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Guard, extend and post-process Stage 1's agent report.
 
-        Phantom-citation verification already ran inside ``super().run()``, for
+        Phantom-citation verification already ran inside ``BaseStage.run``, for
         every stage; repeating it here would double-count each citation stat.
         The two guards, and the preservation guard's disclosures, run above the
         remediation early-return because a remediation pass needs them too. A
@@ -342,34 +359,29 @@ class MemoryConsolidator(BaseStage):
         run above the flag chain, so their flags earn ``stage1_flag_marker``
         rows and can fire the chain on a cycle where the agent flagged nothing.
         """
-        self._live_workflow_snapshot = None
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
         self._publish_always_present_stats(report)
         preservation_result = await self._apply_preservation_specimen_guard(report)
-        await self._escalate_preservation_disclosures(preservation_result, run_id)
-        self._apply_live_workflow_citation_guard(report)
+        await self._escalate_preservation_disclosures(preservation_result, run.run_id)
+        self._apply_live_workflow_citation_guard(report, payload.carry)
         if self.remediation_findings is not None:
-            return report
+            return
 
-        await self._append_curator_gate_sweep_flags(report, run_id)
-        await self._run_auto_consolidation(report, run_id)
-        await self._append_orphaned_recon_escalation_flags(report, run_id)
+        await self._append_curator_gate_sweep_flags(report, run.run_id)
+        await self._run_auto_consolidation(report, run.run_id)
+        await self._append_orphaned_recon_escalation_flags(report, run.run_id)
         await self._append_unlanded_path_flags(report, events)
-        standing_decision_result = await self._run_flag_chain(report, events, run_id)
-        await self._account_suppression_streaks(run_id, standing_decision_result, report)
-        self._detect_census_inconsistency(report, events, run_id)
-        self._surface_harness_health_records(report, run_id)
-        await self._escalate_human_operator_stalls(report, run_id)
-        await self._escalate_stalled_gate_backlog(report, run_id)
-        await self._run_graph_sweeps(report, run_id)
+        standing_decision_result = await self._run_flag_chain(report, events, run.run_id)
+        await self._account_suppression_streaks(run.run_id, standing_decision_result, report)
+        self._detect_census_inconsistency(report, events, run.run_id)
+        self._surface_harness_health_records(report, run.run_id)
+        await self._escalate_human_operator_stalls(report, run.run_id)
+        await self._escalate_stalled_gate_backlog(report, run.run_id)
+        await self._run_graph_sweeps(report, run.run_id)
 
         ledger_written = await write_stage1_cycle_summary(
-            self.memory, self.project_id, report, run_id,
+            self.memory, self.project_id, report, run.run_id,
         )
         report.stats['stage1_cycle_summary_ledger_written'] = 1 if ledger_written else 0
-        return report
 
     def _publish_always_present_stats(self, report: StageReport) -> None:
         """Publish, at its default, every stat key a Stage 1 report always carries.
@@ -385,15 +397,10 @@ class MemoryConsolidator(BaseStage):
         ``write_cycle_summary`` also attempts.
         """
         report.stats.update({
-            'stage1_fetch_degraded': self._fetch_degraded_sources or [],
             'stage1_assembled_budget': (
                 self.assembled_payload.budget_report()
                 if self.assembled_payload is not None
                 else None
-            ),
-            'stage1_undatable_freshness_records': self._undatable_freshness_records,
-            UNFINISHED_WRITE_START_STAT: unfinished_write_start_stat(
-                self._unfinished_graphiti_write_start
             ),
             'stage1_completion_markers_self_deleted': 0,
             'stage1_cycle_summary_ledger_written': 0,
@@ -447,14 +454,16 @@ class MemoryConsolidator(BaseStage):
             )
         return result
 
-    def _apply_live_workflow_citation_guard(self, report: StageReport) -> None:
+    def _apply_live_workflow_citation_guard(
+        self, report: StageReport, snapshot: LiveWorkflowSnapshot | None,
+    ) -> None:
         """Annotate, never drop, a finding citing a signal this run's section did not render.
 
         Task 4874; the rationale is live_workflow_citation_guard's module docstring.
         """
         try:
             report.items_flagged, report.stats[CITATION_CONTRADICTIONS_STAT] = (
-                check_live_workflow_citations(report.items_flagged or [], self._live_workflow_snapshot)
+                check_live_workflow_citations(report.items_flagged or [], snapshot)
             )
         except Exception:
             logger.exception('live-workflow citation guard failed for project %s', self.project_id)
@@ -489,7 +498,7 @@ class MemoryConsolidator(BaseStage):
     async def _append_curator_gate_sweep_flags(self, report: StageReport, run_id: str) -> None:
         """Flag open curator gates whose ruling is already in Mem0, for Stage 2 to close (task 3084).
 
-        These flags skip the citation verification inside ``super().run()``, but
+        These flags skip the citation verification in ``BaseStage.run``'s agent turn, but
         their ids resolve by construction: they come from a same-cycle Qdrant
         scroll, and the sweep emits no flag unless that scroll returned a row.
         """
@@ -570,7 +579,7 @@ class MemoryConsolidator(BaseStage):
         report.stats[_ORPHAN_FLAGS_EMITTED_STAT] = len(orphan_sweep['flags'])
 
     async def _append_unlanded_path_flags(
-        self, report: StageReport, events: list[ReconciliationEvent],
+        self, report: StageReport, events: Sequence[ReconciliationEvent],
     ) -> None:
         """Flag done-task memories naming paths their branch added then removed before merge (task 5626).
 
@@ -584,7 +593,7 @@ class MemoryConsolidator(BaseStage):
         report.stats.update(unlanded.stats())
 
     async def _run_flag_chain(
-        self, report: StageReport, events: list[ReconciliationEvent], run_id: str,
+        self, report: StageReport, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> EntityStandingSuppressionResult:
         """Run reconciliation/stage1_flag_chain.py over the cycle's flags; return Hook A's result.
 
@@ -603,7 +612,7 @@ class MemoryConsolidator(BaseStage):
         return outcome.standing_decision_result
 
     def _flag_chain_context(
-        self, events: list[ReconciliationEvent], run_id: str,
+        self, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> FlagChainContext:
         return FlagChainContext(
             memory_service=self.memory,
@@ -640,7 +649,7 @@ class MemoryConsolidator(BaseStage):
         return tree.active_tasks
 
     def _detect_census_inconsistency(
-        self, report: StageReport, events: list[ReconciliationEvent], run_id: str,
+        self, report: StageReport, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> None:
         """Record event task ids above the census max, the signature of a partial or wrong-source bulk read.
 
@@ -878,6 +887,7 @@ class MemoryConsolidator(BaseStage):
         source: str,
         id_key: str,
         get_raw_ts: Callable[[dict], str | None],
+        fetches: _Stage1Fetches,
     ) -> list[dict]:
         """Return the subset of *records* strictly newer than *watermark*.
 
@@ -893,7 +903,7 @@ class MemoryConsolidator(BaseStage):
         ALSO classifies and counts the "undatable" case here at the call
         site: a record whose timestamp is missing, empty, or unparseable. An
         undatable record is excluded from the result — same as a genuinely
-        older record — but is counted in ``self._undatable_freshness_records``
+        older record — but is counted in ``fetches.undatable_records``
         and logged with its id and raw value via a single structured
         ``logger.warning``, rather than silently dropped, per design
         invariant INV-2 ``structured-facts-at-failure``. Exclusion (not
@@ -915,7 +925,7 @@ class MemoryConsolidator(BaseStage):
             raw_ts = get_raw_ts(record)
             ts = parse_instant(raw_ts)
             if ts is None:
-                self._undatable_freshness_records += 1
+                fetches.undatable_records += 1
                 logger.warning(
                     'reconciliation.stage1_undatable_freshness_record',
                     extra={
@@ -935,10 +945,15 @@ class MemoryConsolidator(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
+        run: RunContext,
+    ) -> PayloadResult[LiveWorkflowSnapshot]:
+        # This call's fetch facts; they leave only on the returned PayloadResult.
+        fetches = _Stage1Fetches()
         # Token-budget assembled payload — skip generic fetch
         if self.assembled_payload is not None:
-            return await self._format_assembled_payload(watermark)
+            live_workflow = await self._build_live_workflow_snapshot()
+            text = await self._format_assembled_payload(watermark, live_workflow, fetches)
+            return PayloadResult(text=text, stats=fetches.as_stats(), carry=live_workflow)
 
         # Validate that limits were explicitly set by the harness
         if self.episode_limit is None or self.memory_limit is None:
@@ -947,20 +962,14 @@ class MemoryConsolidator(BaseStage):
                 f'got episode_limit={self.episode_limit}, memory_limit={self.memory_limit}'
             )
 
-        # Reset run-local degraded list before fetches (must precede every early-return so
-        # reused instances never leak a stale list into a subsequent remediation run's stats)
-        self._fetch_degraded_sources = []
-        # Reset run-local undatable-record counter (task 4574) — same reused-instance
-        # leak hazard as _fetch_degraded_sources above, so it gets the identical
-        # precede-every-early-return placement.
-        self._undatable_freshness_records = 0
-        self._unfinished_graphiti_write_start = None
+        live_workflow = await self._build_live_workflow_snapshot()
 
         # Remediation mode: return focused payload with findings only
         if self.remediation_findings is not None:
-            return await self._assemble_remediation_payload()
+            text = await self._assemble_remediation_payload(live_workflow)
+            return PayloadResult(text=text, stats=fetches.as_stats(), carry=live_workflow)
 
-        self._unfinished_graphiti_write_start = (
+        fetches.unfinished_write_start = (
             self.memory.earliest_unfinished_graphiti_write_start(self.project_id)
         )
         # 1. Episodes since last reconciliation
@@ -974,7 +983,7 @@ class MemoryConsolidator(BaseStage):
                 extra={'project_id': self.project_id, 'error': str(e)},
             )
             episodes = []
-            self._fetch_degraded_sources.append('episodes')
+            fetches.degraded_sources.append('episodes')
         new_episodes = episodes
         if watermark.last_episode_timestamp:
             # WHY an instant comparison and not `str(watermark...) > str(...)`:
@@ -995,6 +1004,7 @@ class MemoryConsolidator(BaseStage):
                 source='episodes',
                 id_key='uuid',
                 get_raw_ts=lambda e: e.get('created_at'),
+                fetches=fetches,
             )
 
         # 2. Mem0 memories (recent)
@@ -1017,7 +1027,7 @@ class MemoryConsolidator(BaseStage):
                 exc_info=True,
             )
             mem0_memories = []
-            self._fetch_degraded_sources.append('mem0')
+            fetches.degraded_sources.append('mem0')
 
         new_memories = mem0_memories
         if watermark.last_memory_timestamp:
@@ -1033,10 +1043,11 @@ class MemoryConsolidator(BaseStage):
                 source='mem0',
                 id_key='id',
                 get_raw_ts=lambda m: m.get('created_at') or m.get('updated_at'),
+                fetches=fetches,
             )
 
         # 3. Store stats
-        status = await self._fetch_status()
+        status = await self._fetch_status(fetches)
 
         # 4. Events summary
         event_summary = format_events(events)
@@ -1086,7 +1097,8 @@ class MemoryConsolidator(BaseStage):
             cap=self.memory_limit,
         ))
 
-        return f"""## Reconciliation Run — Stage 1: Memory Consolidation
+        stats = fetches.as_stats()
+        return PayloadResult(text=f"""## Reconciliation Run — Stage 1: Memory Consolidation
 ## Project: {self.project_id}
 
 ### Buffered Events ({len(events)})
@@ -1103,7 +1115,7 @@ class MemoryConsolidator(BaseStage):
 
 ### Previous Reconciliation
 {format_watermark(watermark, include_freshness_cutoffs=True)}
-{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections()}
+{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 ## Your Task
 Review the above data and perform memory consolidation:
 1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
@@ -1111,15 +1123,15 @@ Review the above data and perform memory consolidation:
 3. Cross-store: check for contradictions between stores. Promote solidified patterns.
 4. Flag any items that are relevant to task planning for Stage 2.
 
-{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}""", stats=stats, carry=live_workflow)
 
-    async def _fetch_status(self) -> dict:
+    async def _fetch_status(self, fetches: _Stage1Fetches) -> dict:
         """Fetch store status, logging a WARNING and tracking degradation on failure.
 
         Single source of truth for the status-fetch try/except that both
         assemble_payload (legacy time-windowed path) and _format_assembled_payload
-        (assembled/token-budget path) share.  The caller is responsible for resetting
-        self._fetch_degraded_sources before calling this method.
+        (assembled/token-budget path) share.  A failure is recorded on *fetches*,
+        the calling assemble_payload's own accumulator.
         """
         try:
             return await self.memory.get_status(project_id=self.project_id)
@@ -1128,26 +1140,21 @@ Review the above data and perform memory consolidation:
                 'reconciliation.stage1_status_fetch_failed',
                 extra={'project_id': self.project_id, 'error': str(e)},
             )
-            self._fetch_degraded_sources.append('status')
+            fetches.degraded_sources.append('status')
             return {}
 
-    async def _format_assembled_payload(self, watermark: Watermark) -> str:
+    async def _format_assembled_payload(
+        self,
+        watermark: Watermark,
+        live_workflow: LiveWorkflowSnapshot | None,
+        fetches: _Stage1Fetches,
+    ) -> str:
         """Format a payload from ContextAssembler output — event-driven context."""
         ap = self.assembled_payload
         assert ap is not None
 
-        # assemble_payload's line-262 reset is bypassed by the early return at lines 250-251.
-        # Reset here so each assembled-path call starts clean (no leak from a prior run).
-        self._fetch_degraded_sources = []
         if ap.context_fetch_failures:
-            self._fetch_degraded_sources.append('event_context')
-        # This path does no freshness filtering (it formats ContextAssembler output
-        # directly, not the episodes/mem0-memories filters below), so the count stays
-        # 0 here — but reset it anyway so a reused instance never inherits a stale
-        # value from a prior time-windowed assemble_payload call (task 4574, same
-        # leak hazard as _fetch_degraded_sources above).
-        self._undatable_freshness_records = 0
-        self._unfinished_graphiti_write_start = None
+            fetches.degraded_sources.append('event_context')
 
         event_summary = format_events(ap.events)
         deferred_events_note = clip_note(
@@ -1160,7 +1167,7 @@ Review the above data and perform memory consolidation:
         event_summary = append_note(event_summary, deferred_events_note)
 
         # Store status (cheap fetch, always useful)
-        status = await self._fetch_status()
+        status = await self._fetch_status(fetches)
 
         # Prior S3 findings
         prior_s3_section = ''
@@ -1209,7 +1216,7 @@ Review the above data and perform memory consolidation:
 
 ### Previous Reconciliation
 {format_watermark(watermark)}
-{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections()}
+{prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 ## Your Task
 Review the above data and perform memory consolidation:
 1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
@@ -1219,7 +1226,7 @@ Review the above data and perform memory consolidation:
 
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
 
-    async def _render_required_sections(self) -> str:
+    async def _render_required_sections(self, inputs: Stage1SectionInputs) -> str:
         """Render every inference-bearing payload section, in registry order.
 
         Every Stage-1 payload builder MUST interpolate this — enforced
@@ -1240,11 +1247,11 @@ Review the above data and perform memory consolidation:
         one edit per builder; that is the whole point of routing through here.
 
         Every registered renderer is a coroutine method (task 3778: the
-        live-workflow renderer's git probes are async), awaited in registry
-        order.
+        live-workflow renderer's git probes were async), awaited in registry
+        order with this assembly's *inputs*.
         """
         return ''.join(
-            [await getattr(self, section.renderer)() for section in self.REQUIRED_SECTIONS]
+            [await getattr(self, section.renderer)(inputs) for section in self.REQUIRED_SECTIONS]
         )
 
     def _build_project_root_directive(self) -> str:
@@ -1268,10 +1275,10 @@ Review the above data and perform memory consolidation:
             return ''
         return '\n' + format_filtered_task_tree(self.filtered_task_tree) + '\n'
 
-    async def _build_live_workflow_section(self) -> str:
-        """Return the Live-Workflow Signals prompt section, or empty string if inapplicable.
+    async def _build_live_workflow_snapshot(self) -> LiveWorkflowSnapshot | None:
+        """Probe this assembly's live-workflow signals once; None when no tree is available.
 
-        Renders over Stage 2's source, ``self.filtered_task_tree.active_tasks``
+        Probes over Stage 2's source, ``self.filtered_task_tree.active_tasks``
         (task 1655). A stage is only constructible with a validated
         ``ProjectScope``, so ``self.project_root`` is always a non-empty
         absolute path and is not part of this guard (task 2150).
@@ -1283,30 +1290,38 @@ Review the above data and perform memory consolidation:
         automatically with no code change — including the blocked-normal
         bare-orchestrator-signal suppression added in task 2409.
 
-        Returns '' when no task tree is set or no active task is listed — keeps
-        the payload tight, matching _build_task_tree_section's pattern.  The
-        snapshot is retained for :meth:`run`'s citation guard.  A tree with no
-        active task yields a real, empty snapshot, because an absent section
-        tells this stage that no task is live; only an unset or unavailable
-        tree leaves it None, and the guard inert.  Claimant heartbeats are aged at
-        ``filtered_task_tree_fetched_at``, the instant the tree was read, not
-        at render time (task 6027).
+        The same snapshot is rendered by :meth:`_build_live_workflow_section`
+        and is the payload's carry, which :meth:`after_report`'s citation guard
+        reads. A tree with no active task yields a real, empty snapshot,
+        because an absent section tells this stage that no task is live; only
+        an unset or unavailable tree yields None, and the guard stays inert.
+        Claimant heartbeats are aged at ``filtered_task_tree_fetched_at``, the
+        instant the tree was read, not at render time (task 6027).
         """
         tree = available_tree(self.filtered_task_tree)
         if tree is None:
-            return ''
+            return None
         claims_read_at = resolve_tree_read_instant(
             self.filtered_task_tree_fetched_at,
             event='reconciliation.stage1_task_tree_read_instant_missing',
             extra={'project_id': self.project_id},
         )
-        self._live_workflow_snapshot = await build_live_workflow_snapshot(
+        return await build_live_workflow_snapshot(
             tree.active_tasks,
             self.scope.project_root,
             claims_read_at=claims_read_at,
             max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
-        section = self._live_workflow_snapshot.render()
+
+    async def _build_live_workflow_section(self, inputs: Stage1SectionInputs) -> str:
+        """Return the Live-Workflow Signals prompt section, or empty string if inapplicable.
+
+        Returns '' when *inputs* carries no live-workflow snapshot or it lists
+        no active task — keeps the payload tight, matching
+        _build_task_tree_section's pattern.
+        """
+        snapshot = inputs.live_workflow
+        section = snapshot.render() if snapshot is not None else ''
         return '\n' + section if section else ''
 
     def _build_task_count_census_section(self) -> str:
@@ -1340,14 +1355,14 @@ Review the above data and perform memory consolidation:
             f'Total: {auth_total}, Done: {auth_done}{divergence_note}\n'
         )
 
-    async def _assemble_remediation_payload(self) -> str:
+    async def _assemble_remediation_payload(self, live_workflow: LiveWorkflowSnapshot | None) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
         findings = self.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}
 
 ### Actionable Findings to Remediate ({len(findings)})
-{format_findings(findings)}{await self._render_required_sections()}
+{format_findings(findings)}{await self._render_required_sections(Stage1SectionInputs(live_workflow))}
 
 ## Your Task
 This is a focused remediation run. Address ONLY the specific findings listed above:
