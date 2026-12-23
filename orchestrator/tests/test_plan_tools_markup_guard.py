@@ -1855,13 +1855,13 @@ class TestTheStormEscape:
     async def test_attribution_never_costs_the_alarm(
         self, artifacts: TaskArtifacts
     ):
-        """(l) A raising thunk degrades the SUBJECT, never the record.
+        """(l) An unreadable plan degrades the SUBJECT, never the record.
 
         The alarm says a leak is running right now; losing it to a failure of
         the thing that merely names the caller would be the fail-soft this PRD
-        exists to end. ``_subject()`` already never raises — it degrades to the
-        worktree name and then to ``MARKUP_UNATTRIBUTED_SUBJECT`` — so the
-        storm branch inherits that whole, and this pins that it does.
+        exists to end. Attribution degrades to the worktree name and then to
+        ``MARKUP_UNATTRIBUTED_SUBJECT``, so the storm branch inherits that
+        whole, and this pins that it does.
         """
         rig = build_residue_rig(artifacts)
         clock = _Clock()
