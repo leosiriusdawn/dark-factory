@@ -113,8 +113,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'fused-memory/tests/test_curation_deferral.py': XI2,
     'fused-memory/tests/test_curator_pool_deferral.py': XI2,
     'fused-memory/tests/test_pack_judge.py': XI2,
-    'scripts/legibility/session_runner.py': XI2,
-    'scripts/sitting/nightly_prepare.py': XI2,
     # fused-memory files wave-2 tasks hold (ο1)
     'fused-memory/tests/test_ticket_parking.py': OMICRON1,
     # orchestrator production importers (ο2)
