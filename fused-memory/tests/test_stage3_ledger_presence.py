@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _stored_run_rows import write_stored_stage_reports
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.reconciliation import (
@@ -200,27 +201,22 @@ class TestTypedAbsenceClassification:
     @staticmethod
     async def _start_run(journal, run_id, *, status='running', stage_ran=False):
         now = datetime.now(UTC)
-        await journal.start_run(
-            ReconciliationRun(
-                id=run_id,
-                project_id=_PROJECT_ID,
-                run_type=RunType.full,
-                trigger_reason='test',
-                started_at=now,
-                status=RunStatus.running,
-            )
+        run = ReconciliationRun(
+            id=run_id,
+            project_id=_PROJECT_ID,
+            run_type=RunType.full,
+            trigger_reason='test',
+            started_at=now,
+            status=RunStatus.running,
         )
+        await journal.start_run(run)
         if stage_ran:
-            await journal.update_run_stage_reports(
-                run_id,
-                {
-                    _STAGE: StageReport(
-                        stage=StageId.task_knowledge_sync,
-                        started_at=now,
-                        completed_at=now,
-                    )
-                },
+            run.stage_reports[StageId(_STAGE)] = StageReport(
+                stage=StageId.task_knowledge_sync,
+                started_at=now,
+                completed_at=now,
             )
+            await journal.update_run_stage_reports(run)
         if status != 'running':
             await journal.complete_run(run_id, status)
 
@@ -351,10 +347,11 @@ class TestTypedAbsenceClassification:
         service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._start_run(journal, 'run-resumed', status='interrupted')
-            # The adopt pass persists its bookkeeping BEFORE resuming, and
-            # never touches the status column.
-            await journal.update_run_stage_reports(
-                'run-resumed', {'_resume': {'count': 1, 'last_stage': 'stage_1'}},
+            # The adopt pass persisted its bookkeeping BEFORE resuming, and
+            # never touched the status column. Nothing writes ``_resume`` any
+            # more, so the legacy row is seeded raw.
+            write_stored_stage_reports(
+                journal, 'run-resumed', {'_resume': {'count': 1, 'last_stage': 'stage_1'}},
             )
 
             result = await service.get_cycle_summary_presence(
@@ -602,20 +599,18 @@ class TestRetentionCliff:
         self, journal, run_id, *, stage_ran, started_at=None, completed_at=None
     ):
         started = started_at or self._T0
-        await journal.start_run(
-            ReconciliationRun(
-                id=run_id,
-                project_id=_PROJECT_ID,
-                run_type=RunType.full,
-                trigger_reason='test',
-                started_at=started,
-                status=RunStatus.running,
-            )
+        run = ReconciliationRun(
+            id=run_id,
+            project_id=_PROJECT_ID,
+            run_type=RunType.full,
+            trigger_reason='test',
+            started_at=started,
+            status=RunStatus.running,
         )
+        await journal.start_run(run)
         if stage_ran:
-            await journal.update_run_stage_reports(
-                run_id, {_STAGE: self._report()}
-            )
+            run.stage_reports[StageId(_STAGE)] = self._report()
+            await journal.update_run_stage_reports(run)
         # journal.complete_run stamps wall-clock time and takes no clock — it
         # is a WRITER, and this task does not touch writers (PRD §11) — so the
         # completion timestamp is stamped directly here instead. Otherwise the
@@ -827,17 +822,17 @@ class TestRetentionCliff:
         service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-never-completed'
-            await journal.start_run(
-                ReconciliationRun(
-                    id=run_id,
-                    project_id=_PROJECT_ID,
-                    run_type=RunType.full,
-                    trigger_reason='test',
-                    started_at=self._T0,
-                    status=RunStatus.running,
-                )
+            run = ReconciliationRun(
+                id=run_id,
+                project_id=_PROJECT_ID,
+                run_type=RunType.full,
+                trigger_reason='test',
+                started_at=self._T0,
+                status=RunStatus.running,
+                stage_reports={StageId(_STAGE): self._report()},
             )
-            await journal.update_run_stage_reports(run_id, {_STAGE: self._report()})
+            await journal.start_run(run)
+            await journal.update_run_stage_reports(run)
 
             result = await service.get_cycle_summary_presence(
                 project_id=_PROJECT_ID,

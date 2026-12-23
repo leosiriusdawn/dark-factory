@@ -9,12 +9,14 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _stored_run_rows import write_stored_stage_reports
 from pydantic import ValidationError
 
 from fused_memory.models.reconciliation import (
     JudgeInvocation,
     JudgeVerdict,
     ReconciliationRun,
+    RunError,
     RunStatus,
     RunType,
     StageId,
@@ -811,11 +813,19 @@ async def test_stage_reports_roundtrip(journal):
         llm_calls=3,
         tokens_used=500,
     )
-    await journal.update_run_stage_reports(run_id, {'memory_consolidator': report})
+    run.stage_reports[StageId.memory_consolidator] = report
+    await journal.update_run_stage_reports(run)
 
     loaded = await journal.get_run(run_id)
-    assert 'memory_consolidator' in loaded.stage_reports
-    assert loaded.stage_reports['memory_consolidator'].llm_calls == 3
+    assert StageId.memory_consolidator in loaded.stage_reports
+    assert loaded.stage_reports[StageId.memory_consolidator].llm_calls == 3
+
+
+async def _write_reports(journal, run_id: str, reports: dict[StageId, StageReport]) -> None:
+    """The run owner's typed write of *reports* onto run *run_id*."""
+    run = await journal.get_run(run_id)
+    run.stage_reports = dict(reports)
+    await journal.update_run_stage_reports(run)
 
 
 async def _start_test_run(journal) -> str:
@@ -845,9 +855,9 @@ async def test_stage_report_cache_tokens_roundtrip(journal):
         cache_read_tokens=50000,
         cache_create_tokens=4000,
     )
-    await journal.update_run_stage_reports(run_id, {'task_knowledge_sync': report})
+    await _write_reports(journal, run_id, {StageId.task_knowledge_sync: report})
 
-    loaded = (await journal.get_run(run_id)).stage_reports['task_knowledge_sync']
+    loaded = (await journal.get_run(run_id)).stage_reports[StageId.task_knowledge_sync]
 
     assert loaded.tokens_used == 1500
     assert loaded.cache_read_tokens == 50000
@@ -865,9 +875,9 @@ async def test_legacy_stage_report_without_cache_tokens_reads_zero(journal):
         'llm_calls': 4,
         'tokens_used': 0,
     }
-    await journal.update_run_stage_reports(run_id, {'task_knowledge_sync': legacy})
+    write_stored_stage_reports(journal, run_id, {'task_knowledge_sync': legacy})
 
-    loaded = (await journal.get_run(run_id)).stage_reports['task_knowledge_sync']
+    loaded = (await journal.get_run(run_id)).stage_reports[StageId.task_knowledge_sync]
 
     assert loaded.llm_calls == 4
     assert loaded.cache_read_tokens == 0
@@ -1048,7 +1058,7 @@ class TestGetRunWithStageReportsText:
             )
         )
         if stage_reports is not None:
-            await journal.update_run_stage_reports(run_id, stage_reports)
+            await _write_reports(journal, run_id, stage_reports)
         return run_id
 
     @staticmethod
@@ -1070,7 +1080,7 @@ class TestGetRunWithStageReportsText:
             llm_calls=3,
             tokens_used=500,
         )
-        run_id = await self._seed(journal, stage_reports={'memory_consolidator': report})
+        run_id = await self._seed(journal, stage_reports={StageId.memory_consolidator: report})
 
         result = await journal.get_run_with_stage_reports_text(run_id)
         assert result is not None
@@ -1083,8 +1093,8 @@ class TestGetRunWithStageReportsText:
         assert run.status == via_get_run.status
         assert set(run.stage_reports) == set(via_get_run.stage_reports)
         assert (
-            run.stage_reports['memory_consolidator'].model_dump(mode='json')
-            == via_get_run.stage_reports['memory_consolidator'].model_dump(mode='json')
+            run.stage_reports[StageId.memory_consolidator].model_dump(mode='json')
+            == via_get_run.stage_reports[StageId.memory_consolidator].model_dump(mode='json')
         )
 
         # The token half is the column value byte-for-byte. Compared against a
@@ -1118,7 +1128,15 @@ class TestCompareAndSetRunStageReports:
     """
 
     @staticmethod
-    async def _seed(journal) -> str:
+    def _report(findings: list[dict]) -> StageReport:
+        now = datetime.now(UTC)
+        return StageReport(
+            stage=StageId.integrity_check, started_at=now, completed_at=now,
+            items_flagged=findings,
+        )
+
+    @classmethod
+    async def _seed(cls, journal) -> str:
         run_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         await journal.start_run(
@@ -1131,25 +1149,27 @@ class TestCompareAndSetRunStageReports:
                 status=RunStatus.running,
             )
         )
-        await journal.update_run_stage_reports(run_id, {'seed': {'findings': []}})
+        await _write_reports(journal, run_id, {StageId.integrity_check: cls._report([])})
         return run_id
+
+    @staticmethod
+    def _findings(run) -> list[dict]:
+        return run.stage_reports[StageId.integrity_check].items_flagged
 
     @pytest.mark.asyncio
     async def test_fresh_token_applies(self, journal):
         run_id = await self._seed(journal)
 
         run, token = await journal.get_run_with_stage_reports_text(run_id)
-        run.stage_reports['seed']['findings'].append({'id': 'f-1'})
+        self._findings(run).append({'id': 'f-1'})
 
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                run_id, run.stage_reports, expected_text=token
-            )
+            await journal.compare_and_set_run_stage_reports(run, expected_text=token)
             is True
         )
 
         reloaded = await journal.get_run(run_id)
-        assert reloaded.stage_reports['seed']['findings'] == [{'id': 'f-1'}]
+        assert self._findings(reloaded) == [{'id': 'f-1'}]
 
     @pytest.mark.asyncio
     async def test_stale_token_refuses_and_writes_nothing(self, journal):
@@ -1158,31 +1178,32 @@ class TestCompareAndSetRunStageReports:
         run_id = await self._seed(journal)
 
         mine, token = await journal.get_run_with_stage_reports_text(run_id)
-        mine.stage_reports['seed']['findings'].append({'id': 'mine'})
+        self._findings(mine).append({'id': 'mine'})
 
         # A competing writer lands, from its own separately-read copy.
         theirs = await journal.get_run(run_id)
-        theirs.stage_reports['seed']['findings'].append({'id': 'theirs'})
-        await journal.update_run_stage_reports(run_id, theirs.stage_reports)
+        self._findings(theirs).append({'id': 'theirs'})
+        await journal.update_run_stage_reports(theirs)
         competitors_blob = await journal.get_run(run_id)
 
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                run_id, mine.stage_reports, expected_text=token
-            )
+            await journal.compare_and_set_run_stage_reports(mine, expected_text=token)
             is False
         )
 
         after = await journal.get_run(run_id)
         assert after.stage_reports == competitors_blob.stage_reports
-        assert after.stage_reports['seed']['findings'] == [{'id': 'theirs'}]
+        assert self._findings(after) == [{'id': 'theirs'}]
 
     @pytest.mark.asyncio
     async def test_unknown_run_id_refuses_without_raising(self, journal):
+        ghost = ReconciliationRun(
+            id='nonexistent-id', project_id='test-project', run_type=RunType.full,
+            trigger_reason='test', started_at=datetime.now(UTC),
+            stage_reports={StageId.integrity_check: self._report([])},
+        )
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                'nonexistent-id', {'seed': {}}, expected_text='{}'
-            )
+            await journal.compare_and_set_run_stage_reports(ghost, expected_text='{}')
             is False
         )
 
@@ -1197,15 +1218,14 @@ class TestCompareAndSetRunStageReports:
 
         run, token = await journal.get_run_with_stage_reports_text(run_id)
         assert token is None
+        run.stage_reports[StageId.integrity_check] = self._report([{'id': 'f-1'}])
 
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                run_id, {'seed': {'findings': [{'id': 'f-1'}]}}, expected_text=token
-            )
+            await journal.compare_and_set_run_stage_reports(run, expected_text=token)
             is True
         )
         reloaded = await journal.get_run(run_id)
-        assert reloaded.stage_reports['seed']['findings'] == [{'id': 'f-1'}]
+        assert self._findings(reloaded) == [{'id': 'f-1'}]
 
 
 class TestCompleteRunIfStatus:
@@ -1229,10 +1249,11 @@ class TestCompleteRunIfStatus:
                 status=RunStatus.running,
             )
         )
-        await journal.update_run_stage_reports(
+        await _write_reports(
+            journal,
             run_id,
             {
-                'memory_consolidator': StageReport(
+                StageId.memory_consolidator: StageReport(
                     stage=StageId.memory_consolidator,
                     started_at=now,
                     completed_at=now,
@@ -1250,21 +1271,20 @@ class TestCompleteRunIfStatus:
     ):
         run_id = await self._seed(journal)
         stale = await journal.get_run(run_id)
-        reports = dict(stale.stage_reports)
-        reports['_error'] = {'error_type': 'stale_run', 'message': 'reaped'}
+        stale.error = RunError(error_type='stale_run', error_message='reaped', failed_stage=None)
 
         applied = await journal.complete_run_if_status(
-            run_id,
+            stale,
             expected_status=RunStatus.running,
             status=RunStatus.failed,
-            stage_reports=reports,
         )
 
         assert applied is True
         after = await journal.get_run(run_id)
         assert after.status == RunStatus.failed
         assert after.completed_at is not None
-        assert after.stage_reports == reports
+        assert after.stage_reports == stale.stage_reports
+        assert after.error == stale.error
 
     @pytest.mark.asyncio
     async def test_mismatched_status_refuses_and_leaves_the_row_byte_identical(
@@ -1274,20 +1294,18 @@ class TestCompleteRunIfStatus:
         stale = await journal.get_run(run_id)
 
         # The run's own coroutine terminalises it.
-        owners = dict(stale.stage_reports)
-        owners['owner_marker'] = {'written_by': 'owner'}
-        await journal.update_run_stage_reports(run_id, owners)
+        owners = stale.model_copy(deep=True)
+        owners.stage_reports[StageId.memory_consolidator].stats['written_by'] = 'owner'
+        await journal.update_run_stage_reports(owners)
         await journal.complete_run(run_id, 'completed')
         _, owners_text = await journal.get_run_with_stage_reports_text(run_id)
         owners_row = await journal.get_run(run_id)
 
-        reaper_reports = dict(stale.stage_reports)
-        reaper_reports['_error'] = {'error_type': 'stale_run'}
+        stale.error = RunError(error_type='stale_run', error_message='reaped', failed_stage=None)
         applied = await journal.complete_run_if_status(
-            run_id,
+            stale,
             expected_status=RunStatus.running,
             status='failed',
-            stage_reports=reaper_reports,
         )
 
         assert applied is False
@@ -1298,12 +1316,15 @@ class TestCompleteRunIfStatus:
 
     @pytest.mark.asyncio
     async def test_unknown_run_id_refuses_without_raising(self, journal):
+        ghost = ReconciliationRun(
+            id='nonexistent-id', project_id='test-project', run_type=RunType.full,
+            trigger_reason='test', started_at=datetime.now(UTC),
+        )
         assert (
             await journal.complete_run_if_status(
-                'nonexistent-id',
+                ghost,
                 expected_status=RunStatus.running,
                 status=RunStatus.failed,
-                stage_reports={},
             )
             is False
         )
@@ -1326,10 +1347,9 @@ class TestCompleteRunIfStatus:
 
         with pytest.raises(ValueError, match='expected_status'):
             await journal.complete_run_if_status(
-                run_id,
+                before,
                 expected_status=expected_status,
                 status=RunStatus.failed,
-                stage_reports={},
             )
 
         after, after_text = await journal.get_run_with_stage_reports_text(run_id)
@@ -1410,20 +1430,32 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
             ],
             stats={'flagged': 2},
         )
-        await journal.update_run_stage_reports(run_id, {'integrity_check': report})
+        await _write_reports(journal, run_id, {StageId.integrity_check: report})
         await journal.complete_run(run_id, 'completed')
         return run_id, report.model_copy(deep=True)
 
-    async def _repaired_copy(self, journal, run_id: str) -> tuple[dict, str | None, dict]:
+    @staticmethod
+    async def _owner_write(journal, run_id: str, owner_copy: StageReport) -> None:
+        """The owner's wholesale write of its own in-memory run, which holds
+        *owner_copy* as its integrity_check report."""
+        await journal.update_run_stage_reports(ReconciliationRun(
+            id=run_id, project_id='test-project', run_type=RunType.full,
+            trigger_reason='test', started_at=owner_copy.started_at,
+            stage_reports={StageId.integrity_check: owner_copy},
+        ))
+
+    async def _repaired_copy(
+        self, journal, run_id: str,
+    ) -> tuple[ReconciliationRun, str | None, dict]:
         """Read (run, token) and re-point f-1 from A to C with one provenance
-        record, as citation_repair does. Returns the repaired stage_reports,
-        the token they were read under, and the record."""
+        record, as citation_repair does. Returns the repaired run, the token it
+        was read under, and the record."""
         run, token = await journal.get_run_with_stage_reports_text(run_id)
         record = self._repair_record('A', 'C')
-        f1 = run.stage_reports['integrity_check'].items_flagged[0]
+        f1 = run.stage_reports[StageId.integrity_check].items_flagged[0]
         f1['cited_memories'] = [self._citation('C')]
         f1['citation_repairs'] = [record]
-        return run.stage_reports, token, record
+        return run, token, record
 
     @pytest.mark.asyncio
     async def test_owner_rewrite_carries_a_persisted_repair_forward(self, journal):
@@ -1432,15 +1464,13 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
 
         repaired, token, record = await self._repaired_copy(journal, run_id)
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                run_id, repaired, expected_text=token
-            )
+            await journal.compare_and_set_run_stage_reports(repaired, expected_text=token)
             is True
         )
 
-        await journal.update_run_stage_reports(run_id, {'integrity_check': owner_copy})
+        await self._owner_write(journal, run_id, owner_copy)
 
-        after = (await journal.get_run(run_id)).stage_reports['integrity_check']
+        after = (await journal.get_run(run_id)).stage_reports[StageId.integrity_check]
         f1, f2 = after.items_flagged
         assert f1['cited_memories'] == [self._citation('C')]
         assert f1['citation_repairs'] == [record]
@@ -1454,7 +1484,7 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
         run_id, owner_copy = await self._seed_completed(journal)
         owner_copy.stats['owner_marker'] = 'plain rewrite'
 
-        await journal.update_run_stage_reports(run_id, {'integrity_check': owner_copy})
+        await self._owner_write(journal, run_id, owner_copy)
 
         _, stored_text = await journal.get_run_with_stage_reports_text(run_id)
         assert stored_text == json.dumps(
@@ -1477,14 +1507,12 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
         repaired, token, record = await self._repaired_copy(journal, run_id)
 
         _, competitor_applied = await asyncio.gather(
-            journal.update_run_stage_reports(run_id, {'integrity_check': owner_copy}),
-            journal.compare_and_set_run_stage_reports(
-                run_id, repaired, expected_text=token
-            ),
+            self._owner_write(journal, run_id, owner_copy),
+            journal.compare_and_set_run_stage_reports(repaired, expected_text=token),
         )
 
         assert competitor_applied is True
-        after = (await journal.get_run(run_id)).stage_reports['integrity_check']
+        after = (await journal.get_run(run_id)).stage_reports[StageId.integrity_check]
         f1 = after.items_flagged[0]
         assert f1['cited_memories'] == [self._citation('C')]
         assert f1['citation_repairs'] == [record]
@@ -1497,16 +1525,14 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
         run_id, owner_copy = await self._seed_completed(journal)
         repaired, token, _ = await self._repaired_copy(journal, run_id)
         assert (
-            await journal.compare_and_set_run_stage_reports(
-                run_id, repaired, expected_text=token
-            )
+            await journal.compare_and_set_run_stage_reports(repaired, expected_text=token)
             is True
         )
         owner_copy.items_flagged = [owner_copy.items_flagged[1]]
 
-        await journal.update_run_stage_reports(run_id, {'integrity_check': owner_copy})
+        await self._owner_write(journal, run_id, owner_copy)
 
-        after = (await journal.get_run(run_id)).stage_reports['integrity_check']
+        after = (await journal.get_run(run_id)).stage_reports[StageId.integrity_check]
         assert after.items_flagged == owner_copy.items_flagged
 
     @pytest.mark.asyncio
@@ -1537,7 +1563,7 @@ class TestUpdateRunStageReportsPreservesCitationRepairs:
         )
 
         with pytest.raises(RuntimeError, match=run_id):
-            await journal.update_run_stage_reports(run_id, {'integrity_check': owner_copy})
+            await self._owner_write(journal, run_id, owner_copy)
 
         _, stored_text = await journal.get_run_with_stage_reports_text(run_id)
         assert competitor_texts
@@ -1604,10 +1630,11 @@ class TestGetRunStageExecution:
         run_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         await self._start(journal, run_id, started_at=now)
-        await journal.update_run_stage_reports(
+        await _write_reports(
+            journal,
             run_id,
             {
-                'task_knowledge_sync': StageReport(
+                StageId.task_knowledge_sync: StageReport(
                     stage=StageId.task_knowledge_sync,
                     started_at=now,
                     completed_at=now,
@@ -1650,19 +1677,22 @@ class TestGetRunStageExecution:
     async def test_out_of_band_error_and_resume_keys_are_not_stage_evidence(
         self, journal
     ):
-        """``reconciliation/harness.py`` writes ``_error``/``_resume`` straight
-        into ``run.stage_reports`` before persisting. A run that holds only
-        those must still read as "the stage never ran" — the lookup is
-        stage-keyed, never "is there any report at all"."""
+        """The journal stores ``run.error`` as ``_error`` and a legacy
+        ``_resume`` verbatim beside the stage reports. A run that holds only
+        those — even an error naming the stage — must still read as "the stage
+        never ran": the lookup is stage-keyed, never "is there any report at
+        all"."""
         run_id = str(uuid.uuid4())
         await self._start(journal, run_id)
-        await journal.update_run_stage_reports(
-            run_id,
-            {
-                '_error': {'error': 'boom', 'stage': 'task_knowledge_sync'},
-                '_resume': {'resumed_from': 'memory_consolidator'},
-            },
+        run = await journal.get_run(run_id)
+        run.error = RunError(
+            error_type='RuntimeError', error_message='boom',
+            failed_stage=StageId.task_knowledge_sync,
         )
+        run.legacy_meta = {'_resume': {'resumed_from': 'memory_consolidator'}}
+        await journal.update_run_stage_reports(run)
+        _, stored_text = await journal.get_run_with_stage_reports_text(run_id)
+        assert set(json.loads(stored_text)) == {'_error', '_resume'}
 
         execution = await journal.get_run_stage_execution(
             'test-project', run_id, 'task_knowledge_sync'
@@ -1686,12 +1716,17 @@ class TestGetRunStageExecution:
         to find out."""
         settled = str(uuid.uuid4())
         await self._start(journal, settled)
-        await journal.update_run_stage_reports(settled, {'_error': {'error': 'boom'}})
+        settled_run = await journal.get_run(settled)
+        settled_run.error = RunError(
+            error_type='RuntimeError', error_message='boom', failed_stage=None,
+        )
+        await journal.update_run_stage_reports(settled_run)
 
+        # Nothing writes ``_resume`` any more, so the legacy row is seeded raw.
         adopted = str(uuid.uuid4())
         await self._start(journal, adopted)
-        await journal.update_run_stage_reports(
-            adopted, {'_resume': {'count': 1, 'last_stage': 'memory_consolidator'}},
+        write_stored_stage_reports(
+            journal, adopted, {'_resume': {'count': 1, 'last_stage': 'memory_consolidator'}},
         )
 
         settled_exec = await journal.get_run_stage_execution(
@@ -1760,8 +1795,8 @@ class TestGetRunStageExecution:
         run_id = str(uuid.uuid4())
         await self._start(journal, run_id)
         if adopted:
-            await journal.update_run_stage_reports(
-                run_id, {'_resume': {'count': 1, 'last_stage': 'memory_consolidator'}},
+            write_stored_stage_reports(
+                journal, run_id, {'_resume': {'count': 1, 'last_stage': 'memory_consolidator'}},
             )
         await journal.complete_run(run_id, 'interrupted')
 
@@ -1801,10 +1836,11 @@ class TestGetRunStageExecution:
         run_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         await self._start(journal, run_id, started_at=now)
-        await journal.update_run_stage_reports(
+        await _write_reports(
+            journal,
             run_id,
             {
-                'memory_consolidator': StageReport(
+                StageId.memory_consolidator: StageReport(
                     stage=StageId.memory_consolidator,
                     started_at=now,
                     completed_at=now,
@@ -1886,7 +1922,10 @@ class TestFindRunsCitingMemory:
                 status=RunStatus.running,
             )
         )
-        await journal.update_run_stage_reports(
+        # Seeded raw: the corpus read never decodes the column, so the stage
+        # dict need not be a whole StageReport.
+        write_stored_stage_reports(
+            journal,
             run_id,
             {
                 'memory_consolidator': {

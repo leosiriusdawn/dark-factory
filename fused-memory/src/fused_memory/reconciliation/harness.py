@@ -9,7 +9,6 @@ import logging
 import os
 import socket
 import time
-import traceback
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -37,8 +36,10 @@ from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
     ReconciliationRun,
+    RunError,
     RunStatus,
     RunType,
+    StageAgentOutcome,
     StageId,
     StageReport,
 )
@@ -105,7 +106,6 @@ from fused_memory.reconciliation.scope_freshness import (
 )
 from fused_memory.reconciliation.sqlite_failures import (
     await_best_effort,
-    sqlite_classification,
     sqlite_log_fields,
 )
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
@@ -140,6 +140,7 @@ from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
 from fused_memory.utils.gate_recording import attach_recording_store, mint_process_run_id
 from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.sqlite_classification import sqlite_classification
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -297,7 +298,7 @@ _INTEGRITY_FINDING_RECURRENCE_THRESHOLD = 4
 #
 # The count the gate reads must include the remediation run's OWN re-flag.
 # _run_remediation_pass calls journal.complete_run(run_id, 'completed') and
-# journal.update_run_stage_reports(run_id, ...) BEFORE reaching the persistence
+# journal.update_run_stage_reports(run) BEFORE reaching the persistence
 # gate, and the findings still actionable at that gate are by construction the
 # ones in that same run's integrity_check.items_flagged.  So the cycle that
 # finally remediates after D consecutive deferrals reads
@@ -672,7 +673,7 @@ def build_stale_run_diagnostics(
     }
 
 
-def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bool:
+def _cycle_summary_ledger_write_missing(report: StageReport, stage_prefix: str) -> bool:
     """Shared core of :func:`_stage1_ledger_write_missing` and
     :func:`_stage2_ledger_write_missing` — the two differ only in the
     ``stage1``/``stage2`` stat prefix, so the predicate lives once (task 3732
@@ -684,9 +685,7 @@ def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bo
     ``<prefix>_cycle_summary_degraded_backstop`` /
     ``<prefix>_cycle_summary_write_recovered_backstop`` stat names.
     """
-    stats = getattr(report, 'stats', None)
-    if not isinstance(stats, dict):
-        return False
+    stats = report.stats
     if stats.get(f'{stage_prefix}_cycle_summary_degraded_backstop') is True:
         return False
     if stats.get(f'{stage_prefix}_cycle_summary_write_recovered_backstop') is True:
@@ -706,7 +705,7 @@ def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bo
     return stats.get(f'{stage_prefix}_cycle_summary_ledger_written') == 0
 
 
-def _stage1_ledger_write_missing(report: object) -> bool:
+def _stage1_ledger_write_missing(report: StageReport) -> bool:
     """Return True iff *report* is a Stage 1 report whose own in-stage
     ``cycle_summary`` ledger upsert failed (task 2734).
 
@@ -736,17 +735,11 @@ def _stage1_ledger_write_missing(report: object) -> bool:
     after the pre-Stage-3 flush recovered it. ``is True`` only: a ``False``
     marker means that attempt did not confirm, and the ``finally`` keeps its
     last chance.
-
-    Returns False for anything whose ``.stats`` isn't a dict — including a
-    non-``StageReport`` object (e.g. a plain dict, the shape
-    ``run.stage_reports['_error']`` entries use) — since
-    ``run.stage_reports`` is typed ``dict[str, StageReport | dict]`` and
-    this predicate must never raise when handed one of those.
     """
     return _cycle_summary_ledger_write_missing(report, 'stage1')
 
 
-def _stage2_ledger_write_missing(report: object) -> bool:
+def _stage2_ledger_write_missing(report: StageReport) -> bool:
     """Return True iff *report* is a Stage 2 report whose own in-stage
     ``cycle_summary`` ledger upsert failed (task 3732).
 
@@ -777,41 +770,8 @@ def _stage2_ledger_write_missing(report: object) -> bool:
     after the pre-Stage-3 flush recovered it. ``is True`` only: a ``False``
     marker means that attempt did not confirm, and the ``finally`` keeps its
     last chance.
-
-    Returns False for anything whose ``.stats`` isn't a dict — including a
-    non-``StageReport`` object (e.g. a plain dict, the shape
-    ``run.stage_reports['_error']`` entries use) — since
-    ``run.stage_reports`` is typed ``dict[str, StageReport | dict]`` and
-    this predicate must never raise when handed one of those.
     """
     return _cycle_summary_ledger_write_missing(report, 'stage2')
-
-
-def _run_failure_record(
-    exc: BaseException,
-    *,
-    failed_stage: str | None,
-    error_message: str | None = None,
-) -> dict[str, object]:
-    """The ``_error`` record for a run ended by ``exc``: its type, message,
-    failed stage, traceback and SQLite classification, so the failure can be
-    classified from the row alone.
-    """
-    return {
-        'error_type': type(exc).__name__,
-        'error_message': str(exc) if error_message is None else error_message,
-        'failed_stage': failed_stage,
-        'traceback': ''.join(traceback.format_exception(exc)),
-        **sqlite_classification(exc),
-    }
-
-
-def _run_deferral_record(
-    exc: AllAccountsCappedException, *, failed_stage: str | None,
-) -> dict[str, object]:
-    """The ``_error`` record for a run deferred because every account is
-    capped: the failure record, marked ``deferred``."""
-    return {**_run_failure_record(exc, failed_stage=failed_stage), 'deferred': True}
 
 
 def _log_dropped_escalation(category: str, run_id: str, summary: str, *, reason: str) -> None:
@@ -2203,17 +2163,14 @@ class ReconciliationHarness:
         cutoff = self.config.stale_run_recovery_seconds
         diag = build_stale_run_diagnostics(run, lock_holder, lock_age, cutoff)
 
-        run.stage_reports['_error'] = {
-            'error_type': error_type,
-            'error_message': error_message or f'Run recovered by harness ({error_type})',
-            'failed_stage': None,
-            **diag,
-        }
+        run.error = RunError(
+            error_type=error_type,
+            error_message=error_message or f'Run recovered by harness ({error_type})',
+            failed_stage=None,
+            diagnostics=diag,
+        )
         recovered = await self.journal.complete_run_if_status(
-            run.id,
-            expected_status=run.status,
-            status='failed',
-            stage_reports=run.stage_reports,
+            run, expected_status=run.status, status='failed',
         )
         if not recovered:
             logger.warning(
@@ -3752,7 +3709,7 @@ class ReconciliationHarness:
         # project_root is already hard-bound via _known_project_scope_for at the top
         # of this function (task 1143); no _resolve_project_root call needed here.
 
-        current_stage_name: str | None = None
+        current_stage_name: StageId | None = None
         stage_1_overreach_flags: OverreachFlagPage | None = None
         cycle_start_time: datetime | None = None
         with self._active_runs.track(
@@ -3825,8 +3782,7 @@ class ReconciliationHarness:
                 stages = self._make_stages(scope)
                 reports = []
                 for stage in stages:
-                    stage_key = stage.stage_id.value
-                    current_stage_name = stage_key
+                    current_stage_name = stage.stage_id
                     _active.stage(current_stage_name)
 
                     # Task 4186 — pre-Stage-3 cycle_summary flush.
@@ -3867,7 +3823,7 @@ class ReconciliationHarness:
                     # sites go through _flush_cycle_summaries, so the arms and
                     # their load-bearing Stage-1-before-Stage-2 order cannot
                     # drift between drivers or between flush and finally.
-                    if stage_key == StageId.integrity_check.value:
+                    if current_stage_name is StageId.integrity_check:
                         await self._flush_cycle_summaries(
                             run, run_id, project_id, current_stage_name,
                             cycle_start_time,
@@ -3908,7 +3864,7 @@ class ReconciliationHarness:
                         events, watermark, reports, run_id, model=tier.model,
                     )
                     reports.append(report)
-                    run.stage_reports[stage_key] = report
+                    run.stage_reports[stage.stage_id] = report
 
                 completed_at = datetime.now(UTC)
                 episode_anchor = next_episode_window_anchor(run)
@@ -3992,7 +3948,7 @@ class ReconciliationHarness:
         self,
         run: ReconciliationRun,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         exc: asyncio.CancelledError,
     ) -> None:
         """Journal a ``run_full_cycle`` cancelled before durable completion:
@@ -4013,9 +3969,9 @@ class ReconciliationHarness:
         """
         run_id = run.id
         run.status = RunStatus.failed
-        run.stage_reports['_error'] = _run_failure_record(
+        run.error = RunError.from_exception(
             exc, failed_stage=current_stage_name,
-            error_message='Run cancelled (timeout or external cancellation)',
+            message='Run cancelled (timeout or external cancellation)',
         )
         if await self._end_run_unless_completed(
             run, project_id, current_stage_name,
@@ -4030,7 +3986,7 @@ class ReconciliationHarness:
         self,
         run: ReconciliationRun,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         journal_end: Callable[[], Awaitable[None]],
     ) -> bool:
         """The one guard every ``run_full_cycle`` failure arm ends *run*
@@ -4056,13 +4012,13 @@ class ReconciliationHarness:
 
     @staticmethod
     def _keep_durably_completed(
-        run: ReconciliationRun, project_id: str, current_stage_name: str | None,
+        run: ReconciliationRun, project_id: str, current_stage_name: StageId | None,
     ) -> None:
         """Put a run a failure arm was ending, but the journal records
         completed, back to completed in memory."""
         status_not_written = run.status
         run.status = RunStatus.completed
-        run.stage_reports.pop('_error', None)
+        run.error = None
         logger.warning(
             'reconciliation.run_end_skipped_after_durable_completion',
             extra={
@@ -4086,14 +4042,14 @@ class ReconciliationHarness:
         self,
         run: ReconciliationRun,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         exc: AllAccountsCappedException,
     ) -> None:
         """Journal a ``run_full_cycle`` deferred because every account is capped:
         failed, with its drained events restored for a later cycle. The caller
         returns the run rather than raising."""
         run.status = RunStatus.failed
-        run.stage_reports['_error'] = _run_deferral_record(exc, failed_stage=current_stage_name)
+        run.error = RunError.from_exception(exc, failed_stage=current_stage_name, deferred=True)
         run_id = run.id
         if await self._end_run_unless_completed(
             run, project_id, current_stage_name,
@@ -4108,18 +4064,18 @@ class ReconciliationHarness:
         self,
         run: ReconciliationRun,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         exc: Exception,
     ) -> None:
         """Journal a ``run_full_cycle`` ended by *exc* before durable completion
         and file recon_failure; the caller re-raises *exc*."""
         run_id = run.id
-        failure = _run_failure_record(exc, failed_stage=current_stage_name)
+        error = RunError.from_exception(exc, failed_stage=current_stage_name)
         logger.error(
-            'Reconciliation failed: %s (%s)', exc, sqlite_log_fields(run_id, failure),
+            'Reconciliation failed: %s (%s)', exc, sqlite_log_fields(run_id, error.sqlite),
         )
         run.status = RunStatus.failed
-        run.stage_reports['_error'] = failure
+        run.error = error
         # Filed first, so a failing or cancelled bookkeeping write cannot lose it,
         # and the bookkeeping still runs when a cancellation lands at the filing (esc-5545-1).
         try:
@@ -4182,7 +4138,7 @@ class ReconciliationHarness:
 
             # Persist stage reports before judge — the judge reads from the DB,
             # so reports must be committed before firing the async task.
-            await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+            await self.journal.update_run_stage_reports(run)
 
             # Async judge review. Fire-and-forget: it outlives this cycle and
             # is intentionally NOT tracked by _active_runs / recon_busy (whose
@@ -4336,10 +4292,9 @@ class ReconciliationHarness:
         The write runs under ``asyncio.shield`` so a second cancellation
         cannot abort it.
 
-        Finally, when the run already carries an ``_error`` record, the arm
-        stamps its outcome there as a breadcrumb rather than adding a new
-        top-level ``stage_reports`` key — the same place operators already look
-        for a failed cycle's diagnosis.
+        Finally, when the run already carries a ``run.error``, the arm stamps
+        its outcome into that record's diagnostics as a breadcrumb — the same
+        place operators already look for a failed cycle's diagnosis.
         """
         degraded_report = StageReport(
             stage=stage_id,
@@ -4361,16 +4316,17 @@ class ReconciliationHarness:
                 'ledger_written': ledger_written,
             },
         )
-        error_record = run.stage_reports.get('_error')
-        if isinstance(error_record, dict):
-            error_record[f'{stage_prefix}_cycle_summary_backstop_written'] = ledger_written
+        if run.error is not None:
+            run.error = run.error.with_diagnostic(
+                f'{stage_prefix}_cycle_summary_backstop_written', ledger_written,
+            )
 
     async def _flush_cycle_summaries(
         self,
         run: ReconciliationRun,
         run_id: str,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         anchor: datetime,
     ) -> None:
         """Fire both cycle-summary backstop arms for *run_id*, Stage 1 first.
@@ -4427,7 +4383,7 @@ class ReconciliationHarness:
         A GC failure is logged, never raised.
         """
         stage_reports_write = asyncio.ensure_future(
-            self.journal.update_run_stage_reports(run.id, run.stage_reports)
+            self.journal.update_run_stage_reports(run)
         )
         stage_reports_write.add_done_callback(
             lambda t: self._log_stage_reports_write_failure(run.id, t)
@@ -4478,7 +4434,7 @@ class ReconciliationHarness:
         run: ReconciliationRun,
         run_id: str,
         project_id: str,
-        current_stage_name: str | None,
+        current_stage_name: StageId | None,
         cycle_start_time: datetime,
     ) -> None:
         """Guarantee a Stage 1 ``cycle_summary`` ledger row exists for *run_id*.
@@ -4561,11 +4517,11 @@ class ReconciliationHarness:
           itself is left at its in-stage value of 0 either way — the
           ledger row's mere EXISTENCE is the authoritative presence signal
           that ``get_cycle_summary_presence`` reads, not either stat. Arm 2
-          logs a WARNING distinct from arm 1's, with no ``_error``
-          breadcrumb stamp (unlike arm 1, which repurposes a pre-existing
-          ``_error`` record — the primary motivating scenario for arm 2 is
-          a cycle that completed cleanly end-to-end and has no ``_error``
-          record to stamp).
+          logs a WARNING distinct from arm 1's, with no ``run.error``
+          breadcrumb stamp (unlike arm 1, which stamps a pre-existing
+          ``run.error`` — the primary motivating scenario for arm 2 is
+          a cycle that completed cleanly end-to-end and has no ``run.error``
+          to stamp).
 
         Must never raise: awaited unshielded in the ``finally``, immediately
         before ``update_run_stage_reports``. An exception here would replace
@@ -4577,12 +4533,13 @@ class ReconciliationHarness:
         actually reaches the DB instead of being discarded by a second
         cancellation landing at that next, previously-unshielded await.
         """
-        s1_key = StageId.memory_consolidator.value
-        s1_report = run.stage_reports.get(s1_key)
+        s1_report = run.stage_reports.get(StageId.memory_consolidator)
 
-        raised_before_write = current_stage_name == s1_key and s1_report is None
+        raised_before_write = (
+            current_stage_name is StageId.memory_consolidator and s1_report is None
+        )
         completed_but_write_failed = (
-            isinstance(s1_report, StageReport)
+            s1_report is not None
             and run.run_type != RunType.remediation
             and getattr(self.memory, 'recon_ledger', None) is not None
             and _stage1_ledger_write_missing(s1_report)
@@ -4597,7 +4554,7 @@ class ReconciliationHarness:
             )
 
         try:
-            if completed_but_write_failed and isinstance(s1_report, StageReport):
+            if completed_but_write_failed and s1_report is not None:
                 # Arm 2 (task 2734): see docstring, and
                 # _reattempt_cycle_summary_write for the marker discipline.
                 await self._reattempt_cycle_summary_write(
@@ -4650,8 +4607,7 @@ class ReconciliationHarness:
         at all). Fabricating a summary for a cycle whose Stage 2 never ran is
         exactly what this backstop must not do, so it is hard-gated on a
         ``StageReport`` being PRESENT under the ``task_knowledge_sync`` key of
-        ``run.stage_reports``. An entry that is not a ``StageReport`` is
-        inert.
+        ``run.stage_reports``.
 
         That presence gate is exact rather than heuristic: both drivers assign
         ``run.stage_reports[key] = report`` strictly AFTER ``stage.run()``
@@ -4722,8 +4678,8 @@ class ReconciliationHarness:
         reaches the DB instead of being discarded by a second cancellation
         landing at that next, previously-unshielded await.
         """
-        s2_report = run.stage_reports.get(StageId.task_knowledge_sync.value)
-        if not isinstance(s2_report, StageReport):
+        s2_report = run.stage_reports.get(StageId.task_knowledge_sync)
+        if s2_report is None:
             return
         if getattr(self.memory, 'recon_ledger', None) is None:
             return
@@ -4790,13 +4746,10 @@ class ReconciliationHarness:
             for r in recent:
                 if r.status != 'completed':
                     continue
-                s3_report = r.stage_reports.get('integrity_check')
+                s3_report = r.stage_reports.get(StageId.integrity_check)
                 if s3_report is None:
                     continue
-                if isinstance(s3_report, dict):
-                    items = s3_report.get('items_flagged', [])
-                else:
-                    items = s3_report.items_flagged
+                items = s3_report.items_flagged
                 items = [f for f in items if not _finding_is_superseded(f)]
                 if items:
                     return items
@@ -4854,13 +4807,10 @@ class ReconciliationHarness:
             for run in recent:
                 if run.status != 'completed':
                     continue
-                s3_report = run.stage_reports.get('integrity_check')
+                s3_report = run.stage_reports.get(StageId.integrity_check)
                 if s3_report is None:
                     continue
-                if isinstance(s3_report, dict):
-                    items = s3_report.get('items_flagged', []) or []
-                else:
-                    items = s3_report.items_flagged or []
+                items = s3_report.items_flagged
                 # Count this run once if any item matches the target fingerprint
                 for item in items:
                     try:
@@ -5082,14 +5032,11 @@ class ReconciliationHarness:
         defaulting either value.
         """
         try:
-            s3_report = parent_run.stage_reports.get('integrity_check')
+            s3_report = parent_run.stage_reports.get(StageId.integrity_check)
             if s3_report is None:
                 return
 
-            if isinstance(s3_report, dict):
-                all_findings = s3_report.get('items_flagged', [])
-            else:
-                all_findings = s3_report.items_flagged
+            all_findings = s3_report.items_flagged
 
             if not all_findings:
                 return
@@ -5459,7 +5406,7 @@ class ReconciliationHarness:
             },
         )
 
-        current_stage_name: str | None = None
+        current_stage_name: StageId | None = None
         try:
             # Task 4115: resolve the tree and the instant it was read as ONE unit
             # (ref: task 455, task 478 for the caller-supplied-tree short-circuit
@@ -5643,12 +5590,17 @@ class ReconciliationHarness:
                 # periodic forced re-investigation AND this stamp — the cap
                 # alone forces a real pass only every threshold-th cycle, which
                 # is not by itself enough to saturate the persistence window.
-                # No stage is built or run here — this uses the plain-dict
-                # report shape the journal/tests already accept elsewhere
-                # ({'integrity_check': {'items_flagged': [...]}}).
-                run.stage_reports['integrity_check'] = {'items_flagged': list(freshness.skipped)}
-                await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+                # No stage is built or run here, so the report records that no
+                # agent was launched and spans the run itself.
                 run.completed_at = datetime.now(UTC)
+                run.stage_reports[StageId.integrity_check] = StageReport(
+                    stage=StageId.integrity_check,
+                    started_at=run.started_at,
+                    completed_at=run.completed_at,
+                    items_flagged=list(freshness.skipped),
+                    agent_outcome=StageAgentOutcome.not_launched,
+                )
+                await self.journal.update_run_stage_reports(run)
                 run.status = RunStatus.completed
                 await self.journal.complete_run(run_id, 'completed')
                 return
@@ -5675,7 +5627,7 @@ class ReconciliationHarness:
             watermark = await self.journal.get_watermark(project_id)
             reports = []
             for stage in stages:
-                current_stage_name = stage.stage_id.value
+                current_stage_name = stage.stage_id
                 self._active_runs.enter_stage(
                     parent_run_id, current_stage_name, stage_run_id=run_id,
                 )
@@ -5697,7 +5649,7 @@ class ReconciliationHarness:
                 # run_type != RunType.remediation gate (a remediation pass's
                 # Stage 1 deliberately writes no summary of its own), so it can
                 # never fabricate a Stage-1 row.
-                if current_stage_name == StageId.integrity_check.value:
+                if current_stage_name is StageId.integrity_check:
                     await self._flush_cycle_summaries(
                         run, run_id, project_id, current_stage_name,
                         run.started_at,
@@ -5707,7 +5659,7 @@ class ReconciliationHarness:
                     [], watermark, reports, run_id, model=tier.model,
                 )
                 reports.append(report)
-                run.stage_reports[stage.stage_id.value] = report
+                run.stage_reports[stage.stage_id] = report
 
             # Do NOT update watermark — remediation processed no new episodes/events
 
@@ -5722,7 +5674,7 @@ class ReconciliationHarness:
             )
 
             # Persist stage reports before judge (same fix as run_full_cycle)
-            await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+            await self.journal.update_run_stage_reports(run)
 
             # Judge review for remediation run. Same _spawn_judge seam as
             # run_full_cycle: durable judge_pending marker + tracked task (task 2708).
@@ -5745,12 +5697,9 @@ class ReconciliationHarness:
             # _maybe_remediate's partition at lines 1260-1261.  Non-actionable
             # findings are logged exactly as in the parent pass and must NEVER reach
             # the persistence-gated escalation branch regardless of recurrence count.
-            s3_report = run.stage_reports.get('integrity_check')
+            s3_report = run.stage_reports.get(StageId.integrity_check)
             if s3_report is not None:
-                if isinstance(s3_report, dict):
-                    all_remaining = s3_report.get('items_flagged', [])
-                else:
-                    all_remaining = s3_report.items_flagged
+                all_remaining = s3_report.items_flagged
                 actionable_remaining = [f for f in all_remaining if _finding_is_live_actionable(f)]
                 non_actionable_remaining = [
                     f for f in all_remaining if not _finding_is_live_actionable(f)
@@ -6158,9 +6107,9 @@ class ReconciliationHarness:
 
         except asyncio.CancelledError as e:
             run.status = RunStatus.failed
-            run.stage_reports['_error'] = _run_failure_record(
+            run.error = RunError.from_exception(
                 e, failed_stage=current_stage_name,
-                error_message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
+                message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
             )
             try:
                 await asyncio.shield(self.journal.complete_run(run_id, 'failed'))
@@ -6177,7 +6126,7 @@ class ReconciliationHarness:
             raise
         except AllAccountsCappedException as e:
             run.status = RunStatus.failed
-            run.stage_reports['_error'] = _run_deferral_record(e, failed_stage=current_stage_name)
+            run.error = RunError.from_exception(e, failed_stage=current_stage_name, deferred=True)
             await self.journal.complete_run(run_id, 'failed')
             # Do NOT re-raise — parent run already completed
             # Do NOT restore events — there are none (remediation has no drained events)
@@ -6186,12 +6135,12 @@ class ReconciliationHarness:
                 f'{current_stage_name} ({e.retries} retries in {e.elapsed_secs:.1f}s)'
             )
         except Exception as e:
-            failure = _run_failure_record(e, failed_stage=current_stage_name)
+            error = RunError.from_exception(e, failed_stage=current_stage_name)
             logger.error(
-                'Remediation pass failed: %s (%s)', e, sqlite_log_fields(run_id, failure),
+                'Remediation pass failed: %s (%s)', e, sqlite_log_fields(run_id, error.sqlite),
             )
             run.status = RunStatus.failed
-            run.stage_reports['_error'] = failure
+            run.error = error
             try:
                 await self.journal.complete_run(run_id, 'failed')
             except Exception as write_err:

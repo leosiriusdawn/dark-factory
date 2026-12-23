@@ -345,8 +345,8 @@ async def test_run_full_cycle_clears_registry_when_cancelled_mid_stage(tmp_path,
 
         # Patch the finally-block Stage-1 backstop to a no-op so the cancelled path
         # stays fast and side-effect-free; we are asserting registry cleanup only.
-        # return_value=True mirrors the real bool return, which the backstop stamps
-        # onto run.stage_reports['_error'] before that dict is JSON-persisted.
+        # return_value=True mirrors the real bool return, which the backstop records
+        # as a diagnostic on run.error before the run is JSON-persisted.
         with patch(
             "fused_memory.reconciliation.harness.write_stage1_cycle_summary",
             AsyncMock(return_value=True),

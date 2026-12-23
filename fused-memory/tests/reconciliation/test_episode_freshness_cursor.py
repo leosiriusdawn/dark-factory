@@ -757,7 +757,7 @@ def _run_with_stage1(report: StageReport) -> ReconciliationRun:
         run_type=RunType.full,
         trigger_reason='t',
         started_at=RUN_START,
-        stage_reports={StageId.memory_consolidator.value: report},
+        stage_reports={StageId.memory_consolidator: report},
     )
 
 

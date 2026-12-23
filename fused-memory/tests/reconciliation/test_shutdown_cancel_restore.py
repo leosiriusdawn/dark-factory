@@ -154,8 +154,9 @@ async def test_run_full_cycle_cancel_during_the_pre_stage_reads_ends_the_run_fai
     run = await harness.journal.get_run(RUN_ID)
     assert run is not None
     assert run.status == RunStatus.failed
-    assert run.stage_reports['_error']['error_type'] == 'CancelledError'
-    assert run.stage_reports['_error']['failed_stage'] is None
+    assert run.error is not None
+    assert run.error.error_type == 'CancelledError'
+    assert run.error.failed_stage is None
     assert await harness.buffer.count_buffered(PROJECT_ID) == 2
     assert harness.recon_busy_snapshot() == []
 

@@ -41,7 +41,7 @@ from fused_memory.models.invocation_ledger import (
 from fused_memory.models.reconciliation import (
     JudgeInvocation,
     JudgeVerdict,
-    StageReport,
+    ReconciliationRun,
     VerdictAction,
     VerdictSeverity,
 )
@@ -632,7 +632,7 @@ class Judge:
             )
         return NoVerdict(run_id, reason, detail)
 
-    def _build_review_prompt(self, run, recent_verdicts,
+    def _build_review_prompt(self, run: ReconciliationRun, recent_verdicts,
                              combined_actions: list[dict] | None = None) -> str:
         # recent_verdicts is intentionally NOT fed into the LLM prompt.
         # _check_error_trends handles systemic-pattern detection in code; exposing the
@@ -640,18 +640,19 @@ class Judge:
         # findings whenever prior verdicts were non-ok, keeping the streak alive.
         del recent_verdicts
 
-        stage_reports = {}
-        for stage_id, report in run.stage_reports.items():
-            if isinstance(report, StageReport):
-                stage_reports[stage_id] = {
-                    'items_flagged': len(report.items_flagged),
-                    'stats': report.stats,
-                    'llm_calls': report.llm_calls,
-                    'tokens_used': report.tokens_used,
-                }
-            else:
-                # Plain dict entries (e.g. _error injected by harness on failure)
-                stage_reports[stage_id] = report
+        stage_reports = {
+            str(stage_id): {
+                'items_flagged': len(report.items_flagged),
+                'stats': report.stats,
+                'llm_calls': report.llm_calls,
+                'tokens_used': report.tokens_used,
+            }
+            for stage_id, report in run.stage_reports.items()
+        }
+        run_error = (
+            json.dumps(run.error.model_dump(mode='json'), indent=2)
+            if run.error is not None else 'none'
+        )
 
         # Summarize MCP actions
         actions = combined_actions or []
@@ -677,6 +678,9 @@ class Judge:
 
 ### Stage Reports
 {json.dumps(stage_reports, indent=2, default=str)}
+
+### Run Error
+{run_error}
 
 ### MCP Actions ({len(action_summaries)} total)
 {json.dumps(action_summaries, indent=2, default=str)}

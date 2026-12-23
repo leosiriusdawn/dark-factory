@@ -528,7 +528,7 @@ def _synthetic_judge_run() -> tuple[ReconciliationRun, list[dict]]:
         trigger_reason='task 4344 marked done', started_at=now, completed_at=now,
         events_processed=4, status=RunStatus.completed,
         stage_reports={
-            stage.value: StageReport(
+            stage: StageReport(
                 stage=stage, started_at=now, completed_at=now, llm_calls=1, tokens_used=9000,
             )
             for stage in StageId
