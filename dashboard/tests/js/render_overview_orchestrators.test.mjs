@@ -10,11 +10,10 @@
 // an orchestrator field or from the wrong project cannot match the reading.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 
 import {
   allowAsyncAct,
+  assertRefusesToLoad,
   click,
   openContainingWindow,
   openWindow,
@@ -26,8 +25,7 @@ import {
   stubFetch,
   styledColor,
 } from './_render_helpers.mjs';
-import { REDUX_DIR } from './_served_bundle.mjs';
-import { buildDashboardWindow, seedDashboardData } from './dom_harness.mjs';
+import { seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
@@ -50,32 +48,6 @@ const PA = 'pa';
 const PB = 'pb';
 
 // ── Shared fixtures ───────────────────────────────────────────────────────
-
-// A readSource that serves every file as the harness does, except that
-// `script` first deletes window[global]: the global is withheld from exactly
-// that one script, so a refusal to load is attributed to it.
-function withholding(script, global) {
-  return src => {
-    const source = fs.readFileSync(path.join(REDUX_DIR, src), 'utf8');
-    return src === script ? `delete window.${global};\n${source}` : source;
-  };
-}
-
-// A window that did load is closed before the assertion fails, or its timers
-// would keep the test process alive.
-function assertRefusesToLoad(script, global) {
-  let thrown = null;
-  try {
-    buildDashboardWindow({ readSource: withholding(script, global) }).close();
-  } catch (err) {
-    thrown = err;
-  }
-  assert.ok(thrown, `${script} loaded without window.${global}: it must fail loudly rather than load on a fallback`);
-  assert.ok(
-    thrown instanceof Error && thrown.message.startsWith(`${script}:`) && thrown.message.includes('TypeError'),
-    `the build must fail in ${script} with a TypeError: ${thrown}`,
-  );
-}
 
 // Two projects' censuses, each counting more tasks than its project lists
 // rows, and unequal to each other. The fleet's shares (58/26/16%) and each

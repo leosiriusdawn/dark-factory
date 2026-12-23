@@ -12,9 +12,13 @@
 // StatTile with a label and the one panel with a title; reading a colour back
 // as the window's CSSOM serialises it; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
-// async act() run; and answering on-demand fetches by url.
+// async act() run; answering on-demand fetches by url; and checking that a
+// script loaded at build time refuses to load without a global it reads.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
+import { REDUX_DIR } from './_served_bundle.mjs';
 import { buildDashboardWindow } from './dom_harness.mjs';
 
 // React reports a broken render (a missing key, an update outside act(), a bad
@@ -89,6 +93,35 @@ export function openContainingWindow(t, options) {
   const harness = buildDashboardWindow(options);
   t.after(() => harness.close());
   return harness;
+}
+
+// A readSource that serves every file as the harness does, except that
+// `script` first deletes window[global]: the global is withheld from exactly
+// that one script, so a refusal to load is attributed to it.
+export function withholding(script, global) {
+  return src => {
+    const source = fs.readFileSync(path.join(REDUX_DIR, src), 'utf8');
+    return src === script ? `delete window.${global};\n${source}` : source;
+  };
+}
+
+// A script that reads window[global] with no fallback fails the build, in
+// that script, with a TypeError. Only for a script buildDashboardWindow loads:
+// app.jsx runs in mountPage(), so its check deletes the global after the build.
+// A window that did load is closed before the assertion fails, or its timers
+// would keep the test process alive.
+export function assertRefusesToLoad(script, global) {
+  let thrown = null;
+  try {
+    buildDashboardWindow({ readSource: withholding(script, global) }).close();
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown, `${script} loaded without window.${global}: it must fail loudly rather than load on a fallback`);
+  assert.ok(
+    thrown instanceof Error && thrown.message.startsWith(`${script}:`) && thrown.message.includes('TypeError'),
+    `the build must fail in ${script} with a TypeError: ${thrown}`,
+  );
 }
 
 export function oneByTestId(root, testId) {
