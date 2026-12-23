@@ -2445,7 +2445,7 @@ class RemoteRunner:
             if archive_root is not None else None
         )
         request_id = self._id_factory()
-        commands = _merge_spec_commands(spec)
+        commands = (*spec.verify_commands, spec.global_verify_command)
         view = await self._shipped_view(
             verify_cache, 'task', commands,
             lambda shipped: self._verify_command(
