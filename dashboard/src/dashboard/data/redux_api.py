@@ -169,7 +169,7 @@ def _queue_block(
 
 
 def _store_block(
-    raw: Mapping[str, Any],
+    raw: object,
     *,
     store: str,
     count_key: str,
@@ -177,10 +177,15 @@ def _store_block(
     spark: Mapping[str, list],
     served_at: datetime,
 ) -> dict[str, Any]:
-    """One store's block: *raw* passed through, its total served as a Datum, its spark."""
+    """One store's block: *raw* passed through, its total served as a Datum, its spark.
+
+    A *raw* that is not an object is read as an empty block: that store's
+    connectivity went unreported.
+    """
+    passed: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
     return {
-        **dict(raw),
-        'connected': raw.get('connected'),
+        **passed,
+        'connected': passed.get('connected'),
         count_key: _wire_served(count, f'MEMORY_STATUS {store}.{count_key}', served_at),
         'spark': {
             'labels': list(spark.get('labels') or []),
@@ -226,7 +231,7 @@ def shape_memory(
     store_status: Mapping[str, Any] = {} if offline else status
     store_sparks: Mapping[str, Mapping[str, list]] = {} if offline else (sparks or {})
     graphiti = _store_block(
-        store_status.get('graphiti') or {},
+        store_status.get('graphiti'),
         store='graphiti',
         count_key='node_count',
         count=node_count,
@@ -234,7 +239,7 @@ def shape_memory(
         served_at=served_at,
     )
     mem0 = _store_block(
-        store_status.get('mem0') or {},
+        store_status.get('mem0'),
         store='mem0',
         count_key='memory_count',
         count=memory_count,

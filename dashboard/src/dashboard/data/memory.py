@@ -225,7 +225,8 @@ def store_total_datum(
         return unknown_datum(
             status.get('error') or 'get_status reported offline without an error', bound,
         )
-    block = status.get(count.store) or {}
+    served_block = status.get(count.store)
+    block: Mapping[str, Any] = served_block if isinstance(served_block, Mapping) else {}
     connected = block.get('connected')
     if connected is False:
         return unknown_datum(

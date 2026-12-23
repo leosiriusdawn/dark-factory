@@ -970,6 +970,26 @@ def test_memory_serves_each_store_total_from_its_own_count(client):
     assert (mem0['state'], mem0['value']) == ('fresh', 5)
 
 
+def test_memory_serves_a_store_block_it_cannot_read_as_one_hole(client):
+    """get_status serving a non-object store block costs that store's total, not the route."""
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': 'falkordb down',
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 0, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    assert ms['graphiti']['node_count']['state'] == 'unknown'
+    assert (ms['mem0']['memory_count']['state'], ms['mem0']['memory_count']['value']) == ('fresh', 5)
+
+
 def test_recon_returns_recon_state_and_agents(client):
     resp = client.get('/api/v2/dashboard/recon')
     assert resp.status_code == 200

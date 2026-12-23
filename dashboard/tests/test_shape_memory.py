@@ -309,6 +309,19 @@ def test_shape_memory_online_never_invents_connectivity():
     assert 'taskmaster' not in ms
 
 
+def test_shape_memory_a_store_block_that_is_not_an_object_is_unmeasured():
+    """A block it cannot read is served as one unmeasured store, not a raise."""
+    ms = _shape_memory({
+        'graphiti': 'falkordb down',
+        'mem0': {'connected': True},
+        'projects': {'a': {'graphiti_nodes': 0, 'mem0_memories': 5}},
+    })['MEMORY_STATUS']
+    assert ms['graphiti']['connected'] is None
+    assert ms['graphiti']['node_count']['state'] == 'unknown'
+    assert ms['mem0']['connected'] is True
+    assert ms['mem0']['memory_count']['value'] == 5
+
+
 # ---------------------------------------------------------------------------
 # shape_memory — WAL block
 # ---------------------------------------------------------------------------

@@ -53,6 +53,9 @@ _STATUS_GRAPHITI_DISCONNECTED_WITHOUT_AN_ERROR = {
 _STATUS_GRAPHITI_CONNECTIVITY_UNREPORTED = {
     **_STATUS_GRAPHITI_DISCONNECTED, 'graphiti': {},
 }
+_STATUS_GRAPHITI_BLOCK_NOT_AN_OBJECT = {
+    **_STATUS_GRAPHITI_DISCONNECTED, 'graphiti': 'falkordb down',
+}
 _STATUS_EVERY_GRAPHITI_COUNT_FAILED = {
     'graphiti': _CONNECTED,
     'mem0': _CONNECTED,
@@ -130,6 +133,17 @@ def test_unreported_connectivity_is_a_hole_naming_the_store():
 
     assert datum.state is DatumState.UNKNOWN
     assert 'graphiti' in (datum.reason or '')
+
+
+def test_a_backend_block_that_is_not_an_object_is_unreported_connectivity():
+    """A block it cannot read reports no connectivity: one hole, not a raise
+    that takes the whole /memory answer down with it."""
+    graphiti = _total(_STATUS_GRAPHITI_BLOCK_NOT_AN_OBJECT, GRAPHITI_NODES)
+    mem0 = _total(_STATUS_GRAPHITI_BLOCK_NOT_AN_OBJECT, MEM0_MEMORIES)
+
+    assert graphiti == _total(_STATUS_GRAPHITI_CONNECTIVITY_UNREPORTED, GRAPHITI_NODES)
+    assert mem0.state is DatumState.FRESH
+    assert mem0.value == 5
 
 
 def test_connected_backends_total_their_measured_project_counts():
