@@ -49,6 +49,7 @@ from escalation.ladder_gates import (
     automated_seat_close,
     capability_ceiling,
     declared_pin,
+    duplicate_of_survivor,
     eval_lane_members,
     eval_lane_task,
     first_refusal,
@@ -177,6 +178,8 @@ def _resolve_input(
     ruled_by_human: bool | None = None,
     acknowledged_pins: tuple[str, ...] = (),
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable | None = None,
+    duplicate_of: str | None = None,
+    survivor: Escalation | None = None,
 ) -> ResolveGateInput:
     rec = rec if rec is not None else _rec()
     return ResolveGateInput(
@@ -195,6 +198,8 @@ def _resolve_input(
         class_states=class_states if class_states is not None else read_class_states(tmp_path),
         queue_kind='project',
         now=_NOW,
+        duplicate_of=duplicate_of,
+        survivor=survivor,
     )
 
 
@@ -373,6 +378,54 @@ class TestActionPreconditions:
         assert set(PRECONDITION_CHECKS) == set(ActionPrecondition)
 
 
+class TestDuplicateOfSurvivor:
+    _SURVIVOR = _rec(id='esc-100-0', status='dismissed')
+
+    def _input(self, tmp_path, action: str, **kw: Any) -> ResolveGateInput:
+        kw.setdefault('duplicate_of', self._SURVIVOR.id)
+        kw.setdefault('survivor', self._SURVIVOR)
+        return _resolve_input(tmp_path, action=action, **kw)
+
+    def _assert_refused(self, ctx: ResolveGateInput) -> Refusal:
+        refusal = _refused_by(duplicate_of_survivor, ctx)
+        assert refusal.code == 'invalid_duplicate_of'
+        assert set(refusal.facts) == {'error', 'escalation_id', 'duplicate_of', 'action'}
+        assert refusal.facts['escalation_id'] == ctx.rec.id
+        assert refusal.facts['duplicate_of'] == ctx.duplicate_of
+        assert refusal.facts['action'] == ctx.action
+        return refusal
+
+    def test_no_duplicate_of_abstains(self, tmp_path) -> None:
+        assert duplicate_of_survivor(_resolve_input(tmp_path, action='resume')) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'bogus')
+        assert ctx.effect is None
+        assert duplicate_of_survivor(ctx) is None
+
+    @pytest.mark.parametrize('action', ['close_only', 'abandon'])
+    def test_a_dismissing_row_naming_another_record_is_admitted(self, tmp_path, action) -> None:
+        assert duplicate_of_survivor(self._input(tmp_path, action)) is None
+
+    @pytest.mark.parametrize(('action', 'disposition'), [
+        ('resume', 'archive_resolved'),
+        ('restart', 'archive_resolved'),
+        ('park', 'keep_open_at_l2'),
+    ])
+    def test_a_row_that_does_not_dismiss_is_refused(self, tmp_path, action, disposition) -> None:
+        refusal = self._assert_refused(self._input(tmp_path, action))
+        assert disposition in refusal.facts['error']
+
+    def test_naming_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=rec.id, survivor=rec)
+        assert rec.id in self._assert_refused(ctx).facts['error']
+
+    def test_a_survivor_in_neither_tier_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of='esc-nowhere-1', survivor=None)
+        assert 'esc-nowhere-1' in self._assert_refused(ctx).facts['error']
+
+
 class TestDeclaredPin:
     def _pinned_l2(self) -> tuple[Escalation, Escalation]:
         member = _rec(
@@ -430,7 +483,7 @@ class TestResolveTable:
     def test_the_documented_precedence(self) -> None:
         assert (
             capability_ceiling, identity_policy, table_b, sentinel_subject,
-            action_preconditions, declared_pin, automated_seat_close,
+            action_preconditions, duplicate_of_survivor, declared_pin, automated_seat_close,
         ) == RESOLVE_GATES
 
     def test_the_input_is_frozen(self, tmp_path) -> None:

@@ -5,8 +5,12 @@ The structural rule (a dismissing close only, never the record itself) has one h
 enforces it, and checks the survivor exists in either tier, before the lock. The stamp
 lands on the applied path only and is never inherited by cascade members.
 
-Driven against a real ``EscalationQueue``; observed through ``queue.get``, the archived
-JSON and the resolve callback.
+At the tool, ``resolve_issue(duplicate_of=...)`` is legal on an ARCHIVE_DISMISSED row only
+(close_only, abandon); ``ladder_gates.py::duplicate_of_survivor`` refuses anything else with
+``invalid_duplicate_of`` and writes nothing.
+
+Driven against a real ``EscalationQueue``, at the queue and through the public tool;
+observed through ``queue.get``, the archived JSON and the resolve callback.
 """
 
 from __future__ import annotations
@@ -17,9 +21,11 @@ from typing import Any
 
 import pytest
 from _escalation_seed import seed_escalation
+from _resolve_issue_call import call_resolve_issue
 
 from escalation.models import Escalation, ResolutionEvent, duplicate_of_conflict
 from escalation.queue import EscalationQueue
+from escalation.server import create_server
 
 
 @pytest.fixture
@@ -178,3 +184,106 @@ class TestTheAlreadyTerminalPath:
         queue.resolve(rec.id, 'dup again', dismiss=True, duplicate_of=second_survivor.id)
 
         assert _stored(queue, rec.id).duplicate_of == first_survivor.id
+
+
+# ---------------------------------------------------------------------------
+# The tool: resolve_issue(duplicate_of=...)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def server(queue: EscalationQueue):
+    return create_server(queue, startup_sweep=False)
+
+
+async def _resolve(server: Any, rec: Escalation, action: str, **kw: Any) -> dict[str, Any]:
+    return await call_resolve_issue(
+        server, escalation_id=rec.id, resolution=f'{action} it', action=action, **kw,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheToolStamp:
+    async def test_close_only_naming_a_pending_survivor(self, queue, server) -> None:
+        survivor = _seed(queue, '9758-p')
+        rec = _seed(queue, '9758-q')
+
+        result = await _resolve(server, rec, 'close_only', duplicate_of=survivor.id)
+
+        assert 'code' not in result, result
+        assert result['duplicate_of'] == survivor.id
+        assert _stored(queue, rec.id).duplicate_of == survivor.id
+
+    async def test_close_only_naming_a_dismissed_survivor(self, queue, server) -> None:
+        survivor = _seed(queue, '9758-r')
+        rec = _seed(queue, '9758-s')
+        queue.resolve(survivor.id, 'gone', dismiss=True, resolution_action='close_only')
+
+        result = await _resolve(server, rec, 'close_only', duplicate_of=survivor.id)
+
+        assert 'code' not in result, result
+        assert result['duplicate_of'] == survivor.id
+        assert _stored(queue, rec.id).duplicate_of == survivor.id
+
+    async def test_abandon_persists_it(self, queue, server) -> None:
+        survivor = _seed(queue, '9758-t')
+        rec = _seed(queue, '9758-u')
+
+        result = await _resolve(server, rec, 'abandon', duplicate_of=survivor.id)
+
+        assert 'code' not in result, result
+        assert result['task_status_effect'] == 'none_no_orchestrator'
+        assert _stored(queue, rec.id).duplicate_of == survivor.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheToolRefusal:
+    async def _assert_refused(
+        self, queue: EscalationQueue, server: Any, fired: list, rec: Escalation, action: str,
+        duplicate_of: str,
+    ) -> None:
+        before = _stored(queue, rec.id).to_dict()
+
+        result = await _resolve(server, rec, action, duplicate_of=duplicate_of)
+
+        assert result.get('code') == 'invalid_duplicate_of', result
+        assert result['gate'] == 'duplicate_of_survivor'
+        assert _stored(queue, rec.id).to_dict() == before
+        assert fired == []
+
+    @pytest.mark.parametrize('action', ['resume', 'restart', 'park'])
+    async def test_a_row_that_does_not_dismiss(self, queue, server, fired, action) -> None:
+        survivor = _seed(queue, '9758-v')
+        rec = _seed(queue, '9758-w')
+        await self._assert_refused(queue, server, fired, rec, action, survivor.id)
+
+    async def test_an_id_in_neither_tier(self, queue, server, fired) -> None:
+        rec = _seed(queue, '9758-x')
+        await self._assert_refused(queue, server, fired, rec, 'close_only', 'esc-nowhere-1')
+
+    async def test_the_record_itself(self, queue, server, fired) -> None:
+        rec = _seed(queue, '9758-y')
+        await self._assert_refused(queue, server, fired, rec, 'close_only', rec.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheToolCascade:
+    async def test_members_do_not_inherit_it(self, queue, server) -> None:
+        survivor = _seed(queue, '9758-z')
+        first = _seed(queue, '9758-za')
+        second = _seed(queue, '9758-zb')
+        l2 = _seed(queue, '9758-zc', level=2, members=[first.id, second.id])
+
+        result = await _resolve(
+            server, l2, 'close_only', duplicate_of=survivor.id, resolution_class='benign',
+        )
+
+        assert 'code' not in result, result
+        assert _stored(queue, l2.id).duplicate_of == survivor.id
+        for member in (first, second):
+            stored = _stored(queue, member.id)
+            assert stored.status == 'dismissed'
+            assert stored.duplicate_of is None
