@@ -22,10 +22,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from _dashboard_helpers import dump_artifact
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
+from shared.escalation_layout import archive_dir_for_date
 from shared.runs_read.fixture import write_runs_db_fixture
 
 FLEET_RUN_ID = 'run-payload-fleet'

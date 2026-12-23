@@ -44,10 +44,10 @@ from legibility.detectors import (
 from legibility.inventory import (
     UNREADABLE_FILE_ERRORS,
     as_unreadable_file_error,
-    encode_cwd,
     first_transcript_identity,
     transcript_encoded_dir,
 )
+from shared.session.records import encode_cwd
 
 logger = logging.getLogger('legibility.digest')
 
@@ -743,7 +743,7 @@ def _derive_date(records: list[dict[str, Any]]) -> str:
 def _derive_encoded_dir(records: list[dict[str, Any]], cwd: str, path: Any) -> str:
     """Prefer the encoded dir the real transcript file is filed under
     (ground truth, :func:`inventory.transcript_encoded_dir`); fall back to
-    ``inventory.encode_cwd`` of the derived *cwd* when no *path* is given or
+    ``shared.session.records.encode_cwd`` of the derived *cwd* when no *path* is given or
     that dir name is empty, or to 'unknown' when *cwd* itself could not be
     derived."""
     if path is not None:

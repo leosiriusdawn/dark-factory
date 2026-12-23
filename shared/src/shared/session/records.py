@@ -905,8 +905,9 @@ def index_t3_record_if_unheld(
 def encode_cwd(cwd: str) -> str:
     """Encode *cwd* to Claude Code's own ``~/.claude/projects/<enc>`` dir name.
 
-    THE authoritative statement of the rule; every other copy in this repo
-    is a mirror of this one and is pinned to it by
+    The one home of the rule: Python callers import it. Only
+    ``skills/spawn/spawn-claude.sh``'s bash ``_encode_cwd``, which cannot
+    import, is a copy, pinned to this one by
     ``scripts/tests/test_legibility_inventory.py``'s ``TestEncoderLockstep``.
 
     ``/``, ``.`` and ``_`` all map to ``-``. ``-`` passes through unchanged.

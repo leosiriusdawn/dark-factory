@@ -112,7 +112,7 @@ def _write_transcript(projects_root: Path, cwd: str, name: str, first_user_text:
     *first_user_text* — the signal ``find_matching_transcript`` matches a
     record's prompt prefix against.
     """
-    enc = mod.inventory.encode_cwd(cwd)
+    enc = session_records.encode_cwd(cwd)
     session_dir = projects_root / enc
     session_dir.mkdir(parents=True, exist_ok=True)
     path = session_dir / name
@@ -497,7 +497,7 @@ def test_find_missing_transcripts_end_to_end(tmp_path):
     assert found.start_ts == missing.start_ts
     assert found.exit_code == 0
     assert "Diagnose the stuck reconciliation" in found.prompt_prefix
-    assert found.expected_dir == projects / mod.inventory.encode_cwd(member_missing)
+    assert found.expected_dir == projects / session_records.encode_cwd(member_missing)
 
 
 def test_find_matching_transcript_missing_dir_returns_none(tmp_path):
@@ -517,7 +517,7 @@ def test_find_matching_transcript_missing_dir_returns_none(tmp_path):
 # ---------------------------------------------------------------------------
 # task 3272: underscore cwds must resolve to their REAL on-disk encoded dir
 #
-# ``find_matching_transcript`` uses ``inventory.encode_cwd`` as a DIRECT
+# ``find_matching_transcript`` uses ``shared.session.records.encode_cwd`` as a DIRECT
 # LOOKUP KEY (``session_dir.is_dir()`` -> None), with no ``is_member``
 # re-check to save it — unlike inventory.py's two superset pre-filters. So an
 # encoder that drops a character silently turns every present transcript of
@@ -548,7 +548,7 @@ def _write_transcript_in_literal_dir(
     """Write a transcript into an EXPLICITLY NAMED encoded dir.
 
     Sibling of :func:`_write_transcript` that takes the encoded dir name as a
-    literal instead of deriving it via ``inventory.encode_cwd``, so the
+    literal instead of deriving it via ``shared.session.records.encode_cwd``, so the
     fixture cannot track a bug in the encoder it is meant to test.
 
     When *cwd* is given it is recorded on the user line, the way a real
@@ -744,7 +744,7 @@ def test_find_matching_transcript_path_like_launch_id_never_resolves_outside_exp
         claude_session_id=_REBOUND_SESSION_ID,
         claude_launch_session_id=bad_id,
     )
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -766,7 +766,7 @@ def test_find_matching_transcript_path_like_bound_id_never_resolves_outside_expe
     projects = tmp_path / "projects"
     bad_id = make_bad_id(tmp_path)
     rec = _spawn_record("sess-bad-id", _DF_CWD, _USABLE_PROMPT, claude_session_id=bad_id)
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -802,7 +802,7 @@ def test_find_matching_transcript_path_like_current_id_matches_exactly_on_launch
         claude_session_id=bad_id,
         claude_launch_session_id=_LAUNCH_SESSION_ID,
     )
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -1098,7 +1098,7 @@ def _missing_finding(
         prompt_prefix="Diagnose the stuck reconciliation on task 2701.",
         start_ts=_iso(FIXED_NOW - timedelta(hours=1)),
         exit_code=0,
-        expected_dir=Path("/tmp/projects") / mod.inventory.encode_cwd(cwd),
+        expected_dir=Path("/tmp/projects") / session_records.encode_cwd(cwd),
         claude_session_id=claude_session_id,
         claude_launch_session_id=claude_launch_session_id,
     )

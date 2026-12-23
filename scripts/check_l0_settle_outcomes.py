@@ -23,6 +23,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Final, Literal
 
+import _checkout as _checkout
+
+from shared import escalation_layout
+
 # orchestrator/src/orchestrator/harness.py::Harness._reap_orphan_l0_escalations
 REAPER_RESOLVER: Final = 'harness-orphan-reaper'
 PROMOTION_PREFIX: Final = 'Auto-promoted to level 1'
@@ -31,9 +35,6 @@ PROMOTION_PREFIX: Final = 'Auto-promoted to level 1'
 AUTO_DISMISS_RESOLVER: Final = 'auto-dismissed'
 RESTART_PREFIX: Final = 'Auto-dismissed: orchestrator restarted'
 STALE_STRAND_CLASS: Final = 'stale-strand'
-# escalation/src/escalation/archive.py::ARCHIVE_SUBDIR and ::DATE_FORMAT
-ARCHIVE_SUBDIR: Final = 'archive'
-ARCHIVE_DAY_FORMAT: Final = '%Y-%m-%d'
 LIVE_RECORD_GLOB: Final = 'esc-*.json'
 
 COUNTED_LEVEL: Final = 0
@@ -215,14 +216,6 @@ def read_record(path: Path) -> Record:
     return parse_record(raw, path)
 
 
-def _is_archive_day(name: str) -> bool:
-    try:
-        datetime.strptime(name, ARCHIVE_DAY_FORMAT)
-    except ValueError:
-        return False
-    return True
-
-
 def _sorted_glob(directory: Path, pattern: str) -> list[Path]:
     try:
         return sorted(directory.glob(pattern))
@@ -235,7 +228,7 @@ def _archive_days(archive_root: Path) -> list[Path]:
         children = list(archive_root.iterdir())
     except OSError as exc:
         raise UnreadableQueue(archive_root, f'{type(exc).__name__}: {exc}') from exc
-    return sorted(child for child in children if child.is_dir() and _is_archive_day(child.name))
+    return sorted(child for child in children if child.is_dir() and escalation_layout.is_archive_day(child.name))
 
 
 def _archived_record_paths(archive_root: Path) -> list[Path]:
@@ -261,7 +254,7 @@ def load_records(queue_dir: Path) -> list[Record]:
     """
     if not queue_dir.is_dir():
         raise UnreadableQueue(queue_dir, 'not a directory')
-    archive_root = queue_dir / ARCHIVE_SUBDIR
+    archive_root = queue_dir / escalation_layout.ARCHIVE_SUBDIR
     if not archive_root.is_dir():
         raise UnreadableQueue(archive_root, 'not a directory')
     by_id = {record.id: record for record in map(read_record, _archived_record_paths(archive_root))}

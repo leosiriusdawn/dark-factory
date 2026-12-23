@@ -29,9 +29,9 @@ from _fm_helpers import (
 )
 from _fm_polling import poll_until
 from _injected_backends import injected_backends
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
+from shared.escalation_layout import archive_dir_for_date
 from shared.project_layout import escalation_queue_dir
 from shared.testing_fake_clock import FakeClock
 

@@ -41,12 +41,12 @@ from unittest.mock import patch
 
 import pytest
 from _canned_mcp import CannedMCP
-from escalation.archive import archive_dir_for_date
 from escalation.classify import effective_benign
 from escalation.models import NOTE_TO_FILE_CLASS, RESOLUTION_CLASSES, Escalation
 from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+from shared.escalation_layout import archive_dir_for_date
 from starlette.testclient import (
     TestClient,  # noqa: F401  (route tests use the `client` conftest fixture)
 )

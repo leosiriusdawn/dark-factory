@@ -2461,7 +2461,7 @@ def _archive_enc_of(path: Path, archive_root: Path):
     installed nowhere and is not on orchestrator's pytest pythonpath, so reuse
     the guarded sys.path insertion idiom of the other cross-package consumers
     (shared/tests/toolcall_markup_corpus_extract.py:86-94). No layering cycle:
-    inventory.py is stdlib-only and imports nothing first-party.
+    inventory.py imports only the stdlib and stdlib-only shared leaves.
     """
     import sys
 
