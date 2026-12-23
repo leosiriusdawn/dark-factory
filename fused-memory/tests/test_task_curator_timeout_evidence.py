@@ -23,8 +23,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _curator_helpers import agent_result, make_config, pool_with_ids
 from _fm_helpers import LoopFreedomProbe
-from shared.cli_invoke import AgentResult, TranscriptEvidence, transcript_evidence
+from shared.cli_result import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir, reset_sweep_once_state
+from shared.transcript import TranscriptEvidence, transcript_evidence
 from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig

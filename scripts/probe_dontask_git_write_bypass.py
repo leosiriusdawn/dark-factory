@@ -24,7 +24,7 @@ import tempfile
 from pathlib import Path
 
 import _checkout as _checkout
-from shared.cli_invoke import build_claude_argv
+from shared.claude_argv import build_claude_argv
 from shared.git_read_rules import git_read_rules
 
 BATTERY: tuple[tuple[str, str], ...] = (

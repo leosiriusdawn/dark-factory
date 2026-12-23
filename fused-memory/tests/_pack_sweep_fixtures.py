@@ -23,7 +23,7 @@ from typing import Any, Final
 from unittest.mock import AsyncMock
 
 from _curator_helpers import agent_result, make_config
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.prompt_artifact import PromptArtifactStore
 

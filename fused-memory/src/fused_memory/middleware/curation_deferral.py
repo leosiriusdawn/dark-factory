@@ -25,9 +25,9 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, assert_never
 
+from shared.account_state import PoolFrozen
 from shared.cli_invoke import AllAccountsCappedException
 from shared.invocation_outcome import scrub_credentials
-from shared.usage_gate import PoolFrozen
 
 if TYPE_CHECKING:
     from fused_memory.config.schema import CuratorConfig

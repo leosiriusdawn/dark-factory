@@ -23,7 +23,6 @@ from _layering_scan import (
     OMICRON1,
     OMICRON2,
     OMICRON3,
-    XI2,
     MovedNameUse,
     Owner,
     allowlist_failures,
@@ -109,13 +108,6 @@ HOME_MODULES = frozenset({'shared.account_state'})
 #: leaf whose file list (plans/review-all-s20-cli-invocation-and-usage-gate-prd.md)
 #: names the file, else its directory's leaf.
 IMPORT_ALLOWLIST: dict[str, Owner] = {
-    # fused-memory and scripts outside ο1 (ξ2)
-    'fused-memory/src/fused_memory/middleware/curation_deferral.py': XI2,
-    'fused-memory/tests/test_curation_deferral.py': XI2,
-    'fused-memory/tests/test_curator_pool_deferral.py': XI2,
-    'fused-memory/tests/test_pack_judge.py': XI2,
-    'scripts/legibility/session_runner.py': XI2,
-    'scripts/sitting/nightly_prepare.py': XI2,
     # fused-memory files wave-2 tasks hold (ο1)
     'fused-memory/tests/test_ticket_parking.py': OMICRON1,
     # orchestrator production importers (ο2)

@@ -23,10 +23,12 @@ from _curator_helpers import (
     pool_with_ids,
     prepared,
 )
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.account_state import AccountPhase, PoolFrozen
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
-from shared.usage_gate import PoolFrozen, UsageGate
+from shared.testing import drive_to
+from shared.usage_gate import UsageGate
 
 from fused_memory.middleware.curation_deferral import DeferReason, scrub_defer_error
 from fused_memory.middleware.curator_types import (
@@ -65,8 +67,11 @@ async def _curate_batch(
     )
 
 
-async def _frozen_gate(outcome: InvocationOutcome) -> UsageGate:
-    """A real one-account gate whose only account *outcome* has just closed."""
+def _frozen_gate(phase: AccountPhase) -> UsageGate:
+    """A real one-account gate whose only account has just closed in *phase*.
+
+    A CAPPED account is capped until a whole minute about an hour ahead.
+    """
     env = {'TEST_TOKEN_ACCT_A': 'fake-token-acct-a'}
     config = UsageCapConfig(
         accounts=[AccountConfig(name='acct-a', oauth_token_env='TEST_TOKEN_ACCT_A')],
@@ -75,18 +80,19 @@ async def _frozen_gate(outcome: InvocationOutcome) -> UsageGate:
     with patch.dict(os.environ, env):
         gate = UsageGate(config)
     gate._run_probe = AsyncMock(return_value=True)
-    async with gate.invoke_slot() as slot:
-        slot.report(outcome)
+    resets_at = _an_hour_ahead() if phase is AccountPhase.CAPPED else None
+    drive_to(gate, 'acct-a', phase, resets_at=resets_at)
     return gate
 
 
-def _cap_until_later() -> CapHit:
-    return CapHit(resets_at=datetime.now(UTC) + timedelta(hours=1), reason='test cap')
+def _an_hour_ahead() -> datetime:
+    later = datetime.now(UTC) + timedelta(hours=1)
+    return later.replace(second=0, microsecond=0)
 
 
 FROZEN_OUTCOMES = [
-    pytest.param(_cap_until_later, DeferReason.ALL_ACCOUNTS_CAPPED, id='capped'),
-    pytest.param(lambda: AuthFailed(status=401), DeferReason.ACCOUNTS_AUTH_FAILED, id='auth-failed'),
+    pytest.param(AccountPhase.CAPPED, DeferReason.ALL_ACCOUNTS_CAPPED, id='capped'),
+    pytest.param(AccountPhase.AUTH_FAILED, DeferReason.ACCOUNTS_AUTH_FAILED, id='auth-failed'),
 ]
 
 
@@ -217,9 +223,9 @@ class TestCurateDefersOnUnavailablePool:
         assert escalator.report_consecutive_degraded.await_args.kwargs['streak'] == 5
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('outcome', 'reason'), FROZEN_OUTCOMES)
-    async def test_frozen_real_gate_defers_without_parking(self, tmp_path, outcome, reason):
-        gate = await _frozen_gate(outcome())
+    @pytest.mark.parametrize(('phase', 'reason'), FROZEN_OUTCOMES)
+    async def test_frozen_real_gate_defers_without_parking(self, tmp_path, phase, reason):
+        gate = _frozen_gate(phase)
         curator = _gated_curator(gate, tmp_path)
 
         decision = await _curate(curator, prepared('T'))
@@ -230,11 +236,11 @@ class TestCurateDefersOnUnavailablePool:
 
 class TestBatchDefersOnUnavailablePool:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('outcome', 'reason'), FROZEN_OUTCOMES)
+    @pytest.mark.parametrize(('phase', 'reason'), FROZEN_OUTCOMES)
     async def test_frozen_real_gate_defers_every_llm_bound_candidate(
-        self, tmp_path, outcome, reason,
+        self, tmp_path, phase, reason,
     ):
-        gate = await _frozen_gate(outcome())
+        gate = _frozen_gate(phase)
         curator = _gated_curator(gate, tmp_path)
 
         decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])

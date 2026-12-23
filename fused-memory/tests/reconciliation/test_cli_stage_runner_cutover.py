@@ -177,7 +177,7 @@ class TestOutputSchemaNonePassthrough:
         After step-14, it returns {} so BaseStage.run gets an empty dict that triggers the
         recon_report fallback path.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         result = AgentResult(
             output='',
@@ -193,7 +193,7 @@ class TestOutputSchemaNonePassthrough:
 
 
 def _agent_result(output: str, structured_output: object = None):
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(output=output, structured_output=structured_output, turns=0, cost_usd=0.0, success=True)
 

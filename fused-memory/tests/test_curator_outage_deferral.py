@@ -20,7 +20,7 @@ from _curator_helpers import (
     prepared,
     zot_agent_result,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import (

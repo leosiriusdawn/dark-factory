@@ -21,7 +21,7 @@ from unittest.mock import patch
 import aiosqlite
 import pytest
 from _curator_helpers import agent_result, batch_create_result, empty_corpus, make_config, prepared
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.prompt_artifact import PromptArtifactStore
 from shared.testing_reserve import (
@@ -79,7 +79,7 @@ def gate_faithful_invoke(answer: AgentResult, leased: list[str]) -> GateInvoke:
         gate: UsageGate = kwargs['usage_gate']
         forwarded = {'work_class': kwargs['work_class']} if 'work_class' in kwargs else {}
         async with gate.invoke_slot(park=False, **forwarded) as slot:
-            slot.confirm(0.25)
+            slot.observe(AgentResult(success=True, output='', cost_usd=0.25))
             name = slot.account_name
         leased.append(name)
         return dataclasses.replace(answer, account_name=name)

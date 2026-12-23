@@ -20,9 +20,11 @@ from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, looks_like_capacity_banner
+from shared.claude_argv import no_mcp_servers_config
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_proxy import CLIENT_ENV_PATH, proxy_endpoint
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.testing_reserve import ReserveClock, reserve_gate

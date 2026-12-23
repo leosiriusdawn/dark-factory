@@ -35,7 +35,8 @@ from _pack_sweep_fixtures import (
     sweep_world,
     whole_pack_answer,
 )
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FollowupItem, merge_items, task_items
 from shared.task_statuses import TaskStatus

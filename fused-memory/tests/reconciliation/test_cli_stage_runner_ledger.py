@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 
 from fused_memory.config.schema import ReconciliationConfig

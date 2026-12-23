@@ -28,12 +28,12 @@ from legibility.session_runner import (
     SessionRunner,
     StageSpec,
 )
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import WorkKind
+from shared.account_state import AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
 from shared.config_models import UsageCapConfig
-from shared.invocation_outcome import AuthFailed
-from shared.testing import make_gate_mock
+from shared.testing import drive_to, make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
@@ -488,12 +488,8 @@ def test_a_reserve_refusal_naming_rejected_credentials_promises_no_release(
 
 
 def _reject_credentials(gate, name: str) -> None:
-    """Mark *name* AUTH_FAILED as a real 401 on it would, through the gate's
-    public lease-and-report seams (cf. ``shared.testing_reserve.cap_account``)."""
-    others = [acct for acct in gate.account_names if acct != name]
-    lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
-    assert lease is not None and lease.name == name, lease
-    usage_gate.InvokeSlot(gate, lease).report(AuthFailed(status=401))
+    """Mark *name* AUTH_FAILED as a real 401 would, via ``shared.testing.drive_to``."""
+    drive_to(gate, name, AccountPhase.AUTH_FAILED)
     assert name in gate.auth_failed_account_names
 
 
