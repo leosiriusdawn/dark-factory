@@ -234,7 +234,7 @@ class TestStoreStampsTheChannel:
         second = _seed(queue, level=1, task_id='97602')
         l2 = _seed(queue, level=2, task_id='97603', members=[first.id, second.id])
         queue.resolve(
-            l2.id, 'r', resolved_by='interactive',
+            l2.id, 'r', resolved_by='interactive', resolution_class='actionable',
             resolved_via=CallerChannel.UNIDENTIFIED, resolver_detail='d',
         )
         assert _stored(queue, l2.id).resolver_detail == 'd'
@@ -295,12 +295,13 @@ class TestFilingDoorWritesTheChannel:
         assert record.resolved_via is None
 
     def test_the_draft_channels_reach_the_record_as_members(self, tmp_path: Path) -> None:
-        draft = EscalationDraft(**_REQUIRED_DRAFT, filed_via='unidentified', resolved_via='unidentified')
+        # Strings, as a JSON caller sends them: the draft parses them to members.
+        draft = EscalationDraft(**{**_REQUIRED_DRAFT, 'filed_via': 'unidentified', 'resolved_via': 'unidentified'})
         record = _file(EscalationQueue(tmp_path), draft)
         assert record.filed_via is CallerChannel.UNIDENTIFIED
         assert record.resolved_via is CallerChannel.UNIDENTIFIED
 
     def test_an_unknown_filed_via_is_refused_at_draft_construction(self) -> None:
         with pytest.raises(UnknownEscalationValue) as excinfo:
-            EscalationDraft(**_REQUIRED_DRAFT, filed_via='wifi')
+            EscalationDraft(**{**_REQUIRED_DRAFT, 'filed_via': 'wifi'})
         assert excinfo.value.field == 'filed_via'

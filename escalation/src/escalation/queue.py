@@ -62,6 +62,7 @@ from escalation.models import (
     PERSIST_CHECK_UNREADABLE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
+    CallerChannel,
     DuplicateOfRefused,
     Escalation,
     EscalationStatus,
@@ -1209,6 +1210,8 @@ class EscalationQueue:
         superseded_by: list[int] | None = None,
         cascade_parent: Escalation | None = None,
         duplicate_of: str | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1257,6 +1260,14 @@ class EscalationQueue:
         Stamped on the applied path only; never on the already-terminal path
         and not propagated through the member cascade: a member is no
         duplicate of the survivor.
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11): the
+        escalation server passes its caller's channel and, for a human
+        identity, the caller's own ``resolved_by`` argument. Each is stamped
+        beside ``resolved_by`` when not ``None``, on the applied path only and
+        never on the already-terminal path. ``resolved_via`` is inherited by
+        cascade members, as ``resolved_by`` is (OQ-8); ``resolver_detail`` is
+        not, so it stays on the head.
 
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
@@ -1396,6 +1407,10 @@ class EscalationQueue:
             esc.resolved_at = datetime.now(UTC).isoformat()
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
+            if resolver_detail is not None:
+                esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
@@ -1460,6 +1475,7 @@ class EscalationQueue:
                         resolution,
                         dismiss=dismiss,
                         resolved_by=esc.resolved_by,
+                        resolved_via=esc.resolved_via,
                         resolution_class=esc.resolution_class,
                         ruled_by_human=esc.ruled_by_human,
                         cascade_parent=esc,
@@ -1656,6 +1672,8 @@ class EscalationQueue:
         *,
         resolved_by: str | None = None,
         resolution_turns: int | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
     ) -> Escalation | None:
         """Park an escalation: promote to level=2, stamp resolution_action='park',
         persist resolution text, keep status='pending' (NOT archived).
@@ -1683,6 +1701,9 @@ class EscalationQueue:
         without falsely short-circuiting a first-time park() on an L2 whose
         resolution_action was pre-set to 'park' but resolution is still None.
         The first guard matches the contract of resolve().
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11) are stamped
+        beside ``resolved_by`` when not ``None``, as :meth:`resolve` stamps them.
         """
         def stamp_park(esc: Escalation) -> bool:
             if esc.resolution_action == 'park' and esc.resolution is not None:
@@ -1693,6 +1714,10 @@ class EscalationQueue:
             esc.resolution = resolution
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
+            if resolver_detail is not None:
+                esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             # resolved_at stays None — parked escalation is still open/pending.
@@ -1943,6 +1968,7 @@ class EscalationQueue:
         root_cause: str = '', evidence: str = '', options: list[str] | None = None,
         summary: str = '', agent_role: str = '',
         outcome: AmendmentOutcome | None = None,
+        resolved_via: CallerChannel | None = None,
     ) -> Escalation | None:
         """Fold *new_member_ids* and any incoming framing into a pending L2 record.
 
@@ -1972,6 +1998,9 @@ class EscalationQueue:
         - ``updated_at`` is bumped when a member, a severity rise, an amendment
           or a variant is recorded, and only then: the watcher re-assesses on
           ``updated_at > triaged_at``.
+        - ``resolved_via`` (S2 PRD ε, C6): the promoting caller's channel,
+          stamped beside ``updated_at`` when not ``None``, on the write path
+          only, so a fold that records nothing writes nothing.
 
         *outcome*, when given, is filled on every return path with what this
         call did to ``amendments`` and ``root_cause_variants``
@@ -2101,6 +2130,8 @@ class EscalationQueue:
             # re-assess trigger the watcher's stamp-then-skip protocol keys
             # off (updated_at > triaged_at).
             esc.updated_at = now
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
             folded = _MemberFold(appended=len(appended), promoted=severity_changed)
             return True
 
