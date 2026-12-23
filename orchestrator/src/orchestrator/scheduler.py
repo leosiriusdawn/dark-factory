@@ -1074,6 +1074,15 @@ def _terminal_record_is_immutable(record: dict) -> bool:
     return declared_checks(metadata).is_empty and not awaits_scheduled_restart(metadata)
 
 
+def _revalidation_due(fetched_at: float | None, *, now: float, interval_secs: float) -> bool:
+    """Whether a cached checks-carrying terminal dep record must be re-fetched.
+
+    A record with no fetch stamp is due; one fetched *interval_secs* or more
+    ago is due (``delivered_checks.record_revalidate_interval_secs``, task 6656).
+    """
+    return fetched_at is None or now - fetched_at >= interval_secs
+
+
 class McpSessionLike(Protocol):
     """Structural interface for MCP session objects.
 
@@ -2223,15 +2232,21 @@ class Scheduler:
         # acceptable implicit reset, matching every other process-local
         # cache above). A cached record that DOES carry
         # metadata.delivered_checks is re-validated (re-fetched and the
-        # cache entry refreshed) on every sweep instead of served stale
-        # (task 2977) — otherwise an operator correcting a DONE dep's
-        # check descriptor in place, at a fixed main SHA, would be served
-        # the stale descriptor forever, freezing task 2975's descriptor-
-        # digest self-heal. The remaining accepted, rare staleness
-        # trade-off is narrower: adding delivered_checks to a previously-
-        # checkless, already-warmed record is not observed until an
-        # orchestrator restart resets the cache.
+        # cache entry refreshed) once its last fetch is
+        # delivered_checks.record_revalidate_interval_secs old (task 6656;
+        # it used to be re-fetched on every sweep, task 2977) instead of
+        # served stale forever — otherwise an operator correcting a DONE
+        # dep's check descriptor in place, at a fixed main SHA, would never
+        # be observed, freezing task 2975's descriptor-digest self-heal.
+        # The remaining accepted, rare staleness trade-off is narrower:
+        # adding delivered_checks to a previously-checkless, already-warmed
+        # record is not observed until an orchestrator restart resets the
+        # cache.
         self._terminal_dep_record_cache: dict[str, dict] = {}
+        # Monotonic time (self._time_source()) of each cached record's last
+        # successful fetch; written only beside the cache write in
+        # _apply_terminal_dep_records.
+        self._terminal_dep_record_fetched_at: dict[str, float] = {}
         self._streak_registry = StreakRegistry()
         self._streak_registry.register('external_unresolved', self._streak_external_unresolved)
         self._streak_registry.register('local_backfill', self._streak_local_backfill)
@@ -6424,18 +6439,20 @@ class Scheduler:
         still awaiting its restart (whose ``deploy_state.phase`` the
         settler advances later). Without this, every pending task's
         completed local deps would be re-fetched on EVERY tick forever. A
-        mutable cached record is instead treated as a cache MISS and
-        re-fetched every sweep (task 2977, closing the loop with task
-        2975's descriptor-digest
-        self-heal): otherwise an operator's in-place correction of a DONE
-        dep's check descriptor, at a fixed main SHA, would be served
-        stale forever, since this phase is the sole source
-        ``ctx.terminal_dep_records`` is populated from. Only dep_ids that
-        miss this cache (absent, or present-but-checks-carrying) are
-        actually fetched below (and then (re)stashed into it for next
-        time). Boundary: adding delivered_checks to a previously-checkless,
-        already-warmed record is not observed until an orchestrator
-        restart resets the cache.
+        cached checks-carrying record is served while its last fetch is
+        younger than ``config.delivered_checks.record_revalidate_interval_secs``
+        and re-fetched once due (:func:`_revalidation_due`; task 6656 — task
+        2977 re-fetched it every sweep, closing the loop with task 2975's
+        descriptor-digest self-heal): otherwise an operator's in-place
+        correction of a DONE dep's check descriptor, at a fixed main SHA,
+        would be served stale forever, since this phase is the sole source
+        ``ctx.terminal_dep_records`` is populated from. Records fetched at
+        most budget-per-tick also come due at most budget-per-tick. Only
+        dep_ids that miss this cache (absent, held, or checks-carrying and
+        due) are actually fetched below (and then (re)stashed into it for
+        next time). Boundary: adding delivered_checks to a
+        previously-checkless, already-warmed record is not observed until
+        an orchestrator restart resets the cache.
 
         Those still-uncached fetches are further bounded by
         ``config.delivered_checks.max_record_fetches_per_tick``. A tick with
@@ -6446,7 +6463,7 @@ class Scheduler:
         dep is fail-safe: the held record is still served, and the
         never-cached dep is named in ``ctx.deferred_terminal_deps`` so its
         dependents wait (UNKNOWN on the scheduled-deploy arm). A deferred
-        checks-carrying re-validation is not served and fails open that
+        due checks-carrying re-validation is not served and fails open that
         tick, like a failed fetch. Bound:
         never-cached ids get max(1, budget - H) slots per tick, H being
         that tick's held re-validations, so after a restart N of them are
@@ -6462,7 +6479,7 @@ class Scheduler:
         releases them, so without that cap they would starve never-cached
         ids forever once H >= budget. At budget 1 held re-validations wait
         while any never-cached id waits, even one that never fetches (their
-        holds stay). Then never-cached ids, then checks-carrying
+        holds stay). Then never-cached ids, then due checks-carrying
         re-validations (task 2977), so re-validation churn never starves a
         brand-new dep; each group is sorted independently. Re-validation is
         self-limiting: only deps of still-PENDING dependents are ``needed``.
@@ -6547,11 +6564,14 @@ class Scheduler:
         held: set[str] = set()
         new: list[str] = []
         revalidate: list[str] = []
+        now = self._time_source()
+        interval_secs = self.config.delivered_checks.record_revalidate_interval_secs
         for dep_id in needed:
             cached = self._terminal_dep_record_cache.get(dep_id)
-            # A warmed record skips the re-fetch ONLY while immutable; a held
-            # record is served AND re-fetched, since only an affirmative
-            # fresh read releases its hold (see the phase docstring).
+            # A warmed record skips the re-fetch while immutable or, if it
+            # carries checks, until its re-validation is due; a held record
+            # is served AND re-fetched, since only an affirmative fresh read
+            # releases its hold (see the phase docstring).
             if cached is None:
                 new.append(dep_id)
             elif _terminal_record_is_immutable(cached):
@@ -6559,6 +6579,12 @@ class Scheduler:
             elif awaits_scheduled_restart(cached.get('metadata')):
                 served[dep_id] = cached
                 held.add(dep_id)
+            elif not _revalidation_due(
+                self._terminal_dep_record_fetched_at.get(dep_id),
+                now=now,
+                interval_secs=interval_secs,
+            ):
+                served[dep_id] = cached
             else:
                 revalidate.append(dep_id)
         if not (held or new or revalidate):
@@ -6602,6 +6628,7 @@ class Scheduler:
             record = read.fetched.get(dep_id)
             if record is not None:
                 self._terminal_dep_record_cache[dep_id] = record
+                self._terminal_dep_record_fetched_at[dep_id] = self._time_source()
             elif dep_id in read.held:
                 logger.warning(
                     'acquire_next: terminal dep %s record fetch '
