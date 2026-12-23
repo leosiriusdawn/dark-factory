@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,7 @@ def cold_fallback_events(events_db: Path) -> list[dict]:
 
 def bound_reporter(
     tmp_path: Path, *, project_id: str = 'proj-x', host: str = 'host-a',
+    stopping: Callable[[], bool] = lambda: False,
 ) -> ReportedStores:
     """A reporter bound to a queue at ``tmp_path/'queue'`` and an event store at ``tmp_path/'runs.db'``."""
     queue = EscalationQueue(tmp_path / 'queue')
@@ -65,5 +67,6 @@ def bound_reporter(
         escalation_queue=queue,
         event_store=EventStore(events_db, 'run-x'),
         filing_claimant_run_id='run-x',
+        stopping=stopping,
     )
     return ReportedStores(queue=queue, events_db=events_db, reporter=reporter)

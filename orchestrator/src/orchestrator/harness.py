@@ -14161,6 +14161,7 @@ class Harness:
             escalation_queue=self._escalation_queue,
             event_store=self.event_store,
             filing_claimant_run_id=self._filing_claimant_run_id,
+            stopping=lambda: self.draining,
         )
         # Late-bound like the cold-fallback reporter, process-wide for
         # VerifyRunnerPool.dispatch (PRD OQ9, build_cache_observer.py).
