@@ -2233,11 +2233,11 @@ class Scheduler:
         # cache above). A cached record that DOES carry
         # metadata.delivered_checks is re-validated (re-fetched and the
         # cache entry refreshed) once its last fetch is
-        # delivered_checks.record_revalidate_interval_secs old (task 6656;
-        # it used to be re-fetched on every sweep, task 2977) instead of
-        # served stale forever — otherwise an operator correcting a DONE
-        # dep's check descriptor in place, at a fixed main SHA, would never
-        # be observed, freezing task 2975's descriptor-digest self-heal.
+        # delivered_checks.record_revalidate_interval_secs old (tasks 2977,
+        # 6656) instead of served stale forever — otherwise an operator
+        # correcting a DONE dep's check descriptor in place, at a fixed main
+        # SHA, would never be observed, freezing task 2975's
+        # descriptor-digest self-heal.
         # The remaining accepted, rare staleness trade-off is narrower:
         # adding delivered_checks to a previously-checkless, already-warmed
         # record is not observed until an orchestrator restart resets the
@@ -6403,9 +6403,11 @@ class Scheduler:
         """Backfill fetched TERMINAL dep records missing from tasks_by_id.
 
         Reads: ``ctx.tasks``, ``ctx.status_map``, ``ctx.tasks_by_id``,
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Writes: ``ctx.terminal_dep_records`` (task 2692, δ/ε follow-up),
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Runs immediately after ``backfill_dep_status`` (so ``status_map`` is
         already populated) and before ``delivered_check_gate`` and the
         dispatch loops — all of which consult
@@ -6441,11 +6443,11 @@ class Scheduler:
         completed local deps would be re-fetched on EVERY tick forever. A
         cached checks-carrying record is served while its last fetch is
         younger than ``config.delivered_checks.record_revalidate_interval_secs``
-        and re-fetched once due (:func:`_revalidation_due`; task 6656 — task
-        2977 re-fetched it every sweep, closing the loop with task 2975's
-        descriptor-digest self-heal): otherwise an operator's in-place
-        correction of a DONE dep's check descriptor, at a fixed main SHA,
-        would be served stale forever, since this phase is the sole source
+        and re-fetched once due (:func:`_revalidation_due`; tasks 2977 and
+        6656, closing the loop with task 2975's descriptor-digest
+        self-heal): otherwise an operator's in-place correction of a DONE
+        dep's check descriptor, at a fixed main SHA, would be served stale
+        forever, since this phase is the sole source
         ``ctx.terminal_dep_records`` is populated from. Records fetched at
         most budget-per-tick also come due at most budget-per-tick. Only
         dep_ids that miss this cache (absent, held, or checks-carrying and
@@ -6520,8 +6522,9 @@ class Scheduler:
     ) -> TerminalRecordRead:
         """The read part of the terminal-record backfill: serve from the cache, fetch the rest.
 
-        Reads ``self._terminal_dep_record_cache`` by key only and never adds
-        to it.  It never raises: this is the backfill's one fail-safe.  An
+        Reads ``self._terminal_dep_record_cache`` and
+        ``self._terminal_dep_record_fetched_at`` by key only and never adds to
+        either.  It never raises: this is the backfill's one fail-safe.  An
         unexpected failure logs a WARNING and answers with what was planned
         before it, so a failed fetch still serves the cached records (a held
         record stays held) and still names the deferred deps, while each of
