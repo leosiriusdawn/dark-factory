@@ -679,7 +679,9 @@ class TestMergeTestScheduleFitPass:
 
     @pytest.mark.asyncio
     async def test_a_mode_off_pass_creates_no_schedule_store(self, tmp_path: Path) -> None:
-        await self._service(OrchestratorConfig(project_root=tmp_path), tmp_path).pass_fn()
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.OFF))
+
+        await self._service(config, tmp_path).pass_fn()
 
         assert not schedule_db_path(tmp_path).exists()
 

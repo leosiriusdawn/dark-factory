@@ -25,6 +25,7 @@ from _merge_lane_fakes import (
     VerifyScript,
     delegates_to,
     fails,
+    lane_scene_pins,
     passes,
     raises,
 )
@@ -120,7 +121,7 @@ async def scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
     config = OrchestratorConfig(
         project_root=repo, git=_git_config(), escalate_preexisting_main_break=False,
-        verify_cross_check_remote_green=True,
+        verify_cross_check_remote_green=True, **lane_scene_pins(),
     )
     return await _merged_scene(repo, config, {'feature.txt': 'feature\n'})
 

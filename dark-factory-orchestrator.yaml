@@ -1711,6 +1711,11 @@ recovery_emission:
 # of this file alone does not auto-fire a fleet restart. Activation is the
 # separate τ deterministic-deploy capstone task.
 merge_verify_breadth: "full"
+# Rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md, leaf A6):
+# record-only. mode: log makes the merge gate plan and record what the schedule would
+# have left out while still running every test. Every other key keeps its code default.
+merge_test_schedule:
+  mode: log
 # Same-tree gate (tasks 6647, 7248). The pytest marker reads_git_history
 # selects every gate test that reads the checkout's git history; on a rebase
 # whose tree is byte-identical to the verified one, only those tests re-run,
@@ -1988,6 +1993,18 @@ git:
       fix_task_priority: "high"
       confirm_appends_ids: true
       enabled: false
+    # The rotating merge test schedule's subset replay (plans/rotating-merge-test-schedule-prd.md
+    # section 6.4, leaf A6): replays the newest log-mode main move on its own commit with the
+    # files the schedule would have left out really out. It runs only while the schedule's
+    # effective mode is `log` (merge_test_schedule.mode above) and exits 0 at once otherwise,
+    # and at most replay_runs_per_day times a day. A red pass's confirm reruns only the detect's
+    # failing tests, as `merge-test-schedule replay <module>::<node id> ...`, so nothing may
+    # follow --config in the command.
+    - name: merge-schedule-replay
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator merge-test-schedule replay --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "high"
+      confirm_appends_ids: true
     # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
     # task 13326): every module's test suite run with the observer on. The command itself
     # starts a pass at most once every 24 hours and otherwise exits at once. It reports to

@@ -115,6 +115,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
@@ -214,16 +215,30 @@ def lane_timing(**overrides: float) -> LaneTimingBudgets:
     return dataclasses.replace(package_default_lane_timing(), **overrides)
 
 
+def lane_scene_pins() -> dict[str, Any]:
+    """The ``OrchestratorConfig`` fields every lane scene holds at their code defaults.
+
+    The suite reads the operational ``dark-factory-orchestrator.yaml``, which
+    switches these knobs on: culprit scans (``merge_evidence``) and the
+    rotating merge test schedule in mode log (``merge_test_schedule``). A
+    scene that builds ``OrchestratorConfig`` itself splats these in, so the
+    next knob that yaml switches on gets its pin here, once. Each call returns
+    fresh config objects.
+    """
+    return {
+        'merge_evidence': MergeEvidenceConfig(),
+        'merge_test_schedule': MergeTestScheduleConfig(),
+    }
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
     """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. Culprit scans are off
-    (``merge_evidence`` at its defaults) unless *overrides* name
-    ``merge_evidence``: the suite reads the operational
-    ``dark-factory-orchestrator.yaml``, which scans. *overrides* are any further
+    ``main_health_probe_spawned`` says why. Every ``lane_scene_pins`` knob is at
+    its code default unless *overrides* name it. *overrides* are any further
     ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
     probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
@@ -233,7 +248,7 @@ def lane_scene_config(
     return OrchestratorConfig(
         project_root=project_root, git=git,
         escalate_preexisting_main_break=False,
-        **{'merge_evidence': MergeEvidenceConfig(), **overrides},
+        **{**lane_scene_pins(), **overrides},
     )
 
 
