@@ -69,7 +69,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
-from fused_memory.reconciliation.run_context import RunRequest, TreeSnapshot
+from fused_memory.reconciliation.run_context import PayloadResult, RunRequest, TreeSnapshot
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -4720,7 +4720,7 @@ async def test_make_stages_hands_the_cost_store_to_every_stage(
     stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
     for stage in stages:
         with (
-            patch.object(stage, 'assemble_payload', AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 side_effect=capture_run_stage_via_cli,
@@ -7694,7 +7694,7 @@ async def _stage2_payload_after_full_cycle(
         return _empty_stage_report(self.stage_id)
 
     async def assemble_then_report(self, events, watermark, prior_reports, run, **_kw):
-        payloads[self.stage_id] = await assemble(self, events, watermark, prior_reports)
+        payloads[self.stage_id] = await assemble(self, events, watermark, prior_reports, run=run)
         return _empty_stage_report(self.stage_id)
 
     monkeypatch.setattr(MemoryConsolidator, 'run', canned_run)

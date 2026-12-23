@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -35,13 +35,12 @@ from fused_memory.reconciliation.episode_window import (
     recorded_unfinished_write_start,
 )
 from fused_memory.reconciliation.stage1_payload_format import is_newer_than_watermark
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.stage_builders import (
     assemble,
+    assemble_result,
     build_stage,
     finish_stage,
-    run_stage,
     set_stage_inputs,
 )
 
@@ -534,13 +533,11 @@ class TestUndatableFreshnessRecords:
     async def test_run_end_to_end_surfaces_real_undatable_count(self):
         """Drives MemoryConsolidator.run() with assemble_payload NOT
         pre-set and NOT itself patched — only BaseStage.run's CLI-invoking
-        tail is replaced (as stage_builders.finish_stage does for this
-        file's other run tests), but the substitute
-        actually calls the real stage.assemble_payload() first, exactly as
-        BaseStage.run does before invoking the CLI. This guards the
-        ORDERING, not just the assignment: a future edit that moved
-        report.stats['stage1_undatable_freshness_records'] = ... ahead of
-        the super().run() call would leave the counter at its __init__
+        tail is skipped: the real stage.assemble_payload() runs first, and
+        its PayloadResult is handed to stage_builders.finish_stage, exactly
+        as BaseStage.run does around the CLI. This guards the ORDERING, not
+        just the assignment: a future edit that read the counter before
+        assembly would leave it at its __init__
         value of 0 here, where a pre-set-instance-attr test (as in
         test_run_copies_undatable_freshness_records_into_stats above)
         cannot detect the regression."""
@@ -571,21 +568,10 @@ class TestUndatableFreshnessRecords:
             stats={},
         )
 
-        async def _fake_base_run(events, watermark, prior_reports, run):
-            # Mirrors BaseStage.run's real ordering — call assemble_payload
-            # before returning a report — without spinning up the actual
-            # CLI subprocess.
-            await assemble(stage, events, watermark, prior_reports)
-            return base_report
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-undatable-e2e',
-            )
+        # BaseStage.run's real ordering — assemble, then hand the agent's
+        # report and the assembled payload to the stage — without the CLI.
+        payload = await assemble_result(stage, [], watermark, [], run_id='run-undatable-e2e')
+        report = await finish_stage(stage, base_report, payload=payload, run_id='run-undatable-e2e')
 
         assert report.stats['stage1_undatable_freshness_records'] == 3, (
             f'Expected 3 undatable records (2 episodes + 1 memory) surfaced through '
@@ -770,24 +756,16 @@ class TestUnfinishedGraphitiWriteSample:
 
     @staticmethod
     async def _run(stage: MemoryConsolidator) -> StageReport:
-        async def _fake_base_run(events, watermark, prior_reports, run):
-            await assemble(stage, events, watermark, prior_reports)
-            return StageReport(
-                stage=StageId.memory_consolidator,
-                started_at=datetime.now(UTC),
-                completed_at=datetime.now(UTC),
-                items_flagged=[],
-                stats={},
-            )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            return await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS),
-                prior_reports=[],
-                run_id='run-window',
-            )
+        watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
+        payload = await assemble_result(stage, [], watermark, [], run_id='run-window')
+        agent_report = StageReport(
+            stage=StageId.memory_consolidator,
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+            items_flagged=[],
+            stats={},
+        )
+        return await finish_stage(stage, agent_report, payload=payload, run_id='run-window')
 
     @pytest.mark.asyncio
     async def test_unfinished_write_start_becomes_the_next_episode_anchor(self):

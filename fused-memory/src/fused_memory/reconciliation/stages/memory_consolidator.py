@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -68,7 +68,7 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 )
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
-from fused_memory.reconciliation.run_context import RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
@@ -322,16 +322,18 @@ class MemoryConsolidator(BaseStage):
         self._unfinished_graphiti_write_start: datetime | None = None
         self._live_workflow_snapshot: LiveWorkflowSnapshot | None = None
 
-    async def run(
+    async def after_report(
         self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
+        report: StageReport,
+        payload: PayloadResult[Any],
         run: RunContext,
-    ) -> StageReport:
-        """Run Stage 1's agent, then guard, extend and post-process its report.
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Guard, extend and post-process Stage 1's agent report.
 
-        Phantom-citation verification already ran inside ``super().run()``, for
+        Phantom-citation verification already ran inside ``BaseStage.run``, for
         every stage; repeating it here would double-count each citation stat.
         The two guards, and the preservation guard's disclosures, run above the
         remediation early-return because a remediation pass needs them too. A
@@ -342,14 +344,12 @@ class MemoryConsolidator(BaseStage):
         run above the flag chain, so their flags earn ``stage1_flag_marker``
         rows and can fire the chain on a cycle where the agent flagged nothing.
         """
-        self._live_workflow_snapshot = None
-        report = await super().run(events, watermark, prior_reports, run)
         self._publish_always_present_stats(report)
         preservation_result = await self._apply_preservation_specimen_guard(report)
         await self._escalate_preservation_disclosures(preservation_result, run.run_id)
         self._apply_live_workflow_citation_guard(report)
         if self.remediation_findings is not None:
-            return report
+            return
 
         await self._append_curator_gate_sweep_flags(report, run.run_id)
         await self._run_auto_consolidation(report, run.run_id)
@@ -367,7 +367,6 @@ class MemoryConsolidator(BaseStage):
             self.memory, self.project_id, report, run.run_id,
         )
         report.stats['stage1_cycle_summary_ledger_written'] = 1 if ledger_written else 0
-        return report
 
     def _publish_always_present_stats(self, report: StageReport) -> None:
         """Publish, at its default, every stat key a Stage 1 report always carries.
@@ -568,7 +567,7 @@ class MemoryConsolidator(BaseStage):
         report.stats[_ORPHAN_FLAGS_EMITTED_STAT] = len(orphan_sweep['flags'])
 
     async def _append_unlanded_path_flags(
-        self, report: StageReport, events: list[ReconciliationEvent],
+        self, report: StageReport, events: Sequence[ReconciliationEvent],
     ) -> None:
         """Flag done-task memories naming paths their branch added then removed before merge (task 5626).
 
@@ -582,7 +581,7 @@ class MemoryConsolidator(BaseStage):
         report.stats.update(unlanded.stats())
 
     async def _run_flag_chain(
-        self, report: StageReport, events: list[ReconciliationEvent], run_id: str,
+        self, report: StageReport, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> EntityStandingSuppressionResult:
         """Run reconciliation/stage1_flag_chain.py over the cycle's flags; return Hook A's result.
 
@@ -601,7 +600,7 @@ class MemoryConsolidator(BaseStage):
         return outcome.standing_decision_result
 
     def _flag_chain_context(
-        self, events: list[ReconciliationEvent], run_id: str,
+        self, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> FlagChainContext:
         return FlagChainContext(
             memory_service=self.memory,
@@ -638,7 +637,7 @@ class MemoryConsolidator(BaseStage):
         return tree.active_tasks
 
     def _detect_census_inconsistency(
-        self, report: StageReport, events: list[ReconciliationEvent], run_id: str,
+        self, report: StageReport, events: Sequence[ReconciliationEvent], run_id: str,
     ) -> None:
         """Record event task ids above the census max, the signature of a partial or wrong-source bulk read.
 
@@ -933,10 +932,12 @@ class MemoryConsolidator(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
+        run: RunContext,
+    ) -> PayloadResult[Any]:
+        self._live_workflow_snapshot = None
         # Token-budget assembled payload — skip generic fetch
         if self.assembled_payload is not None:
-            return await self._format_assembled_payload(watermark)
+            return PayloadResult(text=await self._format_assembled_payload(watermark), stats={}, carry=None)
 
         # Validate that limits were explicitly set by the harness
         if self.episode_limit is None or self.memory_limit is None:
@@ -956,7 +957,7 @@ class MemoryConsolidator(BaseStage):
 
         # Remediation mode: return focused payload with findings only
         if self.remediation_findings is not None:
-            return await self._assemble_remediation_payload()
+            return PayloadResult(text=await self._assemble_remediation_payload(), stats={}, carry=None)
 
         self._unfinished_graphiti_write_start = (
             self.memory.earliest_unfinished_graphiti_write_start(self.project_id)
@@ -1084,7 +1085,7 @@ class MemoryConsolidator(BaseStage):
             cap=self.memory_limit,
         ))
 
-        return f"""## Reconciliation Run — Stage 1: Memory Consolidation
+        return PayloadResult(text=f"""## Reconciliation Run — Stage 1: Memory Consolidation
 ## Project: {self.project_id}
 
 ### Buffered Events ({len(events)})
@@ -1109,7 +1110,7 @@ Review the above data and perform memory consolidation:
 3. Cross-store: check for contradictions between stores. Promote solidified patterns.
 4. Flag any items that are relevant to task planning for Stage 2.
 
-{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}""", stats={}, carry=None)
 
     async def _fetch_status(self) -> dict:
         """Fetch store status, logging a WARNING and tracking degradation on failure.

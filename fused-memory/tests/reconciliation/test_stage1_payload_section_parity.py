@@ -279,9 +279,11 @@ class TestDiscoveryItself:
 
     The shared predicate (``reconciliation/payload_section_parity.py``) — a
     method directly in the class body returning an f-string that opens with
-    ``'## '`` — was verified against ``memory_consolidator.py``:
+    ``'## '``, bare or as a ``PayloadResult``'s text — was verified against
+    ``memory_consolidator.py``:
 
-    * SELECTS ``assemble_payload`` ('## Reconciliation Run — Stage 1: …'),
+    * SELECTS ``assemble_payload`` ('## Reconciliation Run — Stage 1: …', a
+      ``PayloadResult``'s text),
       ``_format_assembled_payload`` (same header) and
       ``_assemble_remediation_payload`` ('## Remediation Run — Stage 1: …').
     * REJECTS the section builders. ``_build_task_count_census_section``

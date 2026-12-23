@@ -63,11 +63,11 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     CANONICAL_HUMAN_GATE_ACTION,
 )
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stage1_payload_format import (
     CONTEXT_FETCH_FAILED_HEADING,
     format_context_fetch_failures,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
@@ -87,6 +87,7 @@ from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
 from reconciliation.stage_builders import (
     assemble,
+    assemble_result,
     build_stage,
     finish_stage,
     run_stage,
@@ -3850,7 +3851,7 @@ class TestMemoryConsolidatorCitationVerificationWiring:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=cli_result),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             report = await run_stage(
                 stage,
@@ -3913,7 +3914,7 @@ class TestMemoryConsolidatorCitationVerificationWiring:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=cli_result),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             report = await run_stage(
                 stage,
@@ -4757,7 +4758,7 @@ class TestStage1PhantomCitationRecurrenceRegression:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(side_effect=_fake_cli),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             return await run_stage(
                 stage,
@@ -5601,35 +5602,24 @@ def _stub_live_workflow_probes(
 
 
 async def _run_assembling_payload(stage: MemoryConsolidator, flags: list[dict]) -> StageReport:
-    """Run Stage 1 with BaseStage.run doing what the real one does before the LLM."""
-
-    async def assemble_then_report(self, events, watermark, prior_reports, run, **_kwargs):
-        await assemble(self, events, watermark, prior_reports)
-        return StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[dict(flag) for flag in flags],
-            stats={},
-        )
+    """Run Stage 1 the way BaseStage.run does, the agent turn replaced by a canned report."""
+    payload = await assemble_result(stage, [], Watermark(project_id='test_project'), [], run_id='run-6aa50844')
+    agent_report = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=datetime.now(UTC),
+        completed_at=datetime.now(UTC),
+        items_flagged=[dict(flag) for flag in flags],
+        stats={},
+    )
 
     async def dedup_passthrough(*, flags, **_kwargs):
         return flags
 
-    with (
-        patch.object(BaseStage, 'run', new=assemble_then_report),
-        patch(
-            'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
-            new=dedup_passthrough,
-        ),
+    with patch(
+        'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
+        new=dedup_passthrough,
     ):
-        return await run_stage(
-            stage,
-            events=[],
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
-            run_id='run-6aa50844',
-        )
+        return await finish_stage(stage, agent_report, payload=payload, run_id='run-6aa50844')
 
 
 def _annotation_for(report: StageReport, task_id: str) -> list | None:

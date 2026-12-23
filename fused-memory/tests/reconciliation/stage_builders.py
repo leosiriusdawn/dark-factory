@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, TypeVar
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from fused_memory.reconciliation.run_context import RunContext, RunKind
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, RunKind
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -25,7 +25,7 @@ __all__ = [
     'PIPELINE_STAGES',
     'PipelineStage',
     'assemble',
-    'binds_run_id',
+    'assemble_result',
     'build_stage',
     'finish_stage',
     'mock_stage_deps',
@@ -72,7 +72,6 @@ PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
 _ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escalation_queue': '_escalation_queue'})
 _ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
 _ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
-_RUN_ID_ATTRIBUTE = '_current_run_id'
 _CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -195,21 +194,35 @@ async def finish_stage(
     *,
     run_id: str = 'test-run',
     model: str | None = None,
-    watermark: Watermark | None = None,
+    payload: PayloadResult[Any] | None = None,
 ) -> StageReport:
-    """Run *stage*'s handling of an agent *report* (everything after the agent turn) and return the report."""
-    with patch.object(BaseStage, 'run', new=AsyncMock(return_value=report)):
-        return await stage.run(
-            list(events),
-            watermark or Watermark(project_id=stage.project_id),
-            list(prior_reports),
-            run_context(stage, run_id=run_id, model=model),
-        )
+    """Run *stage*'s handling of an agent *report* (everything after the agent turn) and return the report.
+
+    *payload* is what the run assembled; it defaults to an empty one.
+    """
+    await stage.after_report(
+        report,
+        payload or PayloadResult(text='', stats={}),
+        run_context(stage, run_id=run_id, model=model),
+        events=list(events),
+        prior_reports=list(prior_reports),
+    )
+    return report
 
 
-def binds_run_id(stage: BaseStage) -> bool:
-    """Whether *stage*'s class declares a run id that must be bound before assembly."""
-    return hasattr(type(stage), _RUN_ID_ATTRIBUTE)
+async def assemble_result(
+    stage: BaseStage,
+    events: list[ReconciliationEvent],
+    watermark: Watermark,
+    prior_reports: list[StageReport],
+    *,
+    run_id: str = 'test-run',
+    run: RunContext | None = None,
+) -> PayloadResult[Any]:
+    """Assemble *stage*'s payload under *run*, or a context built from *run_id*."""
+    return await stage.assemble_payload(
+        events, watermark, prior_reports, run if run is not None else run_context(stage, run_id=run_id),
+    )
 
 
 async def assemble(
@@ -218,11 +231,8 @@ async def assemble(
     watermark: Watermark,
     prior_reports: list[StageReport],
     *,
-    run_id: str | None = None,
+    run_id: str = 'test-run',
+    run: RunContext | None = None,
 ) -> str:
-    """Assemble *stage*'s payload, first binding *run_id* when given."""
-    if run_id is not None:
-        if not binds_run_id(stage):
-            raise TypeError(f'{type(stage).__name__} binds no run id; call assemble without run_id')
-        setattr(stage, _RUN_ID_ATTRIBUTE, run_id)
-    return await stage.assemble_payload(events, watermark, prior_reports)
+    """Assemble *stage*'s payload text under *run*, or a context built from *run_id*."""
+    return (await assemble_result(stage, events, watermark, prior_reports, run_id=run_id, run=run)).text

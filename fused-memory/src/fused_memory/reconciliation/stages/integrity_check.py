@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
+from typing import Any
 
 from fused_memory.models.reconciliation import (
     ReconciliationEvent,
@@ -23,7 +25,7 @@ from fused_memory.reconciliation.flag_dedup import (
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.run_context import RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stage_report_format import (
     format_flagged_items,
     format_stage_report,
@@ -54,16 +56,18 @@ class IntegrityCheck(BaseStage):
     def get_report_schema(self) -> dict:
         return STAGE3_REPORT_SCHEMA
 
-    async def run(
+    async def after_report(
         self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
+        report: StageReport,
+        payload: PayloadResult[Any],
         run: RunContext,
-    ) -> StageReport:
-        """Execute Stage 3 and post-process with task-dump spot-check.
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Post-process Stage 3's report with the finding gates and task-dump spot-check.
 
-        Calls super().run() first (LLM agent + report extraction), then:
+        Runs after BaseStage.run's agent turn and report extraction:
         1. Applies filter_false_phantom_task_creation_flags() to drop
            phantom-tasks_created findings corroborated by a task that was
            legitimately created in a different known project via cross-project
@@ -82,9 +86,8 @@ class IntegrityCheck(BaseStage):
            observability stat when the cached task tree contains contamination
            signals.
 
-        Mirrors MemoryConsolidator.run() override structure (Stage 1).
+        Mirrors MemoryConsolidator.after_report (Stage 1).
         """
-        report = await super().run(events, watermark, prior_reports, run)
 
         # Finding-side gate for false phantom-tasks_created findings
         # (task-2525): drop a finding only when a cited task is positively
@@ -126,7 +129,6 @@ class IntegrityCheck(BaseStage):
         report.stats.update(scan.as_stats(STAGE_STAT_PREFIX[self.stage_id]))
 
         self.record_task_dump_spot_check(report)
-        return report
 
     def record_task_dump_spot_check(self, report: StageReport) -> None:
         """Spot-check the harness-injected filtered_task_tree for contamination signals.
@@ -180,7 +182,8 @@ class IntegrityCheck(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
+        run: RunContext,
+    ) -> PayloadResult[Any]:
         stage1_report = prior_reports[0] if len(prior_reports) > 0 else None
         stage2_report = prior_reports[1] if len(prior_reports) > 1 else None
 
@@ -195,7 +198,7 @@ class IntegrityCheck(BaseStage):
             self.known_projects, current_project_id=self.project_id
         )
 
-        return f"""## Stage 3: Cross-System Integrity Check
+        return PayloadResult(text=f"""## Stage 3: Cross-System Integrity Check
 ## Project: {self.project_id}
 
 ### Stage 1 Report
@@ -217,4 +220,4 @@ will be addressed in the next cycle's Stage 1 and Stage 2.
 
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
-"""
+""", stats={})

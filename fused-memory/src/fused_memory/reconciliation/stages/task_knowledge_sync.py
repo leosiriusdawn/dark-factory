@@ -60,7 +60,7 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.run_context import RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -440,7 +440,7 @@ async def _query_stage2_flags(
         The partition check requires ``metadata.run_id`` to be **truthy**
         before comparing — an empty-string ``run_id`` is treated as absent and
         placed in the stale partition even when ``current_run_id`` is also
-        empty.  This prevents a falsy ``_current_run_id`` from silently
+        empty.  This prevents a falsy current run id from silently
         classifying all empty-string markers as "current".
 
     .. warning::
@@ -2587,12 +2587,6 @@ class TaskKnowledgeSync(BaseStage):
     # no-silent-caps principle.
     MAX_DONE_AUDIT_RENDERED: int = 60
 
-    # Current reconciliation run_id — set by run() so assemble_payload can use
-    # it for stale-flag persistence markers (FIX D).
-    # Sentinel None means run() has not yet been called; assemble_payload raises
-    # loudly in that case so test authors are reminded to set this attribute.
-    _current_run_id: str | None = None
-
     # Count of Stage 2 markers with absent/empty metadata.run_id that were routed
     # to the stale_missing_run_id bucket in the current assemble_payload() call
     # (task 1257).  Non-zero indicates Stage 1 producer drift from a PRIOR cycle —
@@ -2653,10 +2647,28 @@ class TaskKnowledgeSync(BaseStage):
         prior_reports: list[StageReport],
         run: RunContext,
     ) -> StageReport:
-        """Capture run_id, run briefing-refresh hook, delegate to BaseStage.run(), then
-        apply the same-run Stage 1 human_operator_required dedup post-processor.
+        """Run the pre-agent briefing-refresh hook, then delegate to BaseStage.run()."""
+        await run_briefing_refresh(
+            self.taskmaster,
+            self.scope,
+            filtered_task_tree=self.filtered_task_tree,
+            run_id=run.run_id,
+        )
+        return await super().run(events, watermark, prior_reports, run)
 
-        Post-processing: after ``super().run()`` returns, any Stage 2 items whose
+    async def after_report(
+        self,
+        report: StageReport,
+        payload: PayloadResult[Any],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Apply the same-run Stage 1 human_operator_required dedup post-processor, then
+        the post-flight guards, cycle summary and sweeps.
+
+        Post-processing: after BaseStage.run's agent turn, any Stage 2 items whose
         ``(task_id, flag_type, resolution_status='human_operator_required')`` 3-tuple
         matches a Stage 1 item flagged ``human_operator_required`` in the same run are
         dropped from ``report.items_flagged``.  An INFO log
@@ -2667,26 +2679,6 @@ class TaskKnowledgeSync(BaseStage):
         ``prior_reports`` is empty, ``prior_reports[0].stage`` is not
         ``memory_consolidator``, or Stage 1's ``items_flagged`` is empty.
         """
-        self._current_run_id = run.run_id
-        # Reset per-run counters so cross-invocation contamination is impossible
-        # (mirrors _current_run_id overwrite pattern).
-        self._stale_missing_run_id_markers = 0
-        self._rescued_in_window_markers = 0
-        self._markers_carried_forward = 0
-        self._recon_report_systemic_polled = 0
-        # Amendment round 2 (reviewer finding: robustness): reset BEFORE
-        # super().run() so a run whose assemble_payload call is skipped or
-        # short-circuited can never leave a PRIOR run's combined_flags visible
-        # to the post-flight guard's flag_deleted_records join.
-        self._stage2_combined_flags = []
-        await run_briefing_refresh(
-            self.taskmaster,
-            self.scope,
-            filtered_task_tree=self.filtered_task_tree,
-            run_id=run.run_id,
-        )
-        report = await super().run(events, watermark, prior_reports, run)
-
         # --- missing-run_id marker stat (task 1257) ---
         # Explicit zero is required so downstream consumers never need
         # .get(..., 0) fallbacks.
@@ -2896,8 +2888,6 @@ class TaskKnowledgeSync(BaseStage):
         # on a full non-remediation cycle, evaluates the failure-streak escalation.
         await self._run_entity_standing_decision_growth_sweep(report, run.run_id)
 
-        return report
-
     async def _run_entity_standing_decision_growth_sweep(
         self,
         report: StageReport,
@@ -2986,7 +2976,7 @@ class TaskKnowledgeSync(BaseStage):
             journal=journal,
         ))
 
-    async def _resolve_task_tree(self) -> tuple[FilteredTaskTree, datetime]:
+    async def _resolve_task_tree(self, run_id: str) -> tuple[FilteredTaskTree, datetime]:
         """The task tree this payload renders, paired with the instant it was read.
 
         Uses the harness-injected tree when there is one (task 455); otherwise
@@ -2996,7 +2986,7 @@ class TaskKnowledgeSync(BaseStage):
             read_at = resolve_tree_read_instant(
                 self.filtered_task_tree_fetched_at,
                 event='reconciliation.task_tree_read_instant_missing',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run_id},
             )
             return self.filtered_task_tree, read_at
 
@@ -3014,28 +3004,20 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
-        # Guard: reject calls without a run_id before any I/O.  With an empty
-        # run_id, _query_stage2_flags would classify ALL existing Mem0 markers
-        # as stale (the partition treats an empty-string run_id as absent — see
-        # its docstring), so every marker would be excluded from what's shown
-        # to the Stage 2 LLM even though no flags are actually stale this
-        # cycle.  Raising here short-circuits before any filter_task_tree /
-        # Mem0 / Taskmaster I/O, ensuring _track_flag_persistence and
-        # _write_escalation_markers never write records stamped with an empty
-        # run_id.
-        if not self._current_run_id:
-            raise RuntimeError(
-                'TaskKnowledgeSync.assemble_payload() called without a run_id: '
-                '_current_run_id is not set.  In production this is set '
-                'automatically by run().  In tests, assign '
-                'stage._current_run_id = "test-run" before calling '
-                'assemble_payload() directly.'
-            )
+        run: RunContext,
+    ) -> PayloadResult[Any]:
+        # Reset per-run counters so cross-invocation contamination is impossible.
+        self._stale_missing_run_id_markers = 0
+        self._rescued_in_window_markers = 0
+        self._markers_carried_forward = 0
+        self._recon_report_systemic_polled = 0
+        # Reset before any early exit so a PRIOR run's combined_flags are never
+        # visible to the post-flight guard's flag_deleted_records join.
+        self._stage2_combined_flags = []
 
         stage1_report = prior_reports[0] if prior_reports else None
 
-        filtered, tree_read_at = await self._resolve_task_tree()
+        filtered, tree_read_at = await self._resolve_task_tree(run.run_id)
         unavailable_notice = tree_unavailable_notice(filtered)
 
         # Defensive invariant check (task-782): see _check_filtered_tree_invariant.
@@ -3116,7 +3098,7 @@ class TaskKnowledgeSync(BaseStage):
                     log_event='reconciliation.done_task_audit_render_capped',
                     log_extra={
                         'project_id': self.project_id,
-                        'run_id': self._current_run_id,
+                        'run_id': run.run_id,
                         'total_since_boundary': total_audit,
                         'boundary': boundary_label,
                     },
@@ -3134,7 +3116,7 @@ class TaskKnowledgeSync(BaseStage):
         gate_audit_section = ''
         if not self.remediation_mode:
             gate_audit_section = render_blocked_gate_audit_section(
-                filtered.active_tasks, project_id=self.project_id, run_id=self._current_run_id
+                filtered.active_tasks, project_id=self.project_id, run_id=run.run_id
             )
 
         # Inference-bearing sections (see REQUIRED_SECTIONS), bound here so their probes run first.
@@ -3192,10 +3174,10 @@ class TaskKnowledgeSync(BaseStage):
         # same-cycle Stage-1 markers whose run_id was omitted/mis-stamped by the LLM
         # producer are rescued (routed to current) rather than swept.  Best-effort:
         # any failure leaves run_window_start=None (window guard dormant this cycle).
-        run_id_for_markers = self._current_run_id
+        run_id_for_markers = run.run_id
         run_window_start: datetime | None = None
         try:
-            _run = await self.journal.get_run(self._current_run_id)
+            _run = await self.journal.get_run(run.run_id)
             _sa = getattr(_run, 'started_at', None)
             if isinstance(_sa, datetime):
                 if _sa.tzinfo is None:
@@ -3204,14 +3186,14 @@ class TaskKnowledgeSync(BaseStage):
                         'naive datetime (tzinfo=None) — journal contract requires a tz-aware '
                         'UTC datetime; normalizing to UTC here and in _marker_is_within_run_window '
                         'as defence-in-depth so the run-window sweep guard remains active',
-                        extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                        extra={'project_id': self.project_id, 'run_id': run.run_id},
                     )
                 run_window_start = _assume_utc(_sa)
         except Exception:
             logger.warning(
                 'reconciliation.assemble_payload: journal.get_run failed; '
                 'run-window sweep guard disabled this cycle',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run.run_id},
             )
         carry_forward_run_ids = await trailing_incomplete_agent_run_ids(
             getattr(self.memory, 'recon_ledger', None),
@@ -3346,7 +3328,7 @@ class TaskKnowledgeSync(BaseStage):
             if (fp := _flag_content_fingerprint(flag)) is not None
         }
         polled_systemic_findings = _query_recon_report_findings(
-            self._recon_report_state, self._current_run_id
+            self._recon_report_state, run.run_id
         )
         appended = 0
         for finding in polled_systemic_findings:
@@ -3463,7 +3445,7 @@ class TaskKnowledgeSync(BaseStage):
         # id is kept here rather than in the prompt string so the LLM is not
         # burdened with an opaque reference it cannot look up, and the
         # traceability survives prompt rewording.
-        return f"""## Stage 2: Task-Knowledge Sync
+        return PayloadResult(text=f"""## Stage 2: Task-Knowledge Sync
 ## Project: {self.project_id}
 
 {remediation_note}### Stage 1 Report Summary
@@ -3508,7 +3490,7 @@ FIRST** — if count > 0, skip the task entirely (no search, no write, no findin
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 For cross-project routing see "Known Projects" above.
-"""
+""", stats={}, carry=None)
 
     async def _build_live_workflow_section(
         self, filtered: FilteredTaskTree, tree_read_at: datetime,

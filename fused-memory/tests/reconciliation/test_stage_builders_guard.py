@@ -30,7 +30,7 @@ HELPER = 'reconciliation/stage_builders.py'
 STAGE_CLASSES = frozenset({'BaseStage', 'MemoryConsolidator', 'TaskKnowledgeSync', 'IntegrityCheck'})
 STAGE_INPUTS = frozenset().union(
     *(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()),
-    {'known_projects', '_escalation_url', '_escalation_queue', '_current_run_id'},
+    {'known_projects', '_escalation_url', '_escalation_queue'},
 )
 # Same-named attributes of TierConfig, ReconReportState and ReconciliationHarness, not of a stage.
 NON_STAGE_WRITES = frozenset({
@@ -40,7 +40,7 @@ NON_STAGE_WRITES = frozenset({
     ('harness', '_escalation_url'),
     ('harness', '_escalation_queue'),
 })
-_PREFILTER_TOKENS = (*STAGE_CLASSES, *STAGE_INPUTS, 'assemble_payload', '.run(')
+_PREFILTER_TOKENS = (*STAGE_CLASSES, *STAGE_INPUTS, 'assemble_payload', 'after_report', '.run(')
 
 
 class Rule(enum.StrEnum):
@@ -134,7 +134,7 @@ def _call_rules(call: ast.Call, stage_classes: frozenset[str]) -> Iterator[Rule]
     elif isinstance(func, ast.Attribute):
         if func.attr in stage_classes or (func.attr == '__new__' and _terminal_name(func.value) in stage_classes):
             yield Rule.construct
-        elif func.attr == 'assemble_payload':
+        elif func.attr in ('assemble_payload', 'after_report'):
             yield Rule.assemble
         elif func.attr == 'run' and (_terminal_name(func.value) or '').startswith('stage'):
             yield Rule.run
@@ -190,11 +190,12 @@ def _rules_of(source: str) -> set[Rule]:
         ('stage.index_health: dict = {}', Rule.write),
         ("setattr(stage, 'known_projects', {})", Rule.write),
         ("monkeypatch.setattr(stage, '_escalation_queue', queue)", Rule.write),
-        ("patch.object(stage, '_current_run_id', 'r')", Rule.write),
+        ("patch.object(stage, 'known_projects', {})", Rule.write),
         ("mock.patch.object(stage, '_escalation_url', 'u')", Rule.write),
-        ('stage._current_run_id = run_id', Rule.write),
+        ('stage.known_projects = projects', Rule.write),
         ('await stage.assemble_payload([], watermark, [])', Rule.assemble),
         ('await self.assemble_payload([], watermark, [])', Rule.assemble),
+        ('await stage.after_report(report, payload, run, events=[], prior_reports=[])', Rule.assemble),
         ("await stage.run([], watermark, [], 'r')", Rule.run),
         ("await self.stage.run([], watermark, [], 'r')", Rule.run),
         ("await stages[0].run([], watermark, [], 'r')", Rule.run),

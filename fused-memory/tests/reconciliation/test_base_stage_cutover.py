@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,6 +21,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
@@ -41,8 +43,8 @@ class _StubStage(BaseStage):
     def get_report_schema(self) -> dict:
         return STAGE_REPORT_SCHEMA
 
-    async def assemble_payload(self, events, watermark, prior_reports) -> str:
-        return 'test payload'
+    async def assemble_payload(self, events, watermark, prior_reports, run) -> PayloadResult[Any]:
+        return PayloadResult(text='test payload', stats={})
 
 
 def _make_stage(

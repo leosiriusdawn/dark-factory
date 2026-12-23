@@ -8,6 +8,7 @@ import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -35,7 +36,6 @@ from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
 from reconciliation.stage_builders import (
     assemble,
-    binds_run_id,
     build_stage,
     finish_stage,
     run_stage,
@@ -112,6 +112,7 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stage_report_format import (
     FLAGGED_ITEMS_CHAR_BUDGET,
     format_flagged_items,
@@ -2203,8 +2204,9 @@ class BaseStageValidationTest:
         events,
         watermark,
         prior_reports,
-    ) -> str:
-        return 'fake payload'
+        run,
+    ) -> PayloadResult[Any]:
+        return PayloadResult(text='fake payload', stats={})
 
     @staticmethod
     async def _fake_run_stage_via_cli(**kwargs):
@@ -3745,8 +3747,7 @@ class TestStagePayloadProjectIdGuideline:
         elif extra_setup == 'taskmaster':
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        run_id = 'test-run' if binds_run_id(stage) else None
-        payload = await assemble(stage, [], Watermark(project_id=project_id), [], run_id=run_id)
+        payload = await assemble(stage, [], Watermark(project_id=project_id), [])
 
         assert PROJECT_ID_GUIDELINE.format(project_id=project_id) in payload
         assert PROJECT_ID_GUIDELINE in stage.get_system_prompt()
@@ -5737,7 +5738,7 @@ class TestBriefingKnownGapsRefresh:
         }
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=StageResult(success=True, report={'summary': 'ok'})),
@@ -10738,33 +10739,6 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         assert project_id_used == 'reify', \
             f'search must be called with project_id="reify", got: {project_id_used}'
 
-    @pytest.mark.asyncio
-    async def test_assemble_payload_raises_before_search_when_current_run_id_is_none(
-        self, mock_deps, watermark,
-    ):
-        """Guard must raise RuntimeError BEFORE any filter_task_tree / Mem0 / Taskmaster I/O
-        when _current_run_id is not set, so callers get an early, attributable failure.
-
-        After the guard was hoisted to the top of assemble_payload() (task 1273), the raise
-        happens before the filter_task_tree branch, so neither taskmaster.get_tasks nor
-        memory_service.search should be awaited.
-        """
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        # Intentionally NOT setting stage._current_run_id — that is the SUT condition.
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-
-        with pytest.raises(RuntimeError) as excinfo:
-            await assemble(stage, [], watermark, [])
-
-        # Guard must fire BEFORE any Taskmaster I/O (filter_task_tree fetch).
-        mock_deps['taskmaster'].get_tasks.assert_not_awaited()
-        # Guard must fire BEFORE the Mem0 search — no search round-trip on bad setup.
-        mock_deps['memory_service'].search.assert_not_awaited()
-
-        # Error message must name the attribute.
-        msg = str(excinfo.value)
-        assert '_current_run_id' in msg
-
 
 class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
     """Mem0 active-query flags — including task-1139/bug-mechanics ones — render in the payload."""
@@ -10818,7 +10792,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
         """A Mem0 active-query flag with task_id=1139 renders in the payload (no suppression)."""
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = [
-            # run_id='test-run' matches stage._current_run_id so this flag lands in
+            # run_id='test-run' matches the assembling run's id so this flag lands in
             # partition.current → active_flags.  With the guard removed it must render.
             self._make_flag('mem-1139', 'some flag for task 1139', '1139', run_id='test-run'),
         ]
@@ -10839,7 +10813,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
             'but does NOT include them in flagged_items'
         )
         mock_deps['memory_service'].search.return_value = [
-            # run_id='test-run' matches stage._current_run_id so the flag lands in
+            # run_id='test-run' matches the assembling run's id so the flag lands in
             # partition.current → active_flags.  With the guard removed it must render.
             self._make_flag('mem-bug', bug_content, '', run_id='test-run'),
         ]
@@ -12590,7 +12564,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12648,7 +12622,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12695,7 +12669,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12745,7 +12719,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12808,7 +12782,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=self._make_cli_result(stage2_flagged)),
@@ -12906,7 +12880,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'done'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -12945,7 +12919,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'pending'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -12985,7 +12959,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'done'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13030,7 +13004,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         stage2_guard_mock_deps['taskmaster'].get_task.return_value = {'status': 'in-progress'}
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13088,7 +13062,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         )
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13120,7 +13094,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         ]
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(
@@ -13151,7 +13125,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         with (
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
             patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=_make_stage2_guard_cli_result(

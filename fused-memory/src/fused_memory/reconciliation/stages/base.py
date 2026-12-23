@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 from shared.config_dir import TaskConfigDir
@@ -37,7 +37,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     recon_transcript_archive_key,
     run_stage_via_cli,
 )
-from fused_memory.reconciliation.run_context import RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext
 from fused_memory.utils.validation import require_project_id, require_run_id
 
 if TYPE_CHECKING:
@@ -146,9 +146,21 @@ class BaseStage:
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
-        """Override in subclass — build structured initial context."""
+        run: RunContext,
+    ) -> PayloadResult[Any]:
+        """Override in subclass — build structured initial context for *run*."""
         raise NotImplementedError
+
+    async def after_report(
+        self,
+        report: StageReport,
+        payload: PayloadResult[Any],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Override in subclass — post-process the agent's *report*; *payload* is what this run assembled."""
 
     async def run(
         self,
@@ -161,8 +173,6 @@ class BaseStage:
         require_project_id(self.project_id)
         require_run_id(run.run_id)
         self._require_own_context(run)
-        run_id = run.run_id
-        model = run.model
 
         # Validate watermark.project_id consistency (skip if watermark has no project_id)
         # Defensive strip: model_construct() bypasses the Pydantic field_validator that
@@ -181,8 +191,14 @@ class BaseStage:
                 self.project_id,
             )
 
-        payload = await self.assemble_payload(events, watermark, prior_reports)
+        payload = await self.assemble_payload(events, watermark, prior_reports, run)
+        report = await self._run_agent(payload.text, run.run_id, run.model)
+        report.stats.update(payload.stats)
+        await self.after_report(report, payload, run, events=events, prior_reports=prior_reports)
+        return report
 
+    async def _run_agent(self, payload: str, run_id: str, model: str | None) -> StageReport:
+        """Run the stage's agent on *payload* and build its report; both exits return here."""
         # Inject reconciliation context so CLI agents include causation_id in writes
         recon_context = (
             f'\n\n## Reconciliation Context\n'
@@ -347,12 +363,12 @@ class BaseStage:
         # silently backed by an id that never existed (or whose queued
         # add_memory write later failed).
         #
-        # Why the BASE class and not each stage's run() override: task 2978 put
+        # Why the BASE class and not each stage's after_report: task 2978 put
         # this in MemoryConsolidator.run() alone, and Stages 2 and 3 silently
         # inherited ZERO protection — a per-stage override is exactly the
-        # failure mode task 2979 fixes. Every stage calls super().run() first,
-        # so this is the one placement a new stage cannot skip by forgetting to
-        # add it. Do not move it back into a subclass.
+        # failure mode task 2979 fixes. Every stage's agent turn runs here,
+        # before its after_report, so this is the one placement a new stage
+        # cannot skip by forgetting to add it. Do not move it into a subclass.
         #
         # Placing it HERE — on the shared items_flagged assembly, immediately
         # before the StageReport is built — also converges BOTH citation paths:

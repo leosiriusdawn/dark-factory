@@ -211,10 +211,16 @@ def _assembly_deps() -> dict:
     return deps
 
 
+def _assembly_stage(stage_cls: type[BaseStage]) -> BaseStage:
+    # Stage 1 refuses to assemble until the harness has set its fetch limits.
+    limits = {'episode_limit': 5, 'memory_limit': 5} if stage_cls is MemoryConsolidator else {}
+    return build_stage(stage_cls, _assembly_deps(), **limits)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
 async def test_assemble_returns_the_payload_text_without_a_run_id(stage_cls):
-    stage = build_stage(stage_cls, _assembly_deps())
+    stage = _assembly_stage(stage_cls)
 
     payload = await assemble(stage, [], Watermark(project_id='test_project'), [])
 
@@ -225,7 +231,7 @@ async def test_assemble_returns_the_payload_text_without_a_run_id(stage_cls):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
 async def test_assemble_result_returns_the_payload_result(stage_cls):
-    stage = build_stage(stage_cls, _assembly_deps())
+    stage = _assembly_stage(stage_cls)
 
     result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
 
