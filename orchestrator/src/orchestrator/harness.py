@@ -332,6 +332,7 @@ from orchestrator.reserve_slot_wait import (
     slot_wait_event_data,
     slot_wait_root_cause,
 )
+from orchestrator.reserve_wait_floor import reserve_waits_by_task
 from orchestrator.reserve_work_class import (
     RESERVE_TIER_GUARD_ROLE,
     RESERVE_TIER_NAMES_SENTINEL,
@@ -3062,16 +3063,23 @@ class Harness:
             if not task.done() and task_id in leases
         }
 
+    def _reserve_waits_by_task(self) -> dict[str, ReserveRefusal]:
+        """The allowance-reserve refusal each of this project's tasks waits under in the usage gate now."""
+        waits = self.usage_gate.reserve_waits if self.usage_gate is not None else ()
+        return reserve_waits_by_task(waits, self.config.fused_memory.project_id)
+
     def _progress_age_service(
         self, backoff: BackoffPolicy, *, clock: Callable[[], datetime] = _utc_now,
     ) -> BackgroundService:
         """The 'progress-age' detector, whose closures read the event store, the escalation
-        queue, the usage gate and the config when a pass runs (task 3171)."""
+        queue, the usage gate (its pause and its reserve waits) and the config when a pass
+        runs (task 3171)."""
         detector = ProgressAgeDetector(
             slots=self._held_workflow_slots,
             event_store=lambda: self.event_store,
             queue=lambda: self._escalation_queue,
             fleet_paused=self._fleet_usage_paused,
+            reserve_waits=self._reserve_waits_by_task,
             settings=lambda: self.config.progress_age,
             clock=clock,
         )
@@ -3095,6 +3103,7 @@ class Harness:
             attempts=lambda: self.scheduler.attempts,
             edges=self.scheduler.built_on_of,
             fleet_paused=self._fleet_usage_paused,
+            reserve_waits=self._reserve_waits_by_task,
             thresholds=lambda: self.config.progress_age,
             settings=lambda: self.config.idle_workflow_reaper,
             clock=clock,

@@ -1967,6 +1967,17 @@ raised that phase's threshold above the silence. It also resolves one when the
 task leaves its slot. The resolution states the silence it measured; it never
 claims the task progressed.
 
+A task whose agent call waits on the allowance reserve (`UsageGate.reserve_waits`)
+is not silent: the usage gate owns that wait until the reserve's release time.
+Its silence counts from the latest pass that saw it waiting, never later than
+that release. Unlike a pause, seeing the wait resolves an open alarm, because it
+is evidence about this one task; the resolution names the reserve account and
+its release time. A wait still open more than a threshold past its release
+files a stall that names the wait: the gate should have released it by then.
+The all-capped park is the fleet pause above; a per-model scope park is not
+excused. Slots held by reserve waiters are the `reserve_slot_wait`
+escalation's concern (task 10431), not this detector's.
+
 **Why not the claimant.** The detector never reads `claimant_run_id` or
 `heartbeat_at`. The claimant lease
 (`orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease`) refreshes the
@@ -2027,7 +2038,9 @@ Retune from this table, and remeasure the same way before moving a default.
 **The record.** A breach files one level-1 `blocking` L1 with category
 `workflow_progress_stalled` and role `orchestrator-progress-age`, under the
 sentinel task id `__progress_stall__<task_id>`. One `workflow_progress_stalled`
-event goes with it, keyed on the real task id. The sentinel is deliberate. An
+event goes with it, keyed on the real task id; its data carries
+`reserve_account` and `reserve_release_at` when the task is still in an
+allowance-reserve wait (both null otherwise). The sentinel is deliberate. An
 L1 under the real id would be a queue hand-off that pins recovery (rule 3 of
 `escalation/src/escalation/pins.py`), so after a restart the startup sweep
 would leave the task stranded until a human resolved the alarm. The role is in
@@ -2106,7 +2119,12 @@ evictions (`idle_eviction`) from operator ones (`operator_eviction`).
   not exempt it.
 
 It also evicts nothing while the fleet's usage pause holds, and ages restart
-from the first pass after the pause ends. Nor does it evict when runs.db is
+from the first pass after the pause ends. It measures the same reserve-excused
+age as the detector, so a task waiting on the allowance reserve keeps its slot
+and module locks until the reserve's release, as
+`plans/allowance-reserve-by-account-prd.md` §9 rules; task 13387 holds the open
+ruling on giving them back. A wait overrunning its release by the threshold
+plus the grace is evicted as usual. Nor does it evict when runs.db is
 unreadable or the escalation queue cannot be read.
 
 **Retry once, then hold.** The first idle eviction of a task re-pends it. The

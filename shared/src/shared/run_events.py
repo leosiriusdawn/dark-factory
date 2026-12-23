@@ -662,7 +662,9 @@ class EventType(StrEnum):
     # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
     # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
     # data: {age_secs, threshold_secs, measured_from, slot_started_at,
-    #        last_event_type, last_event_role, last_event_at}
+    #        last_event_type, last_event_role, last_event_at,
+    #        reserve_account, reserve_release_at}; the two reserve keys name the
+    #        allowance-reserve wait the task is still in, None when it is in none.
     workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).

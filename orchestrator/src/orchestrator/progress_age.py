@@ -10,6 +10,9 @@ pins a task.  It files under a synthetic sentinel id, so its L1 is never read
 as a hold on the real task, and it resolves that L1 itself once the task
 records an event or leaves its slot, discharging the L2 wrappers of that L1
 with it by the rule in ``sentinel_alarm_wrappers.py``.
+
+An allowance-reserve wait floors the silence too, up to the reserve's release;
+see OPERATIONS.md §"A workflow that makes no progress".
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from orchestrator.config import ProgressAgeConfig
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.event_store import EventType
 from orchestrator.pause_floor import PauseFloor
+from orchestrator.reserve_wait_floor import ReserveExcuse, ReserveWaitFloor
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 from orchestrator.sentinel_l1 import (
     SentinelL1,
@@ -42,6 +46,7 @@ from orchestrator.workflow_types import WorkflowState
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
+    from shared.account_reserve import ReserveRefusal
 
     from orchestrator.event_store import EventStore
 
@@ -79,9 +84,11 @@ class SlotEvents:
 class ProgressAge:
     """How long a held slot's task has gone without recording an event, against its phase's limit.
 
-    ``silent_secs`` is the time since the task's newest event (or its slot's
-    start).  ``age_secs`` is the same time floored at the fleet's last resume:
-    a pause postpones a filing, but it is no evidence that a task progressed.
+    ``silent_secs`` is the time since the task's newest event, its slot's
+    start, or the latest instant an allowance-reserve wait excused it,
+    whichever is latest.  ``age_secs`` is the same time floored at the fleet's
+    last resume: a pause postpones a filing, but it is no evidence that a task
+    progressed.  ``reserve`` is the task's reserve-wait excuse, if it has one.
     """
 
     task_id: str
@@ -91,6 +98,7 @@ class ProgressAge:
     age_secs: float
     silent_secs: float
     threshold_secs: float
+    reserve: ReserveExcuse | None = None
 
     @property
     def breached(self) -> bool:
@@ -127,11 +135,15 @@ def measure(
     resumed_at: datetime | None,
     now: datetime,
     cfg: ProgressAgeConfig,
+    reserve: ReserveExcuse | None = None,
 ) -> ProgressAge:
-    """The progress age of *slot*: time since its newest event, no earlier than the slot's start or the fleet's resume."""
+    """The progress age of *slot*: time since its newest event, no earlier than the slot's start, its reserve
+    excuse or the fleet's resume."""
     active_at = slot.started_at
     if events.last is not None:
         active_at = max(active_at, events.last.timestamp)
+    if reserve is not None:
+        active_at = max(active_at, reserve.excused_until)
     measured_from = active_at if resumed_at is None else max(active_at, resumed_at)
     phase = _slot_phase(task_id, slot, events.last_phase_enter)
     return ProgressAge(
@@ -142,6 +154,7 @@ def measure(
         age_secs=(now - measured_from).total_seconds(),
         silent_secs=(now - active_at).total_seconds(),
         threshold_secs=threshold_secs_for(phase, cfg),
+        reserve=reserve,
     )
 
 
@@ -201,6 +214,39 @@ def _evidence(age: ProgressAge, run_id: str, now: datetime) -> tuple[EvidenceEnt
     return (silence, newest)
 
 
+def _waiting_on(age: ProgressAge) -> ReserveRefusal | None:
+    """The reserve refusal the task waits under now, or None when it is in no reserve wait."""
+    return age.reserve.refused if age.reserve is not None else None
+
+
+def _stall_summary(age: ProgressAge) -> str:
+    """The L1 summary, kept within the queue's 200 characters; a reserve overrun leads with the wait."""
+    where = _where(age.phase)
+    threshold = _hours(age.threshold_secs)
+    refused = _waiting_on(age)
+    if refused is None:
+        return (
+            f'Task {age.task_id} recorded no runs.db event for {_hours(age.age_secs)} {where} '
+            f'(threshold {threshold}); newest: {_describe(age.last)}'
+        )
+    return (
+        f'Task {age.task_id} waited on the allowance reserve {refused.account} past its release at '
+        f'{refused.release_at.isoformat()}; no runs.db event for {_hours(age.age_secs)} since, {where} '
+        f'(threshold {threshold})'
+    )
+
+
+def _overrun_detail(refused: ReserveRefusal | None) -> str:
+    """The detail paragraph for a task still in a reserve wait past its release."""
+    if refused is None:
+        return ''
+    return (
+        f'It has waited on the allowance reserve {refused.account} past its release at '
+        f'{refused.release_at.isoformat()}. The silence is measured from that release: the usage gate '
+        'should have released this wait by then.\n\n'
+    )
+
+
 def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> SentinelL1:
     stuck = suspended_slot_tasks(slot.task)
     blamed = culprit(stuck)
@@ -208,12 +254,10 @@ def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> S
     return SentinelL1(
         sentinel=stall_sentinel(age.task_id),
         category=EscalationCategory.WORKFLOW_PROGRESS_STALLED,
-        summary=(
-            f'Task {age.task_id} recorded no runs.db event for {_hours(age.age_secs)} {where} '
-            f'(threshold {_hours(age.threshold_secs)}); newest: {_describe(age.last)}'
-        ),
+        summary=_stall_summary(age),
         detail=(
             f'Culprit: {blamed.name} at {blamed.culprit_frame}\n\n'
+            f'{_overrun_detail(_waiting_on(age))}'
             f'Task {age.task_id} holds a workflow slot granted at {slot.started_at.isoformat()} and is {where}. '
             f'It has written no runs.db event in run {run_id} since {age.measured_from.isoformat()}: '
             f'{_hours(age.age_secs)} against a threshold of {_hours(age.threshold_secs)}. '
@@ -234,6 +278,7 @@ def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> S
 
 
 def _stall_facts(age: ProgressAge, slot: HeldSlot) -> dict[str, object]:
+    refused = _waiting_on(age)
     return {
         'age_secs': age.age_secs,
         'threshold_secs': age.threshold_secs,
@@ -242,10 +287,18 @@ def _stall_facts(age: ProgressAge, slot: HeldSlot) -> dict[str, object]:
         'last_event_type': age.last.event_type if age.last is not None else None,
         'last_event_role': age.last.role if age.last is not None else None,
         'last_event_at': age.last.timestamp.isoformat() if age.last is not None else None,
+        'reserve_account': refused.account if refused is not None else None,
+        'reserve_release_at': refused.release_at.isoformat() if refused is not None else None,
     }
 
 
 def _cleared_resolution(age: ProgressAge) -> str:
+    refused = _waiting_on(age)
+    if refused is not None:
+        return (
+            f'task {age.task_id} is waiting on the allowance reserve {refused.account} until '
+            f'{refused.release_at.isoformat()}; the usage gate owns that wait'
+        )
     newest = (
         f'{_describe(age.last)} at {age.last.timestamp.isoformat()}' if age.last is not None else _describe(None)
     )
@@ -275,8 +328,8 @@ class ProgressAgeDetector:
 
     Collaborators are read when a pass runs, because the harness binds the
     event store and the escalation queue after it builds its services.  The
-    instance keeps only what must outlive a pass: its fleet-pause floor and the
-    streak of unreadable passes.
+    instance keeps only what must outlive a pass: its pause floor, its
+    reserve-wait floor and the unreadable streak.
     """
 
     def __init__(
@@ -286,6 +339,7 @@ class ProgressAgeDetector:
         event_store: Callable[[], EventStore | None],
         queue: Callable[[], EscalationQueue | None],
         fleet_paused: Callable[[], bool],
+        reserve_waits: Callable[[], Mapping[str, ReserveRefusal]],
         settings: Callable[[], ProgressAgeConfig],
         clock: Callable[[], datetime],
     ) -> None:
@@ -293,9 +347,11 @@ class ProgressAgeDetector:
         self._event_store = event_store
         self._queue = queue
         self._fleet_paused = fleet_paused
+        self._reserve_waits = reserve_waits
         self._settings = settings
         self._clock = clock
         self._pause_floor = PauseFloor()
+        self._reserve_floor = ReserveWaitFloor()
         self._unreadable_passes = 0
 
     async def run_pass(self) -> None:
@@ -310,6 +366,7 @@ class ProgressAgeDetector:
         if store is None or queue is None:
             return
         slots = dict(self._slots())
+        excuses = self._reserve_floor.observe(self._reserve_waits(), held=slots.keys(), now=now)
         open_sentinels = open_sentinel_l1s(queue, agent_role=PROGRESS_AGE_ROLE)
         if not slots:
             self._resolve_cleared(queue, _cleared_stalls(open_sentinels, {}))
@@ -322,7 +379,8 @@ class ProgressAgeDetector:
         self._unreadable_passes = 0
         ages = {
             task_id: measure(
-                task_id, slot, events[task_id], resumed_at=self._pause_floor.resumed_at, now=now, cfg=settings
+                task_id, slot, events[task_id], resumed_at=self._pause_floor.resumed_at, now=now, cfg=settings,
+                reserve=excuses.get(task_id),
             )
             for task_id, slot in slots.items()
         }
