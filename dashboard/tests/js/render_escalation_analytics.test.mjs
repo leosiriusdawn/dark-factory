@@ -359,3 +359,72 @@ test('a window with no flow rows says so inside the flow slot', t => {
   const { container } = mountAnalytics(harness, [{ project: PA, workflow: { flow_daily: [] } }]);
   assert.equal(container.querySelector('.esc-flow-slot')?.textContent, 'No lifecycle flow in this window.');
 });
+
+// The geometry memo: a hover, or a poll re-delivering the same rows, reuses
+// the aggregated layout; a poll with changed rows redraws exactly as a fresh
+// mount does. aggregateFlow is counted through its public classic-script seam,
+// which esc_flow_diagram.jsx looks up at call time.
+
+const FLOW_ROWS = [
+  { date: D7, source: 'implementer', level: 1, tier: 'steward', class: 'benign', n: 3 },
+  { date: D7, source: 'reviewer', level: 2, tier: 'cascade', class: 'actionable', n: 2 },
+  { date: D28, source: 'implementer', level: 2, tier: 'cascade', class: 'benign', n: 1 },
+];
+
+function countAggregateFlow(window) {
+  const layout = window.DF_ESC_FLOW_LAYOUT;
+  const real = layout.aggregateFlow;
+  const counter = { calls: 0 };
+  layout.aggregateFlow = rows => {
+    counter.calls += 1;
+    return real(rows);
+  };
+  return counter;
+}
+
+function mountFlow(harness, rows) {
+  return harness.mount(harness.window.DF_ESC_FLOW.LifecycleFlowDiagram, { flowDaily: rows });
+}
+
+test('hovering a ribbon highlights it without re-aggregating the flow', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const counter = countAggregateFlow(window);
+  const { container } = mountFlow(harness, FLOW_ROWS);
+  const ribbons = [...container.querySelectorAll('g > path')];
+  assert.ok(ribbons.length > 1, 'precondition: several ribbons are drawn');
+  const calls = counter.calls;
+
+  window.React.act(() => ribbons[1].dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+  assert.equal(container.querySelectorAll('g > path')[1].getAttribute('fill-opacity'), '0.8');
+  assert.equal(counter.calls, calls, 'a hover re-ran aggregateFlow');
+});
+
+test('a poll re-delivering the same flow rows reuses the geometry and leaves the markup unchanged', t => {
+  const harness = openWindow(t);
+  const counter = countAggregateFlow(harness.window);
+  const handle = mountFlow(harness, FLOW_ROWS);
+  const before = handle.container.innerHTML;
+  const calls = counter.calls;
+
+  handle.rerender({ flowDaily: JSON.parse(JSON.stringify(FLOW_ROWS)) });
+  assert.equal(counter.calls, calls, 'an equal-content poll re-ran aggregateFlow');
+  assert.equal(handle.container.innerHTML, before);
+});
+
+test('a poll changing the flow rows redraws exactly as a fresh mount over them', t => {
+  const harness = openWindow(t);
+  const handle = mountFlow(harness, FLOW_ROWS);
+  const before = handle.container.innerHTML;
+  const changed = JSON.parse(JSON.stringify(FLOW_ROWS));
+  changed[0].n = 7;
+  changed.push({ date: D7, source: 'implementer', level: 1, tier: 'reaper-sweep', class: 'benign', n: 2 });
+
+  handle.rerender({ flowDaily: changed });
+  assert.notEqual(handle.container.innerHTML, before, 'the changed rows drew nothing new');
+  assert.equal(handle.container.innerHTML, mountFlow(harness, changed).container.innerHTML);
+});
+
+test('esc_flow_diagram.jsx refuses to load without window.DF_VALUE_MEMO', () => {
+  assertRefusesToLoad('esc_flow_diagram.jsx', 'DF_VALUE_MEMO');
+});
