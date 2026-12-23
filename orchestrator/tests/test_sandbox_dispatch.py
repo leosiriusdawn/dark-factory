@@ -548,3 +548,16 @@ class TestWrapCommandWithAResolvedBackend:
             *session_bind_prefix(_CANON, tmp_path),
             *landlock.build_landlock_command(inner, tmp_path, [], writable_extras=[]),
         ]
+
+    @pytest.mark.parametrize(('preferred', 'level'), [('none', logging.INFO), ('landlock', logging.WARNING)])
+    def test_a_resolved_none_logs_the_preference_at_its_level(self, monkeypatch, tmp_path, caplog, preferred, level):
+        """The deliberate ``backend: none`` escape hatch logs INFO; a preference that resolved to none warns."""
+        forbid_sandbox_probes(monkeypatch)
+        sandbox_dispatch.set_backend(preferred)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.agents.sandbox_dispatch'):
+            sandbox_dispatch.wrap_command(['codex'], tmp_path, [], backend='none')
+
+        records = [r for r in caplog.records if r.name == 'orchestrator.agents.sandbox_dispatch']
+        assert [r.levelno for r in records] == [level]
+        assert f'backend={preferred}' in records[0].getMessage()

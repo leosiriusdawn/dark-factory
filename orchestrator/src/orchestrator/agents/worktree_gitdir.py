@@ -1,15 +1,13 @@
 """Where a linked worktree's git state lives, read from its ``.git`` file.
 
-Config-free and first-party-import-free on purpose, so both
-``write_set.py::compute_write_set`` and the config-free
-``codex_sandbox_env.py::codex_read_only_cell`` can import it.
+Config-free and imports nothing first-party, so config-free modules can use it.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-__all__ = ['common_git_dir', 'parse_gitdir']
+__all__ = ['admindir_common_dir', 'common_git_dir', 'parse_gitdir']
 
 _GITDIR_PREFIX = 'gitdir:'
 
@@ -44,9 +42,14 @@ def parse_gitdir(worktree: Path) -> Path:
     return admindir.resolve()
 
 
+def admindir_common_dir(admindir: Path) -> Path:
+    """The common git dir an admindir (``<common>/worktrees/<name>``) belongs to: its grandparent."""
+    return admindir.parent.parent
+
+
 def common_git_dir(worktree: Path) -> Path:
-    """The common git dir every worktree of the repo shares: the admindir's grandparent (``<common>/worktrees/<name>``).
+    """The common git dir every worktree of the repo shares.
 
     Raises ``ValueError`` as ``parse_gitdir`` does.
     """
-    return parse_gitdir(worktree).parent.parent
+    return admindir_common_dir(parse_gitdir(worktree))

@@ -31,7 +31,14 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
   9c. conditional, codex backend only: enumerated codex-home subpaths
       (``CodexHomeGrants``), never the codex home itself — see
       ``plans/os-sandbox-codex-home-writer-audit.md``. Codex's sqlite state
-      goes into row 1 instead, via ``codex_sandbox_env.py::codex_sandbox_env``
+      goes under ``<worktree>/.task`` instead, via
+      ``codex_sandbox_env.py::codex_sandbox_env``
+
+A read-only codex role under an OS sandbox gets this set narrowed after the
+fact: ``codex_sandbox_env.py::codex_read_only_cell`` drops row 1, every grant
+inside the common git dir and the module grants, and the backend builder
+still grants ``<worktree>/.task`` (audit doc §Read-only roles in a cell). A
+new row inside the worktree or the git dir is dropped there too.
   10-11. ``/tmp/``, ``/dev/``
   12-13. conditional: ``<project_root>/.git/`` plus the narrowest grant per
          declared docs path (a directory grant only inside a top-level docs
@@ -64,7 +71,7 @@ from shared.project_layout import markup_guard_journal_dir, worktree_store_root
 
 from orchestrator.agents.codex_login import chatgpt_login_present, codex_home
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
-from orchestrator.agents.worktree_gitdir import common_git_dir, parse_gitdir
+from orchestrator.agents.worktree_gitdir import admindir_common_dir, parse_gitdir
 from orchestrator.artifacts import TaskArtifacts
 
 logger = logging.getLogger(__name__)
@@ -292,7 +299,7 @@ def _derive_write_set(
     home = home or Path.home()
 
     admindir = parse_gitdir(worktree)
-    main_git = common_git_dir(worktree)
+    main_git = admindir_common_dir(admindir)
     resolved_worktree = worktree.resolve()
     # .resolve() walks EVERY intermediate path component (not just the
     # trailing one), so a symlinked lane base (e.g. reify's symlinked

@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
@@ -609,23 +609,31 @@ def _codex_cannot_write(
     )
 
 
-def _codex_sandbox_mode(
+class _CodexConfinement(NamedTuple):
+    sandbox_mode: str | None
+    """The ``-s`` value codex runs, or None for its bypass flag."""
+    read_only_cell: bool
+    """Whether the outer cell must make the child read-only."""
+
+
+def _codex_confinement(
     allowed_tools: list[str] | None,
     disallowed_tools: list[str] | None,
     *,
     outer_sandbox: ResolvedBackend,
-) -> str | None:
+) -> _CodexConfinement:
     """`codex exec` offers no per-tool lever, only its sandbox axis, so a role's tool lists collapse onto it.
 
-    Under an outer sandbox every role runs codex's bypass (None), because
-    codex's own sandbox cannot nest there and the outer cell confines it
-    (``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only roles in a
-    cell). Unwrapped, a role that cannot write runs 'read-only' and every
-    other one the bypass.
+    Under an outer sandbox every role runs codex's bypass, because codex's own
+    sandbox cannot nest there, and a role that cannot write gets a read-only
+    cell instead (``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only
+    roles in a cell). Unwrapped, such a role runs 'read-only' and every other
+    one the bypass. Both the argv and the cell read this one decision.
     """
+    cannot_write = _codex_cannot_write(allowed_tools, disallowed_tools)
     if outer_sandbox != 'none':
-        return None
-    return 'read-only' if _codex_cannot_write(allowed_tools, disallowed_tools) else None
+        return _CodexConfinement(sandbox_mode=None, read_only_cell=cannot_write)
+    return _CodexConfinement(sandbox_mode='read-only' if cannot_write else None, read_only_cell=False)
 
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
@@ -689,7 +697,7 @@ def codex_exec_argv(
     """The ``codex exec`` argv for one invocation, before any sandbox wrap; it ends in ``-``, so the prompt goes on stdin.
 
     The tool lists and *outer_sandbox*, the backend that will wrap this argv,
-    pick the confinement (see ``_codex_sandbox_mode``), and every spec that
+    pick the confinement (see ``_codex_confinement``), and every spec that
     axis cannot honour is logged as dropped. MCP servers ride
     as ``-c`` overrides (see ``_codex_mcp_override_args``), which raises
     ValueError for a server name codex cannot carry.
@@ -701,7 +709,7 @@ def codex_exec_argv(
             'sandbox axis (no per-tool allowlist): %s',
             ', '.join(dropped_specs),
         )
-    sandbox_mode = _codex_sandbox_mode(allowed_tools, disallowed_tools, outer_sandbox=outer_sandbox)
+    sandbox_mode = _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer_sandbox).sandbox_mode
     confinement = (
         ['-s', sandbox_mode] if sandbox_mode
         else ['--dangerously-bypass-approvals-and-sandbox']
@@ -803,9 +811,9 @@ async def _invoke_codex(
     )
     codex_input = f'{system_prompt}\n\n{prompt}'.encode()
 
-    if outer != 'none' and _codex_cannot_write(allowed_tools, disallowed_tools):
-        cell_modules: list[str] | None = []
-        cell_extras = codex_read_only_cell(sandbox_extras, cwd)
+    cell_modules: list[str] | None
+    if _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer).read_only_cell:
+        cell_modules, cell_extras = codex_read_only_cell(sandbox_extras, cwd)
     else:
         cell_modules, cell_extras = sandbox_modules, sandbox_extras
     cmd, env = _sandbox_spawn(

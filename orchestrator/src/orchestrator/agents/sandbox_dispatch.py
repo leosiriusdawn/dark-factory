@@ -195,7 +195,9 @@ def wrap_command(
             logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
             return inner_cmd
     elif backend == 'none':
-        logger.warning('sandbox backend resolved by the caller to none — running unsandboxed')
+        preferred = _checked_preferred()
+        log = logger.info if preferred == 'none' else logger.warning
+        log('sandbox backend=%s resolved by the caller to none — running unsandboxed', preferred)
         return inner_cmd
     wrapped = build_wrapped_command(
         backend, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
