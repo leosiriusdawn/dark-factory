@@ -53,7 +53,13 @@ class BaseRelation(StrEnum):
     STACKED = 'stacked'
     #: An in-flight head's gate-rebased commit.
     REBASED_HEAD = 'rebased_head'
-    #: Neither main nor anything on the in-flight frontier.
+    #: A commit main contains, behind its tip.
+    OLDER_MAIN = 'older_main'
+    #: A commit main does not contain, on no in-flight frontier entry.
+    UNLANDED = 'unlanded'
+    #: Neither main's tip nor anything on the in-flight frontier.
+    #: Historical: written before task 9482 split it into OLDER_MAIN and
+    #: UNLANDED, never produced now.
     STALE = 'stale'
 
 
@@ -233,13 +239,16 @@ def classify_base_relation(
     base_sha: str,
     *,
     main_sha: str | None,
+    base_landed: bool | None,
     stacked_on: Collection[str],
     rebased_heads: Collection[str],
 ) -> BaseRelation | None:
     """Relate *base_sha* to main and the in-flight frontier.
 
-    ``None`` when main could not be read and the base is on no frontier
-    commit, so the relation is unknown rather than stale.
+    *base_landed* is the dispatch's own answer to "does main contain the
+    base?" (``None`` when it could not be decided). ``None`` when the base is
+    neither main's tip nor a frontier commit and main could not be read or
+    landedness was undecided: the relation is unknown.
     """
     base = base_sha.strip()
     if main_sha is not None and base == main_sha.strip():
@@ -248,4 +257,6 @@ def classify_base_relation(
         return BaseRelation.REBASED_HEAD
     if base in {sha.strip() for sha in stacked_on}:
         return BaseRelation.STACKED
-    return None if main_sha is None else BaseRelation.STALE
+    if main_sha is None or base_landed is None:
+        return None
+    return BaseRelation.OLDER_MAIN if base_landed else BaseRelation.UNLANDED
