@@ -13,10 +13,12 @@ import {
   burndownProjectBlock,
   chainLink,
   chainOf,
+  costsPayload,
   escalationAnalytics,
   escalationRow,
   escalationsPayload,
   mergeQueueBlock,
+  memoryOps,
   mergeRecentRow,
   openEscalationItem,
   performanceEntry,
@@ -99,6 +101,48 @@ test('a burndown block is built only with keys /burndown serves, in the aggregat
   assertBuiltKeysServed(burndownBlock(vocab, 2, { ...verdict, projects: ['A'] }), served.BURNDOWN, 'BURNDOWN');
   for (const [project, block] of Object.entries(served.BURNDOWN_BY_PROJECT)) {
     assertBuiltKeysServed(burndownProjectBlock(vocab, 2, 3, verdict), block, `BURNDOWN_BY_PROJECT.${project}`);
+  }
+});
+
+test('a MEMORY_OPS block is built only with keys /memory-graphs serves, measured and unmeasured', () => {
+  const served = payload('memory_ops').MEMORY_OPS;
+  const servedMissing = payload('memory_ops_missing').MEMORY_OPS;
+  assert.equal(served.totals.state, 'fresh', 'the memory_ops body serves no measured window to check against');
+  assert.ok(served.by_operation.length > 0, 'the memory_ops body serves no by_operation row to check against');
+  const built = memoryOps({
+    labels: ['08:00', '09:00'], reads: [3, 0], writes: [2, 1], other: [1, 0], byOperation: [['search', 7]],
+  });
+
+  assertBuiltKeysServed(built, served, 'MEMORY_OPS');
+  assertSameKeys(built, served, 'MEMORY_OPS');
+  for (const reading of ['totals', 'newest_hour_total']) {
+    assertSameKeys(built[reading], served[reading], `the MEMORY_OPS ${reading} Datum`);
+  }
+  assertSameKeys(built.totals.value, served.totals.value, 'the MEMORY_OPS totals value');
+  assertSameKeys(built.by_operation[0], served.by_operation[0], 'a MEMORY_OPS by_operation row');
+
+  const unmeasured = memoryOps({ unmeasured: 'the write journal could not be opened' });
+  assertBuiltKeysServed(unmeasured, servedMissing, 'MEMORY_OPS (unmeasured)');
+  assertSameKeys(unmeasured, servedMissing, 'MEMORY_OPS (unmeasured)');
+  for (const reading of ['totals', 'newest_hour_total']) {
+    assert.equal(servedMissing[reading].state, 'unknown', `this check expects memory_ops_missing to serve ${reading} unknown`);
+    assert.equal(unmeasured[reading].state, servedMissing[reading].state);
+    assert.equal(unmeasured[reading].value, servedMissing[reading].value);
+    assert.equal(unmeasured[reading].as_of, servedMissing[reading].as_of);
+  }
+  for (const series of ['labels', 'reads', 'writes', 'other', 'total', 'by_operation']) {
+    assert.deepEqual(unmeasured[series], servedMissing[series], `an unmeasured window serves ${series} empty`);
+  }
+});
+
+test('a COSTS payload is built only with keys /costs serves', () => {
+  const served = payload('costs_90d').COSTS;
+  const built = costsPayload({ today: 12.5, runs: 3, deltaPct: -4 });
+
+  assertBuiltKeysServed(built, served, 'COSTS');
+  assertSameKeys(built, served, 'COSTS');
+  for (const block of ['summary', 'trend', 'by_model_role']) {
+    assertSameKeys(built[block], served[block], `COSTS.${block}`);
   }
 });
 
