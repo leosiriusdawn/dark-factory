@@ -222,6 +222,7 @@ async def test_an_authorize_past_the_allowance_latches_a_stop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing(reason='the propose deadline cutting a hung authorize is the behaviour under test')
 async def test_an_authorize_that_outlives_the_deadline_is_cut_off(tmp_path, mock_config, build_memory_service):
     async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
         rig.authority.on_authorize = hang_forever
