@@ -1019,6 +1019,7 @@ carry a premise, whatever its `expect`. An undated check never warns.
 | `check_timeout_secs` | `120` | Per-check wall-clock timeout; a hung check maps to the same fail-safe outcome as a runner error |
 | `max_checks_per_tick` | `50` | Per-tick fan-out budget across all checked deps |
 | `max_record_fetches_per_tick` | `50` | Per-tick fetch budget for terminal dep records, which the delivered-check gate and the scheduled self-deploy hold read (`docs/deterministic-runner.md` §2). Lowering it slows the cold-cache warm-up after a restart; one slot per tick is kept for never-cached deps |
+| `record_revalidate_interval_secs` | `900` | Age in seconds at which a cached terminal dep record carrying `metadata.delivered_checks` is re-fetched, so an in-place correction of a done dep's check descriptor is seen within this interval; `0` re-fetches every tick |
 | `premise_recheck_after_days` | `14` | Age in days past which a check's `premise.as_of` is overdue and files one info escalation against the declaring task (see "Dated premises on world-claim checks"). Must be ≥ 1. Never changes a verdict |
 
 **Manual re-pend recipe:** exactly like the external-dep gate, a dependent
