@@ -26,7 +26,15 @@ from _scene_git import commit, git
 from shared.project_layout import runs_db, verify_outcomes_db
 
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.flake_ledger import ledger_db_path, open_debt, read_debt
+from orchestrator.flake_ledger import (
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+    ledger_db_path,
+    open_debt,
+    read_debt,
+    record_flake_occurrence,
+)
 from orchestrator.guard_state import guard_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
@@ -302,6 +310,14 @@ class ReadoutScene:
         path = guard_path(self.root, EPISODES_FILE)
         assert path is not None
         return path
+
+    def red(self, test_id: str, *, at: datetime = RECENT) -> None:
+        """An isolation red of *test_id* in the flake ledger, through record_flake_occurrence."""
+        suppression = FlakeSuppression(
+            verdict=FlakeVerdict.fails_in_isolation, test_ids=(test_id,), observed_at=at.isoformat(),
+            call_site=FlakeCallSite.merge_gate, runner='local', psi_cpu_some10=None, unconfirmable_reason=None,
+        )
+        record_flake_occurrence(ledger_db_path(self.root), 'scene', suppression, merge_sha=None, task_id='1')
 
     def debt_owner(self, test_id: str) -> str:
         """Open flake debt for *test_id* through the ledger's open_debt, whose task client files its owner."""

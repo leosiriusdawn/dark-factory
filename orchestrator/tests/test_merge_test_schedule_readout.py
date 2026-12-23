@@ -1067,3 +1067,59 @@ class TestLiveCheckAgreesWithTheReadout:
         matched = document['remote_digests']['matched']
         assert (live['counts']['remote_digest_matched'] >= 1) == (matched >= 1)
         assert (live['counts']['schedule_blocks'] >= 1) == (document['unavailable']['dispatches'] >= 1)
+
+
+
+def _every_producer(scene: ReadoutScene) -> None:
+    """all_marks_met plus every producer the marks do not need: one scene in which every section measures."""
+    all_marks_met(scene)
+    fit = scene.fit()
+    scene.verify_row(unavailable_block('rk-u'))
+    scene.verify_row(planned_block('rk-r', fit=fit, report=matched_report(), runner_is_local=False), runner='remote-a')
+    scene.would_leaks(would_leak('rk1', A2, observed_at=RECENT - timedelta(minutes=30), cursor=1, heat=99))
+    scene.settle('rk1')
+    tip, _check = scene.move('mk-breach', selection=selection('0' * 40, (B2,)))
+    scene.breach_event('mk-breach', tip, [{'path': B2, 'uncovered': None, 'bound': 8}])
+    scene.outcome_run('or1', 'm' * 40, {'unit': {f'{A1}::test_a1': 9.0}})
+    scene.control_run({'seconds': 120.0, 'over_budget': False})
+    scene.leak('e1', cause_task_id='501', move_seq=scene.move_seq('mk1'))
+    scene.trip(RECENT, 'rate')
+    scene.red(f'alpha::{A2.removeprefix("alpha/")}::test_a2')
+    scene.debt_owner(f'beta::{B1.removeprefix("beta/")}::test_b1')
+
+
+class TestEverySection:
+    def test_every_section_measures_when_every_producer_has_written(self, readout, capsys, scene):
+        _every_producer(scene)
+
+        code, text = _readout_text(readout, capsys, scene)
+        document = _readout_json(readout, capsys, scene)
+
+        assert code == 0
+        assert NO_PRODUCER not in text, text
+        sections = _sections(text)
+        assert len(sections) == 16, list(sections)
+        assert [key for key, value in document.items() if value is None] == []
+
+
+class TestUsage:
+    @pytest.mark.parametrize('argv', [['--live-check', '--turn-on-check'], ['--days', '0'], ['--days', 'two']])
+    def test_a_usage_error_exits_2(self, readout, capsys, argv):
+        with pytest.raises(SystemExit) as raised:
+            readout.main(argv, now=NOW)
+        capsys.readouterr()
+        assert raised.value.code == 2
+
+    def test_the_window_honours_days(self, readout, capsys, scene):
+        scene.write_config()
+        fit = scene.fit()
+        start = NOW - timedelta(days=3)
+        scene.verify_row(planned_block('rk-in', fit=fit), at=start + timedelta(seconds=1))
+        scene.verify_row(planned_block('rk-start', fit=fit), at=start)
+        scene.verify_row(planned_block('rk-out', fit=fit), at=start - timedelta(seconds=1))
+        scene.verify_row(planned_block('rk-end', fit=fit), at=NOW)
+
+        code, out = _readout_text(readout, capsys, scene, '--json', '--days', '3')
+
+        assert code == 0
+        assert json.loads(out)['unavailable']['dispatches'] == 2
