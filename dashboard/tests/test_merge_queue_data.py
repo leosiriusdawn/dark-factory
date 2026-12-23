@@ -21,7 +21,7 @@ from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from shared.project_layout import runs_db
 from shared.run_events import EventType
 from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.merge_lane import TRAIN_LIFECYCLE
+from shared.runs_read.merge_lane import TRAIN_LIFECYCLE, MergeVerifyActivity
 from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.api.window import WINDOW_DAYS
@@ -124,6 +124,7 @@ from dashboard.data import merge_queue  # noqa: E402
 from dashboard.data.datum import Datum, DatumState, validate_datum  # noqa: E402
 from dashboard.data.merge_queue import (  # noqa: E402
     RECENT_MERGES_CAP,
+    RECENT_VERIFY_ROWS_CAP,
     TRAILING_WINDOW_LADDER,
     LandingRateSeries,
     ProjectRunsDb,
@@ -138,6 +139,7 @@ from dashboard.data.merge_queue import (  # noqa: E402
     merge_task_refs,
     queue_depth_timeseries,
     recent_merges,
+    recent_verifies,
     resolve_active,
     trailing_landing_rates,
 )
@@ -1259,6 +1261,10 @@ def test_recent_merges_cap_is_two_hundred():
     assert RECENT_MERGES_CAP == 200
 
 
+def test_recent_verify_rows_cap_is_twenty():
+    assert RECENT_VERIFY_ROWS_CAP == 20
+
+
 # ---------------------------------------------------------------------------
 # TestChainsInWindow — the Deep chains card's window read (task 10621)
 # ---------------------------------------------------------------------------
@@ -1354,6 +1360,79 @@ class TestChainsInWindow:
         datum = await chains_in_window(tableless_runs_store, hours=24, now=CHAINS_NOW)
 
         assert_unread(datum, CHAINS_NOW, 'deep-chain telemetry', 'OperationalError', 'no such table: events')
+
+
+# ---------------------------------------------------------------------------
+# TestRecentVerifies — the Recent verifies list's window read (task 8547)
+# ---------------------------------------------------------------------------
+
+_VERIFY_DATA = {'runner': 'verify-a', 'passed': True, 'duration_ms': 1000}
+
+
+def _verify_activity_events(*, verifies: int, cancels: int, voids: int) -> list[dict]:
+    """Each type's rows one minute apart, newest last, plus one row of each type 30h old."""
+    events = []
+    for i in range(verifies):
+        events.append(_chain_event('merge_verify', _VERIFY_DATA, hours_ago=2 - i / 60) | {'task_id': f'v{i}'})
+    for i in range(cancels):
+        events.append(_chain_event('merge_verify_cancelled', {'cause': 'cascade'}, hours_ago=3 - i / 60)
+                      | {'task_id': f'c{i}'})
+    for i in range(voids):
+        events.append(_chain_event('verdict_voided', {'item_commit': 'a' * 40}, hours_ago=4 - i / 60)
+                      | {'task_id': f'x{i}'})
+    for event_type, data in (
+        ('merge_verify', _VERIFY_DATA), ('merge_verify_cancelled', {'cause': 'cascade'}),
+        ('verdict_voided', {}),
+    ):
+        events.append(_chain_event(event_type, data, hours_ago=30) | {'task_id': 'old'})
+    return events
+
+
+async def _verifies_over(tmp_path, events, *, hours=24):
+    db_path = _make_db(tmp_path, 'verifies.db', events)
+    async with _opened(db_path) as store:
+        return await recent_verifies(store, hours=hours, now=CHAINS_NOW)
+
+
+class TestRecentVerifies:
+    """``recent_verifies`` is the newest rows of each verify-activity type, with window totals."""
+
+    async def test_the_newest_capped_rows_of_each_type_newest_first_with_window_totals(self, tmp_path):
+        burst = RECENT_VERIFY_ROWS_CAP + 5
+        events = _verify_activity_events(verifies=burst, cancels=3, voids=2)
+
+        activity = fresh_read(await _verifies_over(tmp_path, events), CHAINS_NOW)
+
+        assert isinstance(activity, MergeVerifyActivity)
+        assert [r.task_id for r in activity.verifies] == [
+            f'v{i}' for i in reversed(range(5, burst))
+        ]
+        assert [r.task_id for r in activity.cancels] == ['c2', 'c1', 'c0']
+        assert [r.task_id for r in activity.voids] == ['x1', 'x0']
+        assert (activity.verify_total, activity.cancel_total, activity.void_total) == (burst, 3, 2)
+
+    async def test_the_window_is_anchored_at_the_given_now(self, tmp_path):
+        # CHAINS_NOW is weeks from the wall clock, so a read that ignored *now*
+        # would list neither row; one that took it lists only the inner one.
+        events = [
+            _chain_event('merge_verify', _VERIFY_DATA, hours_ago=23.9) | {'task_id': 'in'},
+            _chain_event('merge_verify', _VERIFY_DATA, hours_ago=24.1) | {'task_id': 'out'},
+        ]
+
+        activity = fresh_read(await _verifies_over(tmp_path, events), CHAINS_NOW)
+
+        assert [r.task_id for r in activity.verifies] == ['in']
+        assert activity.verify_total == 1
+
+    async def test_no_runs_db_is_unknown(self):
+        assert_unread(
+            await recent_verifies(_unopened(), hours=24, now=CHAINS_NOW), CHAINS_NOW, 'no runs.db is open',
+        )
+
+    async def test_a_failed_read_is_unknown(self, tableless_runs_store):
+        datum = await recent_verifies(tableless_runs_store, hours=24, now=CHAINS_NOW)
+
+        assert_unread(datum, CHAINS_NOW, 'merge verifies', 'OperationalError')
 
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +1866,30 @@ class TestBuildPerProjectMergeQueue:
         assert telemetry.deep_verifies == 1
         assert telemetry.items_landed_via_chain == 2
 
+    async def test_each_project_carries_its_recent_verifies(self, tmp_path):
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        events = _verify_activity_events(verifies=2, cancels=1, voids=1)
+        db_path = _make_db(tmp_path, 'verifies.db', events)
+        async with _opened(db_path) as store:
+            project = (await build_per_project_merge_queue([store], hours=24, now=CHAINS_NOW))[store.label]
+            leg = await recent_verifies(store, hours=24, now=CHAINS_NOW)
+
+        assert fresh_read(project['verifies'], CHAINS_NOW) == fresh_read(leg, CHAINS_NOW)
+
+    async def test_a_cancel_whose_data_is_not_an_object_is_unknown_naming_its_row(self, tmp_path):
+        project = await self._build_over(tmp_path, [
+            _attempt(5, 'done', 100),
+            {'event_type': 'merge_verify', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=4),
+             'data': {'chain_items': 1, 'passed': True}},
+            {'event_type': 'merge_verify_cancelled', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=3),
+             'raw_data': '[1]'},
+        ], now=ATTEMPTS_NOW)
+
+        assert_unread(project['verifies'], ATTEMPTS_NOW, 'merge verifies', 'events row 3')
+        fresh_read(project['chains'], ATTEMPTS_NOW)
+        fresh_read(project['attempts'], ATTEMPTS_NOW)
+
     async def _build_over(self, tmp_path, events, *, now):
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
@@ -1839,7 +1942,7 @@ class TestBuildPerProjectMergeQueue:
         async with _opened(db_path) as store:
             project = (await build_per_project_merge_queue([store], hours=24, now=now))[store.label]
 
-        for field in ('depth_timeseries', 'attempts', 'recent_total', 'train_throughput', 'chains'):
+        for field in ('depth_timeseries', 'attempts', 'recent_total', 'train_throughput', 'chains', 'verifies'):
             assert_unread(project[field], now, 'OperationalError', 'no such table: events')
         # The landing read opens the file itself, which refuses the empty stub
         # with the runs.db remedy, not the tasks.db one.
@@ -2113,7 +2216,7 @@ class TestBuildPerProjectMergeQueue:
         assert 'speculative' not in project, 'the speculative hit rate is retired (task 10621)'
         for field in (
             'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
-            'landing_rate', 'chains',
+            'landing_rate', 'chains', 'verifies',
         ):
             assert project[field].state is DatumState.UNKNOWN, field
             assert '/tmp/P' in (project[field].reason or ''), field
@@ -2144,7 +2247,7 @@ class TestBuildPerProjectMergeQueue:
         assert 'speculative' not in absent, 'the speculative hit rate is retired (task 10621)'
         for field in (
             'depth_timeseries', 'attempts', 'recent_total', 'train_throughput',
-            'landing_rate', 'chains',
+            'landing_rate', 'chains', 'verifies',
         ):
             assert_unread(absent[field], now, 'no runs.db file')
         assert (absent['recent'], absent['train_events']) == ([], [])
