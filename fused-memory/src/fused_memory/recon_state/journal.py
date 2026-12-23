@@ -38,7 +38,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
-from fused_memory.reconciliation.sqlite_failures import SQLITE_CLASSIFICATION_KEYS
+from fused_memory.utils.sqlite_classification import SQLITE_CLASSIFICATION_KEYS
 from fused_memory.utils.sqlite_connector import Connector
 
 logger = logging.getLogger(__name__)

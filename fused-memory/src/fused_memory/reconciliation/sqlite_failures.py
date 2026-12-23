@@ -1,33 +1,25 @@
-"""The sqlite3 classification a reconciliation failure is recorded and logged
-with, and the best-effort await that logs a bookkeeping operation's failure with it
-instead of raising.
+"""How a reconciliation failure's sqlite3 classification is logged, and the
+best-effort await that logs a bookkeeping operation's failure with it instead of
+raising.
 
-The sqlite3 module sets ``sqlite_errorname``/``sqlite_errorcode`` on the errors
-it raises; plans/recon-sqlite-database-locked-rca-2026-09-16.md says what they
-mean.
+The classification itself is
+``fused-memory/src/fused_memory/utils/sqlite_classification.py::sqlite_classification``.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Mapping
-from typing import Final, TypeVar
+from typing import TypeVar
+
+from fused_memory.utils.sqlite_classification import sqlite_classification
 
 _T = TypeVar('_T')
-
-SQLITE_CLASSIFICATION_KEYS: Final = ('sqlite_errorname', 'sqlite_errorcode')
-"""The keys of :func:`sqlite_classification`'s dict, in the order it writes them."""
-
-
-def sqlite_classification(exc: BaseException) -> dict[str, object]:
-    """*exc*'s sqlite3 error name and code, each None for an exception the
-    sqlite3 module did not raise."""
-    return {key: getattr(exc, key, None) for key in SQLITE_CLASSIFICATION_KEYS}
 
 
 def sqlite_log_fields(run_id: str, classified: Mapping[str, object]) -> str:
     """The ``run_id=… sqlite_errorname=… sqlite_errorcode=…`` fields of a
-    classified failure line; *classified* is :func:`sqlite_classification`'s
+    classified failure line; *classified* is ``sqlite_classification``'s
     dict or a record that embeds it."""
     return (
         f"run_id={run_id} sqlite_errorname={classified['sqlite_errorname']} "

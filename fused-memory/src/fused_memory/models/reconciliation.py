@@ -9,7 +9,7 @@ from typing import Final, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from fused_memory.reconciliation.sqlite_failures import sqlite_classification
+from fused_memory.utils.sqlite_classification import sqlite_classification
 
 
 class EventType(StrEnum):
@@ -195,7 +195,7 @@ class RunError(BaseModel):
     deferred: bool = False
     """True when the run stood down for a usage cap rather than failing."""
     sqlite: Mapping[str, object] = Field(default_factory=dict)
-    """``reconciliation/sqlite_failures.py::sqlite_classification``'s keys
+    """``utils/sqlite_classification.py::sqlite_classification``'s keys
     verbatim; empty for an error recorded without an exception."""
     diagnostics: Mapping[str, object] = Field(default_factory=dict)
     """Every other key recorded beside the error, for operators; no reader

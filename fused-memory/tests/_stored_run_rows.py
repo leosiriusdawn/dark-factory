@@ -21,7 +21,7 @@ def write_stored_stage_reports(journal: Any, run_id: str, blob: dict[str, Any]) 
     *journal* is an initialized ``ReconciliationJournal``; the write goes
     straight to its ``reconciliation.db`` file, bypassing every encoder.
     """
-    conn = sqlite3.connect(journal.data_dir / 'reconciliation.db', timeout=5)
+    conn = sqlite3.connect(journal.data_dir / 'reconciliation.db')
     try:
         conn.execute(
             'UPDATE runs SET stage_reports = ? WHERE id = ?', (json.dumps(blob), run_id),

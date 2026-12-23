@@ -5124,9 +5124,9 @@ async def test_run_full_cycle_finally_persists_stage_reports_despite_a_second_ca
     but the very `update_run_stage_reports` call its markers exist to reach
     was awaited UNSHIELDED one line later. On an already-being-cancelled
     path, a second CancelledError arriving while that write is in flight
-    re-raises at this unshielded await, so the persisted stage_reports —
-    including the `_error` breadcrumb the `except asyncio.CancelledError`
-    handler stamps — never lands.
+    re-raises at this unshielded await, so the persisted row — including
+    the `run.error` record the `except asyncio.CancelledError` handler
+    sets — never lands.
 
     Mirrors test_cancellation_cleanup_shielded_from_second_cancel above,
     but injects the second cancellation FROM WITHIN
@@ -5137,8 +5137,8 @@ async def test_run_full_cycle_finally_persists_stage_reports_despite_a_second_ca
     is cancelled long before it — so a one-shot injection targets it
     unambiguously.
 
-    Without the shield on this call, the persisted stage_reports stays
-    empty: the self-cancelling stub runs in the outer task's own context,
+    Without the shield on this call, the persisted run.error stays
+    None: the self-cancelling stub runs in the outer task's own context,
     so `await asyncio.sleep(0)` after the self-cancel raises CancelledError
     before the real write ever runs. This test is the regression guard for
     that.
@@ -5166,14 +5166,16 @@ async def test_run_full_cycle_finally_persists_stage_reports_despite_a_second_ca
         'vacuously regardless of whether the shield fix is present'
     )
 
-    async def _stage_reports_persisted():
+    # Stage 0 is cancelled before it records a report, so the run.error the
+    # except arm sets is the only record this write persists.
+    async def _run_error_persisted():
         recent = await journal.get_recent_runs('test-project', limit=1)
-        return recent[0] if recent and recent[0].stage_reports else None
+        return recent[0] if recent and recent[0].error is not None else None
 
-    persisted = await _poll_until(_stage_reports_persisted)
+    persisted = await _poll_until(_run_error_persisted)
     assert persisted is not None, (
-        'no run with non-empty stage_reports was persisted for test-project '
-        'within the poll window — the finally never completed its write'
+        'no run with a run.error was persisted for test-project within the '
+        'poll window — the finally never completed its write'
     )
 
     assert persisted.error is not None and persisted.error.error_type == 'CancelledError', (
@@ -14557,26 +14559,25 @@ async def test_maybe_remediate_mixed_batch_keeps_the_live_finding(
 
 
 @pytest.mark.asyncio
-async def test_maybe_remediate_filters_a_dict_shaped_s3_report(
+async def test_maybe_remediate_filters_a_superseded_finding_on_the_parent_report(
     journal, event_buffer, mock_memory_service,
 ):
-    """The partition enforces the rule on a DICT-shaped s3_report too, not just
-    on a StageReport.
+    """The partition applies the supersession rule to the parent's
+    integrity_check report itself.
 
-    Both shapes are read duck-typed from a producer the partition cannot
+    The report's items are read from a producer the partition cannot
     identify, so the predicate is applied locally rather than trusting that
     ``actionable`` came from get_assembled_report's neuter.  The pairing of
     ``actionable: True`` with ``superseded_by`` is deliberately one no
     production path emits today — that IS the invariant under test: whatever
-    produced the dict, a superseded finding does not reach remediation.
+    produced the report, a superseded finding does not reach remediation.
     """
     harness, remediation = _remediation_harness(
         journal, event_buffer, mock_memory_service, buffer_size=4,
     )
-    parent_run = await _persist_parent_run(journal, 'test-project', [])
-    parent_run.stage_reports = {
-        'integrity_check': {'items_flagged': [_make_superseded_finding()]}
-    }
+    parent_run = await _persist_parent_run(
+        journal, 'test-project', [_make_superseded_finding()],
+    )
 
     await _call_maybe_remediate(harness, parent_run)
 
@@ -14584,18 +14585,17 @@ async def test_maybe_remediate_filters_a_dict_shaped_s3_report(
 
 
 @pytest.mark.asyncio
-async def test_maybe_remediate_dict_shaped_report_still_forwards_a_live_finding(
+async def test_maybe_remediate_parent_report_still_forwards_a_live_finding(
     journal, event_buffer, mock_memory_service,
 ):
-    """Complement of the test above: the dict-shaped branch is filtered, not
-    disabled."""
+    """Complement of the test above: the partition filters, it does not
+    disable."""
     harness, remediation = _remediation_harness(
         journal, event_buffer, mock_memory_service, buffer_size=4,
     )
     superseded = _make_superseded_finding()
     live = _make_s3_findings()[0]
-    parent_run = await _persist_parent_run(journal, 'test-project', [])
-    parent_run.stage_reports = {'integrity_check': {'items_flagged': [superseded, live]}}
+    parent_run = await _persist_parent_run(journal, 'test-project', [superseded, live])
 
     await _call_maybe_remediate(harness, parent_run)
 
@@ -20385,7 +20385,10 @@ async def test_remediation_short_circuit_persists_a_not_launched_integrity_repor
     assert report.agent_outcome is StageAgentOutcome.not_launched
     assert report.items_flagged == [_make_s3_findings()[0]]
     assert report.started_at == row.started_at
-    [owner_run] = owner_writes
+    # The short-circuit's own write, then the finally's persist, both of the
+    # one in-memory run.
+    owner_run = owner_writes[0]
+    assert all(write is owner_run for write in owner_writes)
     assert owner_run.completed_at is not None
     assert report.completed_at == owner_run.completed_at
     assert row.completed_at is not None
