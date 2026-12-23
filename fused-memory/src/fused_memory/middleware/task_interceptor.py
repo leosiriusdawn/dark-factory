@@ -3442,7 +3442,7 @@ class TaskInterceptor:
         :func:`shared.declared_files.declared_files` over *meta*: the same
         list the FILES-certain check and the cross-repo tagger read, so
         attribution and rejection can never disagree about what was declared.
-        The retired ``metadata.modules`` and ``metadata.files``
+        The retired ``metadata.modules`` and ``metadata.files_to_modify``
         contribute nothing in either direction.
 
         Returns ``[]`` when no :attr:`_prefix_registry` is configured — with
@@ -4798,7 +4798,7 @@ class TaskInterceptor:
             except FollowupBundleInvalid as exc:
                 return FollowupItemsRefusedError(exc).to_error_dict()
 
-        # The retired metadata.files, judged on the caller's incoming keys only (PRD
+        # The retired metadata.files_to_modify, judged on the caller's incoming keys only (PRD
         # review-all-s10 row 27). Before the path guard, so a refused call fires no scope
         # escalation and gets no stamp, and before the planning_mode split, which it covers.
         try:
@@ -6574,7 +6574,7 @@ class TaskInterceptor:
            mode, by :func:`update_metadata_payload`, with the canonical
            ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
            from then on every gate and the backend read the one resolved dict.
-           A resolved payload carrying the retired ``metadata.files``
+           A resolved payload carrying the retired ``metadata.files_to_modify``
            is then refused (incoming keys only; a write that does not resend it
            is never refused, whatever the stored row carries) with
            ``FilesToModifyRetiredError.to_error_dict()``:
