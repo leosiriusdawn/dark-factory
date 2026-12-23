@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -83,3 +85,42 @@ class TestLocateRecord:
     def test_non_dated_archive_children_are_not_read(self, tmp_path: Path, relative: str):
         _write_record(tmp_path / relative / f'{self._ID}.json')
         assert escalation_layout.locate_record(tmp_path, self._ID) is None
+
+    def test_dated_dirs_are_ordered_by_date_not_name(self, tmp_path: Path):
+        # '2026-7-1' parses as DATE_FORMAT but sorts after '2026-06-30' by name.
+        newest = _write_record(tmp_path / 'archive' / '2026-7-1' / f'{self._ID}.json')
+        _write_record(tmp_path / 'archive' / '2026-06-30' / f'{self._ID}.json')
+        assert escalation_layout.locate_record(tmp_path, self._ID) == newest
+
+    def test_loose_archive_record_is_not_found(self, tmp_path: Path):
+        _write_record(tmp_path / 'archive' / f'{self._ID}.json')
+        assert escalation_layout.locate_record(tmp_path, self._ID) is None
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    def test_unlistable_archive_raises_and_the_reaper_stays_fail_soft(self, tmp_path: Path):
+        from shared.session import decisions
+
+        _write_record(tmp_path / 'archive' / '2026-07-16' / f'{self._ID}.json')
+        archive = tmp_path / 'archive'
+        archive.chmod(0)
+        try:
+            with pytest.raises(PermissionError):
+                escalation_layout.locate_record(tmp_path, self._ID)
+            assert decisions.read_escalation_status(tmp_path, self._ID) is None
+        finally:
+            archive.chmod(0o755)
+
+
+class TestArchiveDay:
+    @pytest.mark.parametrize('name', ['2026-07-16', '2026-7-1'])
+    def test_dated_names_parse_to_utc_midnight(self, name: str):
+        parsed = escalation_layout.parse_archive_day(name)
+        assert parsed is not None
+        assert parsed.tzinfo is UTC
+        assert (parsed.hour, parsed.minute) == (0, 0)
+        assert escalation_layout.is_archive_day(name)
+
+    @pytest.mark.parametrize('name', ['stray', 'by-task', '2026-13-01', 'esc-1-1.json'])
+    def test_other_names_are_not_archive_days(self, name: str):
+        assert escalation_layout.parse_archive_day(name) is None
+        assert not escalation_layout.is_archive_day(name)

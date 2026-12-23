@@ -216,14 +216,6 @@ def read_record(path: Path) -> Record:
     return parse_record(raw, path)
 
 
-def _is_archive_day(name: str) -> bool:
-    try:
-        datetime.strptime(name, escalation_layout.DATE_FORMAT)
-    except ValueError:
-        return False
-    return True
-
-
 def _sorted_glob(directory: Path, pattern: str) -> list[Path]:
     try:
         return sorted(directory.glob(pattern))
@@ -236,7 +228,7 @@ def _archive_days(archive_root: Path) -> list[Path]:
         children = list(archive_root.iterdir())
     except OSError as exc:
         raise UnreadableQueue(archive_root, f'{type(exc).__name__}: {exc}') from exc
-    return sorted(child for child in children if child.is_dir() and _is_archive_day(child.name))
+    return sorted(child for child in children if child.is_dir() and escalation_layout.is_archive_day(child.name))
 
 
 def _archived_record_paths(archive_root: Path) -> list[Path]:

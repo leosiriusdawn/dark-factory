@@ -144,11 +144,8 @@ def prune_archive(
     for child in archive_dir.iterdir():
         if not child.is_dir():
             continue
-        try:
-            parsed = datetime.strptime(child.name, escalation_layout.DATE_FORMAT).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-        if parsed >= cutoff:
+        parsed = escalation_layout.parse_archive_day(child.name)
+        if parsed is None or parsed >= cutoff:
             continue
         try:
             dir_tombstoned, dir_unparseable = _tombstone_records(child, index, pruned_at)
