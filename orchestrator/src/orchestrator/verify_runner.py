@@ -64,7 +64,7 @@ from typing import (
 from escalation.models import Escalation
 from shared.git_async import run_git
 
-from orchestrator import flake_ledger, verify, verify_outcome_store
+from orchestrator import flake_ledger, verify, verify_known_red, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.build_cache_facts import build_cache_from_wire
 from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
@@ -97,6 +97,7 @@ from orchestrator.env_probe_seam import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.host_disk import HostDiskReading, parse_host_disk_reply
+from orchestrator.known_red_wire import WireCover
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_test_schedule import wire as schedule_wire
@@ -468,6 +469,9 @@ class MergeVerifySpec:
                           gate (task 14033; narrow_gate_wire.py,
                           docs/narrow-merge-gate.md); set only by
                           merge_lane/post_merge_verify.py. None leaves the key out.
+    known_red           : the known-red cover a runner passes a red over (task 12439;
+                          known_red_wire.py, PRD §6.7); set only by
+                          merge_lane/post_merge_verify.py. None leaves the key out.
 
     Note
     ----
@@ -507,10 +511,12 @@ class MergeVerifySpec:
     # the JSON, so a spec without one is byte-identical to a pre-12427 spec.
     test_selection: WireSelection | None = None
     narrow_gate: NarrowGateWire | None = None
+    known_red: WireCover | None = None
 
     def to_dict(self) -> dict:
         selection = {} if self.test_selection is None else {'test_selection': self.test_selection.to_dict()}
         narrow = {} if self.narrow_gate is None else {'narrow_gate': self.narrow_gate.to_dict()}
+        cover = {} if self.known_red is None else {'known_red': self.known_red.to_dict()}
         return {
             "verify_commands": [vc.to_dict() for vc in self.verify_commands],
             "unscoped_typecheck": self.unscoped_typecheck.to_dict(),
@@ -535,6 +541,7 @@ class MergeVerifySpec:
             "verify_cache": self.verify_cache.to_wire() if self.verify_cache is not None else None,
             **selection,
             **narrow,
+            **cover,
         }
 
     @classmethod
@@ -547,6 +554,7 @@ class MergeVerifySpec:
         _view = d.get("verify_cache")
         _selection = d.get("test_selection")
         _narrow = d.get("narrow_gate")
+        _cover = d.get("known_red")
         return cls(
             verify_commands=tuple(VerifyCommand.from_dict(vc) for vc in d["verify_commands"]),
             unscoped_typecheck=UnscopedTypecheckSpec.from_dict(d["unscoped_typecheck"]),
@@ -568,6 +576,7 @@ class MergeVerifySpec:
             # Back-compat: a pre-12427 dispatcher sends no selection.
             test_selection=WireSelection.from_dict(_selection) if _selection is not None else None,
             narrow_gate=NarrowGateWire.from_dict(_narrow) if _narrow is not None else None,
+            known_red=WireCover.from_dict(_cover) if _cover is not None else None,
         )
 
 
@@ -865,6 +874,7 @@ async def run_merge_verify_on_worktree(
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
         test_selection=spec.test_selection,
         narrow_gate=None if narrow is None else narrow.decision(),
+        known_red=spec.known_red,
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
@@ -1073,6 +1083,7 @@ class LocalRunner:
         dispatch_reason: str | None = None,
         test_selection: WireSelection | None = None,
         archive_subdir: str | None = None,
+        known_red: WireCover | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -1115,6 +1126,9 @@ class LocalRunner:
 
         *test_selection* is the merge test schedule's selection (task 12427): when set, the verdict carries
         this worktree's ``schedule_report`` on it. Nothing is excluded here; None is byte-identical.
+
+        *known_red* is the known-red cover (task 12439): a red passes over the failing checks it lists
+        (verify_known_red.py::subtract_known_red) before the flake gate. None is byte-identical.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -1131,6 +1145,7 @@ class LocalRunner:
         self._dispatch_reason = dispatch_reason
         self._test_selection = test_selection
         self._archive_subdir = archive_subdir
+        self._known_red = known_red
 
     async def health(self) -> bool:
         return True
@@ -1199,6 +1214,9 @@ class LocalRunner:
         # Task 10240: `_run_scoped` ran in this process, so this machine ran it.  The
         # merge gate's discriminator refuses a re-run on any other host.
         scoped = verify.on_this_host(scoped)
+        if not scoped.passed:
+            # Task 12439: a red only on known reds passes over them, so it skips the flake gate.
+            scoped = verify_known_red.subtract_known_red(scoped, self._known_red)
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
             # isolated + serial in THIS merge worktree; if they all pass, the red
@@ -1272,6 +1290,7 @@ class LocalRunner:
                 # The scoped commands did run, so their C4 records stand (task 10459).
                 command_resources=scoped.command_resources,
                 ran_on_host=scoped.ran_on_host,
+                over_known_red=scoped.over_known_red,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
@@ -3704,6 +3723,7 @@ class VerifyRunnerPool:
                     # a full green gate.
                     **retry_scope_event_fields(spec.verify_env),
                     **verify_event_fields(verdict),
+                    **verify_known_red.known_red_event_fields(verdict),
                     **(
                         {} if schedule is None
                         else {'schedule': schedule_block(schedule, verdict, runner_is_local=actual_runner.is_local)}
