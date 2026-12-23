@@ -6,21 +6,21 @@
 // render_app_shell.test.mjs, render_asset_skew.test.mjs,
 // render_overview_orchestrators.test.mjs, render_escalation_tabs.test.mjs,
 // render_escalation_analytics.test.mjs,
-// render_persisted_state_consumers.test.mjs): opening a dashboard
-// window that must stay console.error-free, or one whose contained throws the
-// test checks itself; clicking, switching the page's tab from its rail, and
-// finding a task's graph node, its Orchestrators-table row and its Tasks-tab
-// detail pane; finding the one element carrying a data-testid, the one
-// StatTile with a label, the one panel with a title, the one button reading a
-// text, a ProjectGroup by its label and a toolbar filter by its label; mounting
-// the whole page on a seeded window; reading a colour back
-// as the window's CSSOM serialises it; mounting a child inside a
-// RenderFailureBoundary and reading render-failure notices; letting React's
-// async act() run; answering on-demand fetches by url; checking that a
-// script loaded at build time refuses to load without a global it reads;
-// recording every render of named DF_CHARTS components from load; and
-// listing the keys in a window's storage, reading one stored value back, or
-// filling storage to its quota.
+// render_persisted_state_consumers.test.mjs, render_memory_tabs.test.mjs):
+// opening a dashboard window that must stay console.error-free, or one whose
+// contained throws the test checks itself; clicking, switching the page's tab
+// from its rail, and finding a task's graph node, its Orchestrators-table row
+// and its Tasks-tab detail pane; finding the one element carrying a
+// data-testid, the one StatTile with a label, the one panel with a title, the
+// one button reading a text, the spans carrying a badge descriptor, a
+// ProjectGroup by its label and a toolbar filter by its label; mounting the
+// whole page on a seeded window; reading a colour back as the window's CSSOM
+// serialises it; mounting a child inside a RenderFailureBoundary and reading
+// render-failure notices; letting React's async act() run; answering
+// on-demand fetches by url; checking that a script loaded at build time
+// refuses to load without a global it reads; recording every render of named
+// DF_CHARTS components from load; and listing the keys in a window's storage,
+// reading one stored value back, or filling storage to its quota.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -171,6 +171,17 @@ export function oneByTestId(root, testId) {
   const found = root.querySelectorAll(`[data-testid="${testId}"]`);
   assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);
   return found[0];
+}
+
+// Every span under `root` that renders `descriptor`: its title, its whole
+// text as the label, and each of its classes.
+export function spansDescribedBy(root, descriptor) {
+  return [...root.querySelectorAll('span')].filter(
+    span =>
+      span.title === descriptor.title &&
+      span.textContent === descriptor.label &&
+      descriptor.cls.split(' ').every(cls => span.classList.contains(cls)),
+  );
 }
 
 // The one StatTile whose label reads `label`.
