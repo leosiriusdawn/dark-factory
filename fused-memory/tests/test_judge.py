@@ -2514,24 +2514,26 @@ async def test_call_judge_cli_failure_surfaces_stderr_and_summary_in_judge_infra
 
 
 # ─────────────────────────────────────────────────────────────────────
-# RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS forwarded by judge to
-# invoke_with_cap_retry (task 1401)
+# The judge waits out a cap with invoke_with_cap_retry's default patience
+# (task 14768; task 1401 had narrowed it to the recon stage bound)
 # ─────────────────────────────────────────────────────────────────────
 
 
 class TestJudgeCapWaitSanityBound:
-    """RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is forwarded to
-    invoke_with_cap_retry by judge; prevents stalling the reconciliation
-    queue under cap."""
+    """_call_judge_cli passes no narrowed cap patience, so
+    invoke_with_cap_retry's 14-day DEFAULT_CAP_WAIT_SANITY_SECS applies.
+
+    The judge is a fire-and-forget task, deduped per run, excluded from
+    recon_busy, with a durable judge_pending marker, so a cap wait holds
+    nothing; narrowing it turned a cap into JudgeInfraError, a no-verdict
+    streak entry and eventually a project halt (Leo's rule, task 14766)."""
 
     @pytest.mark.asyncio
-    async def test_call_judge_cli_forwards_cap_wait_sanity_secs(self):
-        """(b) _call_judge_cli forwards cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
+    async def test_call_judge_cli_uses_the_default_cap_patience(self):
+        """(b) _call_judge_cli's invoke carries no cap_wait_sanity_secs."""
         from unittest.mock import AsyncMock
 
         from shared.cli_result import AgentResult
-
-        from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 
         config = _make_judge_config(
             judge_llm_provider='claude_cli',
@@ -2549,7 +2551,7 @@ class TestJudgeCapWaitSanityBound:
             new=mock,
         ):
             await judge._call_judge_cli('p', run_id='run-test')
-        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        assert 'cap_wait_sanity_secs' not in mock.call_args.kwargs
 
 
 # ─────────────────────────────────────────────────────────────────────
