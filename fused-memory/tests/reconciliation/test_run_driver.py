@@ -64,7 +64,11 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
-from reconciliation.remediation_pass_fixtures import finding_citing, in_progress_task
+from reconciliation.remediation_pass_fixtures import (
+    finding_citing,
+    in_progress_task,
+    seed_persistence,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -635,6 +639,55 @@ async def test_a_failing_remediation_tail_keeps_the_pass_completed(
         and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
     ]
     assert len(tail_failures) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failing_judge_spawn_still_escalates_a_persistent_finding(
+    tmp_path, escalation_queue, monkeypatch, caplog,
+):
+    """The judge is fire-and-forget and the persistence-gated escalation does
+    not read its marker, so a judge spawn failure is logged and the pass still
+    escalates a finding that has persisted past the threshold."""
+    finding = {
+        'description': 'Stale edge: uses_framework->React on project_alpha',
+        'severity': 'moderate',
+        'actionable': True,
+        'category': 'memory_stale',
+        'affected_ids': ['edge-abc123'],
+        'suggested_action': 'Delete stale edge',
+    }
+    async with _open_driver_harness(tmp_path, escalation_queue, judge_enabled=True) as harness:
+        await seed_persistence(harness.journal, [finding])
+        request = remediation_request(findings=[finding])
+
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            now = datetime.now(UTC)
+            flagged = [finding] if isinstance(self, IntegrityCheck) else []
+            return StageReport(
+                stage=self.stage_id, started_at=now, completed_at=now, items_flagged=flagged,
+            )
+
+        stub_stage_runs(monkeypatch, fake_run)
+        monkeypatch.setattr(
+            harness.journal, 'mark_judge_pending',
+            AsyncMock(side_effect=RuntimeError('judge marker write failed')),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            run = await harness.drive(request)
+
+    assert run.status == RunStatus.completed
+    (issue,) = [
+        e for e in _pending_in(escalation_queue, 'recon_integrity_issue')
+        if e.summary.startswith('Persistently unresolved after remediation')
+    ]
+    assert finding['description'] in issue.summary
+    (judge_failure,) = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith('reconciliation.post_completion_tail_failed')
+    ]
+    assert 'judge marker write failed' in judge_failure.getMessage()
 
 
 @pytest.mark.asyncio

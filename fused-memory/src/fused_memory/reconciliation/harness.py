@@ -571,6 +571,15 @@ clean uvicorn shutdown before cancelling; it must stay below
 ``fused-memory/tests/reconciliation/test_escalation_server_lifecycle.py`` pins."""
 
 
+def _log_post_completion_tail_failure(run_id: str, exc: Exception) -> None:
+    """Log a failed step of a durably completed run's post-completion tail."""
+    logger.warning(
+        'reconciliation.post_completion_tail_failed: %r (%s)',
+        exc, sqlite_log_fields(run_id, sqlite_classification(exc)),
+        exc_info=True,
+    )
+
+
 class UnknownProjectError(ValueError):
     """Raised when a project_id has no entry in the KNOWN_PROJECT_ROOTS registry.
 
@@ -4365,6 +4374,9 @@ class ReconciliationHarness:
         A failing step skips the steps after it, so the judge never reviews stage
         reports that failed to persist
         (tests/test_harness.py::test_run_full_cycle_failed_stage_report_persist_skips_the_judge).
+        The judge spawn is the exception: the kind's tail does not depend on
+        it, so its failure is logged and the tail still runs
+        (tests/reconciliation/test_run_driver.py::test_a_failing_judge_spawn_still_escalates_a_persistent_finding).
         """
         project_id = run.project_id
         run_id = run.id
@@ -4389,7 +4401,7 @@ class ReconciliationHarness:
             # trade-off (task 2703 δ) — made non-lossy by the durable
             # judge_pending marker _spawn_judge writes before firing (task 2708).
             if self.judge:
-                await self._spawn_judge(run_id, project_id)
+                await self._spawn_judge_logging_failure(run_id, project_id)
 
             match request.kind.policy.tail:
                 case RunTail.remediate:
@@ -4403,11 +4415,15 @@ class ReconciliationHarness:
                 case RunTail.escalate_persistent_findings:
                     await self._escalate_persistent_findings(run, scope, tree)
         except Exception as e:
-            logger.warning(
-                'reconciliation.post_completion_tail_failed: %r (%s)',
-                e, sqlite_log_fields(run_id, sqlite_classification(e)),
-                exc_info=True,
-            )
+            _log_post_completion_tail_failure(run_id, e)
+
+    async def _spawn_judge_logging_failure(self, run_id: str, project_id: str) -> None:
+        """:meth:`_spawn_judge`, with a failure logged as a post-completion tail
+        failure rather than raised, so the steps after it still run."""
+        try:
+            await self._spawn_judge(run_id, project_id)
+        except Exception as e:
+            _log_post_completion_tail_failure(run_id, e)
 
     # ── Shared cycle-summary backstop arms ────────────────────────────
     #
