@@ -1212,6 +1212,7 @@ class EscalationQueue:
         duplicate_of: str | None = None,
         resolved_via: CallerChannel | None = None,
         resolver_detail: str | None = None,
+        guard: Callable[[Escalation], None] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1293,6 +1294,15 @@ class EscalationQueue:
         flag: a captured late resolution records the assertion on its
         ``late_resolutions`` entry, and an uncaptured call discards it with
         its text.
+
+        ``guard`` (task 8477): called on the pending record as read under
+        ``escalation_id_lock``, before anything is written; any exception it
+        raises propagates, as ``ResolutionClassRequired`` does, leaving the
+        record and *outcome* untouched. It is never called on the
+        already-terminal path and not propagated through the member cascade.
+        It is opt-in, and its one caller is ``escalation/server.py::resolve_issue``,
+        which re-judges its identity gate there. The "Declared pins" argument
+        against raising below is about callers that never pass a guard.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1400,6 +1410,8 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
+            if guard is not None:
+                guard(esc)
             esc.cascade_parent_id = cascade_parent.id if cascade_parent is not None else None
             stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:

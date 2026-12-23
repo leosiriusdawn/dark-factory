@@ -6,6 +6,7 @@ the blocking task-store read a corroborated policy row calls (task 9765).
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -38,7 +39,11 @@ from escalation.models import (
     duplicate_of_survivor_conflict,
 )
 from escalation.pins import classify_pins
-from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
+from escalation.policy_gate import (
+    automated_seat_close_refusal,
+    cascade_candidates,
+    identity_resolve_refusal,
+)
 from escalation.policy_state import PolicyStateUnreadable
 from escalation.ruling_target import DEFER_HINT_DOC, defer_hint, sentinel_ruling_refusal
 from escalation.store_identity import QueueKind
@@ -353,6 +358,37 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     declared_pin,
     automated_seat_close,
 )
+
+
+class RefusedUnderLock(Exception):
+    """A gate refused the record as re-read under its lock, inside ``EscalationQueue.resolve`` (task 8477).
+
+    Raised by the guard ``resolve_issue`` hands ``queue.resolve``, which writes nothing
+    and propagates it; ``refusal`` is answered as a snapshot refusal is.
+    """
+
+    def __init__(self, refusal: Refusal) -> None:
+        super().__init__(f'{refusal.gate} refused under the lock: {refusal.code}')
+        self.refusal = refusal
+
+
+def rejudged(
+    ctx: ResolveGateInput,
+    fresh: Escalation,
+    *,
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
+    now: datetime,
+    task_status: TaskStatusLookup,
+) -> ResolveGateInput:
+    """*ctx* re-based on *fresh*, the record as re-read under its lock (task 8477).
+
+    The cascade candidates are recomputed from *fresh* and *ctx*'s member reads; the
+    class states, clock and task-status read are the caller's fresh ones.
+    """
+    return dataclasses.replace(
+        ctx, rec=fresh, candidates=tuple(cascade_candidates(fresh, ctx.members)),
+        class_states=class_states, now=now, task_status=task_status,
+    )
 
 
 # ---------------------------------------------------------------------------

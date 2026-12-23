@@ -105,8 +105,11 @@ from escalation.ladder_gates import (
     PromoteCaller,
     PromoteGateInput,
     Refusal,
+    RefusedUnderLock,
     ResolveGateInput,
     first_refusal,
+    identity_policy,
+    rejudged,
 )
 from escalation.level_forbidden_audit import LevelForbiddenAudit
 from escalation.merge_lane_resolution import (
@@ -174,7 +177,7 @@ from escalation.ruling_target import (
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
 from escalation.store_identity import StoreIdentity
-from escalation.task_status import blocking_task_status
+from escalation.task_status import RecordedReads, TaskStatusLookup, blocking_task_status
 from escalation.tool_description_block import AppendToEveryToolDescription
 
 if TYPE_CHECKING:
@@ -2452,12 +2455,14 @@ def create_server(
         children: dict[str, Any] | None,
         superseded_by: list[int] | None,
         duplicate_of: str | None,
+        task_status: TaskStatusLookup,
     ) -> ResolveGateInput | dict[str, Any]:
         """Parse and read everything the resolve gates judge, or the parse refusal that stops first.
 
         An in-process call (``tool.fn()``, stdio) is IN_PROCESS: no HTTP request is
         active, so with no injected headers it is unrestricted.
         ``rec`` is a read-only gating snapshot; every write re-reads under the per-id lock.
+        *task_status* is the call's task-store read (``RecordedReads.read``).
         """
         caller = _caller_or_refusal()
         if not isinstance(caller, CallerIdentity):
@@ -2524,6 +2529,23 @@ def create_server(
         )
         return _attach_related_pending(payload, esc)
 
+    def _identity_guard(ctx: ResolveGateInput, reads: RecordedReads) -> Callable[[Escalation], None]:
+        """The guard ``queue.resolve`` calls under the record's lock: ``identity_policy`` judged again.
+
+        It judges the record as re-read under the lock, with freshly read class switches
+        and a fresh clock, and replays the snapshot's task-store reads rather than reading
+        again (``task_status.py::RecordedReads``). A refusal raises RefusedUnderLock.
+        """
+        def guard(fresh: Escalation) -> None:
+            refusal = identity_policy(rejudged(
+                ctx, fresh, class_states=read_class_states(queue.queue_dir),
+                now=datetime.now(UTC), task_status=reads.replay,
+            ))
+            if refusal is not None:
+                raise RefusedUnderLock(refusal)
+
+        return guard
+
     def _archive_issue(
         ctx: ResolveGateInput,
         effect: TaskEffect,
@@ -2535,8 +2557,12 @@ def create_server(
         granted_files: list[str] | None,
         escalate_model: bool,
         recut: bool,
+        reads: RecordedReads,
     ) -> dict[str, Any]:
-        """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight."""
+        """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight.
+
+        ``identity_policy`` is judged again under the record's lock (:func:`_identity_guard`).
+        """
         rec = ctx.rec
         if ctx.action == ABANDON_ACTION and rec.status == 'pending':
             # The head archives before its members cascade, so this is the last point
@@ -2559,6 +2585,12 @@ def create_server(
                 children=ctx.dispositions.children_json(),
                 superseded_by=ctx.dispositions.superseded_by_json(),
                 duplicate_of=ctx.duplicate_of,
+                guard=_identity_guard(ctx, reads),
+            )
+        except RefusedUnderLock as exc:
+            return _refused(
+                'resolve_issue', exc.refusal, identity=ctx.identity, escalation_id=escalation_id,
+                subject=escalation_id,
             )
         except (ResolutionClassRequired, DuplicateOfRefused) as exc:
             # DuplicateOfRefused here is the gate's survivor read gone stale (say, a
@@ -2959,11 +2991,13 @@ def create_server(
             action=action, resolution_class=resolution_class, recut=recut, terminate=terminate,
         )) is not None:
             return error
+        reads = RecordedReads(task_status)
         ctx = _resolve_gate_input(
             escalation_id, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
             acknowledged_pins=tuple(acknowledge_declared_pins or ()),
             children=children, superseded_by=superseded_by, duplicate_of=duplicate_of,
+            task_status=reads.read,
         )
         if isinstance(ctx, dict):
             return ctx
@@ -2993,6 +3027,7 @@ def create_server(
                     dismiss=effect.record_disposition.dismisses,
                     attribution=attribution, resolution_turns=resolution_turns,
                     granted_files=granted_files, escalate_model=escalate_model, recut=recut,
+                    reads=reads,
                 )
             case unhandled:
                 assert_never(unhandled)
