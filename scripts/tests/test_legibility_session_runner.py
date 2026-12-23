@@ -31,7 +31,7 @@ from legibility.session_runner import (
 from shared.account_reserve import WorkKind
 from shared.account_state import AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
 from shared.config_models import UsageCapConfig
 from shared.testing import drive_to, make_gate_mock
 from shared.testing_reserve import (

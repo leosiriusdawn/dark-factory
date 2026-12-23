@@ -58,7 +58,7 @@ from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
 from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
 from shared.session.records import encode_cwd
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port

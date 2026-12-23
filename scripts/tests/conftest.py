@@ -939,7 +939,7 @@ def fake_claude_cli(tmp_path, monkeypatch):
     fake needs nothing else on PATH to start. Starts with the default plan;
     call ``.plan(...)`` to script it.
     """
-    from shared.cli_invoke import resolve_claude_binary
+    from shared.claude_argv import resolve_claude_binary
 
     bin_dir = tmp_path / 'fake-claude-bin'
     bin_dir.mkdir()
