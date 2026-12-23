@@ -1200,8 +1200,8 @@ class TestRepairResolutionErrors:
         journal = await build_journal_with_closed_run(
             tmp_path,
             run_id=RUN_ID,
-            # The finding lives in a LATER stage, behind the raw entry, so the
-            # scan must both skip the raw value and keep going.
+            # The finding lives in a LATER stage than the stored ``_error`` and
+            # ``_resume`` keys, which decode outside the stage map.
             findings=[],
             extra_stage_reports={
                 '_error': RAW_ERROR_ENTRY,

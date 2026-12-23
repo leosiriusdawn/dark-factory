@@ -1,5 +1,6 @@
 """Tests for the LLM-as-judge module (judge.py)."""
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,8 +23,11 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
     JudgeVerdict,
     ReconciliationRun,
+    RunError,
     RunStatus,
     RunType,
+    StageId,
+    StageReport,
     VerdictAction,
     VerdictSeverity,
 )
@@ -375,64 +379,76 @@ async def test_judge_call_llm_openai_normal(mock_journal):
     assert messages[1] == {'role': 'user', 'content': 'Evaluate this run.'}
 
 
-@pytest.mark.asyncio
-async def test_build_review_prompt_handles_error_dict_entries(mock_journal):
-    """_build_review_prompt must not crash when stage_reports contains plain dict entries.
+def _prompt_section(prompt: str, heading: str) -> str:
+    """The text under ``### <heading>`` in a review prompt, up to the next
+    ``### `` heading or the closing instruction."""
+    body = prompt.split(f'### {heading}\n', 1)[1]
+    for terminator in ('\n### ', '\nReview this run'):
+        body = body.split(terminator, 1)[0]
+    return body.strip()
 
-    The harness injects {'_error': {...}} dicts into stage_reports on failure
-    and during stale-run recovery.  Without the isinstance guard those dicts
-    raise AttributeError because they lack .items_flagged / .stats etc.
-    """
 
-    from fused_memory.models.reconciliation import (
-        ReconciliationRun,
-        RunStatus,
-        RunType,
-        StageId,
-        StageReport,
-    )
-
-    config = _make_judge_config()
-    judge = Judge(config=config, journal=mock_journal)
-
-    # Build a run whose stage_reports contains both a real StageReport and a
-    # plain-dict _error entry (as injected by harness on failure / stale recovery)
+def _review_run(*, error: RunError | None) -> ReconciliationRun:
     now = datetime.now(UTC)
-    good_report = StageReport(
-        stage=StageId.memory_consolidator,
-        started_at=now,
-        completed_at=now,
-        items_flagged=[],
-        stats={'processed': 5},
-        llm_calls=2,
-        tokens_used=100,
-    )
-    run = ReconciliationRun(
-        id='run-bug1-test',
+    return ReconciliationRun(
+        id='run-review-sections',
         project_id='test-project',
         run_type=RunType.full,
         trigger_reason='buffer_size:3',
         started_at=now,
         events_processed=3,
-        status=RunStatus.failed,
+        status=RunStatus.failed if error is not None else RunStatus.completed,
         stage_reports={
-            'memory_consolidator': good_report,
-            '_error': {
-                'error_type': 'RuntimeError',
-                'error_message': 'stage exploded',
-                'failed_stage': 'task_knowledge_sync',
-                'traceback': 'Traceback ...',
-            },
+            StageId.memory_consolidator: StageReport(
+                stage=StageId.memory_consolidator,
+                started_at=now,
+                completed_at=now,
+                items_flagged=[{'description': 'one'}, {'description': 'two'}],
+                stats={'processed': 5},
+                llm_calls=2,
+                tokens_used=100,
+            ),
         },
+        error=error,
     )
 
-    # Should NOT raise AttributeError
+
+@pytest.mark.asyncio
+async def test_build_review_prompt_shows_run_error_as_its_own_section(mock_journal):
+    """The run's error reaches the judge as its own section, and the stage
+    reports section summarises only stage reports, every one alike."""
+    judge = Judge(config=_make_judge_config(), journal=mock_journal)
+    run = _review_run(error=RunError(
+        error_type='RuntimeError',
+        error_message='stage exploded',
+        failed_stage=StageId.task_knowledge_sync,
+        traceback='Traceback ...',
+    ))
+
     prompt = judge._build_review_prompt(run, recent_verdicts=[])
 
-    # The prompt should contain data from the valid stage report
-    assert 'memory_consolidator' in prompt
-    # The prompt should also contain the error dict key
-    assert '_error' in prompt
+    run_error = _prompt_section(prompt, 'Run Error')
+    assert 'RuntimeError' in run_error
+    assert 'stage exploded' in run_error
+    assert 'task_knowledge_sync' in run_error
+    assert json.loads(_prompt_section(prompt, 'Stage Reports')) == {
+        'memory_consolidator': {
+            'items_flagged': 2,
+            'stats': {'processed': 5},
+            'llm_calls': 2,
+            'tokens_used': 100,
+        },
+    }
+    assert '_error' not in prompt
+
+
+@pytest.mark.asyncio
+async def test_build_review_prompt_renders_no_run_error_as_none(mock_journal):
+    judge = Judge(config=_make_judge_config(), journal=mock_journal)
+
+    prompt = judge._build_review_prompt(_review_run(error=None), recent_verdicts=[])
+
+    assert _prompt_section(prompt, 'Run Error') == 'none'
 
 
 @pytest.mark.asyncio
@@ -465,7 +481,7 @@ async def test_build_review_prompt_excludes_recent_verdicts(mock_journal):
         events_processed=0,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
@@ -519,7 +535,7 @@ async def test_build_review_prompt_renders_mcp_actions_without_a_journal_section
         events_processed=0,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
@@ -578,7 +594,7 @@ async def test_verdict_action_taken_persisted_after_mutation_moderate(mock_journ
         events_processed=3,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
