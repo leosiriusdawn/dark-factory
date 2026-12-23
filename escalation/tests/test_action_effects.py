@@ -240,6 +240,10 @@ _DISMISSES = TaskEffect(None, WORKFLOW_NONE, RecordDisposition.ARCHIVE_DISMISSED
 _KEEPS_OPEN = TaskEffect('blocked', WORKFLOW_PARK, RecordDisposition.KEEP_OPEN_AT_L2)
 
 
+# The key type ACTION_EFFECTS declares; a literal table states it, or its slots infer narrower.
+_Effects = dict[tuple[ResolveAction, object, object], TaskEffect]
+
+
 def _archives(disposition: RecordDisposition) -> bool:
     return disposition.archives
 
@@ -248,11 +252,11 @@ class TestActionsWhoseRowsAll:
     """An action is classified by every row it has, not by its wildcard row alone."""
 
     def test_an_action_with_only_a_specific_row_is_classified_by_it(self) -> None:
-        effects = {(ResolveAction.CLOSE_ONLY, 2, 'design_concern'): _DISMISSES}
+        effects: _Effects = {(ResolveAction.CLOSE_ONLY, 2, 'design_concern'): _DISMISSES}
         assert actions_whose_rows_all(_archives, effects) == (ResolveAction.CLOSE_ONLY,)
 
     def test_a_specific_row_that_keeps_the_record_open_excludes_the_action(self) -> None:
-        effects = {
+        effects: _Effects = {
             (ResolveAction.CLOSE_ONLY, ANY, ANY): _DISMISSES,
             (ResolveAction.CLOSE_ONLY, 2, 'design_concern'): _KEEPS_OPEN,
             (ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED,
@@ -260,11 +264,11 @@ class TestActionsWhoseRowsAll:
         assert actions_whose_rows_all(_archives, effects) == (ResolveAction.RESUME,)
 
     def test_an_action_with_no_row_is_excluded(self) -> None:
-        effects = {(ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED}
+        effects: _Effects = {(ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED}
         assert actions_whose_rows_all(_archives, effects) == (ResolveAction.RESUME,)
 
     def test_the_answer_follows_declaration_order_not_table_order(self) -> None:
-        effects = {
+        effects: _Effects = {
             (ResolveAction.CLOSE_ONLY, ANY, ANY): _DISMISSES,
             (ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED,
         }
