@@ -244,6 +244,7 @@ class _FramePinningCycle:
 
 @contextmanager
 def _frame_pinning_garbage() -> Iterator[None]:
+    """Cyclic garbage that pins the frame of any collection run inside the window, so such a collection fails the release check; freed by refcount on exit."""
     kept: list[FrameType] = []
     planted = weakref.ref(_FramePinningCycle(kept))
     try:
