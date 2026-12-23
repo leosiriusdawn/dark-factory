@@ -271,6 +271,52 @@ class TestStoreStampsTheChannel:
         queue.add_members_to_l2(l2.id, [second.id], resolved_via=CallerChannel.UNIDENTIFIED)
         assert _stored(queue, l2.id).resolved_via is CallerChannel.UNIDENTIFIED
 
+    @staticmethod
+    def _fold_unidentified_then_close_in_process(
+        queue: EscalationQueue,
+    ) -> tuple[Escalation, Escalation, Escalation]:
+        """A header-less promote folds ``second`` in; an in-process sweep then closes the L2."""
+        first = _seed(queue, level=1, task_id='97601')
+        second = _seed(queue, level=1, task_id='97602')
+        l2 = _seed(queue, level=2, task_id='97603', members=[first.id])
+        queue.add_members_to_l2(l2.id, [second.id], resolved_via=CallerChannel.UNIDENTIFIED)
+        assert _stored(queue, l2.id).resolved_via is CallerChannel.UNIDENTIFIED, 'precondition'
+        queue.resolve(l2.id, 'moot', resolved_by='moot-sweep', resolution_class='benign')
+        return first, second, l2
+
+    @pytest.mark.defect('review:9760:94d473a671c9')
+    def test_an_in_process_close_of_a_folded_l2_leaves_every_member_unstamped(
+        self, tmp_path: Path,
+    ) -> None:
+        """A close that states no channel hands none to its members, whatever the head held."""
+        queue = EscalationQueue(tmp_path)
+        first, second, _ = self._fold_unidentified_then_close_in_process(queue)
+        for member in (first, second):
+            record = _stored(queue, member.id)
+            assert record.status != 'pending', member.id
+            assert record.resolved_by == 'moot-sweep', member.id
+            assert record.resolved_via is None, member.id
+
+    def test_an_in_process_close_clears_the_promote_stamp_on_the_head(self, tmp_path: Path) -> None:
+        """The archived head describes the close, and the close stated no channel."""
+        queue = EscalationQueue(tmp_path)
+        _, _, l2 = self._fold_unidentified_then_close_in_process(queue)
+        assert _stored(queue, l2.id).resolved_via is None
+
+    def test_an_in_process_close_clears_a_parks_channel_and_detail(self, tmp_path: Path) -> None:
+        """Neither of the park's facts may sit beside the sweep's name."""
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=1, task_id='9760')
+        queue.park(
+            esc.id, 'p', resolved_by='interactive',
+            resolved_via=CallerChannel.UNIDENTIFIED, resolver_detail='claude-team-7174-carry',
+        )
+        queue.resolve(esc.id, 'moot', resolved_by='moot-sweep', resolution_class='benign')
+        record = _stored(queue, esc.id)
+        assert record.resolved_by == 'moot-sweep'
+        assert record.resolved_via is None
+        assert record.resolver_detail is None
+
 
 _REQUIRED_DRAFT: dict[str, Any] = {
     'subject': TaskSubject('9760'),
