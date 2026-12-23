@@ -24,7 +24,6 @@ import pytest_asyncio
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AllAccountsCappedException
 
-import fused_memory.reconciliation.harness as harness_module
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     EventType,
@@ -45,7 +44,10 @@ from fused_memory.reconciliation.run_context import (
     RunRequest,
     TreeSnapshot,
 )
-from fused_memory.reconciliation.scope_freshness import ScopeFreshnessResult
+from fused_memory.reconciliation.scope_freshness import (
+    build_scope_snapshot_metadata,
+    compute_scope_signature,
+)
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -74,6 +76,8 @@ pytestmark = pytest.mark.medium
 
 PROJECT_ID = 'test-project'
 TEST_PROJECT_ROOT = '/tmp/test-project'
+FOREIGN_PROJECT_ID = 'other-project'
+FOREIGN_PROJECT_ROOT = '/tmp/other-project'
 PARENT_RUN_ID = 'parent-run-id'
 CITED_TASK_ID = '901'
 KINDS = [RunKind.FULL, RunKind.BACKLOG_CHUNK]
@@ -96,11 +100,12 @@ async def _open_driver_harness(
     known_projects: dict[str, str] | None = None,
     active_runs: ActiveRunRegistry | None = None,
     memory_service: MemoryService | None = None,
+    taskmaster: AsyncMock | None = None,
     **config_overrides: Any,
 ) -> AsyncIterator[ReconciliationHarness]:
     async with open_harness(
         tmp_path,
-        taskmaster=AsyncMock(),
+        taskmaster=AsyncMock() if taskmaster is None else taskmaster,
         config=make_harness_config(**{'judge_enabled': False, **config_overrides}),
         known_projects=known_projects or {PROJECT_ID: TEST_PROJECT_ROOT},
         escalation_queue=escalation_queue,
@@ -690,48 +695,82 @@ async def test_a_failing_judge_spawn_still_escalates_a_persistent_finding(
     assert 'judge marker write failed' in judge_failure.getMessage()
 
 
+def _scope_correction_finding() -> dict:
+    """An actionable cross-project scope-correction finding about a foreign task."""
+    return {
+        'description': f'Thread on {FOREIGN_PROJECT_ID}:77 is filed under {PROJECT_ID}',
+        'severity': 'moderate',
+        'actionable': True,
+        'category': 'cross_project_routing',
+        'cited_tasks': [{'project_id': FOREIGN_PROJECT_ID, 'task_id': '77'}],
+        'suggested_action': 'Re-scope the thread',
+    }
+
+
+def _unchanged_since_its_snapshot(finding: dict) -> tuple[AsyncMock, MemoryService]:
+    """A taskmaster and a memory service under which *finding*'s subject task is
+    unchanged since the freshness snapshot the memory service holds for it."""
+    signature = compute_scope_signature(finding, PROJECT_ID)
+    assert signature is not None
+    task_ref, flag_key = signature
+    subject = {
+        'id': 77, 'status': 'pending',
+        'updatedAt': '2026-12-01T00:00:00+00:00', 'description': 'A foreign task',
+    }
+    snapshot = build_scope_snapshot_metadata(
+        task_ref=task_ref, flag_key=flag_key,
+        subject_project_id=FOREIGN_PROJECT_ID, subject_task_id='77',
+        status=subject['status'], updated_at=subject['updatedAt'],
+        description=subject['description'],
+        run_id='an-earlier-run', snapshot_at='2026-12-01T00:00:00+00:00',
+    )
+    memory_service = make_memory_service()
+    memory_service.get_memories_by_metadata = AsyncMock(return_value=[
+        {'id': 'snapshot-1', 'created_at': '2026-12-01T00:00:00+00:00', 'metadata': snapshot},
+    ])
+    taskmaster = AsyncMock()
+    taskmaster.get_task = AsyncMock(return_value=subject)
+    return taskmaster, memory_service
+
+
 @pytest.mark.asyncio
 async def test_an_all_fresh_remediation_pass_completes_without_running_a_stage(
-    harness, escalation_queue, monkeypatch, caplog,
+    tmp_path, escalation_queue, monkeypatch, caplog,
 ):
-    request = remediation_request()
-    skipped = list(request.findings)
-    monkeypatch.setattr(
-        harness_module, 'precheck_scope_correction_freshness',
-        AsyncMock(return_value=ScopeFreshnessResult(
-            to_reinvestigate=[],
-            skipped=skipped,
-            stats={
-                'scope_freshness_candidates': 1,
-                'scope_freshness_reinvestigated': 0,
-                'scope_freshness_skipped': 1,
-            },
-        )),
-    )
-    ran: list[StageId] = []
+    finding = _scope_correction_finding()
+    taskmaster, memory_service = _unchanged_since_its_snapshot(finding)
+    async with _open_driver_harness(
+        tmp_path, escalation_queue,
+        known_projects={PROJECT_ID: TEST_PROJECT_ROOT, FOREIGN_PROJECT_ID: FOREIGN_PROJECT_ROOT},
+        taskmaster=taskmaster, memory_service=memory_service,
+    ) as harness:
+        request = remediation_request(findings=[finding])
+        ran: list[StageId] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
-        ran.append(self.stage_id)
-        return _report(self.stage_id)
+        async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+            ran.append(self.stage_id)
+            return _report(self.stage_id)
 
-    stub_stage_runs(monkeypatch, fake_run)
+        stub_stage_runs(monkeypatch, fake_run)
 
-    with caplog.at_level(logging.INFO):
-        run = await harness.drive(request)
+        with caplog.at_level(logging.INFO):
+            run = await harness.drive(request)
+
+        row = await harness.journal.get_run(request.run_id)
 
     assert run.status == RunStatus.completed
-    row = await harness.journal.get_run(request.run_id)
     assert row is not None
     assert row.status == RunStatus.completed
     report = row.stage_reports[StageId.integrity_check]
     assert isinstance(report, StageReport)
     assert report.agent_outcome is StageAgentOutcome.not_launched
-    assert report.items_flagged == skipped
+    assert report.items_flagged == [finding]
     assert report.started_at == run.started_at
     assert report.completed_at == run.completed_at
     assert ran == []
     assert escalation_queue.get_pending() == []
     assert _records_named(caplog, 'reconciliation.remediation_completed') == []
+    taskmaster.get_task.assert_awaited_once_with(task_id='77', project_root=FOREIGN_PROJECT_ROOT)
 
 
 @pytest.mark.asyncio
