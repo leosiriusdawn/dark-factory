@@ -1169,6 +1169,27 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
     def config(self, git_repo: Path, git_config: GitConfig, tmp_path: Path) -> OrchestratorConfig:
         return self._config(git_repo, git_config, tmp_path)
 
+    async def test_the_successors_docs_check_runs_on_the_remote_it_holds(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """Task 14033: B, verified on the remote and still holding it, runs its docs-delta check there."""
+        async with _docs_scene(git_ops, config) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+
+        assert outcome_b.status == 'done', outcome_b
+        assert scene.gate_reasons('dd-b') == ['docs_delta']
+        specs = [call.args[1] for call in scene.remote.run_merge_verify.await_args_list]
+        assert [spec.narrow_gate is not None for spec in specs] == [False, True]
+        wire = specs[1].narrow_gate
+        assert (wire.resolution, wire.changed_paths) == (MergeGateResolution.DOCS, ('docs/note.md',))
+        # A's docs check alone ran on local.
+        assert _docs_checks(scene) == [('docs/note.md',)]
+        b_resolutions = _events(scene.store, EventType.merge_gate_resolution, 'dd-b')
+        assert [(row['decided_by'], row['runner']) for row in b_resolutions] == [('reverify_gate', 'remote-dd')]
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
+
     async def test_a_docs_only_move_keeps_the_successors_verify_and_lands_both(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
