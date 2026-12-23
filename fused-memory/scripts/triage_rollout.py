@@ -67,7 +67,6 @@ from fused_memory.maintenance.triage_rollout_status import (
     STORE_CONTROL,
     STORE_EVIDENCE,
     UNVERSIONED_WITNESSES,
-    Finding,
     RendererVerdict,
     RolloutStatus,
     Severity,
@@ -85,6 +84,8 @@ from fused_memory.server.triage_alerts import (
     fault_alert_key,
     incident_standing,
     stop_alert_key,
+    watch_alert_key,
+    watch_alert_prefix,
     watch_incident_prefix,
 )
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
@@ -355,15 +356,11 @@ async def remediation(deps: CommandDeps, args: argparse.Namespace) -> tuple[int,
 # -- watch ---------------------------------------------------------------------
 
 
-def _incident_prefix(anchor: str, finding: Finding) -> str:
-    return f'watch:{anchor}:{finding.finding.value}:{finding.subject or "-"}'
-
-
 def _incident_key(prefix: str, existing: tuple[AlertRecord, ...]) -> str:
     """The open incident's key under *prefix*, or the next generation's: a recurrence is a new incident."""
     mine = [alert for alert in existing if watch_incident_prefix(alert.dedup_key) == prefix]
     standing = next((alert for alert in mine if alert.resolved_at is None), None)
-    return standing.dedup_key if standing is not None else f'{prefix}#{len(mine)}'
+    return standing.dedup_key if standing is not None else watch_alert_key(prefix, len(mine))
 
 
 @dataclass
@@ -393,7 +390,7 @@ async def _raise_alerts(control: TriageControlStore, reading: RolloutStatus, now
             fault = ControlFault(finding.subject)
             key, kind, facts = fault_alert_key(epoch_id, fault), AlertKind.FAULT, AlertFacts(reason=fault.value)
         else:
-            prefix = _incident_prefix(anchor, finding)
+            prefix = watch_alert_prefix(anchor, finding.finding.value, finding.subject)
             prefixes.add(prefix)
             key, kind, facts = _incident_key(prefix, existing), AlertKind.WATCH, AlertFacts(reason=finding.finding.value)
         if await control.enqueue_alert(key, kind, epoch_id, None, at=now, facts=facts.as_record()):

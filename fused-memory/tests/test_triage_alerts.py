@@ -22,6 +22,9 @@ from fused_memory.server.triage_alerts import (
     alert_anchor,
     deliver_due_alerts,
     emit_triage_rollout_escalation,
+    watch_alert_key,
+    watch_alert_prefix,
+    watch_incident_prefix,
 )
 from fused_memory.server.write_triage import _ANCHOR_TASK_ID as FAIL_OPEN_ANCHOR
 from fused_memory.services.triage_control_store import TriageControlStore
@@ -42,6 +45,10 @@ def _alert(kind: AlertKind = AlertKind.STOP, epoch_id: str = 'epoch1', report_id
         dedup_key=f'{kind.value}:{epoch_id}:{report_id}', kind=kind, epoch_id=epoch_id,
         report_id=report_id, enqueued_at=T0, next_attempt_at=T0,
     )
+
+
+def _watch_key(finding: str, generation: int = 0, anchor: str = 'e1') -> str:
+    return watch_alert_key(watch_alert_prefix(anchor, finding, None), generation)
 
 
 def _watch(dedup_key: str, epoch_id: str = 'e1') -> AlertRecord:
@@ -117,8 +124,8 @@ class TestTheEscalation:
 
     @pytest.mark.defect('review:14601:6c44897dede6')
     def test_two_different_incidents_of_one_kind_and_epoch_file_two_records(self, tmp_path: Path):
-        stale = _watch('watch:e1:worker_stale:-#0')
-        audit = _watch('watch:e1:audit_stale:-#0')
+        stale = _watch(_watch_key('worker_stale'))
+        audit = _watch(_watch_key('audit_stale'))
 
         first = emit_triage_rollout_escalation(str(tmp_path), stale, FACTS)
         second = emit_triage_rollout_escalation(str(tmp_path), audit, FACTS)
@@ -128,26 +135,34 @@ class TestTheEscalation:
         filed = _filed(tmp_path)
         assert sorted(record['id'] for record in filed) == sorted([first, second])
         by_id = {record['id']: record['detail'] for record in filed}
-        assert 'dedup_key=watch:e1:worker_stale:-#0' in by_id[first]
-        assert 'dedup_key=watch:e1:audit_stale:-#0' in by_id[second]
+        assert f'dedup_key={stale.dedup_key}' in by_id[first]
+        assert f'dedup_key={audit.dedup_key}' in by_id[second]
 
     @pytest.mark.defect('review:14601:6c44897dede6')
     def test_a_reminder_folds_into_its_own_incident_and_a_recurrence_files_anew(self, tmp_path: Path):
-        first = emit_triage_rollout_escalation(str(tmp_path), _watch('watch:e1:worker_stale:-#0'), FACTS)
+        first = emit_triage_rollout_escalation(str(tmp_path), _watch(_watch_key('worker_stale')), FACTS)
         reminder = emit_triage_rollout_escalation(
-            str(tmp_path), _watch('watch:e1:worker_stale:-#0'), FACTS, reminder=True,
+            str(tmp_path), _watch(_watch_key('worker_stale')), FACTS, reminder=True,
         )
-        recurrence = emit_triage_rollout_escalation(str(tmp_path), _watch('watch:e1:worker_stale:-#1'), FACTS)
+        recurrence = emit_triage_rollout_escalation(str(tmp_path), _watch(_watch_key('worker_stale', 1)), FACTS)
 
         assert reminder == first
         assert recurrence != first
         assert len(_filed(tmp_path)) == 2
 
+    def test_a_watch_key_is_its_incident_prefix_and_generation(self):
+        prefix = watch_alert_prefix('e1', 'worker_stale', None)
+
+        assert prefix == 'watch:e1:worker_stale:-'
+        assert watch_alert_prefix('e1', 'store_unavailable', 'write_triage') == 'watch:e1:store_unavailable:write_triage'
+        assert watch_alert_key(prefix, 3) == 'watch:e1:worker_stale:-#3'
+        assert watch_incident_prefix(watch_alert_key(prefix, 3)) == prefix
+
     def test_the_anchor_is_its_own_and_never_the_fail_open_storms(self):
         keys = [
-            'stop:e1:r1', 'stop:e2:r1', 'fault:e1:untrusted_epoch', 'watch:e1:worker_stale:-#0',
-            'watch:e1:audit_stale:-#0', 'watch:e1:worker_stale:-#1', 'watch:r-1:release_mismatch:-#0',
-            'watch:r.1:release_mismatch:-#0',
+            'stop:e1:r1', 'stop:e2:r1', 'fault:e1:untrusted_epoch', _watch_key('worker_stale'),
+            _watch_key('audit_stale'), _watch_key('worker_stale', 1), _watch_key('release_mismatch', anchor='r-1'),
+            _watch_key('release_mismatch', anchor='r.1'),
         ]
         anchors = {alert_anchor(key) for key in keys}
 

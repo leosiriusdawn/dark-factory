@@ -131,8 +131,22 @@ def fault_alert_key(epoch_id: str, fault: ControlFault) -> str:
     return f'fault:{epoch_id}:{fault.value}'
 
 
+def watch_alert_prefix(anchor: str, finding: str, subject: str | None) -> str:
+    """The incident prefix of watch finding *finding* (its value) on *subject*, under *anchor* (the epoch, else the release).
+
+    Every generation of one finding's incidents shares it; :func:`watch_alert_key`
+    adds the generation and :func:`watch_incident_prefix` takes it back off.
+    """
+    return f'watch:{anchor}:{finding}:{subject or "-"}'
+
+
+def watch_alert_key(prefix: str, generation: int) -> str:
+    """The outbox dedup key of the *generation*-th incident under *prefix*: a recurrence is a new generation."""
+    return f'{prefix}#{generation}'
+
+
 def watch_incident_prefix(dedup_key: str) -> str:
-    """The incident prefix of a watch alert's outbox key ``<prefix>#<generation>``."""
+    """The incident prefix of a watch alert's outbox key, as :func:`watch_alert_key` built it."""
     return dedup_key.rpartition('#')[0]
 
 

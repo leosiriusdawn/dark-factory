@@ -10943,6 +10943,9 @@ is the control-store outbox key:
 - `watch:<epoch or release>:<finding>:<subject>#<n>`: one per incident. An
   incident that clears is resolved, and a recurrence is incident `n+1`.
 
+Each key has one home in `server/triage_alerts.py`: `stop_alert_key`,
+`fault_alert_key`, and `watch_alert_prefix` with `watch_alert_key`.
+
 An undelivered alert is retried from 60 s, doubling, capped at
 `alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what
 is still owed. While its incident stands, a delivered alert is reminded once

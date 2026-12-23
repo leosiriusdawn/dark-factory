@@ -83,6 +83,7 @@ from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
 from fused_memory.server.main import start_triage_controller
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.server.triage_alerts import watch_alert_key, watch_alert_prefix
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, TargetRecord
 from fused_memory.server.triage_controller import (
     OverrideGrant,
@@ -1272,7 +1273,7 @@ class TestWatchAlertDeliveryByTheController:
         """
         epoch = await rig.arm(Phase.SHADOW)
         controller = await rig.open()
-        key = f'watch:{epoch.epoch_id}:{WatchFinding.EXPIRED_HOLDS.value}:-#0'
+        key = watch_alert_key(watch_alert_prefix(epoch.epoch_id, WatchFinding.EXPIRED_HOLDS.value, None), 0)
         assert await controller.control.enqueue_alert(
             key, AlertKind.WATCH, epoch.epoch_id, None, at=rig.clock.now,
             facts={'reason': WatchFinding.EXPIRED_HOLDS.value},
