@@ -15,15 +15,18 @@ import {
   allowAsyncAct,
   assertRefusesToLoad,
   click,
+  metaOf,
   openContainingWindow,
   openWindow,
   orchTaskRow,
   panelTitled,
   railButton,
   settle,
+  sparkLine,
   statTile,
   stubFetch,
   styledColor,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -125,20 +128,6 @@ function seededOverview(t, arm) {
   const harness = openWindow(t);
   seedOverview(harness.window, arm);
   return { window: harness.window, container: mountOverview(harness) };
-}
-
-function view(window, datum, format) {
-  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
-}
-
-// The `d` of a Sparkline's line: its last path, drawn over the area.
-function sparkLine(tile) {
-  const paths = tile.querySelectorAll('.spark svg path');
-  return paths.length === 0 ? null : paths[paths.length - 1].getAttribute('d');
-}
-
-function metaOf(panel) {
-  return panel.querySelector('.panel-head > .meta');
 }
 
 // ── OverviewTab ───────────────────────────────────────────────────────────

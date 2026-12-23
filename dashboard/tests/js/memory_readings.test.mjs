@@ -6,8 +6,9 @@
 // Datums (data/write_journal.py::get_memory_ops via
 // redux_api.shape_memory_graphs; server half test_memory_graphs.py). MemoryTab, the Overview and the topbar read
 // both through this module, so the decisions it makes are asserted here, where
-// node can execute them. Their WIRING is pinned structurally in Python
-// (test_tab_memory.py, test_tab_overview.py, test_app_chrome_census.py).
+// node can execute them. Their WIRING is rendered in jsdom, MemoryTab's by
+// render_memory_tabs.test.mjs and the Overview's by
+// render_overview_orchestrators.test.mjs.
 //
 // Run via `node --test` (dashboard/tests/test_graph_layout_js.py's
 // `**/*.test.mjs` glob auto-discovers this file).
