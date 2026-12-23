@@ -27,14 +27,18 @@ from _merge_test_schedule_readout_scene import (
     matched_report,
     mismatched_report,
     planned_block,
+    replay_record,
+    selection,
     snapshot_tree,
     unavailable_block,
     would_leak,
 )
 from _scripts_loader import SCRIPTS_DIR, load_script
 
+from orchestrator.merge_test_schedule.model import PRICED_CLASSES, FileClass, ModelFit
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailableReason
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig, StopRuleConfig
+from orchestrator.verify_outcome_store import Stage
 
 pytestmark = pytest.mark.medium
 
@@ -612,3 +616,259 @@ class TestStopRule:
         assert value['tripped'] is False
         assert (value['tripped_at'], value['rearmed_at']) == (_hours(6).isoformat(), _hours(7).isoformat())
         assert value['trip_reason'] == 'duration'
+
+
+def _scene_fit(fit_id: int = 0, *, flake_rate: dict[str, float] | None = None) -> ModelFit:
+    return ModelFit(
+        fit_id=fit_id, fitted_at=NOW - timedelta(days=1), full_run_seconds=200.0, seconds=SECONDS,
+        flake_rate=flake_rate,
+        hazard={cls: 1e-5 * (n + 1) for n, cls in enumerate(PRICED_CLASSES)},
+        catches={cls: n for n, cls in enumerate(PRICED_CLASSES)},
+    )
+
+
+class TestFitHazards:
+    def test_the_newest_fit_beside_the_start_hazards(self, readout, capsys, scene):
+        scene.write_config()
+        scene.fit()
+        newest = scene.write_fit(_scene_fit())
+
+        value = _readout_json(readout, capsys, scene)['fit_hazards']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        start = MergeTestScheduleConfig().start_hazards()
+        assert value['fit_id'] == newest.fit_id
+        assert value['fitted_at'] == newest.fitted_at.isoformat()
+        assert value['timed_files'] == 4
+        assert value['flake_rate'] is None
+        assert value['classes'] == {
+            cls.value: {'fitted': pytest.approx(1e-5 * (n + 1)), 'start': start.for_class(cls), 'catches': n}
+            for n, cls in enumerate(PRICED_CLASSES)
+        }
+        body = _section(text, 'hazards')
+        assert 'flake rate: absent' in body
+        assert str(newest.fit_id) in body
+        assert FileClass.RECENT_RED.value in body
+
+    def test_a_fit_with_flake_rates_prints_them(self, readout, capsys, scene):
+        scene.write_config()
+        scene.write_fit(_scene_fit(flake_rate={A1: 0.01, B1: 0.03}))
+
+        value = _readout_json(readout, capsys, scene)['fit_hazards']
+
+        assert value['flake_rate'] == {'files': 2, 'mean': pytest.approx(0.02)}
+
+    def test_no_fit_is_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+
+        assert _readout_json(readout, capsys, scene)['fit_hazards'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'hazards')
+
+
+SHA_A, SHA_Z = 'a' * 40, 'z' * 40
+
+
+class TestPredictedAgainstMeasured:
+    def test_the_block_fit_seconds_of_the_files_each_run_executed(self, readout, capsys, scene):
+        scene.write_config()
+        fit = scene.fit()
+        scene.verify_row(planned_block('rk1', fit=fit), merge_sha=SHA_A)
+        scene.verify_row(planned_block('rk1', fit=fit), merge_sha=SHA_A, attempt=2)
+        untimed = 'gamma/tests/test_g.py'
+        scene.outcome_run('or1', SHA_A, {
+            'unit': {f'{A1}::test_x': 5.0, f'{A1}::test_y': 7.0, f'{untimed}::test_g': 5.0},
+            'integration': {f'{B1}::test_b': 25.0},
+        })
+        scene.outcome_run('or2', SHA_Z, {'unit': {f'{A2}::test_z': 3.0}})
+        scene.outcome_run('or-stale', SHA_A, {'unit': {f'{A1}::test_x': 99.0}}, at=STALE)
+        scene.outcome_run('or-task', SHA_A, {'unit': {f'{A1}::test_x': 99.0}}, stage=Stage.TASK)
+        scene.outcome_run('or-remote', SHA_A, {'unit': {f'{A1}::test_x': 99.0}}, runner='remote-a')
+
+        value = _readout_json(readout, capsys, scene)['predicted_vs_measured']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert value['runs_compared'] == 1
+        assert value['predicted_seconds'] == pytest.approx(10.0 + 30.0)
+        assert value['measured_seconds'] == pytest.approx(42.0)
+        assert value['ratio'] == pytest.approx(42.0 / 40.0)
+        assert value['no_block'] == 1
+        body = _section(text, 'Predicted against measured')
+        assert WINDOW in body
+        assert 'counts 0' in body
+
+    def test_no_outcome_row_in_the_window_is_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+        fit = scene.fit()
+        scene.verify_row(planned_block('rk1', fit=fit), merge_sha=SHA_A)
+        scene.outcome_run('or-stale', SHA_A, {'unit': {f'{A1}::test_x': 9.0}}, at=STALE)
+
+        assert _readout_json(readout, capsys, scene)['predicted_vs_measured'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'Predicted against measured')
+
+
+class TestBoundBreaches:
+    def test_a_lane_move_with_a_selection_and_no_event_measures_zero(self, readout, capsys, scene):
+        scene.write_config()
+        scene.cover('rk-cover')
+        tip, check = scene.move('mk1', selection=selection('0' * 40, (A1,)))
+        assert check.breaches == ()
+
+        value = _readout_json(readout, capsys, scene)['bound_breaches']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert (value['lane_moves'], value['breach_moves'], value['breach_files'], value['inconsistent']) == (1, 0, 0, 0)
+        assert (value['pass_mark'], value['met']) == ('none', True)
+        assert 'pass mark: none: met' in _section(text, 'Bound breaches')
+        assert tip
+
+    def test_breach_entries_are_judged_by_the_planner_predicate(self, readout, capsys, scene):
+        scene.write_config()
+        tip, check = scene.move('mk1', selection=selection('0' * 40, (A1, B2)))
+        assert len(check.breaches) == 2, 'no file is covered, so each left-out file is bound due'
+        scene.breach_event(
+            'mk1', tip, [{'path': b.path, 'uncovered': b.uncovered, 'bound': b.bound} for b in check.breaches],
+        )
+        scene.breach_event('mk2', tip, [{'path': A2, 'uncovered': 0, 'bound': 14}])
+        scene.breach_event('mk-stale', tip, [{'path': A2, 'uncovered': None, 'bound': 14}], at=STALE)
+
+        value = _readout_json(readout, capsys, scene)['bound_breaches']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert (value['lane_moves'], value['breach_moves'], value['breach_files']) == (1, 2, 3)
+        assert value['inconsistent'] == 1
+        assert value['met'] is False
+        assert {entry['path'] for entry in value['entries'] if entry['inconsistent']} == {A2}
+        body = _section(text, 'Bound breaches')
+        assert WINDOW in body
+        assert 'inconsistent' in body
+        assert 'pass mark: none: not met' in body
+
+    def test_moves_with_no_selection_are_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+        scene.move('mk1')
+
+        assert _readout_json(readout, capsys, scene)['bound_breaches'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'Bound breaches')
+
+
+def _replay_scene(scene: ReadoutScene, *records) -> None:
+    """rk1 ran A1 only (10 of U 200), so it left out 0.95 of a full run; its allowed wall is 0.525 of a pass."""
+    scene.write_config()
+    fit = scene.fit()
+    scene.verify_row(planned_block('rk1', fit=fit, files=Files(changed=(A1,))))
+    for record in records:
+        scene.replay(record)
+
+
+class TestSubsetReplays:
+    def test_replays_by_baseline_with_the_aggregate_mark(self, readout, capsys, scene):
+        _replay_scene(
+            scene,
+            replay_record('rk1', wall_seconds=50.0, baseline_wall=100.0, apart_seconds=30.0),
+            replay_record('rk1', started_at=RECENT - timedelta(minutes=1), baseline_wall=None),
+            replay_record('rk1', started_at=RECENT - timedelta(minutes=2), completed=False, apart_seconds=90.0),
+            replay_record('rk-gone', started_at=RECENT - timedelta(minutes=3), apart_seconds=10.0),
+            replay_record('rk1', started_at=STALE, apart_seconds=999.0),
+        )
+
+        value = _readout_json(readout, capsys, scene)['subset_replays']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert (value['replays'], value['with_baseline'], value['without_baseline']) == (4, 3, 1)
+        assert (value['judged'], value['unjudged']) == (1, 2)
+        assert value['max_apart_seconds'] == pytest.approx(90.0)
+        assert value['replay_wall_seconds'] == pytest.approx(50.0)
+        assert value['allowed_wall_seconds'] == pytest.approx((1 - 0.95 / 2) * 100.0)
+        assert value['met'] is True
+        body = _section(text, 'Subset replays')
+        assert WINDOW in body
+        assert ': met' in body
+
+    def test_a_replay_too_slow_for_its_share_is_not_met(self, readout, capsys, scene):
+        _replay_scene(scene, replay_record('rk1', wall_seconds=60.0, baseline_wall=100.0))
+
+        value = _readout_json(readout, capsys, scene)['subset_replays']
+
+        assert (value['judged'], value['met']) == (1, False)
+
+    def test_replays_with_no_baseline_leave_the_mark_with_no_producer(self, readout, capsys, scene):
+        _replay_scene(scene, replay_record('rk1', baseline_wall=None))
+
+        value = _readout_json(readout, capsys, scene)['subset_replays']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert (value['replays'], value['without_baseline'], value['judged']) == (1, 1, 0)
+        assert value['replay_wall_seconds'] is None
+        assert value['met'] is False
+        body = _section(text, 'Subset replays')
+        assert NO_PRODUCER in body
+        assert 'not met' in body
+
+    def test_no_replay_record_is_no_producer(self, readout, capsys, scene):
+        _replay_scene(scene)
+
+        assert _readout_json(readout, capsys, scene)['subset_replays'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'Subset replays')
+
+
+class TestControls:
+    def test_controls_their_median_and_the_share_over_budget(self, readout, capsys, scene):
+        scene.write_config()
+        scene.control_run({'seconds': 100.0, 'over_budget': False})
+        scene.control_run({'seconds': 300.0, 'over_budget': True})
+        scene.control_run({'seconds': 200.0, 'over_budget': False})
+        scene.control_run({'seconds': 50.0})
+        scene.control_run({'seconds': 999.0, 'over_budget': True}, at=STALE)
+
+        value = _readout_json(readout, capsys, scene)['controls']
+
+        assert value == {
+            'runs': 3, 'median_seconds': pytest.approx(200.0), 'over_budget_share': pytest.approx(1 / 3),
+            'unreadable': 1,
+        }
+
+    def test_no_control_run_is_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+
+        assert _readout_json(readout, capsys, scene)['controls'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'Controls')
+
+
+class TestCausingLandings:
+    def test_leaks_naming_a_causing_landing_by_class(self, readout, capsys, scene):
+        scene.write_config()
+        scene.move('mk1')
+        seq = scene.move_seq('mk1')
+        scene.leak('e1', cause_task_id='501', move_seq=seq)
+        scene.leak('e2', cause_task_id='502', move_seq=seq)
+        scene.leak('e3', leak_class='DIRECT_COMMIT', cause_task_id='501', move_seq=seq)
+        scene.leak('e4', move_seq=seq)
+        scene.leak('e5', cause_task_id='503', move_seq=99_999)
+
+        value = _readout_json(readout, capsys, scene)['causing_landings']
+        _code, text = _readout_text(readout, capsys, scene)
+
+        assert value == {
+            'leaks': 4,
+            'with_cause': 3,
+            'by_class': {
+                'DIRECT_COMMIT': {'leaks': 1, 'causing_tasks': ['501']},
+                'SCHEDULE': {'leaks': 2, 'causing_tasks': ['501', '502']},
+            },
+            'not_in_window': 1,
+        }
+        body = _section(text, 'causing landing')
+        assert '501' in body
+
+    def test_no_leak_row_is_no_producer(self, readout, capsys, scene):
+        scene.write_config()
+        scene.move('mk1')
+
+        assert _readout_json(readout, capsys, scene)['causing_landings'] is None
+        _code, text = _readout_text(readout, capsys, scene)
+        assert NO_PRODUCER in _section(text, 'causing landing')

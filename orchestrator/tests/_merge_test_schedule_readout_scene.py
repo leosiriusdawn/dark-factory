@@ -21,12 +21,13 @@ import yaml
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_test_schedule_fit import model_fit
 from _scene_git import commit, git
-from shared.project_layout import runs_db
+from shared.project_layout import runs_db, verify_outcomes_db
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
+    FileDecision,
     FileState,
     MergeTestSelection,
     ScheduleSnapshot,
@@ -36,10 +37,12 @@ from orchestrator.merge_test_schedule.plan import (
     plan_selection,
 )
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
+from orchestrator.merge_test_schedule.replay import Baseline, ModuleTiming, ReplayRecord, write_replay_record
 from orchestrator.merge_test_schedule.state import (
     BoundCheck,
     ScheduleStore,
     WouldLeakRow,
+    read_newest_moves,
     record_move,
     record_verdict,
     record_would_leaks,
@@ -50,6 +53,7 @@ from orchestrator.merge_test_schedule.state import (
 from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, RunIdentity, Stage, record_leg
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 #: An hour inside the default 14-day window.
@@ -211,6 +215,69 @@ class ReadoutScene:
             )
         conn.close()
 
+    def write_fit(self, fit: ModelFit) -> ModelFit:
+        """*fit* stored as the newest fit through state.write_model_fit, returned with its assigned id."""
+        return asyncio.run(write_model_fit(self.store, fit, {'file_runs': len(fit.seconds)}))
+
+    def move_seq(self, run_key: str) -> int:
+        """The seq of the main_move row *run_key* recorded."""
+        moves = asyncio.run(read_newest_moves(self.store, 1000))
+        assert not isinstance(moves, ScheduleUnavailable), moves
+        return next(move.seq for move in moves if move.run_key == run_key)
+
+    def breach_event(self, run_key: str, tip: str, breaches: Iterable[Mapping[str, Any]], *, at: datetime = RECENT) -> int:
+        """A merge_schedule_bound_breach row with record.py::_announce_breach's payload."""
+        listed = [dict(entry) for entry in breaches]
+        data = {'run_key': run_key, 'tip_commit': tip, 'count': len(listed), 'breaches': listed}
+        return self.emit(EventType.merge_schedule_bound_breach, data, at=at)
+
+    def control_run(self, data: dict[str, Any], *, at: datetime = RECENT) -> int:
+        """A ``control_run`` row (PRD §6.6). No EventType declares it before leaf B1 (task 12435), so the row is
+        emitted through EventStore as another type and then retyped, beside the restamp ``emit`` makes."""
+        row_id = self.emit(EventType.merge_verify, data, at=at)
+        with sqlite3.connect(self.runs_db) as conn:
+            conn.execute("UPDATE events SET event_type = 'control_run' WHERE id = ?", (row_id,))
+        conn.close()
+        return row_id
+
+    def leak(
+        self, episode_id: str, *, leak_class: str = 'SCHEDULE', cause_task_id: str | None = None,
+        move_seq: int | None = None, file: str = A1,
+    ) -> None:
+        """One leak row; no producer writes the table before leaf B4, so a plain sqlite insert does."""
+        assert self.store.path.exists(), 'write through a producer first, so the store has its schema'
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+                'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                (episode_id, file, leak_class, None, cause_task_id, 'scene', move_seq, 1),
+            )
+        conn.close()
+
+    def outcome_run(
+        self,
+        run_key: str,
+        sha: str,
+        legs: Mapping[str, Mapping[str, float]],
+        *,
+        at: datetime = RECENT,
+        stage: Stage = Stage.MERGE,
+        runner: str = 'local',
+    ) -> None:
+        """One verify run in task 12332's outcome store through record_leg: per leg, each node's seconds."""
+        run = RunIdentity(
+            run_key=run_key, stage=stage, runner=runner, task_id='1', attempt=1, sha=sha,
+            base_sha=None if stage is Stage.MERGE else 'b' * 40, chain_task_ids=None,
+        )
+        for leg, nodes in legs.items():
+            executions = [NodeExecution(node, Outcome.PASS, seconds) for node, seconds in nodes.items()]
+            assert record_leg(
+                verify_outcomes_db(self.root), run, leg=leg, segment=None, executions=executions, recorded_at=at,
+            )
+
+    def replay(self, record: ReplayRecord) -> Path:
+        return write_replay_record(self.root, record)
+
     def cover(self, run_key: str, paths: Iterable[str] = TEST_FILES, *, at: datetime = RECENT) -> None:
         """file_coverage rows for *paths* under *run_key*, through state.record_verdict."""
         asyncio.run(
@@ -341,3 +408,45 @@ def assert_read_only(before: Mapping[str, bytes], after: Mapping[str, bytes]) ->
         if not (path.endswith(('-wal', '-shm')) and path[:-4] in before)
     ]
     assert not stray, f'the readout created {stray}'
+
+
+def selection(tip: str, excluded: Iterable[str], fit_id: int = 1) -> MergeTestSelection:
+    """A lane selection at *tip* that runs every scene test file but *excluded*."""
+    left_out = frozenset(excluded)
+    return MergeTestSelection(
+        tip_commit=tip, cursor=1, fit_id=fit_id, enumeration_digest='scene-digest',
+        decisions=tuple(
+            FileDecision(
+                path=path, cls=FileClass.REST, run=None if path in left_out else RunReason.CHANGED, value=-1.0,
+                seconds=SECONDS[path],
+            )
+            for path in sorted(TEST_FILES)
+        ),
+        trimmed=0,
+    )
+
+
+def replay_record(
+    run_key: str,
+    *,
+    started_at: datetime = RECENT,
+    wall_seconds: float = 50.0,
+    baseline_wall: float | None = 100.0,
+    apart_seconds: float = 30.0,
+    completed: bool = True,
+    failing: tuple[str, ...] = (),
+    failing_overflow: int = 0,
+) -> ReplayRecord:
+    """A replay of *run_key*'s move with one module; a plain-pass baseline unless *baseline_wall* is None."""
+    baseline = None if baseline_wall is None else Baseline(
+        head='h' * 40, started_at=started_at, wall_seconds=baseline_wall, cpu_seconds=baseline_wall,
+        apart_seconds=apart_seconds,
+    )
+    return ReplayRecord(
+        run_key=run_key, tip_commit='t' * 40, moved_at=started_at - timedelta(minutes=5), started_at=started_at,
+        host='scene-host',
+        modules=(ModuleTiming('alpha', wall_seconds, wall_seconds, completed, collected_nothing=False, excluded=(A2,)),),
+        left_out=1, applied=1, trimmed=0, wall_seconds=wall_seconds, cpu_seconds=wall_seconds,
+        baseline=baseline, no_baseline='no plain pass on this host' if baseline is None else None,
+        merge_verify_wall_seconds=None, failing=failing, failing_overflow=failing_overflow,
+    )
