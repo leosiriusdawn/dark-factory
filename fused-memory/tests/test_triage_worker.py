@@ -35,7 +35,7 @@ from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_JOURNAL_ADDS,
     PRODUCER_RUNNING,
 )
-from fused_memory.server.triage_worker import TickReport, WorkerPasses
+from fused_memory.server.triage_worker import StoreLossWatch, TickReport, WorkerPasses
 from fused_memory.services.triage_controls import ControlFault, require_text_free
 from fused_memory.services.triage_evidence import (
     GapReason,
@@ -48,7 +48,7 @@ from fused_memory.services.triage_observation import (
     ObservedKeepReason,
     ShadowVerdict,
 )
-from fused_memory.services.triage_store import TriageStore
+from fused_memory.services.triage_store import TriageStore, UnavailableReason
 
 pytestmark = pytest.mark.medium
 
@@ -283,6 +283,27 @@ class TestStoreLoss:
 
             assert answered.beat_detail['pass_errors'] == {}
             assert not any(ControlFault.STORE_LOST in report.faults for report in [*reports, answered])
+
+
+class TestStoreLossWatch:
+    def test_a_non_transient_reason_beside_a_transient_one_latches_at_once(self):
+        watch = StoreLossWatch(failure_latch=3)
+
+        assert watch.observe((UnavailableReason.BUSY, UnavailableReason.CLOSED))
+
+    def test_a_transient_only_streak_latches_at_failure_latch(self):
+        watch = StoreLossWatch(failure_latch=3)
+
+        assert [watch.observe((UnavailableReason.TIMEOUT,)) for _ in range(3)] == [False, False, True]
+
+    def test_a_tick_without_store_failures_resets_the_streak(self):
+        watch = StoreLossWatch(failure_latch=2)
+
+        latched = [watch.observe(reasons) for reasons in (
+            (UnavailableReason.BUSY,), (), (UnavailableReason.BUSY,), (UnavailableReason.BUSY,),
+        )]
+
+        assert latched == [False, False, False, True]
 
 
 class TestPassDeadline:

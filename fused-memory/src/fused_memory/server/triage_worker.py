@@ -181,7 +181,7 @@ class _Tick:
     faults: set[ControlFault] = field(default_factory=set)
     errors: dict[str, str] = field(default_factory=dict)
     #: The passes a store that could not answer ended, each with its reason.
-    store_lost: dict[str, UnavailableReason] = field(default_factory=dict)
+    store_failures: dict[str, UnavailableReason] = field(default_factory=dict)
     shed: bool = False
 
 
@@ -209,9 +209,9 @@ def _observer_detail(status: ObserverStatus, journal_adds: int) -> dict[str, Any
 def _score_result(
     summary: ScoreSummary | None, tick: _Tick, before: ObserverStatus, after: ObserverStatus,
 ) -> ScoreResult:
-    """How the back-off reads one pass; a store that could not answer is STORE_LOST, not a candidate failure."""
+    """How the back-off reads one pass; a pass a store failure ended is the store's finding (see StoreLossWatch), not a candidate failure."""
     if summary is None:
-        failed = 'score' in tick.errors and 'score' not in tick.store_lost
+        failed = 'score' in tick.errors and 'score' not in tick.store_failures
         return ScoreResult.FAILURE if failed else ScoreResult.IDLE
     if summary.stopped_by in STOPPING_FAULTS:
         return ScoreResult.FAILURE
@@ -266,7 +266,7 @@ class WorkerPasses:
             async with asyncio.timeout(deadline):
                 return await call()
         except TriageStoreUnavailable as exc:
-            tick.store_lost[name] = exc.reason
+            tick.store_failures[name] = exc.reason
             tick.errors[name] = exc.reason.value
         except Exception as exc:  # a pass's failure is the tick's finding, never the worker's death
             tick.errors[name] = type(exc).__name__
@@ -274,7 +274,7 @@ class WorkerPasses:
         return None
 
     def _judge_store_loss(self, tick: _Tick) -> None:
-        if self.store_loss.observe(tuple(tick.store_lost.values())):
+        if self.store_loss.observe(tuple(tick.store_failures.values())):
             tick.faults.add(ControlFault.STORE_LOST)
 
     def producer_detail(self) -> dict[str, Any]:
