@@ -15134,6 +15134,127 @@ class TestSoftScopeEnforceMode:
 
 
 @pytest.mark.asyncio
+class TestSoftScopeCappedAdjudicationDefers:
+    """A capped inline adjudication is re-run in the background (task 14768).
+
+    Leo's rule (shared/src/shared/cli_invoke.py): an invocation never ends on
+    a cap, and a verdict is never left unmeasured.  The inline call keeps its
+    60 s bound because it runs inside submit_task; when that bound runs out
+    the branch defers, re-adjudicating with the shared 14-day patience in a
+    tracked background task, and the deferred run is what produces the census
+    line and, in enforce mode, the advisory escalation.
+    """
+
+    async def _run(self, interceptor, tmp_path, caplog, second):
+        from fused_memory.middleware.path_scope_adjudicator import AdjudicationVerdict
+
+        registry = _soft_scope_registry(interceptor, tmp_path)
+        stub = _stub_adjudicator(interceptor)
+        stub.adjudicate.side_effect = [
+            AdjudicationVerdict(
+                verdict='uncertain',
+                reason='cap-wait-exhausted: all accounts capped',
+                failed=True,
+                capped=True,
+            ),
+            second,
+        ]
+        interceptor._scope_violation_escalator = _SpyEscalator()
+        df_root = registry.root_for_project('dark_factory')
+        kwargs: dict[str, Any] = {
+            'title': 'dark-factory: wire the recurring timer',
+            'description': f'ALL of the asked work is in {df_root}',
+        }
+        with caplog.at_level(logging.WARNING):
+            result = await interceptor._path_guard_or_skip(
+                kwargs, str(tmp_path / 'reify'), 'reify',
+            )
+            census_before = self._census(caplog)
+            await interceptor.drain()
+        return result, kwargs, stub, census_before, self._census(caplog)
+
+    @staticmethod
+    def _census(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if 'soft_scope_lint.flagged' in r.getMessage()
+        ]
+
+    @staticmethod
+    def _reject():
+        from fused_memory.middleware.path_scope_adjudicator import AdjudicationVerdict
+
+        return AdjudicationVerdict(
+            verdict='reject',
+            reason='the asked work is entirely dark-factory-side',
+            llm_used=True,
+        )
+
+    async def test_capped_inline_attempt_returns_at_once_without_a_census_line(
+        self, interceptor, tmp_path, caplog, monkeypatch,
+    ):
+        from fused_memory.middleware.path_scope_adjudicator import (
+            _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+        )
+
+        monkeypatch.delenv('FUSED_SOFT_SCOPE_ENFORCE', raising=False)
+        result, _, stub, census_before, census_after = await self._run(
+            interceptor, tmp_path, caplog, self._reject(),
+        )
+
+        assert result is None, 'a capped adjudication must never block creation'
+        first = stub.adjudicate.await_args_list[0].kwargs
+        assert first.get(
+            'cap_wait_sanity_secs', _ADJUDICATOR_CAP_WAIT_SANITY_SECS,
+        ) == _ADJUDICATOR_CAP_WAIT_SANITY_SECS
+        assert not [line for line in census_before if 'failed=True' in line], (
+            f'a capped inline attempt is not an unmeasured failure: {census_before!r}'
+        )
+        assert not [line for line in census_after if 'failed=True' in line]
+
+    async def test_deferred_run_waits_with_default_patience_and_censuses_the_real_verdict(
+        self, interceptor, tmp_path, caplog, monkeypatch,
+    ):
+        from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
+
+        monkeypatch.delenv('FUSED_SOFT_SCOPE_ENFORCE', raising=False)
+        _, kwargs, stub, _, census = await self._run(
+            interceptor, tmp_path, caplog, self._reject(),
+        )
+
+        assert stub.adjudicate.await_count == 2
+        first, second = (c.kwargs for c in stub.adjudicate.await_args_list)
+        assert second['cap_wait_sanity_secs'] == DEFAULT_CAP_WAIT_SANITY_SECS
+        for key in ('title', 'description', 'matched_paths', 'project_id', 'suggested_project'):
+            assert second[key] == first[key], key
+        assert len(census) == 1, f'expected exactly one census line, got {census!r}'
+        assert 'verdict=reject' in census[0]
+        assert 'failed=False' in census[0]
+        # Warn-only: the deferred verdict is observed, not acted on.
+        assert interceptor._scope_violation_escalator.calls == []
+        assert 'possible_scope_mismatch' not in (kwargs.get('metadata') or {})
+
+    async def test_deferred_confirmed_misroute_files_the_advisory_in_enforce_mode(
+        self, interceptor, tmp_path, caplog, monkeypatch,
+    ):
+        monkeypatch.setenv('FUSED_SOFT_SCOPE_ENFORCE', '1')
+        _, kwargs, _, _, census = await self._run(
+            interceptor, tmp_path, caplog, self._reject(),
+        )
+
+        calls = interceptor._scope_violation_escalator.calls
+        assert len(calls) == 1
+        assert calls[0]['advisory'] is True
+        assert calls[0]['suggested_project'] == 'dark_factory'
+        assert calls[0]['llm_reason'] == 'the asked work is entirely dark-factory-side'
+        assert len(census) == 1
+        # The submission was already handed on when the deferred verdict
+        # landed, so its stamp goes to the deferred run's own copy only.
+        assert 'possible_scope_mismatch' not in (kwargs.get('metadata') or {})
+
+
+@pytest.mark.asyncio
 class TestSoftScopeFilelessEndToEnd:
     """The two USER-OBSERVABLE cases this task exists to separate.
 
