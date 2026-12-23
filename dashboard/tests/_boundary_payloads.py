@@ -474,24 +474,25 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
 
 
 MERGE_VERIFY_ACTIVITY: tuple[tuple[timedelta, str, str, dict[str, Any]], ...] = (
-    (timedelta(hours=2), '1', 'merge_verify', {
-        'runner': 'verify-a', 'passed': False, 'duration_ms': 600000,
-        'runner_reason': 'prefer_remote_free', 'base_relation': 'stacked',
-        'chain_items': 2, 'chain_task_ids': ['1', '3'],
-    }),
     (timedelta(hours=30), '2', 'merge_verify', {
         'runner': 'local', 'passed': True, 'duration_ms': 900000, 'chain_items': 1,
-    }),
-    (timedelta(hours=3), '2', 'merge_verify_cancelled', {
-        'cause': 'cascade', 'elapsed_ms': 120000, 'fraction': 0.2, 'host': 'verify-a',
-        'batch_size': 2,
     }),
     (timedelta(hours=4), '3', 'verdict_voided', {
         'dead_link': 'd' * 40, 'reason': 'chain_dead', 'point': 'dispatch',
         'item_commit': 'c' * 40, 'killer': {'site': 'cascade_remerge', 'task_id': '1'},
     }),
+    (timedelta(hours=3), '2', 'merge_verify_cancelled', {
+        'cause': 'cascade', 'elapsed_ms': 120000, 'fraction': 0.2, 'host': 'verify-a',
+        'batch_size': 2,
+    }),
+    (timedelta(hours=2), '1', 'merge_verify', {
+        'runner': 'verify-a', 'passed': False, 'duration_ms': 600000,
+        'runner_reason': 'prefer_remote_free', 'base_relation': 'stacked',
+        'chain_items': 2, 'chain_task_ids': ['1', '3'],
+    }),
 )
-"""(age before T0, task id, event type, data) of each verify-activity row the merge history holds."""
+"""(age before T0, task id, event type, data) of each verify-activity row the merge history holds,
+oldest first: the producer appends rows in time order, and the list reads newest by id."""
 
 
 def _write_merge_history(root: Path) -> None:
