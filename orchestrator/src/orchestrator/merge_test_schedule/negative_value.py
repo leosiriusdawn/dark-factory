@@ -22,7 +22,6 @@ from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import FileClass, ModelFit, Prices, file_class, value
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
 from orchestrator.merge_test_schedule.state import ScheduleStore, read_snapshot, schedule_db_path
-from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_plan import effective_merge_module_configs
 
 if TYPE_CHECKING:
@@ -70,7 +69,8 @@ def _node(test_id: str) -> str:
 
 class OpenDebtOwners:
     """Open flake debts' owners, each debt matched to the files its ledger id names (LedgerIdIndex, either id
-    shape) and to its node there: the one owner policy D14's lists and the readout's subset-failures mark share.
+    shape) and to its node there: D14's owner policy. It credits every file an ambiguous id names, since an
+    informational list may over-attribute; the turn-on mark's fail-closed rule is readout.py::subset_failures's.
     Where several debts match, the smallest owner id wins."""
 
     def __init__(self, paths: Iterable[str], open_owners: Mapping[str, str]) -> None:
@@ -92,15 +92,6 @@ class OpenDebtOwners:
             (self._by_node[path, node] for path in self._index.files_of(test_id) if (path, node) in self._by_node),
             default=None,
         )
-
-
-def replay_test_files(test_id: str) -> tuple[str, ...]:
-    """The repo-relative files a replay's failing id (replay.py writes ``<module>::<node id>``, a PytestNode)
-    can name: its module-rooted and its tree-rooted reading (PytestNode.repo_nodeids); none for another id."""
-    node = parse_node(test_id)
-    if not isinstance(node, PytestNode):
-        return ()
-    return tuple(nodeid.partition('::')[0] for nodeid in node.repo_nodeids)
 
 
 def _owners(paths: Sequence[str], open_owners: Mapping[str, str]) -> dict[str, str]:

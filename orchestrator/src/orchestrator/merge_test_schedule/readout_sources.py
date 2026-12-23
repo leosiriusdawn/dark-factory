@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import posixpath
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -53,6 +54,7 @@ from orchestrator.merge_test_schedule.state import (
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.offline_lane_episode_state import EpisodeStore
+from orchestrator.verify_cache.audit_nodes import NODE_SEPARATOR, PytestNode, parse_node
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, Stage
 
 if TYPE_CHECKING:
@@ -531,6 +533,50 @@ def read_replay_owners(project_root: Path, now: datetime) -> dict[str, str]:
     }
 
 
+def _candidate_nodeids(test_id: str, modules: Sequence[str]) -> tuple[str, ...]:
+    """The repo-rooted node ids *test_id* can name, before the checkout is asked; no I/O.
+
+    A replay id or a module-qualified ledger id (``<module>::<path>::<node>``, a PytestNode) names its two
+    PytestNode.repo_nodeids. A module-relative ledger id (``<path>::<node>``, *path* ending ``.py``) names itself
+    under every module prefix in *modules*, and itself rooted at the tree. Any other id names nothing.
+    """
+    node = parse_node(test_id)
+    if isinstance(node, PytestNode):
+        return node.repo_nodeids
+    path, separator, rest = test_id.partition(NODE_SEPARATOR)
+    if node is not None or not separator or not rest or not path.endswith('.py'):
+        return ()
+    return (*(f'{prefix}/{test_id}' for prefix in modules), test_id)
+
+
+def _normalised(nodeid: str) -> str | None:
+    """*nodeid* with its file part normalised, so ``./x.py`` and ``x.py`` are one node; None for a file part
+    that leaves the tree."""
+    path, separator, rest = nodeid.partition(NODE_SEPARATOR)
+    path = posixpath.normpath(path)
+    if path.startswith(('/', '../')) or path == '..':
+        return None
+    return f'{path}{separator}{rest}'
+
+
+def read_checkout_nodeids(
+    project_root: Path, modules: Sequence[str], test_ids: Iterable[str],
+) -> Mapping[str, frozenset[str]]:
+    """For each of *test_ids*, the repo-rooted node ids it can name whose file exists under *project_root*.
+
+    An id naming exactly one node names one file in the checkout; an id naming none or several cannot be
+    placed, which the subset-failures mark reads as owning nothing (readout.py::subset_failures).
+    """
+    found: dict[str, frozenset[str]] = {}
+    for test_id in test_ids:
+        nodeids = (_normalised(nodeid) for nodeid in _candidate_nodeids(test_id, modules))
+        found[test_id] = frozenset(
+            nodeid for nodeid in nodeids
+            if nodeid is not None and (project_root / nodeid.partition(NODE_SEPARATOR)[0]).is_file()
+        )
+    return found
+
+
 @dataclass(frozen=True)
 class MarkEvidence:
     """What the turn-on marks are judged on; a subset of ReadoutEvidence, read with no git work."""
@@ -553,6 +599,8 @@ class MarkEvidence:
     replay_owners: Mapping[str, str]
     #: Each open flake debt's owner task, by test id.
     open_owners: Mapping[str, str]
+    #: For every replay failing id and every open debt id, the repo-rooted node ids it names in the checkout.
+    checkout_nodeids: Mapping[str, frozenset[str]]
 
 
 @dataclass(frozen=True)
@@ -588,7 +636,8 @@ def _read_runs_marks(project_root: Path, window: ReadWindow) -> _RunsMarks:
 
 
 async def _read_marks(
-    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow, runs: _RunsMarks,
+    project_root: Path, schedule: MergeTestScheduleConfig, modules: tuple[str, ...], window: ReadWindow,
+    runs: _RunsMarks,
 ) -> MarkEvidence:
     store = ScheduleStore(schedule_db_path(project_root))
     fit_ids = {block.fit_id for block in runs.blocks if block.fit_id is not None}
@@ -598,6 +647,9 @@ async def _read_marks(
     except (sqlite3.Error, ValueError, TypeError) as exc:
         raise ReadoutReadError(f'{store.path}: would_leak: {exc!r}') from exc
     moves = _checked(await read_newest_moves(store, MOVE_CAP), 'main moves')
+    replays = read_replays(project_root, window)
+    failing = {test_id for record in replays for test_id in record.failing}
+    checkout = read_checkout_nodeids(project_root, modules, sorted(failing | set(runs.open_owners)))
     return MarkEvidence(
         window=window,
         schedule=schedule,
@@ -608,16 +660,29 @@ async def _read_marks(
         untimed_would_leaks=sum(1 for row in rows if row.observed_at is None),
         moves=_window_moves(moves, window, MOVE_CAP),
         breaches=runs.breaches,
-        replays=read_replays(project_root, window),
+        replays=replays,
         replay_owners=read_replay_owners(project_root, window.end),
         open_owners=runs.open_owners,
+        checkout_nodeids=checkout,
     )
 
 
-def read_mark_evidence(project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow) -> MarkEvidence:
-    """The marks' evidence; synchronous, so call it with no running event loop."""
+def _module_prefixes(config: OrchestratorConfig) -> tuple[str, ...]:
+    """Every configured module's prefix: a superset of the merge set, so an id can only gain candidates, and more
+    candidates can only fail the subset-failures mark closed."""
+    return tuple(sorted(module.prefix for module in config.module_configs_or_empty.values()))
+
+
+def read_mark_evidence(project_root: Path, config: OrchestratorConfig, window: ReadWindow) -> MarkEvidence:
+    """The marks' evidence; synchronous, so call it with no running event loop.
+
+    The module prefixes come from *config*, which must resolve its project_root to *project_root*.
+    """
+    _require_configured_root(project_root, config)
     runs = _read_runs_marks(project_root, window)
-    return asyncio.run(_read_marks(project_root, schedule, window, runs))
+    return asyncio.run(
+        _read_marks(project_root, config.merge_test_schedule, _module_prefixes(config), window, runs),
+    )
 
 
 def _newest_fit(result: ModelFit | ScheduleUnavailable) -> ModelFit | None:
@@ -627,10 +692,10 @@ def _newest_fit(result: ModelFit | ScheduleUnavailable) -> ModelFit | None:
 
 
 async def _read_readout(
-    project_root: Path, schedule: MergeTestScheduleConfig, window: ReadWindow, runs: _RunsMarks,
-    controls: ControlRuns,
+    project_root: Path, schedule: MergeTestScheduleConfig, modules: tuple[str, ...], window: ReadWindow,
+    runs: _RunsMarks, controls: ControlRuns,
 ) -> ReadoutEvidence:
-    marks = await _read_marks(project_root, schedule, window, runs)
+    marks = await _read_marks(project_root, schedule, modules, window, runs)
     store = ScheduleStore(schedule_db_path(project_root))
     return ReadoutEvidence(
         marks=marks,
@@ -643,13 +708,14 @@ async def _read_readout(
 
 
 def _require_configured_root(project_root: Path, config: OrchestratorConfig) -> None:
-    """D14 reads git and the stores under *project_root* but the module set from the config, which resolves its
-    modules against config.project_root (ORCH_PROJECT_ROOT outranks the yaml); the two must be one root."""
+    """The marks and D14 read the checkout, git and the stores under *project_root* but the module set from the
+    config, which resolves its modules against config.project_root (ORCH_PROJECT_ROOT outranks the yaml); the
+    two must be one root."""
     configured, given = Path(config.project_root).resolve(), project_root.resolve()
     if configured != given:
         raise ReadoutReadError(
             f'the config resolves project_root to {configured} (ORCH_PROJECT_ROOT or its project_root key), not '
-            f'the readout\'s {given}; D14 would plan against another project\'s modules',
+            f'the readout\'s {given}; the marks and D14 would resolve ids against another project\'s modules',
         )
 
 
@@ -663,7 +729,7 @@ def read_readout_evidence(project_root: Path, config: OrchestratorConfig, window
     schedule = config.merge_test_schedule
     runs = _read_runs_marks(project_root, window)
     controls = control_runs(read_untyped_events(project_root, CONTROL_RUN_EVENT, window))
-    evidence = asyncio.run(_read_readout(project_root, schedule, window, runs, controls))
+    evidence = asyncio.run(_read_readout(project_root, schedule, _module_prefixes(config), window, runs, controls))
     if evidence.newest_fit is None:
         return evidence
     flake_rows = read_flake_rows(project_root, window.end - timedelta(days=schedule.older_red_days))

@@ -282,7 +282,7 @@ def _turn_on_check(args: argparse.Namespace, now: datetime) -> int:
 
     try:
         config, sources, window = _load(args, now)
-        evidence = sources.read_mark_evidence(args.project_root, config.merge_test_schedule, window)
+        evidence = sources.read_mark_evidence(args.project_root, config, window)
     except _ConfigUnloadable as exc:
         return _turn_on_failure(str(exc))
     except Exception as exc:  # ReadoutReadError, or any fault of a read (an OSError on a store, say)

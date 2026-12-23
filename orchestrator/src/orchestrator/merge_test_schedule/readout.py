@@ -18,12 +18,7 @@ from enum import StrEnum
 from typing import Any
 
 from orchestrator.merge_test_schedule.model import PRICED_CLASSES, Mode, ModelFit, RunReason
-from orchestrator.merge_test_schedule.negative_value import (
-    LIST_CAP,
-    NegativeValueEntry,
-    OpenDebtOwners,
-    replay_test_files,
-)
+from orchestrator.merge_test_schedule.negative_value import LIST_CAP, NegativeValueEntry
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, is_bound_due, uncovered_moves
 from orchestrator.merge_test_schedule.readout_sources import (
     MarkEvidence,
@@ -842,15 +837,31 @@ class SubsetFailures:
     met: bool
 
 
+def _debt_owner(test_id: str, evidence: MarkEvidence) -> str | None:
+    """The smallest owner among the open debts that own *test_id*: a debt whose id equals it, or one that names
+    exactly one node in the checkout, the very node *test_id* alone names there."""
+    checkout = evidence.checkout_nodeids
+    names = checkout.get(test_id, frozenset())
+    owners = (
+        owner for debt, owner in evidence.open_owners.items()
+        if debt == test_id or (len(names) == 1 and checkout.get(debt) == names)
+    )
+    return min(owners, default=None)
+
+
 def subset_failures(evidence: MarkEvidence, marks: PassMarks = PASS_MARKS) -> SubsetFailures:
     """Who owns the window's subset-only failures: a merge-schedule-replay episode's covering task, or an open
-    flake debt's owner matched at the failing id's file and node by negative_value.OpenDebtOwners (D14's own
-    owner policy), whichever id shape the debt was recorded under. An id the record's cap hid cannot be shown
-    to have an owner, so any overflow fails."""
+    flake debt's owner, whichever id shape the debt was recorded under.
+
+    The debt match fails closed. Short of an id equal to the failing id, the debt and the failure must each
+    name exactly one node in the checkout (readout_sources.py::read_checkout_nodeids), and the same one. So a
+    module-relative debt whose path names test files of two modules owns nothing, and neither does any debt of
+    a failing id that names two files. An id the record's cap hid cannot be shown to have an owner, so any
+    overflow fails."""
     failing = sorted({test_id for record in evidence.replays for test_id in record.failing})
-    debts = OpenDebtOwners({path for test_id in failing for path in replay_test_files(test_id)}, evidence.open_owners)
     unowned = tuple(
-        test_id for test_id in failing if test_id not in evidence.replay_owners and debts.of_test(test_id) is None
+        test_id for test_id in failing
+        if test_id not in evidence.replay_owners and _debt_owner(test_id, evidence) is None
     )
     overflow = sum(record.failing_overflow for record in evidence.replays)
     met = len(unowned) <= marks.unowned_subset_failures and overflow == 0
