@@ -85,7 +85,8 @@ class TestBlockingTaskStatus:
         asked: list[str] = []
         read = blocking_task_status(_answering('done', asked))
 
-        with pytest.raises(Exception):  # noqa: B017 - any refusal is the fail-closed answer
+        # anyio refuses with NoEventLoopError, a RuntimeError, as TaskStatusUnavailable is.
+        with pytest.raises(RuntimeError):
             read('7')
         assert asked == []
 
