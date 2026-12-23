@@ -136,29 +136,42 @@ export function openEscalationItem({ id, taskId, level = 1, ageSecs = 3600, brea
 }
 
 // The ESCALATION_ANALYTICS payload, one per_project entry per
-// `{project, openItems, origin?, workflow?, samples?}`, carrying
-// `regimeMarkers` ({date, label, tasks}, as
+// `{project, openItems, origin?, workflow?, samples?, lifespan?, terminal?,
+// views?}`, carrying `regimeMarkers` ({date, label, tasks}, as
 // data/escalation_analytics.py::load_regime_markers serves them). Origin and
 // workflow blocks default to empty and lifespan samples to none, so those
-// panels render their empty states; no escalation is terminal.
-export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
-  return {
-    generated_at: WIRE_AS_OF,
-    parse_failures: 0,
+// panels render their empty states; no escalation is terminal. `lifespan` is
+// merged over the lifespan block's defaults (e.g. percentiles_by_level, or the
+// render-when-present triage_segments). `views` (per project and top level)
+// are the corpus views, data/escalation_corpus.py::views_over, emitted only
+// when given.
+export function escalationAnalytics(projects, {
+  regimeMarkers = [], views, parseFailures = 0, generatedAt = WIRE_AS_OF,
+} = {}) {
+  const body = {
+    generated_at: generatedAt,
+    parse_failures: parseFailures,
     regime_markers: regimeMarkers,
-    per_project: projects.map(({ project, openItems = [], origin = {}, workflow = {}, samples = [] }) => ({
-      project,
-      origin,
-      lifespan: {
-        percentiles_by_level: {},
-        l1_to_l2_promotion: { count: 0, p50_secs: null, p90_secs: null },
-        samples,
-        open_items: openItems,
-      },
-      workflow,
-      terminal: 0,
-    })),
+    per_project: projects.map(({
+      project, openItems = [], origin = {}, workflow = {}, samples = [], lifespan = {}, terminal = 0, views: projectViews,
+    }) => {
+      const entry = {
+        project,
+        origin,
+        lifespan: {
+          percentiles_by_level: {},
+          l1_to_l2_promotion: { count: 0, p50_secs: null, p90_secs: null },
+          samples,
+          open_items: openItems,
+          ...lifespan,
+        },
+        workflow,
+        terminal,
+      };
+      return projectViews === undefined ? entry : { ...entry, views: projectViews };
+    }),
   };
+  return views === undefined ? body : { ...body, views };
 }
 
 // One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it:
@@ -167,11 +180,24 @@ export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
 // `project_root`. `deliveredCheckOwner` is emitted only when given, so leaving
 // it out is real absence (a record written before task 7514), not an
 // undefined-valued key; pass null for a record that has the key but no owner.
+// The other optional record fields (timestamp, agentRole, worktree,
+// workflowState, suggestedAction, resolution) are emitted only when given too.
 export function escalationRow({
   id, taskId, level = 2, status = 'pending', severity = 'critical', category = 'dependency_capability',
   summary, dedupeCount = 0, project, deliveredCheckOwner, task,
+  timestamp, agentRole, worktree, workflowState, suggestedAction, resolution,
 }) {
-  const row = {
+  const optional = {
+    timestamp,
+    agent_role: agentRole,
+    worktree,
+    workflow_state: workflowState,
+    suggested_action: suggestedAction,
+    resolution,
+    delivered_check_owner: deliveredCheckOwner,
+  };
+  const given = Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined));
+  return {
     id,
     task_id: taskId,
     level,
@@ -182,17 +208,18 @@ export function escalationRow({
     dedupe_count: dedupeCount,
     project,
     task: task ?? wireDatum({ id: Number(taskId), title: `task ${taskId}`, status: 'blocked' }),
+    ...given,
   };
-  return deliveredCheckOwner === undefined ? row : { ...row, delivered_check_owner: deliveredCheckOwner };
 }
 
 const ESCALATION_LEVELS = [0, 1, 2];
 const ESCALATION_STATUSES = ['pending', 'resolved', 'dismissed'];
 
-// data/escalations.py::_bucket's counts over `rows`.
-function escalationSummary(rows) {
+// data/escalations.py::_bucket's counts over `rows`, beside the number of
+// unreadable queue files skipped.
+function escalationSummary(rows, skippedCount) {
   const tally = (keys, field) => Object.fromEntries(keys.map(key => [key, rows.filter(row => row[field] === key).length]));
-  return { by_level: tally(ESCALATION_LEVELS, 'level'), by_status: tally(ESCALATION_STATUSES, 'status'), skipped_count: 0 };
+  return { by_level: tally(ESCALATION_LEVELS, 'level'), by_status: tally(ESCALATION_STATUSES, 'status'), skipped_count: skippedCount };
 }
 
 // The corpus views over `rows` with nothing archived: every pending row is
@@ -203,25 +230,28 @@ function escalationViews(rows) {
 }
 
 // The ESCALATIONS payload, as data/redux_api.py::shape_escalations serves it:
-// one orchestrator subsection per `{project, rows}`, none with skipped files,
-// and every count and view computed from the rows. Those counts re-derive the
-// server's; boundary_wire_fixtures.test.mjs checks them against a served body
-// only for one pending row, so rows the server counts differently (archived,
+// one orchestrator subsection per `{project, rows, skipped?, views?}`, and
+// every count and view computed from the rows unless `views` overrides them.
+// `skipped` lists the queue's unreadable files ({path, error}), counted by
+// summary.skipped_count. Those counts re-derive the server's;
+// boundary_wire_fixtures.test.mjs checks them against a served body only for
+// one pending row, so rows the server counts differently (archived,
 // non-pending) are not covered.
-export function escalationsPayload(subsections) {
+export function escalationsPayload(subsections, { views } = {}) {
   const allRows = subsections.flatMap(({ rows }) => rows);
+  const allSkipped = subsections.reduce((n, { skipped = [] }) => n + skipped.length, 0);
   return {
-    subsections: subsections.map(({ project, rows }) => ({
+    subsections: subsections.map(({ project, rows, skipped = [], views: subsectionViews }) => ({
       id: project,
       label: project,
       kind: 'orchestrator',
       escalations: rows,
-      skipped: [],
-      summary: escalationSummary(rows),
-      views: escalationViews(rows),
+      skipped,
+      summary: escalationSummary(rows, skipped.length),
+      views: subsectionViews ?? escalationViews(rows),
     })),
-    summary: escalationSummary(allRows),
-    views: escalationViews(allRows),
+    summary: escalationSummary(allRows, allSkipped),
+    views: views ?? escalationViews(allRows),
   };
 }
 
