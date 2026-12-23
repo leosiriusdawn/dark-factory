@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import logging
@@ -22,6 +23,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.declared_files import (
     DECLARED_FILES_KEY,
     FilesToModifyRetiredError,
@@ -3593,6 +3595,8 @@ class TaskInterceptor:
         kwargs: dict[str, Any],
         project_root: str,
         project_id: str,
+        *,
+        cap_wait_sanity_secs: float | None = None,
     ) -> None:
         """Soft-signal branch: adjudicate a fileless misfile candidate.
 
@@ -3627,6 +3631,14 @@ class TaskInterceptor:
           is solely about producing a signal where none exists at all.
         * PROSE-ADVISORY fired — already stamped and escalated; running here
           would double-stamp.
+
+        A CAPPED inline adjudication (task 14768) is deferred, never censused
+        as a failure: the branch re-runs itself in a tracked background task
+        with *cap_wait_sanity_secs* set to the shared default patience, on a
+        deep copy of *kwargs* because the submission has moved on by then.
+        That run's census line and enforce-mode advisory are its product; its
+        metadata stamp lands only on the copy.  ``None`` (the inline call)
+        means the adjudicator's own inline bound.
         """
         finding = self._soft_scope_check(candidate, kwargs, project_id)
         adjudicator = self._path_scope_adjudicator
@@ -3641,6 +3653,10 @@ class TaskInterceptor:
         # matched on, via the same extraction helper.
         title, description, details = self._soft_scope_texts(candidate, kwargs)
         prompt_description = '\n'.join(p for p in (description, details) if p)
+        patience = (
+            {} if cap_wait_sanity_secs is None
+            else {'cap_wait_sanity_secs': cap_wait_sanity_secs}
+        )
         try:
             adjudication = await adjudicator.adjudicate(
                 title=title,
@@ -3649,6 +3665,7 @@ class TaskInterceptor:
                 project_id=project_id,
                 suggested_project=finding.suggested_project,
                 project_root=project_root,
+                **patience,
             )
         except Exception:
             # adjudicate() is documented never to raise, but this branch is a
@@ -3662,6 +3679,23 @@ class TaskInterceptor:
                 project_id,
                 exc_info=True,
             )
+            return None
+
+        if getattr(adjudication, 'capped', False) and cap_wait_sanity_secs is None:
+            logger.warning(
+                'soft_scope_lint: adjudication capped inline for project_id=%s; '
+                'deferred to the background with the default cap patience',
+                project_id,
+            )
+            deferred = asyncio.create_task(
+                self._soft_scope_branch(
+                    candidate, copy.deepcopy(kwargs), project_root, project_id,
+                    cap_wait_sanity_secs=DEFAULT_CAP_WAIT_SANITY_SECS,
+                ),
+                name=f'soft-scope-deferred-{project_id}',
+            )
+            self._background_tasks.add(deferred)
+            deferred.add_done_callback(lambda t: self._background_tasks.discard(t))
             return None
 
         # CENSUS — the line the enforce flip is meant to be based on,
