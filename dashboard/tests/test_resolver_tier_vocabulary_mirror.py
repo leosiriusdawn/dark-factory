@@ -15,26 +15,28 @@ rendered effect), and a stale colour key for 'unknown' itself.
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 from _dashboard_helpers import node_path
 from escalation.classify import RESOLVER_TIERS
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.large
 
 _PROBE = Path(__file__).parent / 'js' / '_resolver_tier_probe.mjs'
 
+# Node's own time to build the jsdom window and render the probe; a loaded host
+# stretches only the wall clock, which run_on_own_time does not count.
+_PROBE_OWN_TIME_BUDGET_S = 120.0
+
 
 @pytest.fixture(scope='module')
 def frontend() -> dict:
     """The probe's report for the live tiers: ``{flow: [...], stacks: [{key, color}, ...]}``."""
-    result = subprocess.run(
+    result = run_on_own_time(
         [node_path(), str(_PROBE), json.dumps(list(RESOLVER_TIERS))],
-        capture_output=True,
-        text=True,
-        timeout=120,
+        budget=_PROBE_OWN_TIME_BUDGET_S,
     )
     assert result.returncode == 0, (
         f'{_PROBE.name} exited {result.returncode}\n'
