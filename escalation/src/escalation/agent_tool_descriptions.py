@@ -69,7 +69,7 @@ Args:
 - escalate_model: resume or restart only; the next dispatch runs one model rung stronger.
 - ruled_by_human: assert True only when a human ruled on this record and resolution cites that ruling.
 - project_root: optional; when given it must name the project root this store serves, else an error and nothing changes.
-- cited_task_id: optional audit note naming the task your resolution cites; it is logged and authorises nothing. An auto-close is decided by the task store's read of the record's own task (and its pending members' tasks).
+- cited_task_id: optional audit note naming the task your resolution cites; it is logged and authorises nothing. A stale_task_scoped auto-close is decided by the task store's read of the record's own task (and its pending members' tasks).
 - terminate: removed. Passing it is refused; name the action instead.
 
 Refusals. Each changes nothing; fix the call and resend:
